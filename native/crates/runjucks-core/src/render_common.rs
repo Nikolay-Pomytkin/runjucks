@@ -20,10 +20,11 @@ use crate::globals::{
 
 use ahash::AHashMap;
 
-/// `{% extends %}` parent expression plus block name → AST bodies.
+/// `{% extends %}` parent expression, block name → AST bodies, and top-level `{% set %}` nodes.
 pub type ExtendsLayout = (
     Expr,
     std::collections::HashMap<String, Vec<crate::ast::Node>>,
+    Vec<crate::ast::Node>,
 );
 
 /// Nunjucks truthiness: `null`, `false`, `0`/`NaN`, and `""` are falsy.
@@ -40,11 +41,26 @@ pub fn is_truthy(v: &Value) -> bool {
     }
 }
 
+fn values_loose_safe_eq(left: &Value, right: &Value) -> bool {
+    if crate::value::is_marked_safe(left) {
+        if let Value::String(s) = right {
+            return crate::value::value_to_string_raw(left) == s.as_str();
+        }
+    } else if crate::value::is_marked_safe(right) {
+        if let Value::String(s) = left {
+            return s.as_str() == crate::value::value_to_string_raw(right);
+        }
+    }
+    left == right
+}
+
 /// Comparison operators.
 pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
     match op {
-        CompareOp::Eq | CompareOp::StrictEq => left == right,
-        CompareOp::Ne | CompareOp::StrictNe => left != right,
+        CompareOp::Eq => values_loose_safe_eq(left, right),
+        CompareOp::StrictEq => left == right,
+        CompareOp::Ne => !values_loose_safe_eq(left, right),
+        CompareOp::StrictNe => left != right,
         CompareOp::Lt => json_partial_cmp(left, right) == Some(Ordering::Less),
         CompareOp::Gt => json_partial_cmp(left, right) == Some(Ordering::Greater),
         CompareOp::Le => matches!(
@@ -489,13 +505,7 @@ pub fn apply_builtin_filter_chain_on_cow_value(
                 current = Cow::Owned(t);
             }
             "length" => {
-                return Ok(match current.as_ref() {
-                    Value::String(s) => json!(s.chars().count()),
-                    Value::Array(a) => json!(a.len()),
-                    Value::Object(o) => json!(o.len()),
-                    x if is_undefined_value(x) => json!(0),
-                    _ => json!(0),
-                });
+                return Ok(json!(crate::filters::value_length(current.as_ref())));
             }
             _ => unreachable!(),
         }

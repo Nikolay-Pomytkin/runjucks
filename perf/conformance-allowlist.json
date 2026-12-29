@@ -63,7 +63,10 @@
     "tests_js_is_gt_mixed_string_numeric",
     "tests_js_nested_lookup_undefined_propagation",
     "tests_js_inline_if_with_undefined_predicate",
-    "tests_js_is_defined_after_default_filter"
+    "tests_js_is_defined_after_default_filter",
+    "tests_js_safe_string_eq_plain_and_is_escaped_after_trim",
+    "tests_js_safe_string_is_iterable",
+    "tests_js_is_even_odd_float"
   ],
   "filter_cases": [
     "filters_join_simple",
@@ -101,7 +104,22 @@
     "filters_macro_safe_then_escape",
     "filters_macro_safe_then_forceescape",
     "filters_caller_safe_then_escape",
-    "filters_caller_safe_then_forceescape"
+    "filters_caller_safe_then_forceescape",
+    "filters_copy_safeness_capitalize",
+    "filters_copy_safeness_center",
+    "filters_copy_safeness_indent",
+    "filters_copy_safeness_nl2br",
+    "filters_copy_safeness_striptags",
+    "filters_copy_safeness_title",
+    "filters_copy_safeness_trim",
+    "filters_copy_safeness_truncate",
+    "filters_copy_safeness_replace_regex_unsafe",
+    "filters_copy_safeness_escape_then_trim",
+    "filters_copy_safeness_var_upper_escapes",
+    "filters_copy_safeness_var_chain_trim_upper_escapes",
+    "filters_copy_safeness_macro_trim",
+    "filters_copy_safeness_caller_trim",
+    "filters_length_safe_and_undefined"
   ],
   "tag_parity_cases": [
     "tag_switch_basic",
@@ -163,6 +181,11 @@
     "tag_extends_dynamic_parent_expression",
     "tag_include_relative_from_parent_dir",
     "tag_include_nested_context_override",
-    "tag_extends_super_filter_chain"
+    "tag_extends_super_filter_chain",
+    "tag_extends_super_trim_preserves_safe",
+    "tag_extends_super_middle_skip",
+    "tag_extends_super_nested_block",
+    "tag_extends_dynamic_parent_chain",
+    "tag_extends_top_level_set_visible_in_parent"
   ]
 }

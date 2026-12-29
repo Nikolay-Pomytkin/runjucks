@@ -915,15 +915,10 @@ pub(super) async fn eval_for_output_async(
                     if let Some(v) =
                         resolve_plain_value_or_attr_chain_ref(env, stack, leaf, skip_root)?
                     {
-                        let input_safe = crate::value::is_marked_safe(v.as_ref());
                         match apply_builtin_filter_chain_on_cow_value(v, &rev_names) {
                             Ok(val) => {
                                 let s = crate::value::value_to_string(&val);
-                                let escape = env.autoescape
-                                    && match &val {
-                                        Value::String(_) => !input_safe,
-                                        _ => true,
-                                    };
+                                let escape = env.autoescape && !crate::value::is_marked_safe(&val);
                                 if escape {
                                     return Ok(crate::filters::escape_html(&s));
                                 }
@@ -997,9 +992,7 @@ pub(super) async fn eval_for_output_async(
                         "upper" => {
                             let out =
                                 crate::value::value_to_string(input_v.as_ref()).to_uppercase();
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
                                 Ok(out)
@@ -1008,31 +1001,20 @@ pub(super) async fn eval_for_output_async(
                         "lower" => {
                             let out =
                                 crate::value::value_to_string(input_v.as_ref()).to_lowercase();
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
                                 Ok(out)
                             };
                         }
                         "length" => {
-                            let n = match input_v.as_ref() {
-                                Value::String(s) => s.chars().count(),
-                                Value::Array(a) => a.len(),
-                                Value::Object(o) => o.len(),
-                                v if is_undefined_value(v) => 0,
-                                _ => 0,
-                            };
-                            return Ok(n.to_string());
+                            return Ok(crate::filters::value_length(input_v.as_ref()).to_string());
                         }
                         "capitalize" => {
                             let out =
                                 crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)
@@ -1041,9 +1023,7 @@ pub(super) async fn eval_for_output_async(
                         "trim" => {
                             let out = crate::filters::chain_trim_like_builtin(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)
@@ -1052,9 +1032,7 @@ pub(super) async fn eval_for_output_async(
                         "title" => {
                             let out = crate::filters::filter_title(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)

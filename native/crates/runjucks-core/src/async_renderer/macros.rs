@@ -149,9 +149,9 @@ pub(super) async fn render_extends_async(
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
-    let chains = build_block_chains_async(
+    let (chains, root_ast) = build_block_chains_async(
         parent_name,
-        parent_ast.as_ref(),
+        parent_ast,
         &blocks,
         loader,
         &mut visited,
@@ -162,7 +162,7 @@ pub(super) async fn render_extends_async(
     .await?;
     let prev_chains = state.block_chains.take();
     state.block_chains = Some(chains);
-    let out = super::nodes::render_node_async(env, state, parent_ast.as_ref(), ctx_stack).await?;
+    let out = super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await?;
     state.block_chains = prev_chains;
     state.pop_template();
     Ok(out)
@@ -171,7 +171,7 @@ pub(super) async fn render_extends_async(
 #[allow(clippy::too_many_arguments)]
 fn build_block_chains_async<'a>(
     parent_name: &'a str,
-    parent_ast: &'a Node,
+    parent_ast: Arc<Node>,
     immediate_child_overrides: &'a HashMap<String, Vec<Node>>,
     loader: &'a (dyn TemplateLoader + Send + Sync),
     visited: &'a mut HashSet<String>,
@@ -179,7 +179,7 @@ fn build_block_chains_async<'a>(
     state: &'a mut RenderState<'_>,
     ctx_stack: &'a mut CtxStack,
 ) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<HashMap<String, Vec<Vec<Node>>>>> + 'a>,
+    Box<dyn std::future::Future<Output = Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)>> + 'a>,
 > {
     Box::pin(build_block_chains_inner(
         parent_name,
@@ -196,14 +196,14 @@ fn build_block_chains_async<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn build_block_chains_inner(
     parent_name: &str,
-    parent_ast: &Node,
+    parent_ast: Arc<Node>,
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<HashMap<String, Vec<Vec<Node>>>> {
+) -> Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
@@ -211,16 +211,16 @@ async fn build_block_chains_inner(
     }
 
     let result = async {
-        let local_blocks = collect_blocks_in_root(parent_ast);
-        let inherited: HashMap<String, Vec<Vec<Node>>> =
-            if let Some(gp_expr) = extends_parent_expr(parent_ast) {
+        let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
+        let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
+            if let Some(gp_expr) = extends_parent_expr(parent_ast.as_ref()) {
                 let gp_name = crate::value::value_to_string(
                     &eval_to_value_async(env, state, gp_expr, ctx_stack).await?,
                 );
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains_async(
                     &gp_name,
-                    gp_ast.as_ref(),
+                    gp_ast,
                     &local_blocks,
                     loader,
                     visited,
@@ -230,7 +230,7 @@ async fn build_block_chains_inner(
                 )
                 .await?
             } else {
-                HashMap::new()
+                (HashMap::new(), Arc::clone(&parent_ast))
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
@@ -252,7 +252,7 @@ async fn build_block_chains_inner(
                 out.insert(name, chain);
             }
         }
-        Ok(out)
+        Ok((out, root_ast))
     }
     .await;
 
