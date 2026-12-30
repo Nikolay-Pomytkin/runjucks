@@ -1703,9 +1703,12 @@ fn render_node_into(
             } else {
                 None
             };
+            // Drop any stale flag left by a host callback that failed after marking its output.
+            let _ = crate::extension::take_last_extension_output_safe();
             let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
+            let output_marked_safe = crate::extension::take_last_extension_output_safe();
             state.extension_context_cache = Some((sid, rev, ctx_for_handler));
-            if env.should_escape_extension_output(extension_name) {
+            if !output_marked_safe && env.should_escape_extension_output(extension_name) {
                 out.push_str(&crate::filters::escape_html(&rendered));
             } else {
                 out.push_str(&rendered);
