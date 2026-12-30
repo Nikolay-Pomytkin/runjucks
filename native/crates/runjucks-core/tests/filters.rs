@@ -373,3 +373,38 @@ fn striptags_matches_nunjucks_preserve_and_flat() {
         json!("row1\nrow2\nrow3\n\nHEADER\n\noption 1\noption 2")
     );
 }
+
+#[test]
+fn fused_filter_chain_validates_intermediate_inputs() {
+    let env = Environment::default();
+    for first in ["upper", "lower", "capitalize", "title"] {
+        let template = format!("{{{{ missing | {first} | trim }}}},{{{{ z | {first} | trim }}}}");
+        assert_eq!(
+            env.render_string(template, json!({"z": null})).unwrap(),
+            ",",
+            "{first}"
+        );
+    }
+    for template in [
+        "{{ missing | trim }}",
+        "{{ z | trim }}",
+        "{{ missing | trim | upper }}",
+        "{{ n | upper | trim }}",
+    ] {
+        assert!(
+            env.render_string(template.to_string(), json!({"z": null, "n": 3}))
+                .is_err(),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn float_filter_applies_default_to_nan_and_preserves_infinity() {
+    let env = Environment::default();
+    let template = "{{ (0 / 0) | float(7) }}|[{{ (0 / 0) | float }}]|{{ (1 / 0) | float(7) }}|{{ (-1 / 0) | float(7) }}";
+    assert_eq!(
+        env.render_string(template.to_string(), json!({})).unwrap(),
+        "7|[]|Infinity|-Infinity"
+    );
+}

@@ -81,6 +81,16 @@ pub(crate) fn check_chain_filter_input(name: &str, input: &Value) -> Result<()> 
     }
 }
 
+/// String used by the `upper` / `lower` filters; Nunjucks normalizes `false` to `''`.
+#[inline]
+pub(crate) fn case_filter_input(input: &Value) -> String {
+    if input == &Value::Bool(false) {
+        String::new()
+    } else {
+        value_to_string(input)
+    }
+}
+
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
     if is_nullish(input) || input == &Value::Bool(false) {
@@ -744,9 +754,6 @@ fn js_parse_float(s: &str) -> f64 {
 
 fn filter_float(input: &Value, args: &[Value]) -> Value {
     let def = args.first().cloned().unwrap_or(Value::Null);
-    if let Some(k) = crate::value::nonfinite_kind(input) {
-        return crate::render_common::json_num(crate::value::nonfinite_f64(k));
-    }
     let s = if is_undefined_value(input) {
         "undefined".to_string()
     } else {

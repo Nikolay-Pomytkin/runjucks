@@ -150,7 +150,10 @@
     "filters_reverse_sort_non_sequence",
     "filters_batch_safe_and_select_string",
     "filters_false_normalized_string_filters",
-    "filters_int_float_js_parse"
+    "filters_int_float_js_parse",
+    "filters_fused_chain_trim_after_nullish_conversion",
+    "filters_fused_chain_false_normalized",
+    "filters_float_nan_fallback_and_infinity"
   ],
   "tag_parity_cases": [
     "tag_switch_basic",

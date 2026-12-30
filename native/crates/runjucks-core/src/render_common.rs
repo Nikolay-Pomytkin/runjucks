@@ -514,11 +514,11 @@ pub fn apply_builtin_filter_chain_on_cow_value(
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
             "upper" => {
-                let t = crate::value::value_to_string(current.as_ref()).to_uppercase();
+                let t = crate::filters::case_filter_input(current.as_ref()).to_uppercase();
                 current = Cow::Owned(Value::String(t));
             }
             "lower" => {
-                let t = crate::value::value_to_string(current.as_ref()).to_lowercase();
+                let t = crate::filters::case_filter_input(current.as_ref()).to_lowercase();
                 current = Cow::Owned(Value::String(t));
             }
             "trim" => {
@@ -624,9 +624,6 @@ pub fn push_builtin_filter_chain_output(
     autoescape: bool,
 ) -> Result<()> {
     use std::fmt::Write;
-    for &n in rev_names {
-        crate::filters::check_chain_filter_input(n, input)?;
-    }
     if rev_names.len() == 1 && rev_names[0] == "length" {
         match crate::filters::value_length_nullable(input) {
             Some(n) => {
@@ -638,16 +635,22 @@ pub fn push_builtin_filter_chain_output(
     }
 
     let mut result_safe = crate::value::is_marked_safe(input);
-    let mut cur: Cow<'_, str> = match rev_names[0] {
-        "trim" | "title" => crate::value::value_to_string_raw(input),
-        _ => match input {
-            Value::String(s) => Cow::Borrowed(s.as_str()),
-            Value::Null => Cow::Borrowed(""),
-            _ => Cow::Owned(crate::value::value_to_string(input)),
-        },
+    let mut cur: Cow<'_, str> = match (rev_names[0], input) {
+        // Nunjucks normalizes false to '' for upper/lower/capitalize/title.
+        ("upper" | "lower" | "capitalize" | "title", Value::Bool(false)) => Cow::Borrowed(""),
+        ("trim" | "title", _) => crate::value::value_to_string_raw(input),
+        (_, Value::String(s)) => Cow::Borrowed(s.as_str()),
+        (_, Value::Null) => Cow::Borrowed(""),
+        _ => Cow::Owned(crate::value::value_to_string(input)),
     };
 
-    for &n in rev_names {
+    for (i, &n) in rev_names.iter().enumerate() {
+        // Only the first filter receives the original input. Each preceding fused
+        // filter (length can only be terminal) produces a string or SafeString,
+        // which every fused filter accepts.
+        if i == 0 {
+            crate::filters::check_chain_filter_input(n, input)?;
+        }
         match n {
             "trim" => {
                 cur = match cur {

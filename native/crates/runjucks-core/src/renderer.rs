@@ -2831,13 +2831,13 @@ fn eval_to_value(
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
                             return Ok(Value::String(
-                                crate::value::value_to_string(input_v.as_ref()).to_uppercase(),
+                                crate::filters::case_filter_input(input_v.as_ref()).to_uppercase(),
                             ));
                         }
                         "lower" => {
                             crate::filters::check_chain_filter_input("lower", input_v.as_ref())?;
                             return Ok(Value::String(
-                                crate::value::value_to_string(input_v.as_ref()).to_lowercase(),
+                                crate::filters::case_filter_input(input_v.as_ref()).to_lowercase(),
                             ));
                         }
                         "length" => {
