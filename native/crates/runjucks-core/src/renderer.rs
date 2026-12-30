@@ -563,6 +563,7 @@ pub struct CallerFrame {
 pub struct RenderState<'a> {
     pub loader: Option<&'a (dyn TemplateLoader + Send + Sync)>,
     pub root_template: Option<&'a str>,
+    pub(crate) inline_root: bool,
     pub stack: Vec<String>,
     pub macro_scopes: Vec<Arc<MacroScopeMap>>,
     /// `{% import "x" as ns %}` — macros callable as `ns.macro_name()`.
@@ -620,6 +621,7 @@ impl<'a> RenderState<'a> {
         Self {
             loader,
             root_template: None,
+            inline_root: false,
             stack: Vec::new(),
             macro_scopes: Vec::new(),
             macro_namespaces: HashMap::new(),
@@ -668,7 +670,9 @@ impl<'a> RenderState<'a> {
     }
 
     pub fn push_template(&mut self, name: &str) -> Result<()> {
-        if self.root_template == Some(name) || self.stack.iter().any(|s| s == name) {
+        if (!self.inline_root && self.root_template == Some(name))
+            || self.stack.iter().any(|s| s == name)
+        {
             return Err(RunjucksError::new(format!(
                 "circular template reference: {name}"
             )));
@@ -684,7 +688,9 @@ impl<'a> RenderState<'a> {
     /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
     /// extends visitor). Returns whether a frame was pushed.
     pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if self.root_template == Some(name) || self.stack.iter().any(|s| s == name) {
+        if (!self.inline_root && self.root_template == Some(name))
+            || self.stack.iter().any(|s| s == name)
+        {
             return false;
         }
         self.stack.push(name.to_string());
