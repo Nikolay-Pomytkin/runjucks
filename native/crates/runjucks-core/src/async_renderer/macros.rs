@@ -91,7 +91,17 @@ pub(super) async fn render_macro_body_shared_async(
             inner.insert(p.name.clone(), Binding::Owned(val));
         }
     }
-    render_children_async(env, state, &m.body, &mut stack).await
+    let owner = state.macro_owner(m);
+    let prev_defining = if owner.is_some() {
+        Some(std::mem::replace(&mut state.defining_template, owner))
+    } else {
+        None
+    };
+    let res = render_children_async(env, state, &m.body, &mut stack).await;
+    if let Some(prev) = prev_defining {
+        state.defining_template = prev;
+    }
+    res
 }
 
 pub(super) async fn render_caller_invocation_async(
@@ -106,7 +116,10 @@ pub(super) async fn render_caller_invocation_async(
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
-        return render_children_async(env, state, &frame.body, stack).await;
+        let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let res = render_children_async(env, state, &frame.body, stack).await;
+        state.defining_template = prev_defining;
+        return res;
     }
     stack.push_frame_with_capacity(frame.params.len());
     let kw_lookup = (!kwargs.is_empty()).then(|| {
@@ -130,7 +143,10 @@ pub(super) async fn render_caller_invocation_async(
         };
         stack.insert_local_shared(&p.name, val);
     }
-    let out = render_children_async(env, state, &frame.body, stack).await?;
+    let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let out = render_children_async(env, state, &frame.body, stack).await;
+    state.defining_template = prev_defining;
+    let out = out?;
     stack.pop_frame();
     Ok(out)
 }
@@ -166,11 +182,20 @@ pub(super) async fn render_extends_async(
         .loader
         .ok_or_else(|| RunjucksError::new("`extends` requires a template loader"))?;
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
+    state.note_loaded_template(parent_name);
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
-    let (chains, root_ast) = match build_block_chains_async(
+    let child_name = state
+        .stack
+        .iter()
+        .rev()
+        .nth(1)
+        .cloned()
+        .unwrap_or_default();
+    let (chains, owners, root_ast) = match build_block_chains_async(
         parent_name,
+        &child_name,
         parent_ast,
         &blocks,
         loader,
@@ -188,11 +213,18 @@ pub(super) async fn render_extends_async(
         }
     };
     let prev_chains = state.block_chains.take();
+    let prev_owners = state.block_chain_owners.take();
     state.block_chains = Some(chains);
+    state.block_chain_owners = Some(owners);
+    // References outside blocks in the root ancestor resolve against that ancestor.
+    let root_owner = state.block_root_owner();
+    let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
     let out = super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await;
+    state.defining_template = prev_defining;
     state.macro_scopes.truncate(macro_base);
     let out = out?;
     state.block_chains = prev_chains;
+    state.block_chain_owners = prev_owners;
     state.pop_template();
     Ok(out)
 }
@@ -200,6 +232,7 @@ pub(super) async fn render_extends_async(
 #[allow(clippy::too_many_arguments)]
 fn build_block_chains_async<'a>(
     parent_name: &'a str,
+    child_name: &'a str,
     parent_ast: Arc<Node>,
     immediate_child_overrides: &'a HashMap<String, Vec<Node>>,
     loader: &'a (dyn TemplateLoader + Send + Sync),
@@ -208,10 +241,11 @@ fn build_block_chains_async<'a>(
     state: &'a mut RenderState<'_>,
     ctx_stack: &'a mut CtxStack,
 ) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)>> + 'a>,
+    Box<dyn std::future::Future<Output = Result<crate::renderer::BlockChains>> + 'a>,
 > {
     Box::pin(build_block_chains_inner(
         parent_name,
+        child_name,
         parent_ast,
         immediate_child_overrides,
         loader,
@@ -225,6 +259,7 @@ fn build_block_chains_async<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn build_block_chains_inner(
     parent_name: &str,
+    child_name: &str,
     parent_ast: Arc<Node>,
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
@@ -232,16 +267,17 @@ async fn build_block_chains_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)> {
+) -> Result<crate::renderer::BlockChains> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
     }
 
+    let pushed = state.push_template_lenient(parent_name);
     let result = async {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
-        let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
+        let (inherited, inherited_owners, root_ast): crate::renderer::BlockChains =
             if extends_parent_expr(parent_ast.as_ref()).is_some() {
                 let mut gp_name = None;
                 if let Node::Root(children) = parent_ast.as_ref() {
@@ -258,10 +294,12 @@ async fn build_block_chains_inner(
                         }
                     }
                 }
-                let gp_name = gp_name.unwrap_or_default();
+                let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
+                state.note_loaded_template(&gp_name);
                 build_block_chains_async(
                     &gp_name,
+                    parent_name,
                     gp_ast,
                     &local_blocks,
                     loader,
@@ -272,32 +310,57 @@ async fn build_block_chains_inner(
                 )
                 .await?
             } else {
-                (HashMap::new(), Arc::clone(&parent_ast))
+                (HashMap::new(), HashMap::new(), Arc::clone(&parent_ast))
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
         all_names.extend(local_blocks.keys().cloned());
-        all_names.extend(inherited.keys().cloned());
+        all_names.extend(
+            inherited
+                .keys()
+                .filter(|k| k.as_str() != crate::renderer::BLOCK_ROOT_OWNER_KEY)
+                .cloned(),
+        );
 
         let mut out = HashMap::new();
+        let mut owners_out: HashMap<String, Vec<String>> = HashMap::new();
         for name in all_names {
             let mut chain: Vec<Vec<Node>> = Vec::new();
+            let mut owners: Vec<String> = Vec::new();
             if let Some(c) = immediate_child_overrides.get(&name) {
                 chain.push(c.clone());
+                owners.push(child_name.to_string());
             }
             if let Some(rest) = inherited.get(&name) {
                 chain.extend(rest.iter().cloned());
+                if let Some(rest_owners) = inherited_owners.get(&name) {
+                    owners.extend(rest_owners.iter().cloned());
+                }
             } else if let Some(l) = local_blocks.get(&name) {
                 chain.push(l.clone());
+                owners.push(parent_name.to_string());
             }
             if !chain.is_empty() {
+                owners_out.insert(name.clone(), owners);
                 out.insert(name, chain);
             }
         }
-        Ok((out, root_ast))
+        let root_owner = inherited_owners
+            .get(crate::renderer::BLOCK_ROOT_OWNER_KEY)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_else(|| parent_name.to_string());
+        owners_out.insert(
+            crate::renderer::BLOCK_ROOT_OWNER_KEY.to_string(),
+            vec![root_owner],
+        );
+        Ok((out, owners_out, root_ast))
     }
     .await;
 
+    if pushed {
+        state.pop_template();
+    }
     visited.remove(parent_name);
     result
 }

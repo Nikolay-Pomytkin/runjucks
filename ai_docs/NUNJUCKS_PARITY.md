@@ -176,10 +176,15 @@ If we optimize strictly for **Nunjucks 3.2.4 migration confidence** (not P3 brow
    - Prefer adding cases to JSON conformance so Rust + Node stay aligned automatically.
    - **Done when:** no open mismatches in `is` tests and comparison behavior for JSON-shaped data.
 
-4. **Loader/Express migration polish (P2)**
-   - Expand parity-style tests around multi-root resolution, relative includes, cache invalidation, and error surfaces in [`__test__/express.test.mjs`](__test__/express.test.mjs) and loader suites.
-   - Focus on “drop-in app migration” failures reported by users, not theoretical API coverage.
-   - **Done when:** common `nunjucks.configure(...).express(app)` usage patterns are covered by green tests with documented deltas.
+4. **Loader/Express migration polish (P2) — Shipped**
+   - **Relative references:** `{% include %}`, `{% extends %}`, `{% import %}`, `{% from %}` names starting with `./` or `../` now resolve against the directory of the template that contains them (Nunjucks `Loader.isRelative` / `resolve`), in both sync and async renderers, including literal cycle scans. Bare names stay loader-root relative. Relative references inside inherited blocks resolve against the template that defined the block, relative references inside imported macros resolve against the template that defined the macro, and `caller()` bodies resolve against the caller's template. With several search roots, a loader callback may return `{ src, path }` (absolute file path); relative references are then anchored to that file, so they stay in the root that supplied the parent template.
+   - **Filesystem loader:** `..` segments are normalized and rejected only when they escape the root (`pages/../layout.njk` works); absolute names are accepted only inside the root. Symlinks escaping the root are still rejected (stricter than Nunjucks, intentional).
+   - **`configure(path?, opts?)`:** the package entry ([`api.js`](api.js), wrapping generated `index.js`) accepts `configure('views')`, `configure(['a', 'b'], opts)`, `configure(opts)`, and `configure()`. Multi-root arrays search roots in order with the same containment rules. `opts.express` calls `env.express(app)`. `noCache` / `watch` are accepted; filesystem templates are re-read on every render, so edits to entry and child templates are always picked up.
+   - **`Environment.express(app)`:** installs a Nunjucks-style Express `View` that renders the view name directly (any extension, e.g. `res.render('page.html')`), falling back to `app.get('views')` when the environment has no loader.
+   - **Express locals:** `expressEngine` no longer re-applies `res.locals` over render options; precedence is render options > `res.locals` > `app.locals`, as in Express/Nunjucks. `expressEngine` accepts `ext` as an array (`['njk', 'html']`). Its multi-root loader now enforces root containment.
+   - **Errors:** load/parse/runtime errors from named templates are prefixed with `(template-name)` unless the message already names the template.
+   - Tests: [`__test__/loader-express-parity.test.mjs`](__test__/loader-express-parity.test.mjs) compares against `nunjucks@3.2.4`.
+   - Remaining deltas: `expressEngine` (the `app.engine` style helper) still only handles the extensions it registers; use `env.express(app)` for Nunjucks-style extension handling. `watch` does not install a watcher.
 
 5. **Coverage accounting + release gate (P1/P2)**
    - **Shipped:** [`scripts/check-conformance-allowlist.mjs`](scripts/check-conformance-allowlist.mjs) now prints parity summary counts (`total`, `comparedWithNunjucks`, `runjucksOnlyGoldens`, `skipped`) plus per-suite breakdown.
@@ -201,7 +206,7 @@ How Runjucks compares to the [documented Nunjucks API](https://mozilla.github.io
 
 | Nunjucks concept | Runjucks today |
 |------------------|----------------|
-| `configure(path?, opts?)` / `new Environment(loaders?, opts)` | `configure(opts)` / `new Environment()`; templates via **`setTemplateMap`** (name → source) and/or **`setLoaderRoot(path)`** (sync filesystem under `path`). |
+| `configure(path?, opts?)` / `new Environment(loaders?, opts)` | `configure(path?, opts?)` accepts a directory, a directory array, or options (Nunjucks shapes); templates also via **`setTemplateMap`** (name → source), **`setLoaderRoot(path)`** (sync filesystem under `path`), or **`setLoaderCallback`**. |
 | Loaders (`FileSystemLoader`, `WebLoader`, `PrecompiledLoader`, …) | **Disk:** **`setLoaderRoot`** ([`FileSystemLoader`](native/crates/runjucks-core/src/loader.rs)). **In-memory / callback:** **`setTemplateMap`**, **`setLoaderCallback`**. **HTTP(S):** prefetch in JS (`fetch` / [`fetch-template-map`](fetch-template-map.js)) then register sources — **no** built-in Rust URL loader, **no** `PrecompiledLoader`, **no** npm `WebLoader` equivalent. |
 | `render` / `renderString` (sync + **callback**) | **Sync** `renderString` / `render` / `renderTemplate`; **async** via **`renderStringAsync`**, **`renderTemplateAsync`** (return Promises). Optional JS **`renderWithCallback`** / **`renderWithCallbackAsync`** ([`render-with-callback.js`](render-with-callback.js)) for **`(err, html)`**; no callback-only core API. |
 | `compile` / `Template` / `getTemplate(name, eagerCompile?, …)` | **Shipped** — Rust **AST** is cached (per `Template` for inline source; per environment for named templates from the map). No Nunjucks-style **JavaScript** bytecode cache. |
@@ -209,7 +214,7 @@ How Runjucks compares to the [documented Nunjucks API](https://mozilla.github.io
 | `addExtension` — JS object with **`parse`** | **Shipped** — declarative model: tag names + optional block ends + **`process(context, args, body)`** + optional **`{ autoescape: false }`** opt-out (matches Nunjucks `ext.autoescape = false` in sync & async renderers). |
 | `hasExtension` / `removeExtension` | **Shipped** (Rust: [`Environment::has_extension`](native/crates/runjucks-core/src/environment.rs) / [`remove_extension`](native/crates/runjucks-core/src/environment.rs); NAPI: [`hasExtension`](native/crates/runjucks-napi/src/lib.rs) / [`removeExtension`](native/crates/runjucks-napi/src/lib.rs)). |
 | `getExtension` | **Shipped as a stub descriptor** — NAPI returns `{ name, tags, blocks, autoescape }` for introspection (or `null` when missing); it does not expose the Rust-side handler object. |
-| `express(app)` | **Optional** — `require('runjucks/express').expressEngine(app, opts?)` registers a sync view engine (see docs); not identical to upstream’s `nunjucks.express`. |
+| `express(app)` | **Shipped** — `env.express(app)` installs a Nunjucks-style Express view; `configure(path, { express: app })` calls it. `require('@zneep/runjucks/express').expressEngine(app, opts?)` remains available as an `app.engine` helper. |
 | `invalidateCache` | **`invalidateCache()`** clears **named** and **inline** parse caches (NAPI). **`setTemplateMap`** / **`setLoaderRoot`** / **`setLoaderCallback`** still clear the named cache when replacing the loader. |
 | `precompile` / precompiled loader | **Not implemented**. |
 | `installJinjaCompat()` | **Optional no-op** — [`install-jinja-compat.js`](install-jinja-compat.js) for migrations; slice syntax already works without calling it — see [limitations](docs/src/content/docs/guides/limitations.md). |

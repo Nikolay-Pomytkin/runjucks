@@ -35,21 +35,40 @@ function templateNameRelativeToViewsRoots(filePath, roots) {
   return path.relative(roots[0], absFile).split(path.sep).join('/')
 }
 
+function isOutsideRoot(rel) {
+  return rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)
+}
+
 /**
  * @param {string[]} roots absolute
  */
 function createMultiRootLoader(roots) {
+  const realRoots = roots.map((r) => {
+    try {
+      return fs.realpathSync(r)
+    } catch {
+      return r
+    }
+  })
   return (name) => {
     const n = String(name).replace(/\\/g, '/')
-    for (const root of roots) {
-      const full = path.join(root, ...n.split('/'))
+    for (const root of realRoots) {
+      const full = path.resolve(root, n)
+      // Same containment rules as `setLoaderRoot`: `..` may normalize inside the root,
+      // but nothing may escape it (including via symlinks).
+      const rel = path.relative(root, full)
+      if (isOutsideRoot(rel)) continue
+      let real
       try {
-        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-          return fs.readFileSync(full, 'utf8')
-        }
+        real = fs.realpathSync(full)
+        if (!fs.statSync(real).isFile()) continue
       } catch {
-        // try next root
+        continue
       }
+      const realRel = path.relative(root, real)
+      if (isOutsideRoot(realRel)) continue
+      // `path` lets relative ./ and ../ references stay in the root that supplied this template.
+      return { src: fs.readFileSync(real, 'utf8'), path: real }
     }
     return null
   }
@@ -57,10 +76,10 @@ function createMultiRootLoader(roots) {
 
 /** Express merges `res.locals` into `viewOpts` and may attach helper functions — only JSON data reaches the Rust renderer. */
 function templateContextFromViewOpts(viewOpts) {
+  // Express already builds `viewOpts` as `{ ...app.locals, ...res.locals, ...renderOptions }`,
+  // so render options win over `res.locals`, which win over `app.locals` (same as Nunjucks).
+  // Re-applying `_locals` here would let `res.locals` override explicit render options.
   const merged = { ...viewOpts }
-  if (viewOpts._locals && typeof viewOpts._locals === 'object') {
-    Object.assign(merged, viewOpts._locals)
-  }
   delete merged._locals
   try {
     return JSON.parse(JSON.stringify(merged))
@@ -75,7 +94,7 @@ function templateContextFromViewOpts(viewOpts) {
  * @param {import('express').Express} app
  * @param {object} [opts]
  * @param {string | string[]} [opts.views] - Template root directory (absolute or cwd-relative). Defaults to `app.get('views')` when set, otherwise `process.cwd()`. If `views` is an **array**, all roots are searched for template sources (via `setLoaderCallback`); relative names passed to `renderTemplate` are resolved against the root that contains the file Express resolved.
- * @param {string} [opts.ext] - Engine extension without dot (default `njk`).
+ * @param {string | string[]} [opts.ext] - Engine extension(s) without dot (default `njk`). Pass an array (e.g. `['njk', 'html']`) to render several extensions with Runjucks.
  * @param {import('./index.js').ConfigureOptions} [opts.configure] - Passed to `env.configure()` before `setLoaderRoot`.
  * @param {boolean} [opts.invalidateOnViewCacheOff] - When `true` (default), if `app.get('view cache') === false` (typical in development), call `env.invalidateCache()` before each render so disk-backed templates pick up lexer/parser changes without a stale parse cache. Express’s `view cache` controls Express’s own template path resolution cache; Runjucks additionally caches parsed ASTs — this option aligns “no view cache” with clearing that parse cache.
  * @returns {import('./index.js').Environment}
@@ -86,7 +105,9 @@ function expressEngine(app, opts = {}) {
   const rawViews = opts.views ?? fromApp
   const roots = listViewsRoots(rawViews)
   const viewsRoot = roots[0]
-  const ext = opts.ext ?? 'njk'
+  const exts = (Array.isArray(opts.ext) ? opts.ext : [opts.ext ?? 'njk']).map((e) =>
+    String(e).replace(/^\./, ''),
+  )
   const invalidateOnViewCacheOff = opts.invalidateOnViewCacheOff !== false
   const env = new Environment()
   if (opts.configure) {
@@ -97,7 +118,7 @@ function expressEngine(app, opts = {}) {
   } else {
     env.setLoaderRoot(viewsRoot)
   }
-  app.engine(ext, (filePath, viewOpts, cb) => {
+  const engine = (filePath, viewOpts, cb) => {
     try {
       if (
         invalidateOnViewCacheOff &&
@@ -118,8 +139,62 @@ function expressEngine(app, opts = {}) {
     } catch (err) {
       cb(err)
     }
-  })
+  }
+  for (const ext of exts) app.engine(ext, engine)
   return env
 }
 
-module.exports = { expressEngine }
+/**
+ * Nunjucks `env.express(app)` equivalent: install a View class that renders the view name
+ * (plus the default extension when the name has none) with `env`, like `nunjucks` does.
+ * Unlike `expressEngine`, the view name is passed straight to the loader, so relative
+ * `{% include %}` / `{% extends %}` resolve against the template's directory, and any file
+ * extension works (`res.render('page.html')`).
+ *
+ * If `env` has no loader yet, it defaults to `app.get('views')` (or `./views`).
+ *
+ * @param {import('./index.js').Environment} env
+ * @param {import('express').Express} app
+ */
+function attachExpressView(env, app) {
+  if (!env.__runjucksHasLoader) {
+    const fromApp =
+      typeof app.get === 'function' && app.get('views') ? app.get('views') : 'views'
+    const roots = listViewsRoots(fromApp)
+    try {
+      if (roots.length > 1) env.setLoaderCallback(createMultiRootLoader(roots))
+      else env.setLoaderRoot(roots[0])
+    } catch {
+      // Leave the loader unset; rendering reports "no template loader configured".
+    }
+  }
+  function RunjucksView(name, viewOpts) {
+    this.name = name
+    this.defaultEngine = viewOpts.defaultEngine
+    this.ext = path.extname(name)
+    if (!this.ext && !this.defaultEngine) {
+      throw new Error('No default engine was specified and no extension was provided.')
+    }
+    if (!this.ext) {
+      this.name += this.ext =
+        (this.defaultEngine[0] !== '.' ? '.' : '') + this.defaultEngine
+    }
+    this.path = this.name
+  }
+  RunjucksView.prototype.render = function render(viewOpts, cb) {
+    let html
+    try {
+      html = env.renderTemplate(this.name, templateContextFromViewOpts(viewOpts))
+    } catch (err) {
+      cb(err)
+      return
+    }
+    cb(null, html)
+  }
+  app.set('view', RunjucksView)
+  app.set('nunjucksEnv', env)
+  app.set('runjucksEnv', env)
+  return env
+}
+
+module.exports = { expressEngine, attachExpressView }

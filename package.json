@@ -2,13 +2,13 @@
   "name": "@zneep/runjucks",
   "version": "0.1.9",
   "description": "Rust-powered Nunjucks-compatible template engine (Node.js native addon)",
-  "main": "index.js",
-  "types": "index.d.ts",
+  "main": "api.js",
+  "types": "api.d.ts",
   "license": "MIT",
   "exports": {
     ".": {
-      "types": "./index.d.ts",
-      "default": "./index.js"
+      "types": "./api.d.ts",
+      "default": "./api.js"
     },
     "./express": "./express.js",
     "./serialize-context": {
@@ -40,6 +40,8 @@
     "node-addon"
   ],
   "files": [
+    "api.js",
+    "api.d.ts",
     "index.js",
     "index.d.ts",
     "browser.js",

@@ -303,6 +303,8 @@ impl Drop for JsFnRef {
 /// Nunjucks-style sync loader: JS `(name) => string | null | { src: string }` (main thread only).
 struct JsTemplateLoader {
     get_source: Arc<JsFnRef>,
+    /// `path` reported by the callback for each loaded name (`{ src, path }`).
+    paths: Mutex<HashMap<String, String>>,
 }
 
 impl TemplateLoader for JsTemplateLoader {
@@ -315,12 +317,27 @@ impl TemplateLoader for JsTemplateLoader {
             serde_json::Value::Null => {
                 Err(RunjucksError::new(format!("template not found: {name}")))
             }
-            serde_json::Value::String(s) => Ok(s),
-            serde_json::Value::Object(o) => match o.get("src") {
+            serde_json::Value::String(s) => {
+                self.paths.lock().unwrap().remove(name);
+                Ok(s)
+            }
+            serde_json::Value::Object(o) => {
+                let mut paths = self.paths.lock().unwrap();
+                match o.get("path") {
+                    Some(serde_json::Value::String(p)) if Path::new(p).is_absolute() => {
+                        paths.insert(name.to_string(), p.clone());
+                    }
+                    _ => {
+                        paths.remove(name);
+                    }
+                }
+                drop(paths);
+                match o.get("src") {
                 Some(serde_json::Value::String(s)) => Ok(s.clone()),
                 _ => Err(RunjucksError::new(
                     "loader callback must return a string, null, or { src: string }",
                 )),
+            }
             },
             _ => Err(RunjucksError::new(
                 "loader callback must return a string, null, or { src: string }",
@@ -330,6 +347,10 @@ impl TemplateLoader for JsTemplateLoader {
 
     fn cache_key(&self, _name: &str) -> Option<String> {
         None
+    }
+
+    fn resolved_path(&self, name: &str) -> Option<String> {
+        self.paths.lock().unwrap().get(name).cloned()
     }
 }
 
@@ -1122,7 +1143,10 @@ impl JsEnvironment {
     pub fn set_loader_callback(&self, env: Env, callback: Unknown) -> Result<()> {
         let js = Arc::new(JsFnRef::new(&env, &callback)?);
         let loader: Arc<dyn TemplateLoader + Send + Sync> =
-            Arc::new(JsTemplateLoader { get_source: js });
+            Arc::new(JsTemplateLoader {
+                get_source: js,
+                paths: Mutex::new(HashMap::new()),
+            });
         let mut inner = self
             .inner
             .lock()

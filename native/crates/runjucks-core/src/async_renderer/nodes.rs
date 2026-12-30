@@ -160,12 +160,17 @@ async fn render_node_into_inner(
             let name = crate::value::value_to_string(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
+            let name = state.resolve_template_ref(&name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
                 Err(_) if *ignore_missing => return Ok(()),
                 Err(e) => return Err(e),
             };
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
+            // The included/imported template executes its own source: drop any inherited-block
+            // defining-template override until it returns.
+            let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
@@ -175,7 +180,8 @@ async fn render_node_into_inner(
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
             state.inheritance_setup = prev_setup;
-            rendered?;
+            let rendered = rendered?;
+            state.defining_template = saved_defining;
             state.pop_template();
             Ok(())
         }
@@ -190,8 +196,13 @@ async fn render_node_into_inner(
             let name = crate::value::value_to_string(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
+            let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
+            // The included/imported template executes its own source: drop any inherited-block
+            // defining-template override until it returns.
+            let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let defs = collect_top_level_macros_cached(state, imported.as_ref());
             let exported_sets = eval_exported_top_level_sets_async(
@@ -202,6 +213,7 @@ async fn render_node_into_inner(
                 *with_context,
             )
             .await?;
+            state.defining_template = saved_defining;
             state.pop_template();
             state.macro_namespaces.insert(alias.clone(), defs);
             state
@@ -220,8 +232,13 @@ async fn render_node_into_inner(
             let name = crate::value::value_to_string(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
+            let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
+            // The included/imported template executes its own source: drop any inherited-block
+            // defining-template override until it returns.
+            let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let defs = collect_top_level_macros_cached(state, imported.as_ref());
             let exported_sets = eval_exported_top_level_sets_async(
@@ -232,6 +249,7 @@ async fn render_node_into_inner(
                 *with_context,
             )
             .await?;
+            state.defining_template = saved_defining;
             state.pop_template();
             let mut scope = HashMap::new();
             for (export_name, alias_opt) in names {
@@ -252,17 +270,21 @@ async fn render_node_into_inner(
         )),
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
-            let to_render: Vec<crate::ast::Node> = if let Some(ref chains) = state.block_chains {
-                chains
-                    .get(name)
-                    .and_then(|ch| ch.first().cloned())
-                    .unwrap_or_else(|| body.clone())
-            } else {
-                body.clone()
-            };
+            let (to_render, owner): (Vec<crate::ast::Node>, Option<String>) =
+                if let Some(ref chains) = state.block_chains {
+                    match chains.get(name).and_then(|ch| ch.first().cloned()) {
+                        Some(layer) => (layer, state.block_owner(name, 0)),
+                        None => (body.clone(), state.current_template_name()),
+                    }
+                } else {
+                    // Without inheritance, the block executes where it stands (e.g. an imported macro).
+                    (body.clone(), state.defining_template.clone())
+                };
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
+            let prev_defining = std::mem::replace(&mut state.defining_template, owner);
             let res = render_children_into_async(env, state, &to_render, stack, out).await;
+            state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
         }
@@ -347,6 +369,7 @@ async fn render_node_into_inner(
             };
             let mdef = resolve_macro_target(state, macro_target)?;
             let frame = crate::renderer::CallerFrame {
+                defining: state.current_template_name(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
             };

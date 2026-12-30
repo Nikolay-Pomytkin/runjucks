@@ -34,6 +34,15 @@ pub trait TemplateLoader: Send + Sync {
     fn cache_keys_are_stable(&self) -> bool {
         false
     }
+
+    /// Filesystem path the loader resolved `name` to on its most recent successful load of
+    /// `name`, when the loader can report one (e.g. a JS callback returning `{ src, path }`).
+    /// Used to anchor relative `./` / `../` references to the directory of the file that was
+    /// actually loaded, which matters when several search roots are configured.
+    fn resolved_path(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
 }
 
 impl TemplateLoader for HashMap<String, String> {
@@ -76,8 +85,9 @@ pub fn map_loader(map: HashMap<String, String>) -> Arc<dyn TemplateLoader + Send
 }
 
 /// Loads template files from a directory. Names are **relative** paths under `root` (POSIX-style
-/// separators work on all platforms). `..`, absolute paths, and Windows path prefixes in `name` are
-/// rejected. Resolved paths are canonicalized so symbolic links cannot escape `root`.
+/// separators work on all platforms). `..` segments are normalized and rejected only when they
+/// escape `root`; absolute paths are accepted only when they resolve inside `root`. Resolved paths
+/// are canonicalized so symbolic links cannot escape `root`.
 #[derive(Debug)]
 pub struct FileSystemLoader {
     root: PathBuf,
@@ -97,22 +107,40 @@ impl FileSystemLoader {
 
     fn resolve_safe(&self, name: &str) -> Result<PathBuf> {
         let path = Path::new(name);
-        if path.is_absolute() {
-            return Err(RunjucksError::new(format!(
-                "template name must be relative, got {name:?}"
-            )));
-        }
-        let mut out = self.root.clone();
+        // Absolute names are accepted only when they point inside this root (Nunjucks resolves
+        // relative references to absolute paths before asking the loader).
+        let absolute = path.is_absolute();
+        let mut out = if absolute {
+            PathBuf::new()
+        } else {
+            self.root.clone()
+        };
+        let floor = if absolute {
+            0
+        } else {
+            self.root.components().count()
+        };
         for c in path.components() {
             match c {
+                Component::Prefix(p) => out.push(p.as_os_str()),
+                Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
                 Component::Normal(s) => out.push(s),
                 Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(RunjucksError::new(format!(
-                        "invalid template path (no parent segments): {name:?}"
-                    )));
+                Component::ParentDir => {
+                    // Allow ".." as long as the normalized path stays inside the root
+                    // (e.g. "pages/../layout.njk"), matching Nunjucks.
+                    if out.components().count() <= floor || !out.pop() {
+                        return Err(RunjucksError::new(format!(
+                            "invalid template path (escapes loader root): {name:?}"
+                        )));
+                    }
                 }
             }
+        }
+        if absolute && !out.starts_with(&self.root) {
+            return Err(RunjucksError::new(format!(
+                "template path escapes loader root: {name}"
+            )));
         }
         let canon = out
             .canonicalize()
@@ -144,4 +172,42 @@ impl TemplateLoader for FileSystemLoader {
 /// Builds an `Arc` dyn loader for [`crate::Environment::loader`] from a filesystem root.
 pub fn file_system_loader(root: impl AsRef<Path>) -> Result<Arc<dyn TemplateLoader + Send + Sync>> {
     Ok(Arc::new(FileSystemLoader::new(root)?))
+}
+
+/// Nunjucks treats a template reference as relative only when it starts with `./` or `../`
+/// (`Loader.isRelative`).
+pub fn is_relative_template_ref(name: &str) -> bool {
+    name.starts_with("./") || name.starts_with("../")
+}
+
+/// Resolves a relative reference (`./x`, `../x`) against the directory of `parent`, using
+/// `/`-separated logical template names. References that climb above a relative parent stay
+/// prefixed with `..`, so the loader rejects them (or reports them as not found).
+pub fn resolve_relative_template_name(parent: &str, name: &str) -> String {
+    let parent = parent.replace('\\', "/");
+    let name = name.replace('\\', "/");
+    let absolute_parent = parent.starts_with('/');
+    let mut parts: Vec<&str> = match parent.rfind('/') {
+        Some(i) => parent[..i].split('/').filter(|p| !p.is_empty()).collect(),
+        None => Vec::new(),
+    };
+    for seg in name.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !absolute_parent {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute_parent {
+        format!("/{joined}")
+    } else {
+        joined
+    }
 }

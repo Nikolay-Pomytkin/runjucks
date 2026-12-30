@@ -50,7 +50,7 @@ pub async fn render_entry_async(
                     }
                 }
             }
-            let parent_name = parent_value.unwrap_or_default();
+            let parent_name = state.resolve_template_ref(&parent_value.unwrap_or_default());
             render_extends_async(env, state, &parent_name, blocks, ctx_stack).await
         }
         .await;
