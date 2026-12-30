@@ -397,8 +397,10 @@ impl CtxStack {
             if *idx >= caller_depth {
                 continue;
             }
-            if let Some(b) = self.frames[*idx].get(name).cloned() {
-                Arc::make_mut(&mut self.frames[caller_depth]).insert(name.clone(), b);
+            // Captured compile-time locals are not copied into the runtime caller frame:
+            // included templates inherit runtime bindings, and Nunjucks includes see the
+            // wrapper's runtime value. Expression lookup consults the defining frame instead.
+            if self.frames[*idx].contains_key(name) {
                 locals.push((name.clone(), *idx));
             }
         }
@@ -756,12 +758,33 @@ impl CtxStack {
                 return Some(v.as_value());
             }
         }
+        if let Some(v) = self.caller_lexical_lookup(name) {
+            return Some(v);
+        }
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
                 return Some(v.as_value());
             }
         }
         self.root_lookup(name)
+    }
+
+    /// Inside a `caller()` body, a compile-time local of the call site (loop variable, macro
+    /// parameter, outer caller parameter) is a JS local, so expressions read the defining
+    /// frame even when a wrapper macro frame in between holds a runtime binding of that name.
+    fn caller_lexical_lookup(&self, name: &str) -> Option<&Value> {
+        if self.caller_syncs.is_empty() || self.caller_fn_barriers > 0 {
+            return None;
+        }
+        let sync = self.caller_syncs.last()?;
+        let &(_, target) = sync.locals.iter().find(|(n, _)| n == name)?;
+        // A loop or nested caller inside this body declaring the same name shadows it.
+        for idx in sync.caller_depth..self.frames.len() {
+            if self.frame_locals.get(idx).is_some_and(|l| l.iter().any(|n| n == name)) {
+                return None;
+            }
+        }
+        self.frames.get(target)?.get(name).map(|b| b.as_value())
     }
 
     /// Root-level lookup: overlay (newer assignments) first, then the shared root context.
@@ -5931,6 +5954,17 @@ pub(crate) fn bind_macro_definition(
         state
             .macro_frame_owners
             .insert(Arc::as_ptr(&arc) as usize, owner);
+    }
+    // Likewise carry the block-defined classification, so `super()` inside a macro
+    // declared in a block still resolves when the call goes through the bound value.
+    let declared_in_block = state
+        .lookup_macro(&def.name)
+        .filter(|m| m.as_ref() == def)
+        .is_some_and(|m| state.block_defined_macros.contains(&(Arc::as_ptr(m) as usize)));
+    if declared_in_block {
+        state
+            .block_defined_macros
+            .insert(Arc::as_ptr(&arc) as usize);
     }
     // Owner lookup is keyed by the macro allocation, so record this copy too. Otherwise a
     // hoisted macro of the same name makes the value-bound copy lose its defining template,

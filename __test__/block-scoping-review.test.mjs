@@ -71,6 +71,20 @@ const cases = [
     name: 'macro called from block keeps parameter in caller body',
     t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% block b %}{{ m('old') }}{% endblock %}",
   },
+  {
+    name: 'caller lexical locals do not leak into includes',
+    t: "{% macro w() %}{% set x = 'W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{{ x }}{% include 'part.njk' %}{% endcall %}{% endfor %}",
+    m: { 'part.njk': '{{ x }}' },
+  },
+  {
+    name: 'block-defined macro called through its value can call super',
+    t: "{% extends 'base' %}{% block b %}{% macro m() %}{{ super() }}{% endmacro %}[{{ m() }}]{% endblock %}",
+    m: { base: "{% block b %}P{% endblock %}" },
+  },
+  {
+    name: 'caller body macro calls resolve at the call site',
+    t: "{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}",
+  },
 ];
 
 describe('block scoping review regressions', () => {

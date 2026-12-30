@@ -939,3 +939,36 @@ mod codex_review_followups {
         assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "new");
     }
 }
+
+mod merge_followups {
+    use runjucks_core::loader::map_loader;
+    use runjucks_core::Environment;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    fn env_with(pairs: &[(&str, &str)]) -> Environment {
+        let mut m = HashMap::new();
+        for (k, v) in pairs {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(m));
+        env
+    }
+
+    #[tokio::test]
+    async fn caller_includes_block_super_and_call_site_macros_match_nunjucks() {
+        let env = env_with(&[("part.njk", "{{ x }}"), ("base", "{% block b %}P{% endblock %}")]);
+        let cases = [
+            ("{% macro w() %}{% set x = 'W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{{ x }}{% include 'part.njk' %}{% endcall %}{% endfor %}", "OW"),
+            ("{% macro w() %}{% set x = 'W' %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}|{% include 'part.njk' %}{% endcall %}{% endmacro %}{{ m('P') }}", "P|W"),
+            ("{% extends 'base' %}{% block b %}{% macro m() %}{{ super() }}{% endmacro %}[{{ m() }}]{% endblock %}", "[]"),
+            ("{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}", "old"),
+            ("{% set v = 'outer' %}{% macro m() %}{% set v = 'macro' %}{{ caller() }}{% endmacro %}{% call m() %}{{ v }}{% endcall %}", "macro"),
+        ];
+        for (tpl, expected) in cases {
+            assert_eq!(env.render_string(tpl.into(), json!({})).unwrap(), expected, "{tpl}");
+            assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), expected, "{tpl}");
+        }
+    }
+}

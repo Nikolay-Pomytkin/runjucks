@@ -203,3 +203,55 @@ fn empty_loop_else_in_block_writes_through_to_outer_binding() {
         );
     }
 }
+
+#[test]
+fn caller_lexical_locals_do_not_leak_into_includes() {
+    let env = env_with(&[("part.njk", "{{ x }}")]);
+    // Direct expressions in the caller body read the loop local; the include inherits
+    // runtime bindings and sees the wrapper's `{% set %}`.
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{% set x = 'W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{{ x }}{% include 'part.njk' %}{% endcall %}{% endfor %}"
+        ),
+        "OW"
+    );
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{% set x = 'W' %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}|{% include 'part.njk' %}{% endcall %}{% endmacro %}{{ m('P') }}"
+        ),
+        "P|W"
+    );
+}
+
+#[test]
+fn block_defined_macro_called_through_value_can_call_super() {
+    let env = env_with(&[("base", "{% block b %}P{% endblock %}")]);
+    assert_eq!(
+        render(
+            &env,
+            "{% extends 'base' %}{% block b %}{% macro m() %}{{ super() }}{% endmacro %}[{{ m() }}]{% endblock %}"
+        ),
+        "[]"
+    );
+}
+
+#[test]
+fn caller_body_macro_calls_resolve_at_the_call_site() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}"
+        ),
+        "old"
+    );
+    assert_eq!(
+        render(
+            &env,
+            "{% set v = 'outer' %}{% macro m() %}{% set v = 'macro' %}{{ caller() }}{% endmacro %}{% call m() %}{{ v }}{% endcall %}"
+        ),
+        "macro"
+    );
+}
