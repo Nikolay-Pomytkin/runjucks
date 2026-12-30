@@ -1429,6 +1429,12 @@ fn eval_output_expr_sync(
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, leaf, |r| {
                 skip_namespace_root(state, r)
             })? {
+                if rev_names.len() > 1 && rev_names.last() == Some(&"length") {
+                    // Preserve the async renderer's UTF-16 length semantics for filter chains.
+                    let value = apply_builtin_filter_chain_on_cow_value(v, rev_names)?;
+                    crate::value::push_value_for_output(out, &value, env.autoescape);
+                    return Ok(());
+                }
                 return crate::render_common::push_builtin_filter_chain_output(
                     out,
                     v.as_ref(),
