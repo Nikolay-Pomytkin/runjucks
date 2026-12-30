@@ -207,13 +207,19 @@ async fn render_node_into_inner(
             if let Some(capture) = state.module_capture.as_mut() {
                 capture.include_depth += 1;
             }
+            let include_publications_mark = state.context_publications.len();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
+                isolated.module_owner = Some(state.next_template_context());
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                scoped.module_owner = Some(state.next_template_context());
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
+            if state.context_publications.len() > include_publications_mark {
+                crate::renderer::replay_context_publications(state, stack, include_publications_mark);
+            }
             state.inheritance_setup = prev_setup;
             if let Some(capture) = state.module_capture.as_mut() {
                 capture.include_depth = capture.include_depth.saturating_sub(1);
@@ -242,11 +248,15 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
+            let import_publications_mark = state.context_publications.len();
             let executed =
                 execute_imported_module_async(env, state, imported.as_ref(), stack, *with_context)
                     .await;
             state.defining_template = saved_defining;
             state.pop_template();
+            if state.context_publications.len() > import_publications_mark {
+                crate::renderer::replay_context_publications(state, stack, import_publications_mark);
+            }
             let (module, mut exports) = executed?;
             crate::renderer::attach_module_scope(state, &module, &mut exports);
             let ns = crate::renderer::namespace_value(state, exports);
@@ -272,11 +282,15 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
+            let import_publications_mark = state.context_publications.len();
             let executed =
                 execute_imported_module_async(env, state, imported.as_ref(), stack, *with_context)
                     .await;
             state.defining_template = saved_defining;
             state.pop_template();
+            if state.context_publications.len() > import_publications_mark {
+                crate::renderer::replay_context_publications(state, stack, import_publications_mark);
+            }
             let (module, mut exports) = executed?;
             crate::renderer::attach_module_scope(state, &module, &mut exports);
             for (export_name, alias_opt) in names {

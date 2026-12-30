@@ -378,6 +378,24 @@
     "scope_imported_macro_body_import_persists_in_module",
     "scope_module_import_publication_stays_in_module",
     "scope_included_template_import_not_persisted_in_module",
-    "scope_call_block_target_evaluated_before_arguments"
+    "scope_call_block_target_evaluated_before_arguments",
+    "scope_callback_pub_basic",
+    "scope_callback_pub_from",
+    "scope_callback_pub_indirect",
+    "scope_callback_pub_call",
+    "scope_callback_pub_nested",
+    "scope_callback_pub_include",
+    "scope_callback_pub_include_cb",
+    "scope_callback_pub_include_cb2",
+    "scope_callback_pub_module_cb",
+    "scope_callback_pub_module_cb2",
+    "scope_callback_pub_repeat",
+    "scope_callback_pub_inner_module",
+    "scope_callback_pub_module_own",
+    "scope_callback_pub_loop",
+    "scope_callback_pub_include_macro_direct",
+    "scope_callback_pub_nested_lib",
+    "scope_callback_pub_distinct_includes",
+    "scope_callback_pub_argument"
   ]
 }

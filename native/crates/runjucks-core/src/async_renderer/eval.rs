@@ -2131,6 +2131,22 @@ pub(super) async fn call_macro_ref_async(
     kwargs: &[(String, Expr)],
     stack: &mut CtxStack,
 ) -> Result<String> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_async_inner(env, state, mref, args, kwargs, stack).await;
+    if state.context_publications.len() > mark {
+        crate::renderer::replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+async fn call_macro_ref_async_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+) -> Result<String> {
     let mut arg_vals = Vec::with_capacity(args.len());
     for a in args {
         arg_vals.push(eval_to_shared_value_async(env, state, a, stack).await?);
@@ -2196,6 +2212,22 @@ pub(super) async fn call_macro_ref_async(
 
 /// Calls a macro reference value (async) with arguments already evaluated in the caller's scope.
 pub(super) async fn call_macro_ref_values_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_values_async_inner(env, state, mref, arg_vals, kw_vals, stack).await;
+    if state.context_publications.len() > mark {
+        crate::renderer::replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+async fn call_macro_ref_values_async_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     mref: crate::renderer::MacroRef,

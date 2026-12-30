@@ -116,7 +116,7 @@ pub struct CtxStack {
     import_local_depth: usize,
     /// Saved `import_local_depth` values for enclosing macro and block bodies.
     import_scope_saves: Vec<usize>,
-    /// Module whose context this stack represents, when it is an imported macro's module stack.
+    /// Context represented by this stack; None is the root template.
     pub(crate) module_owner: Option<usize>,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
@@ -773,6 +773,8 @@ pub(crate) struct ModuleCapture {
     pub assigned: HashSet<String>,
     /// Depth of `{% include %}` rendering, whose top-level assignments belong to another context.
     pub include_depth: usize,
+    /// Publication owner of the module context being initialized.
+    pub context_owner: Option<usize>,
 }
 
 /// Caller scope saved while an imported macro body runs in its module scope.
@@ -854,6 +856,8 @@ pub struct RenderState<'a> {
     pub(crate) active_modules: Vec<Arc<ModuleScope>>,
     /// Saved `active_modules` while a separate module initializes.
     pub(crate) suspended_modules: Vec<Vec<Arc<ModuleScope>>>,
+    /// Counter for distinct context ids of included templates and initializing modules.
+    pub(crate) template_context_counter: usize,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
 }
@@ -894,6 +898,7 @@ impl<'a> RenderState<'a> {
             context_publications: Vec::new(),
             active_modules: Vec::new(),
             suspended_modules: Vec::new(),
+            template_context_counter: 0,
             top_level_macro_cache: HashMap::new(),
         }
     }
@@ -1695,13 +1700,19 @@ fn render_node_into(
             if let Some(capture) = state.module_capture.as_mut() {
                 capture.include_depth += 1;
             }
+            let include_publications_mark = state.context_publications.len();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
+                isolated.module_owner = Some(state.next_template_context());
                 render_entry(env, state, included.as_ref(), &mut isolated)
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                scoped.module_owner = Some(state.next_template_context());
                 render_entry(env, state, included.as_ref(), &mut scoped)
             };
+            if state.context_publications.len() > include_publications_mark {
+                replay_context_publications(state, stack, include_publications_mark);
+            }
             state.inheritance_setup = prev_setup;
             if let Some(capture) = state.module_capture.as_mut() {
                 capture.include_depth = capture.include_depth.saturating_sub(1);
@@ -1729,9 +1740,13 @@ fn render_node_into(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
+            let import_publications_mark = state.context_publications.len();
             let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
             state.pop_template();
+            if state.context_publications.len() > import_publications_mark {
+                replay_context_publications(state, stack, import_publications_mark);
+            }
             let (module, mut exports) = executed?;
             attach_module_scope(state, &module, &mut exports);
             let ns = namespace_value(state, exports);
@@ -1755,9 +1770,13 @@ fn render_node_into(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
+            let import_publications_mark = state.context_publications.len();
             let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
             state.pop_template();
+            if state.context_publications.len() > import_publications_mark {
+                replay_context_publications(state, stack, import_publications_mark);
+            }
             let (module, mut exports) = executed?;
             attach_module_scope(state, &module, &mut exports);
             for (export_name, alias_opt) in names {
@@ -4782,7 +4801,12 @@ pub(crate) fn begin_module_execution(
     } else {
         Map::new()
     };
-    (saved, CtxStack::from_root(root))
+    let mut module_stack = CtxStack::from_root(root);
+    module_stack.module_owner = Some(state.next_template_context());
+    if let Some(capture) = state.module_capture.as_mut() {
+        capture.context_owner = module_stack.module_owner;
+    }
+    (saved, module_stack)
 }
 
 /// Finishes module execution and returns `(module scope, exported members)`.
@@ -4803,8 +4827,14 @@ pub(crate) fn finish_module_execution(
     state.block_depth = saved.block_depth;
     state.block_chains = saved.block_chains;
     state.block_chain_owners = saved.block_chain_owners;
-    // Publications inside the module belong to the module's own context.
-    state.context_publications.truncate(saved.publications_len);
+    // Publications inside the module belong to the module's own context. Callbacks from
+    // enclosing contexts may still publish to those contexts during initialization.
+    let mut index = 0;
+    state.context_publications.retain(|(_, _, owner)| {
+        let keep = index < saved.publications_len || *owner != module_stack.module_owner;
+        index += 1;
+        keep
+    });
     if let Some(active) = state.suspended_modules.pop() {
         state.active_modules = active;
     }
@@ -4939,6 +4969,14 @@ pub(crate) fn bind_import_alias(
     }
 }
 
+impl<'a> RenderState<'a> {
+    /// Distinct publication owner for a separate template context (includes and module initialization).
+    pub(crate) fn next_template_context(&mut self) -> usize {
+        self.template_context_counter += 1;
+        usize::MAX - self.template_context_counter
+    }
+}
+
 /// Writes a template-context binding (Nunjucks `context.setVariable`) and records it so it
 /// survives isolated macro execution.
 pub(crate) fn publish_context_binding(
@@ -4947,21 +4985,33 @@ pub(crate) fn publish_context_binding(
     name: &str,
     value: Value,
 ) {
-    if state.module_capture.is_some() {
-        if let Some(capture) = state.module_capture.as_mut() {
+    if let Some(capture) = state.module_capture.as_mut() {
+        if capture.context_owner == stack.module_owner {
             capture.assigned.insert(name.to_string());
         }
     }
     stack.set_root_binding(name, value.clone());
     // An imported macro runs on a temporary copy of its module context, so also store the
     // publication in the module itself for later calls into the same module.
-    if let Some(module) = state.active_modules.last() {
-      if stack.module_owner == Some(Arc::as_ptr(module) as usize) {
-        module
-            .values
-            .borrow_mut()
-            .insert(name.to_string(), value.clone());
-      }
+    if let Some(owner) = stack.module_owner {
+        let module = state
+            .active_modules
+            .iter()
+            .rev()
+            .chain(
+                state
+                    .suspended_modules
+                    .iter()
+                    .rev()
+                    .flat_map(|m| m.iter().rev()),
+            )
+            .find(|module| Arc::as_ptr(module) as usize == owner);
+        if let Some(module) = module {
+            module
+                .values
+                .borrow_mut()
+                .insert(name.to_string(), value.clone());
+        }
     }
     // Nunjucks also binds the alias in the compile-time frame, so later references in the
     // same scope resolve to the import even when an existing frame binding (a macro
@@ -4970,6 +5020,20 @@ pub(crate) fn publish_context_binding(
         stack.set_local(name, value.clone());
     }
     let owner = stack.module_owner;
+    // Later callbacks and caller bodies restore saved scopes; keep those scopes in sync
+    // with context bindings of the same template.
+    for saved in &mut state.caller_saved {
+        if saved.stack.module_owner == owner {
+            saved.stack.set_root_binding(name, value.clone());
+        }
+    }
+    for caller in &mut state.caller_stack {
+        if let Some(saved) = caller.scope.as_mut() {
+            if saved.stack.module_owner == owner {
+                saved.stack.set_root_binding(name, value.clone());
+            }
+        }
+    }
     state
         .context_publications
         .push((name.to_string(), value, owner));
@@ -5066,6 +5130,23 @@ fn call_macro_ref_values_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_values_into_inner(env, state, mref, arg_vals, kw_vals, stack, out);
+    if state.context_publications.len() > mark {
+        replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+fn call_macro_ref_values_into_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
     let positional: Vec<Binding> = arg_vals
         .iter()
         .cloned()
@@ -5121,6 +5202,23 @@ fn call_macro_ref_values_into(
 
 /// Calls a macro reference value.
 fn call_macro_ref_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_into_inner(env, state, mref, args, kwargs, stack, out);
+    if state.context_publications.len() > mark {
+        replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+fn call_macro_ref_into_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     mref: MacroRef,
