@@ -489,3 +489,35 @@ test('multi-root relative references stay in the root that supplied the parent t
     runjucks.reset()
   }
 })
+
+test('macros declared in an inheritance chain resolve relative includes against their defining template', async () => {
+  const dir = makeViews({
+    'part.njk': 'ROOT-PART',
+    'sub/part.njk': 'SUB-PART',
+    'page.njk': '{% extends "sub/base.njk" %}{% macro m() %}[{% include "./part.njk" %}]{% endmacro %}',
+    'sub/base.njk': 'BASE {{ m() }}',
+    'child2.njk': '{% extends "sub/base2.njk" %}{% block c %}{{ m() }}{% endblock %}',
+    'sub/base2.njk': '{% macro m() %}[{% include "./part.njk" %}]{% endmacro %}P {% block c %}{% endblock %}',
+    'child3.njk': '{% extends "sub/mid.njk" %}{% macro m() %}[{% include "./part.njk" %}]{% endmacro %}',
+    'sub/mid.njk': '{% extends "./base3.njk" %}',
+    'sub/base3.njk': 'ROOTBASE {{ m() }}',
+  })
+  try {
+    const nj = nunjucks.configure(dir)
+    const env = runjucks.configure(dir)
+    const literals = {
+      'page.njk': 'BASE [ROOT-PART]',
+      'child2.njk': 'P [SUB-PART]',
+      'child3.njk': 'ROOTBASE [ROOT-PART]',
+    }
+    for (const [name, literal] of Object.entries(literals)) {
+      const expected = nj.render(name)
+      assert.equal(expected, literal, `nunjucks ${name}`)
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, `${name} async`)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})

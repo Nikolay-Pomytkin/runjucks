@@ -900,6 +900,9 @@ pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
 pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
     let mut scope = MacroScopeMap::new();
     scope.insert(def.name.clone(), Arc::new(def.clone()));
+    // Macros declared by a template in an inheritance chain belong to that template,
+    // even when a parent later calls them.
+    state.remember_macro_owners(&scope);
     state.push_macros(Arc::new(scope));
 }
 
