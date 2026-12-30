@@ -1224,11 +1224,11 @@ fn macro_calling_super_in_overridden_block_keeps_parent_set_isolated() {
     );
     let mut env = Environment::default();
     env.loader = Some(map_loader(m));
-    let out = env
+    let err = env
         .render_template("child.html", json!({ "x": "outer" }))
-        .unwrap();
-    // The parent block's assignment runs inside the macro's isolated scope.
-    assert_eq!(out, "parent|outer");
+        .unwrap_err();
+    // Nunjucks 3.2.4: `super()` inside a top-level macro calls an undefined `super`.
+    assert!(err.to_string().contains("Unable to call `super`"), "{err}");
 }
 
 #[test]

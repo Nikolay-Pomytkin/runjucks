@@ -1,0 +1,110 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import nunjucks from 'nunjucks';
+import { Environment } from '../index.js';
+// Differential regressions against Nunjucks 3.2.4.
+const callerCases = [
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% for x in [1] %}{% set a=2 %}{% endfor %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% for x in [1] %}{% for y in [2] %}{% set a=3 %}{% endfor %}{% endfor %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% for x in [] %}{% else %}{% set a=4 %}{% endfor %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% set a=9 %}{% call m() %}{% set a=2 %}{{a}}{% endcall %}|{{a}}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% set a=9 %}{% call m() %}{% for x in [1] %}{% set a=2 %}{{a}}{% endfor %}{% endcall %}|{{a}}", {}],
+  ["{% macro m() %}{% set a=7 %}{{caller()}}|{{a}}{% endmacro %}{% call m() %}{% set a=1 %}{% for x in [1] %}{% set a=2 %}{% endfor %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% for x in [1] %}{% set a=2 %}{{a}}{% endfor %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call(a) m() %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller(1)}}{% endmacro %}{% call(a) m() %}{% for x in [1] %}{% set a=2 %}{% endfor %}{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% for x in [1,2] %}{% call m() %}{% set x=8 %}{% endcall %}{{x}}{% endfor %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% for x in [1] %}{% set a=2 %}{{a}}{% endfor %}{{a}}{% endcall %}", {"a":5}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% macro outer(a) %}{% call m() %}{% for x in [1] %}{% set a=2 %}{% endfor %}{{a}}{% endcall %}|{{a}}{% endmacro %}{{outer(1)}}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% macro inner() %}{% set a=5 %}{{a}}{% endmacro %}{{inner()}}|{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% block b %}{% set a=3 %}{{a}}{% endblock %}|{{a}}{% endcall %}", {}],
+  ["{% macro m() %}{{ caller() }}{% endmacro %}{% for r in [1,2] %}{% set t = r + 10 %}{% call m() %}[{{ t }}|{{ t is defined }}|{{ r }}]{% endcall %}{% endfor %}", {"t":"context"}],
+];
+
+const unicodeCases = [
+  ["{{ x }}", {"x":"\ue000"}],
+  ["\ue000\ue7ff\ue800{{ \"\ue000\" }}", {}],
+  ["{{ x }}{% for c in s %}{{c}}{% endfor %}{{y}}", {"x":"\ue000","s":"\ud83d\ude00","y":"\ue7ff\ue800"}],
+  ["{% for c in s %}[{{c}}|{{c|length}}|{{c|dump|safe}}]{% endfor %}", {"s":"\ue000\ud83d\ude00\ue7ff\ue800"}],
+  ["{% for c in s %}{{ c == x }},{{c|upper}},{{c|escape}},{{c|safe}};{% endfor %}", {"s":"\ue000\ud83d\ude00","x":"\ue000"}],
+  ["{% set c %}{{x}}{% for c in s %}{{c}}{% endfor %}{{x}}{% endset %}{{c}}|{{c|length}}", {"x":"\ue000","s":"\ud83d\ude00"}],
+  ["{% macro m() %}{{x}}{% for c in s %}{{c}}{% endfor %}{% endmacro %}{% set v=m() %}{{v}}|{{m()}}", {"x":"\ue000","s":"\ud83d\ude00"}],
+  ["{% set a=\"\" %}{% for c in s %}{% set a=a+c %}{% endfor %}{{a}}", {"s":"\ue000\ud83d\ude00\ue7ff"}],
+  ["{% for c in s %}{{ c ~ x }}{% endfor %}", {"s":"\ud83d\ude00","x":"\ue000"}],
+  ["{% for c in s %}{{ c ~ x ~ c }}{% endfor %}", {"s":"\ud83d\ude00","x":"\ue000"}],
+  ["{% for c in s %}{{ [c,x] | join(\"\") }}|{{ [c,x] }}|{{ [c,x]|dump|safe }}{% endfor %}", {"s":"\ud83d\ude00","x":"\ue000"}],
+  ["{% filter upper %}{{x}}{% for c in s %}{{c}}{% endfor %}{% endfilter %}", {"x":"\ue000a","s":"\ud83d\ude00"}],
+  ["{% for c in s %}{% for d in c %}{{d}}{% endfor %}{% endfor %}", {"s":"\ue000\ud83d\ude00"}],
+  ["{% asyncEach c in s %}{{c}}{{x}}{% endeach %}", {"s":["\ue000","\ue800","a😀"],"x":"\ue7ff"}],
+  ["{% asyncAll c in s %}{{c}}{{x}}{% endall %}", {"s":["\ue000","\ue800","a😀"],"x":"\ue7ff"}],
+  ["{% for c in s %}{% if loop.first %}{{c}}{% endif %}{% endfor %}", {"s":"\ud83d\ude00"}],
+  ["{% for k,c in s %}{{k}}:{{c}},{% endfor %}", {"s":"\ue000\ud83d\ude00"}],
+  ["{{ x|dump|safe }} {{ xs|join(\"\") }}", {"x":"\ue000","xs":["\ue000","\ue7ff","\ue800"]}],
+  ["{% for c in s %}{{ c|default(\"z\") }}{{ c|replace(c,\"R\") }}{{ [c]|first }}{% endfor %}", {"s":"\ud83d\ude00"}],
+  ["{% for c in s %}{% if loop.index < 3 %}{% set z = c ~ x %}{{z|length}}{% endif %}{% endfor %}", {"s":"\ud83d\ude00","x":"\ue000"}],
+];
+
+function njAsync(env, src, ctx) {
+  return new Promise((resolve, reject) => {
+    env.renderString(src, structuredClone(ctx), (e, out) => (e ? reject(e) : resolve(out)));
+  });
+}
+
+for (const autoescape of [true, false]) {
+  for (const [title, cases] of [['caller-body assignments', callerCases], ['private-use characters and surrogate units', unicodeCases]]) {
+    describe(title + ' (autoescape: ' + autoescape + ')', () => {
+      const nj = new nunjucks.Environment(null, { autoescape });
+      const rj = new Environment(null, { autoescape });
+      for (const [src, ctx] of cases) {
+        it(JSON.stringify(src), async () => {
+          const expected = await outcome(() => nj.renderString(src, structuredClone(ctx)));
+          const expectedAsync = await outcome(() => njAsync(nj, src, ctx));
+          assert.deepEqual(await outcome(() => rj.renderString(src, structuredClone(ctx))), expected, 'sync output');
+          assert.deepEqual(await outcome(() => rj.renderStringAsync(src, structuredClone(ctx))), expectedAsync, 'async output');
+        });
+      }
+    });
+  }
+}
+
+async function outcome(fn) {
+  try {
+    return { ok: await fn() };
+  } catch {
+    return { err: true };
+  }
+}
+
+describe('adjacent surrogate units and repeated renders', () => {
+  const src = '{% for c in s %}{{ c }}{% endfor %}|{{ x }}';
+  const cases = [
+    { s: '\ud83d'.concat('\ude00'), x: '\ue800\ue801' },
+  ];
+  it('preserves code units across successive sync and async renders', async () => {
+    const nj = new nunjucks.Environment(null, { autoescape: true });
+    const rj = new Environment(null, { autoescape: true });
+    const templates = [src, '{% for c in emoji %}{{ c }}{% endfor %}', src, '{{ x }}'];
+    for (const ctx0 of cases) {
+      const ctx = { ...ctx0, emoji: '😀' };
+      for (const t of templates) {
+        assert.equal(rj.renderString(t, ctx), nj.renderString(t, ctx));
+        assert.equal(await rj.renderStringAsync(t, ctx), await njAsync(nj, t, ctx));
+      }
+    }
+    const templatesMap = { base: src };
+    rj.setTemplateMap(templatesMap);
+    const ctx = { s: '😀', x: '\ue000' };
+    const expected = ctx.s + '|' + ctx.x;
+    assert.equal(rj.renderTemplate('base', ctx), expected);
+    assert.equal(await rj.renderTemplateAsync('base', ctx), expected);
+  });
+
+  it('updates an existing caller local inside a nested loop', async () => {
+    const t = '{% macro m() %}{{caller()}}{% endmacro %}{% call m() %}{% set a=0 %}{% for x in [1] %}{% set a=2 %}{% endfor %}{{a}}{% endcall %}';
+    const nj = new nunjucks.Environment(null, { autoescape: true });
+    const rj = new Environment(null, { autoescape: true });
+    assert.equal(nj.renderString(t, {}), '2');
+    assert.equal(rj.renderString(t, {}), '2');
+    assert.equal(await rj.renderStringAsync(t, {}), '2');
+  });
+});

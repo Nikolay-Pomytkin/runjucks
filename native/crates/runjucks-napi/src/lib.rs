@@ -631,15 +631,21 @@ fn block_on_render<F: std::future::Future<Output = runjucks_core::errors::Result
 }
 
 
-fn rendered_result(result: Result<String>) -> Result<RenderedOutput> {
-    result.map(RenderedOutput::from)
+macro_rules! rendered_result {
+    ($result:expr) => {{
+        let transport = runjucks_core::utf16::transport();
+        let result: Result<String> = $result;
+        let encoded = transport.is_encoded();
+        result.map(|text| RenderedOutput { text, encoded })
+    }};
 }
 
-/// Rendered template output. Lone UTF-16 surrogates produced by iterating a
-/// primitive string are carried as private-use marks inside the Rust string and
-/// restored to the original code units here, so JavaScript sees the same string
-/// Nunjucks would return.
-pub struct RenderedOutput(String);
+/// Rendered template output. Only output that actually contains generated lone
+/// surrogate units is encoded; ordinary private-use characters pass through unchanged.
+pub struct RenderedOutput {
+    text: String,
+    encoded: bool,
+}
 
 impl napi::bindgen_prelude::TypeName for RenderedOutput {
     fn type_name() -> &'static str {
@@ -652,23 +658,10 @@ impl napi::bindgen_prelude::TypeName for RenderedOutput {
 
 impl napi::bindgen_prelude::ValidateNapiValue for RenderedOutput {}
 
-fn rendered_utf16_units(s: &str) -> Vec<u16> {
-    let mut units = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        if let Some(unit) = runjucks_core::render_common::surrogate_unit_from_mark(c) {
-            units.push(unit);
-        } else {
-            let mut buf = [0u16; 2];
-            units.extend_from_slice(c.encode_utf16(&mut buf));
-        }
-    }
-    units
-}
-
-unsafe fn rendered_to_napi(env: sys::napi_env, s: &str) -> Result<sys::napi_value> {
+unsafe fn rendered_to_napi(env: sys::napi_env, s: &str, encoded: bool) -> Result<sys::napi_value> {
     let mut ptr = std::ptr::null_mut();
-    if runjucks_core::render_common::contains_surrogate_mark(s) {
-        let units = rendered_utf16_units(s);
+    if encoded {
+        let units = runjucks_core::utf16::decode(s);
         check_status!(
             unsafe { sys::napi_create_string_utf16(env, units.as_ptr(), units.len() as isize, &mut ptr) },
             "create utf16 string"
@@ -684,20 +677,14 @@ unsafe fn rendered_to_napi(env: sys::napi_env, s: &str) -> Result<sys::napi_valu
 
 impl ToNapiValue for RenderedOutput {
     unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
-        unsafe { rendered_to_napi(env, &val.0) }
-    }
-}
-
-impl From<String> for RenderedOutput {
-    fn from(s: String) -> Self {
-        RenderedOutput(s)
+        unsafe { rendered_to_napi(env, &val.text, val.encoded) }
     }
 }
 
 /// Wraps a `Result<String>` as a resolved/rejected JS `Promise`.
 fn wrap_result_as_promise(
     napi_env: sys::napi_env,
-    result: Result<String>,
+    result: Result<RenderedOutput>,
 ) -> Result<Unknown<'static>> {
     unsafe {
         let mut deferred = ptr::null_mut();
@@ -708,7 +695,7 @@ fn wrap_result_as_promise(
         )?;
         match result {
             Ok(s) => {
-                let value = rendered_to_napi(napi_env, &s)?;
+                let value = rendered_to_napi(napi_env, &s.text, s.encoded)?;
                 check_status!(
                     sys::napi_resolve_deferred(napi_env, deferred, value),
                     "resolve"
@@ -1349,7 +1336,7 @@ fn js_value_to_serde(
 #[napi(ts_args_type = "template: string, context?: any", ts_return_type = "string")]
 pub fn render_string(env: Env, template: Unknown, context: Unknown) -> napi::Result<RenderedOutput> {
     let default_env = global_env();
-    rendered_result(with_js_str(env.raw(), template.raw(), |tpl| {
+    rendered_result!(with_js_str(env.raw(), template.raw(), |tpl| {
         let ast = {
             let inner = default_env
                 .lock()
@@ -1616,7 +1603,7 @@ pub fn render_string_from_json(
     env: Env,
 ) -> napi::Result<RenderedOutput> {
     let ctx = parse_json_context_string(context_json)?;
-    rendered_result(render_with_default_env(&env, template, ctx))
+    rendered_result!(render_with_default_env(&env, template, ctx))
 }
 
 /// Same as [`render_string_from_json`], but context is **UTF-8 JSON bytes** (e.g. `Buffer` /
@@ -1629,7 +1616,7 @@ pub fn render_string_from_json_buffer(
     env: Env,
 ) -> napi::Result<RenderedOutput> {
     let ctx = parse_json_context_bytes(context_json.as_ref().to_vec())?;
-    rendered_result(render_with_default_env(&env, template, ctx))
+    rendered_result!(render_with_default_env(&env, template, ctx))
 }
 
 #[derive(Debug, Clone)]
@@ -1861,7 +1848,7 @@ impl JsTemplate {
 
     #[napi(ts_args_type = "context?: any", ts_return_type = "string")]
     pub fn render(&self, env: Env, context: Unknown) -> Result<RenderedOutput> {
-    rendered_result((|| {
+    rendered_result!((|| {
         let ast = self.template_ast()?;
         if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
             validate_context_for_static_fast_path(env.raw(), context.raw())?;
@@ -1900,6 +1887,7 @@ impl JsTemplate {
         ts_return_type = "Promise<string>"
     )]
     pub fn render_async(&self, env: Env, context: Unknown) -> Result<Unknown<'static>> {
+        let transport = runjucks_core::utf16::transport();
         let result = (|| {
             let ast = self.template_ast()?;
             let ctx = js_value_to_serde(env.raw(), context.raw())?;
@@ -1928,7 +1916,7 @@ impl JsTemplate {
                 })
             })
         })();
-        wrap_result_as_promise(env.raw(), result)
+        wrap_result_as_promise(env.raw(), result.map(|text| RenderedOutput { text, encoded: transport.is_encoded() }))
     }
 
     /// Parses and validates this template without rendering it.
@@ -1975,7 +1963,7 @@ impl JsEnvironment {
         template: Unknown,
         context: Unknown,
     ) -> Result<RenderedOutput> {
-    rendered_result((|| {
+    rendered_result!((|| {
         with_js_str(env.raw(), template.raw(), |tpl| {
             let ast = {
                 let inner = self
@@ -2013,7 +2001,7 @@ impl JsEnvironment {
         template: String,
         context_json: String,
     ) -> Result<RenderedOutput> {
-    rendered_result((|| {
+    rendered_result!((|| {
         let ctx = parse_json_context_string(context_json)?;
         let inner = self
             .inner
@@ -2031,7 +2019,7 @@ impl JsEnvironment {
         template: String,
         context_json: Uint8Array,
     ) -> Result<RenderedOutput> {
-    rendered_result((|| {
+    rendered_result!((|| {
         let ctx = parse_json_context_bytes(context_json.as_ref().to_vec())?;
         let inner = self
             .inner
@@ -2330,7 +2318,7 @@ impl JsEnvironment {
         name: Unknown,
         context: Unknown,
     ) -> Result<RenderedOutput> {
-    rendered_result((|| {
+    rendered_result!((|| {
         with_js_str(env.raw(), name.raw(), |tpl_name| {
             let ast = {
                 let inner = self
@@ -2411,11 +2399,12 @@ impl JsEnvironment {
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
+        let transport = runjucks_core::utf16::transport();
         let result = with_render_napi_env(env.raw(), || {
             block_on_render(inner.render_string_async(template, ctx))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
-        wrap_result_as_promise(env.raw(), result)
+        wrap_result_as_promise(env.raw(), result.map(|text| RenderedOutput { text, encoded: transport.is_encoded() }))
     }
 
     /// Async render of a named template. Returns a `Promise<string>`.
@@ -2432,11 +2421,12 @@ impl JsEnvironment {
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
+        let transport = runjucks_core::utf16::transport();
         let result = with_render_napi_env(env.raw(), || {
             block_on_render(inner.render_template_async(&name, ctx))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
-        wrap_result_as_promise(env.raw(), result)
+        wrap_result_as_promise(env.raw(), result.map(|text| RenderedOutput { text, encoded: transport.is_encoded() }))
     }
 }
 
@@ -2471,7 +2461,7 @@ pub fn render_named_template(
     context: Unknown,
     env: Env,
 ) -> Result<RenderedOutput> {
-    rendered_result((|| {
+    rendered_result!((|| {
     let env_arc = global_env();
     with_js_str(env.raw(), name.raw(), |tpl_name| {
         let ast = {

@@ -37,7 +37,8 @@ fn normalized_string_input(input: &Value) -> Cow<'_, Value> {
 pub(crate) fn requires_string_method(input: &Value) -> bool {
     !(is_nullish(input)
         || matches!(input, Value::Bool(false) | Value::String(_))
-        || is_marked_safe(input))
+        || is_marked_safe(input)
+        || crate::utf16::payload(input).is_some())
 }
 
 fn check_string_method(filter: &str, input: &Value) -> Result<()> {
@@ -49,7 +50,7 @@ fn check_string_method(filter: &str, input: &Value) -> Result<()> {
 
 /// `trim` calls `str.replace` without `normalize`, and SafeString has `replace`.
 fn check_trim_input(input: &Value) -> Result<()> {
-    if matches!(input, Value::String(_)) || is_marked_safe(input) {
+    if matches!(input, Value::String(_)) || is_marked_safe(input) || crate::utf16::payload(input).is_some() {
         Ok(())
     } else {
         Err(type_error("trim"))
@@ -83,6 +84,9 @@ pub(crate) fn check_chain_filter_input(name: &str, input: &Value) -> Result<()> 
 /// String used by the `upper` / `lower` filters; Nunjucks normalizes `false` to `''`.
 #[inline]
 pub(crate) fn case_filter_input(input: &Value) -> String {
+    if let Some((s, _)) = crate::utf16::payload(input) {
+        return s.to_string();
+    }
     if input == &Value::Bool(false) {
         String::new()
     } else {
@@ -102,6 +106,9 @@ pub(crate) fn str_utf16_len(s: &str) -> usize {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if let Some((s, _)) = crate::utf16::payload(input) {
+        return Some(crate::utf16::decode(s).len());
+    }
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
@@ -128,6 +135,9 @@ fn copy_safeness(input: &Value, s: String) -> Value {
 
 /// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
 pub(crate) fn value_length(input: &Value) -> usize {
+    if let Some((s, _)) = crate::utf16::payload(input) {
+        return Some(crate::utf16::decode(s).len()).unwrap_or(0);
+    }
     if is_undefined_value(input) {
         return 0;
     }
@@ -1352,6 +1362,10 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
             }
         }
     };
+    if let Some((text, _)) = crate::utf16::payload(v) {
+        out.push_str(&crate::utf16::json_string(text));
+        return;
+    }
     match v {
         Value::Array(a) if !a.is_empty() => {
             out.push('[');
@@ -1391,19 +1405,6 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
             out.push('}');
         }
         Value::Number(n) => out.push_str(&crate::value::js_number_to_string(n)),
-        Value::String(text) if crate::render_common::contains_surrogate_mark(text) => {
-            // JSON.stringify escapes lone surrogates as `\uXXXX`.
-            out.push('"');
-            for c in text.chars() {
-                if let Some(unit) = crate::render_common::surrogate_unit_from_mark(c) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                } else {
-                    let encoded = serde_json::to_string(&c.to_string()).unwrap_or_default();
-                    out.push_str(&encoded[1..encoded.len() - 1]);
-                }
-            }
-            out.push('"');
-        }
         _ => out.push_str(&serde_json::to_string(v).unwrap_or_default()),
     }
 }
@@ -1412,6 +1413,15 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
 /// NaN/Infinity become `null`; `undefined` object properties are omitted; SafeString
 /// serializes as `{ val, length }`; RegExp as `{}`.
 fn dump_normalize(v: &Value) -> Value {
+    if let Some((text, safe)) = crate::utf16::payload(v) {
+        if safe {
+            let mut m = serde_json::Map::new();
+            m.insert("val".to_string(), crate::utf16::from_encoded(text.to_string(), false));
+            m.insert("length".to_string(), json!(crate::utf16::decode(text).len()));
+            return Value::Object(m);
+        }
+        return v.clone();
+    }
     match v {
         Value::Array(a) => Value::Array(
             a.iter()
@@ -1863,6 +1873,37 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
 ///
 /// Resolves user filters from [`Environment`] first; built-ins are used when no custom filter matches.
 pub fn apply_builtin(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if crate::utf16::contains(input) || args.iter().any(crate::utf16::contains) {
+        if let Some(f) = env.custom_filters.get(name) {
+            let args: Vec<Value> = args.iter().map(|a| crate::utf16::host_value(a).into_owned()).collect();
+            return f(&crate::utf16::host_value(input), &args);
+        }
+        if name == "dump" {
+            return Ok(filter_dump(input, args));
+        }
+        if name == "length" {
+            if let Some((s, _)) = crate::utf16::payload(input) {
+                return Ok(json!(crate::utf16::decode(s).len()));
+            }
+        }
+        if name == "default" || name == "d" {
+            return Ok(filter_default(input, args));
+        }
+        let encoded_input = crate::utf16::encode_value(input);
+        let encoded_args: Vec<Value> = args.iter().map(crate::utf16::encode_value).collect();
+        let result = apply_builtin_inner(env, rng, name, &encoded_input, &encoded_args)?;
+        return Ok(crate::utf16::decode_value(result));
+    }
+    apply_builtin_inner(env, rng, name, input, args)
+}
+
+fn apply_builtin_inner(
     env: &Environment,
     rng: &mut impl Rng,
     name: &str,

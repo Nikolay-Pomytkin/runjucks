@@ -71,7 +71,7 @@ pub fn is_marked_safe(v: &Value) -> bool {
     matches!(
         v,
         Value::Object(o) if o.get(RJ_SAFE).and_then(|x| x.as_str()).is_some()
-    )
+    ) || crate::utf16::is_safe(v)
 }
 
 /// `true` if `v` is the internal undefined sentinel ([`undefined_value`]).
@@ -143,6 +143,15 @@ pub fn value_to_string(v: &Value) -> String {
 /// and `v` is not marked safe. Avoids intermediate `String` allocations for primitives and strings.
 #[inline]
 pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
+    if crate::utf16::contains(v) && crate::utf16::push_value(out, v, autoescape) {
+        return;
+    }
+    let start = out.len();
+    push_plain_value_for_output(out, v, autoescape);
+    crate::utf16::escape_appended(out, start);
+}
+
+fn push_plain_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
     match v {
         Value::Null => {}
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -174,6 +183,9 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
 
 /// Raw string content for escaping (unwraps safe; undefined → empty).
 pub fn value_to_string_raw(v: &Value) -> Cow<'_, str> {
+    if let Some(s) = crate::utf16::lossy(v) {
+        return Cow::Owned(s);
+    }
     if is_undefined_value(v) {
         return Cow::Borrowed("");
     }
@@ -286,6 +298,10 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
         Value::String(s) => out.push_str(s),
         Value::Array(a) => push_js_array_join(out, a),
         Value::Object(o) => {
+            if let Some(s) = crate::utf16::lossy(v) {
+                out.push_str(&s);
+                return;
+            }
             if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
                 out.push_str("undefined");
                 return;

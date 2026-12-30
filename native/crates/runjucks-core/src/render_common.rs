@@ -661,6 +661,19 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     mut current: Cow<'_, Value>,
     rev_names: &[&str],
 ) -> Result<Value> {
+    if crate::utf16::payload(current.as_ref()).is_some() {
+        let mut value = current.into_owned();
+        for name in rev_names {
+            crate::filters::check_chain_filter_input(name, &value)?;
+            if *name == "length" {
+                return Ok(json!(crate::filters::value_length(&value)));
+            }
+            let encoded = crate::utf16::encode_value(&value);
+            let result = apply_builtin_filter_chain_on_cow_value(Cow::Owned(encoded), &[*name])?;
+            value = crate::utf16::decode_value(result);
+        }
+        return Ok(value);
+    }
     for n in rev_names {
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
@@ -772,6 +785,23 @@ pub fn peel_builtin_filter_chain_small<'a>(
 /// Applies a peeled builtin filter chain directly to a borrowed `&Value` and streams the formatted
 /// result into `out`, avoiding intermediate `Value::String` wrapping and extra clones.
 pub fn push_builtin_filter_chain_output(
+    out: &mut String,
+    input: &Value,
+    rev_names: &[&str],
+    autoescape: bool,
+) -> Result<()> {
+    if crate::utf16::payload(input).is_some() {
+        let value = apply_builtin_filter_chain_on_cow_value(Cow::Borrowed(input), rev_names)?;
+        crate::value::push_value_for_output(out, &value, autoescape);
+        return Ok(());
+    }
+    let start = out.len();
+    let result = push_plain_builtin_filter_chain_output(out, input, rev_names, autoescape);
+    crate::utf16::escape_appended(out, start);
+    result
+}
+
+fn push_plain_builtin_filter_chain_output(
     out: &mut String,
     input: &Value,
     rev_names: &[&str],
@@ -1102,6 +1132,9 @@ pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript +: string concatenation when either primitive is a string, otherwise numeric addition.
 pub fn js_add(a: &Value, b: &Value) -> Value {
+    if crate::utf16::contains(a) || crate::utf16::contains(b) {
+        return crate::utf16::concat(a, b);
+    }
     let pa = to_primitive(a);
     let pb = to_primitive(b);
     if matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {
@@ -1228,6 +1261,18 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
             canonical_index(&k)
                 .and_then(|i| a.get(i).cloned())
                 .unwrap_or_else(undefined_value)
+        }
+        Value::Object(_) if crate::utf16::payload(base).is_some() => {
+            let (s, _) = crate::utf16::payload(base).unwrap_or(("", false));
+            let units = crate::utf16::decode(s);
+            let k = crate::value::js_to_string(key);
+            if k == "length" {
+                return json!(units.len());
+            }
+            return canonical_index(&k)
+                .and_then(|i| units.get(i).copied())
+                .map(crate::utf16::unit_value)
+                .unwrap_or_else(undefined_value);
         }
         Value::String(s) => {
             let k = crate::value::js_to_string(key);
@@ -1367,49 +1412,18 @@ fn else_when_not_length(v: &Value) -> bool {
 }
 
 
-/// Lone UTF-16 surrogate units cannot live in a Rust `String`. They are stored as
-/// private-use characters (`U+E000 + (unit - 0xD800)`) and restored to the original
-/// code units when the rendered output crosses back into JavaScript.
-pub const SURROGATE_MARK_BASE: u32 = 0xE000;
-
-pub fn surrogate_mark(unit: u16) -> Option<char> {
-    if (0xD800..=0xDFFF).contains(&unit) {
-        char::from_u32(SURROGATE_MARK_BASE + u32::from(unit - 0xD800))
-    } else {
-        None
-    }
-}
-
-pub fn surrogate_unit_from_mark(c: char) -> Option<u16> {
-    let v = c as u32;
-    if (SURROGATE_MARK_BASE..SURROGATE_MARK_BASE + 0x800).contains(&v) {
-        Some(0xD800 + (v - SURROGATE_MARK_BASE) as u16)
-    } else {
-        None
-    }
-}
-
-pub fn contains_surrogate_mark(s: &str) -> bool {
-    s.chars().any(|c| surrogate_unit_from_mark(c).is_some())
-}
-
-/// UTF-16 code units of `text` as JavaScript would index them. Supplementary
-/// characters become two surrogate-mark strings.
+/// UTF-16 code units of text as JavaScript would index them. Supplementary
+/// characters become two distinct surrogate-unit values.
 fn utf16_units(text: &str) -> Vec<Value> {
-    text.encode_utf16()
-        .map(|u| {
-            if let Some(mark) = surrogate_mark(u) {
-                Value::String(mark.to_string())
-            } else {
-                Value::String(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}').to_string())
-            }
-        })
-        .collect()
+    text.encode_utf16().map(crate::utf16::unit_value).collect()
 }
 
 /// Iteration units for strings: UTF-16 code units for primitive strings, code points for
 /// SafeString objects. `None` for non-strings.
 fn string_loop_units(v: &Value) -> Option<Vec<Value>> {
+    if let Some(units) = crate::utf16::iteration_units(v) {
+        return Some(units);
+    }
     if let Value::String(text) = v {
         return Some(utf16_units(text));
     }
@@ -1439,7 +1453,8 @@ pub fn plan_for_loop(v: Value, vars: &crate::ast::ForVars) -> Result<LoopSource>
         return Ok(match vars {
             ForVars::Single(_) => LoopSource::Rows { items: units, raw_len: None },
             ForVars::Multi(names) => {
-                let primitive = matches!(v, Value::String(_));
+                let primitive = matches!(v, Value::String(_))
+                    || matches!(crate::utf16::payload(&v), Some((_, false)));
                 let mut items = Vec::with_capacity(units.len());
                 for (i, unit) in units.iter().enumerate() {
                     let mut cols = Vec::with_capacity(names.len());

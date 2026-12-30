@@ -547,7 +547,7 @@ impl Environment {
         };
         let mut stack = renderer::CtxStack::from_root(root);
         let loader = self.loader.as_ref().map(|arc| arc.as_ref());
-        renderer::render(self, loader, ast, &mut stack)
+        renderer::render(self, loader, ast, &mut stack).map(crate::utf16::finish)
     }
 
     /// Renders a parsed inline template whose explicit path anchors relative references and errors.
@@ -579,6 +579,7 @@ impl Environment {
         };
         let out = scanned
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
+            .map(crate::utf16::finish)
             .map_err(|e| with_render_template_name(&state.stack, path, e));
         state.clear_root_template();
         out
@@ -593,7 +594,7 @@ impl Environment {
         path: Option<&str>,
     ) -> Result<String> {
         let Some(path) = path.filter(|p| !p.is_empty()) else {
-            return crate::async_renderer::render_async(self, ast, context).await;
+            return crate::async_renderer::render_async(self, ast, context).await.map(crate::utf16::finish);
         };
         let root = match context {
             Value::Object(m) => m,
@@ -612,6 +613,7 @@ impl Environment {
                 .await
         }
         .await
+        .map(crate::utf16::finish)
         .map_err(|e| with_render_template_name(&state.stack, path, e))
     }
 
@@ -950,6 +952,7 @@ impl Environment {
         state.note_loaded_template(name);
         let out = renderer::scan_literal_extends_graph(self, &mut state, ast, loader.as_ref())
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
+            .map(crate::utf16::finish)
             .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.clear_root_template();
         out
@@ -981,7 +984,7 @@ impl Environment {
     #[cfg(feature = "async")]
     pub async fn render_string_async(&self, template: String, context: Value) -> Result<String> {
         let ast = self.parse_or_cached_inline(&template)?;
-        crate::async_renderer::render_async(self, ast.as_ref(), context).await
+        crate::async_renderer::render_async(self, ast.as_ref(), context).await.map(crate::utf16::finish)
     }
 
     /// Async render of a named template. Returns a `Future` that produces the rendered output.
@@ -1023,6 +1026,7 @@ impl Environment {
                 .await
         }
         .await
+        .map(crate::utf16::finish)
         .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.pop_template();
         out
