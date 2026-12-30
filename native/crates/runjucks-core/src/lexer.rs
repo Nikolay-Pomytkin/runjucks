@@ -444,6 +444,10 @@ struct LexerInner<'a, const RECORD: bool> {
     trim_block_newline: bool,
     /// `-` close marker on the `{% raw %}` / `{% verbatim %}` tag that entered raw mode.
     raw_open_trim_close: bool,
+    /// Set with strip_leading_next_text when the '-' came from a raw/verbatim opening tag.
+    /// Nunjucks applies that strip only to text directly after the raw end tag, so any
+    /// intervening tag, variable, or comment cancels it.
+    strip_only_adjacent_text: bool,
     /// Source byte offset where the `{% raw %}` / `{% verbatim %}` tag that entered the current
     /// raw/verbatim mode began (used only to locate unclosed-block errors).
     block_open_start: usize,
@@ -472,6 +476,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             tags,
             trim_block_newline: false,
             raw_open_trim_close: false,
+            strip_only_adjacent_text: false,
             block_open_start: 0,
             record_starts: None,
             pending_start: 0,
@@ -684,10 +689,15 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                 // parser closes the raw block, and resume normal lexing after the consumed portion.
                 let mut literal = rest[..consumed].to_string();
                 self.position += consumed;
-                self.apply_trim_blocks_newline(&mut literal);
+                if consumed > 0 {
+                    self.apply_trim_blocks_newline(&mut literal);
+                }
+                // Nothing consumed: the remainder is lexed normally, so keep the pending
+                // trimBlocks newline removal for it.
                 self.mode = LexerMode::Normal;
                 if open_trim_close {
                     self.strip_leading_next_text = true;
+                    self.strip_only_adjacent_text = true;
                 }
                 self.pending = Some(Token::Tag(end_name.to_string()));
                 self.pending_start = literal_start;
@@ -704,6 +714,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         self.trim_block_newline = false;
         if open_trim_close {
             self.strip_leading_next_text = true;
+            self.strip_only_adjacent_text = true;
         }
         self.mode = LexerMode::Normal;
         if !literal.is_empty() {
@@ -714,6 +725,14 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         }
         self.record_start(literal_start + lit_end);
         Ok(Some(Token::Tag(end_name.to_string())))
+    }
+
+    /// A raw/verbatim opening '-' strip only affects text directly after the raw end tag.
+    fn cancel_nonadjacent_raw_strip(&mut self) {
+        if self.strip_only_adjacent_text {
+            self.strip_only_adjacent_text = false;
+            self.strip_leading_next_text = false;
+        }
     }
 
     /// Apply only the `trimBlocks` newline removal (not `-%}` leading-whitespace stripping).
@@ -734,6 +753,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             let keep_from = text.len() - text.trim_start().len();
             text.drain(..keep_from);
             self.strip_leading_next_text = false;
+            self.strip_only_adjacent_text = false;
             self.trim_block_newline = false;
         } else if self.trim_block_newline {
             if text.starts_with('\n') {
@@ -805,10 +825,12 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     return Ok(Some(Token::Text(text)));
                 }
                 Some((0, OpenKind::Comment { .. })) => {
+                    self.cancel_nonadjacent_raw_strip();
                     self.skip_comment()?;
                     continue;
                 }
                 Some((0, OpenKind::Tag { .. })) => {
+                    self.cancel_nonadjacent_raw_strip();
                     let tag_start = self.position;
                     let body = self.consume_tag_at_position()?;
                     self.record_start(tag_start);
@@ -826,6 +848,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     return Ok(Some(Token::Tag(body)));
                 }
                 Some((0, OpenKind::Var { trim_open })) => {
+                    self.cancel_nonadjacent_raw_strip();
                     let start = self.position;
                     let t = self.consume_variable(trim_open)?;
                     self.record_start(start);

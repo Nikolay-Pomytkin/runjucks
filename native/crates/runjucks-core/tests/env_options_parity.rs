@@ -2901,6 +2901,454 @@ const CASES: &[Case] = &[
         ctx: || json!({"obj": {"a": 1}, "nul": null, "arr": [1], "n": 0, "s": "", "f": false}),
         expect: Some(""),
     },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #}\n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{{ 1 }}\n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{% if true %}\ny{% endif %}",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \ny"),
+    },
+    Case {
+        src: "{% raw %}\nabc",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\nabc"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\nabc"),
+    },
+    Case {
+        src: "a{% raw %}\nabc",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("a\nabc"),
+    },
+    Case {
+        src: "{% raw %}\n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\n"),
+    },
+    Case {
+        src: "{% raw -%}\nabc",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #} \n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x  \n"),
+    },
+    Case {
+        src: "{% raw -%}{% endraw %}{# c #}\n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\n"),
+    },
+    Case {
+        src: "{% verbatim -%} x {% endverbatim %}{# c #}\n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}  {{ 1 }}\n",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\nabc"),
+    },
+    Case {
+        src: "a{% verbatim %}\r\nabc",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("a\r\nabc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #}\n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{{ 1 }}\n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{% if true %}\ny{% endif %}",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x y"),
+    },
+    Case {
+        src: "{% raw %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "a{% raw %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("aabc"),
+    },
+    Case {
+        src: "{% raw %}\n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(""),
+    },
+    Case {
+        src: "{% raw -%}\nabc",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #} \n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x  \n"),
+    },
+    Case {
+        src: "{% raw -%}{% endraw %}{# c #}\n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\n"),
+    },
+    Case {
+        src: "{% verbatim -%} x {% endverbatim %}{# c #}\n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}  {{ 1 }}\n",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "a{% verbatim %}\r\nabc",
+        setup: |env| {
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("aabc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #}\n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{{ 1 }}\n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{% if true %}\ny{% endif %}",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \ny"),
+    },
+    Case {
+        src: "{% raw %}\nabc",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\nabc"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\nabc"),
+    },
+    Case {
+        src: "a{% raw %}\nabc",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("a\nabc"),
+    },
+    Case {
+        src: "{% raw %}\n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\n"),
+    },
+    Case {
+        src: "{% raw -%}\nabc",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #} \n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x  \n"),
+    },
+    Case {
+        src: "{% raw -%}{% endraw %}{# c #}\n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\n"),
+    },
+    Case {
+        src: "{% verbatim -%} x {% endverbatim %}{# c #}\n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}  {{ 1 }}\n",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\nabc"),
+    },
+    Case {
+        src: "a{% verbatim %}\r\nabc",
+        setup: |env| {
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("a\r\nabc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #}\n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{{ 1 }}\n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{% if true %}\ny{% endif %}",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x y"),
+    },
+    Case {
+        src: "{% raw %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "a{% raw %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("aabc"),
+    },
+    Case {
+        src: "{% raw %}\n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(""),
+    },
+    Case {
+        src: "{% raw -%}\nabc",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}{# c #} \n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x  \n"),
+    },
+    Case {
+        src: "{% raw -%}{% endraw %}{# c #}\n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("\n"),
+    },
+    Case {
+        src: "{% verbatim -%} x {% endverbatim %}{# c #}\n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x \n"),
+    },
+    Case {
+        src: "{% raw -%} x {% endraw %}  {{ 1 }}\n",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some(" x 1\n"),
+    },
+    Case {
+        src: "{% verbatim %}\nabc",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("abc"),
+    },
+    Case {
+        src: "a{% verbatim %}\r\nabc",
+        setup: |env| {
+            env.trim_blocks = true; env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("aabc"),
+    },
 ];
 
 #[test]
