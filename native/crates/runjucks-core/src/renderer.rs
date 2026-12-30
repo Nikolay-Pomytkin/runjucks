@@ -3875,6 +3875,10 @@ fn eval_to_value(
                 Some(shared) => (Some(shared), Value::Null),
                 None => (None, eval_to_value(env, state, input, stack)?),
             };
+            // Filter arguments can advance a cycler or regex, so capture dynamic input first.
+            let dynamic = shared_input
+                .as_ref()
+                .and_then(|shared| crate::globals::dynamic_path(state, shared.as_ref(), input));
             let mut arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -3903,7 +3907,7 @@ fn eval_to_value(
                         _ => Some(v),
                     }
                 }
-                let dynamic = crate::globals::dynamic_path(state, shared.as_ref(), input);
+
                 match if dynamic.is_some() {
                     None
                 } else {

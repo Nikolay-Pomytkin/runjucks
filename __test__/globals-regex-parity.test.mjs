@@ -272,7 +272,19 @@ test('regex parity: replacement substitutions and global versus first match', ()
   check('{{ "abcdefghijk" | replace(r/' + groups + '/, replacement) }}', {
     replacement: [10, 11, 12, 1].map(n => dollar + n).join('-'),
   })
-  check('{{ "b" | replace(r/(?<x>a)|(?<x>b)/g, replacement) }}', { replacement: dollar + '<x>' })
+  // Duplicate named capture groups are an ES2025 feature; older Node versions reject them.
+  const duplicate = '{{ "b" | replace(r/(?<x>a)|(?<x>b)/g, replacement) }}'
+  let supportsDuplicateNames = true
+  try {
+    new RegExp('(?<x>a)|(?<x>b)')
+  } catch {
+    supportsDuplicateNames = false
+  }
+  if (supportsDuplicateNames) {
+    check(duplicate, { replacement: dollar + '<x>' })
+  } else {
+    assert.deepEqual(render(runjucks, duplicate, { replacement: dollar + '<x>' }), { output: 'b' })
+  }
 })
 
 test('regex parity: empty matches, sticky replacement, and ignored count', () => {
@@ -372,4 +384,16 @@ test('cycler parity: filters on nested current properties', () => {
     '{{ box.c.current.missing.m | dump }}',
     '{{ box.c.current.n | upper }}',
   ]) check(init + t, { a: 'y', data: { n: 'x', deep: { m: 'y' } } })
+})
+
+test('filter inputs are captured before arguments mutate cyclers or regexes', async () => {
+  const env = new runjucks.Environment()
+  for (const template of [
+    "{% set c=cycler(\"a\",\"b\") %}{{ c.next() }}{{ c.current | replace(c.next(), \"X\") }}",
+    "{% set c=cycler(\"a\",\"b\") %}{{ c.next() }}{{ c.current | replace(from=c.next(), to=\"X\") }}",
+    "{% set box={\"r\":r/a/g} %}{{ box.r.test(\"aa\") }}{{ box.r.lastIndex | round(box.r.test(\"z\") and 1 or 0) }}|{{ box.r.lastIndex }}"
+  ]) {
+    const expected = check(template)
+    assert.deepEqual({ output: await env.renderStringAsync(template, {}) }, expected, template)
+  }
 })

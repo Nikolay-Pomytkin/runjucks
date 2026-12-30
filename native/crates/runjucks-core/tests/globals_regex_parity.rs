@@ -375,3 +375,15 @@ async fn async_globals_and_regex_match_sync() {
         }
     }
 }
+
+#[test]
+fn filter_inputs_are_captured_before_mutating_arguments() {
+    let cases = [
+        (r#"{% set c=cycler("a","b") %}{{ c.next() }}{{ c.current | replace(c.next(), "X") }}"#, "aa"),
+        (r#"{% set c=cycler("a","b") %}{{ c.next() }}{{ c.current | replace(from=c.next(), to="X") }}"#, "aa"),
+        (r#"{% set box={"r":r/a/g} %}{{ box.r.test("aa") }}{{ box.r.lastIndex | round(box.r.test("z") and 1 or 0) }}|{{ box.r.lastIndex }}"#, "true1|0"),
+    ];
+    for ((template, expected)) in cases {
+        assert_eq!(render(template), expected, "{template}");
+    }
+}
