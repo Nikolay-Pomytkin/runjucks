@@ -388,6 +388,9 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
                 res.push(Value::Array(std::mem::take(&mut tmp)));
             }
             tmp.push(item.clone());
+            if let Some(y) = tmp.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
         }
 
         if !tmp.is_empty() {
@@ -410,6 +413,9 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
             res.push(Value::Array(std::mem::take(&mut tmp)));
         }
         tmp.push(item.clone());
+        if let Some(y) = tmp.last() {
+            crate::renderer::inherit_identity(item, y);
+        }
     }
     if !tmp.is_empty() {
         if let Some(fill) = fill_with {
@@ -457,7 +463,13 @@ fn filter_first(input: &Value) -> Result<Value> {
     }
 
     Ok(match input {
-        Value::Array(a) => a.first().cloned().unwrap_or(Value::Null),
+        Value::Array(a) => {
+            let out = a.first().cloned().unwrap_or(Value::Null);
+            if let Some(src) = a.first() {
+                crate::renderer::copy_known_identity(src, &out);
+            }
+            out
+        }
         _ => Value::Null,
     })
 }
@@ -471,7 +483,13 @@ fn filter_last(input: &Value) -> Result<Value> {
     }
 
     Ok(match input {
-        Value::Array(a) => a.last().cloned().unwrap_or(Value::Null),
+        Value::Array(a) => {
+            let out = a.last().cloned().unwrap_or(Value::Null);
+            if let Some(src) = a.last() {
+                crate::renderer::copy_known_identity(src, &out);
+            }
+            out
+        }
         _ => Value::Null,
     })
 }
@@ -1176,7 +1194,18 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
         }
     });
 
-    Ok(Value::Array(order.into_iter().map(|i| arr[i].clone()).collect()))
+    crate::renderer::record_sort_order(order.clone());
+    let out: Vec<Value> = order.iter().map(|&i| arr[i].clone()).collect();
+    // Carry each element's identity from the original input element (the local `arr`
+    // copy does not keep address-keyed identities).
+    if let Value::Array(src) = input {
+        for (y, &i) in out.iter().zip(order.iter()) {
+            if let Some(x) = src.get(i) {
+                crate::renderer::inherit_identity(x, y);
+            }
+        }
+    }
+    Ok(Value::Array(out))
 }
 
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
@@ -1461,7 +1490,13 @@ fn filter_list(input: &Value) -> Result<Value> {
     }
     match input {
         Value::String(s) => Ok(Value::Array(utf16_units(s))),
-        Value::Array(a) => Ok(Value::Array(a.clone())),
+        Value::Array(a) => {
+            let out = a.clone();
+            for (x, y) in a.iter().zip(out.iter()) {
+                crate::renderer::inherit_identity(x, y);
+            }
+            Ok(Value::Array(out))
+        }
         Value::Object(_) if is_marked_safe(input) => {
             let raw = value_to_string_raw(input);
             let len = str_utf16_len(&raw);
@@ -1491,6 +1526,21 @@ fn filter_list(input: &Value) -> Result<Value> {
                     })
                     .collect()
             };
+            let keys: Vec<&String> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.keys().collect()
+            } else {
+                crate::render_common::js_ordered_object_keys(o)
+                    .into_iter()
+                    .filter_map(|k| o.get_key_value(k).map(|(k, _)| k))
+                    .collect()
+            };
+            for (pair, k) in out.iter().zip(keys) {
+                if let (Some(x), Value::Object(m)) = (o.get(k), pair) {
+                    if let Some(y) = m.get("value") {
+                        crate::renderer::inherit_identity(x, y);
+                    }
+                }
+            }
             Ok(Value::Array(out))
         }
         _ => Err(RunjucksError::new(
@@ -1541,6 +1591,14 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
                 cur.push(f.clone());
             }
         }
+        if let (Value::Array(src), false) = (input, is_string) {
+            let from = start.min(n);
+            for (k, y) in cur.iter().enumerate() {
+                if let Some(x) = src.get(from + k) {
+                    crate::renderer::inherit_identity(x, y);
+                }
+            }
+        }
         res.push(Value::Array(cur));
     }
     Ok(Value::Array(res))
@@ -1555,18 +1613,26 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let Value::Array(arr) = input else {
         return Err(type_error("selectattr"));
     };
-    let out: Vec<Value> = arr
-        .iter()
-        .filter(|item| {
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let keep = {
             let v = match item {
                 Value::Object(o) => o.get(attr.as_ref()),
                 Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
                 _ => None,
             };
             v.is_some_and(is_truthy_filter)
-        })
-        .cloned()
-        .collect();
+        };
+        if keep {
+            out.push(item.clone());
+            kept.push(i);
+            if let Some(y) = out.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
+        }
+    }
+    crate::renderer::record_kept_indices(kept);
     Ok(Value::Array(out))
 }
 
@@ -1579,18 +1645,26 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let Value::Array(arr) = input else {
         return Err(type_error("rejectattr"));
     };
-    let out: Vec<Value> = arr
-        .iter()
-        .filter(|item| {
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let keep = {
             let v = match item {
                 Value::Object(o) => o.get(attr.as_ref()),
                 Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
                 _ => None,
             };
             !v.is_some_and(is_truthy_filter)
-        })
-        .cloned()
-        .collect();
+        };
+        if keep {
+            out.push(item.clone());
+            kept.push(i);
+            if let Some(y) = out.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
+        }
+    }
+    crate::renderer::record_kept_indices(kept);
     Ok(Value::Array(out))
 }
 
@@ -1620,11 +1694,17 @@ fn filter_select(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         _ => &[],
     };
     let mut out = Vec::new();
-    for item in items {
+    let mut kept = Vec::new();
+    for (i, item) in items.iter().enumerate() {
         if env.apply_is_test(&test_name, item, test_args)? {
             out.push(item.clone());
+            kept.push(i);
+            if let Some(y) = out.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
         }
     }
+    crate::renderer::record_kept_indices(kept);
     Ok(Value::Array(out))
 }
 
@@ -1647,11 +1727,17 @@ fn filter_reject(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         _ => &[],
     };
     let mut out = Vec::new();
-    for item in items {
+    let mut kept = Vec::new();
+    for (i, item) in items.iter().enumerate() {
         if !env.apply_is_test(&test_name, item, test_args)? {
             out.push(item.clone());
+            kept.push(i);
+            if let Some(y) = out.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
         }
     }
+    crate::renderer::record_kept_indices(kept);
     Ok(Value::Array(out))
 }
 
@@ -1674,7 +1760,8 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
     };
     let undef = crate::value::undefined_value();
     let mut map: Map<String, Value> = Map::new();
-    for item in arr {
+    let mut indices: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (index, item) in arr.iter().enumerate() {
         let resolved: Option<&Value> = match attr {
             Some(ref a) => get_attr_value_ref(item, a).filter(|v| !is_undefined_value(v)),
             None => Some(item),
@@ -1686,6 +1773,7 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
             )));
         }
         let key = crate::value::js_to_string(resolved.unwrap_or(&undef));
+        indices.entry(key.clone()).or_default().push(index);
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -1694,6 +1782,7 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
             })
             .or_insert_with(|| Value::Array(vec![item.clone()]));
     }
+    crate::renderer::record_groupby_indices(indices);
     Ok(Value::Object(map))
 }
 
@@ -1925,7 +2014,10 @@ pub fn apply_builtin(
                 return Ok(Value::Null);
             }
             let idx = rng.gen_range(0..arr.len());
-            Ok(arr[idx].clone())
+            crate::renderer::record_random_index(idx);
+            let out = arr[idx].clone();
+            crate::renderer::inherit_identity(&arr[idx], &out);
+            Ok(out)
         }
         "round" => {
             let n = crate::render_common::js_to_number(input);

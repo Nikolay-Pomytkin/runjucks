@@ -183,15 +183,20 @@ fn regex_literal_parses_with_flags() {
 #[test]
 fn scientific_notation_and_trailing_dot_number_literals() {
     let env = runjucks_core::environment::Environment::default();
+    // Nunjucks 3.2.4 does not lex exponent literals: `1e3` is an undefined symbol and
+    // `1.5e-2` is a parse error.
     assert_eq!(
         env.render_string(
-            "{{ 1e3 }}|{{ 1E3 }}|{{ 1.5e-2 }}|{{ 2e+4 }}|{{ 0.5e2 }}|{{ -1.5e-2 }}|{{ 1. }}|{{ -1. }}".into(),
+            "{{ 1e3 }}|{{ 1E3 }}|{{ 2e+4 }}|{{ 1. }}|{{ -1. }}".into(),
             json!({})
         )
         .unwrap(),
-        "1000|1000|0.015|20000|50|-0.015|1|-1"
+        "||NaN|1|-1"
     );
-    for bad in ["1e", "1e+", "1e-", "1e3.5", "1.toString"] {
+    assert!(env.render_string("{{ 1.5e-2 }}".into(), json!({})).is_err());
+    // `1e` is an undefined symbol in Nunjucks, not a malformed number.
+    assert_eq!(env.render_string("{{ 1e }}".into(), json!({})).unwrap(), "");
+    for bad in ["1e+", "1e-", "1e3.5", "1.toString"] {
         assert!(
             runjucks_core::parser::parse_expr(bad).is_err(),
             "expected parse error for `{bad}`"
@@ -214,7 +219,9 @@ fn subscript_string_with_brackets_and_colons() {
 #[test]
 fn float_at_2_pow_63_does_not_saturate_to_i64_max() {
     let e1 = runjucks_core::parser::parse_expr("9223372036854775808.").unwrap();
-    let e2 = runjucks_core::parser::parse_expr("9.223372036854776e18").unwrap();
-    assert!(matches!(e1, Expr::Literal(Value::Number(ref n)) if n.as_i64().is_none() && n.as_f64() == Some(9223372036854775808.0)));
-    assert!(matches!(e2, Expr::Literal(Value::Number(ref n)) if n.as_i64().is_none() && n.as_f64() == Some(9223372036854775808.0)));
+    assert!(
+        matches!(e1, Expr::Literal(Value::Number(ref n)) if n.as_i64().is_none() && n.as_f64() == Some(9223372036854775808.0))
+    );
+    // Nunjucks 3.2.4 rejects exponent syntax: `9.223372036854776e18` is a float followed by a symbol.
+    assert!(runjucks_core::parser::parse_expr("9.223372036854776e18").is_err());
 }

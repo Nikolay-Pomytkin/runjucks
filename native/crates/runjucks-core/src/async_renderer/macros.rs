@@ -49,6 +49,7 @@ fn expr_calls_caller_deep(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_calls_caller(base),
         Expr::GetItem { base, index } => expr_calls_caller(base) || expr_calls_caller(index),
+        Expr::Comma(items) => items.iter().any(expr_calls_caller),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_calls_caller)
                 || stop.as_deref().is_some_and(expr_calls_caller)
@@ -95,6 +96,7 @@ fn expr_contains_call_deep(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_contains_call(base),
         Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Comma(items) => items.iter().any(expr_contains_call),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_contains_call)
                 || stop.as_deref().is_some_and(expr_contains_call)
@@ -305,7 +307,11 @@ async fn populate_macro_frame_async(
             v.clone()
         } else if let Some(ref d) = p.default {
             match eval_to_value_async(env, state, d, outer).await {
-                Ok(v) => Binding::Owned(Arc::new(v)),
+                Ok(v) => {
+                    let binding = Binding::Owned(Arc::new(v));
+                    crate::renderer::register_default_identity(env, state, outer, &binding, d);
+                    binding
+                }
                 Err(e) => {
                     result = Err(e);
                     break;
@@ -370,6 +376,7 @@ pub(super) async fn render_macro_body_bindings_into_async(
     out: &mut String,
 ) -> Result<()> {
     // A macro invoked from another macro's default argument does not see that macro's parameters.
+    let _eval_records = crate::renderer::MacroEvalRecords::enter();
     let hidden_outer = outer.take_default_scope();
     let res = render_macro_body_bindings_scoped_into_async(
         env,
@@ -529,6 +536,7 @@ pub(super) async fn render_macro_body_shared_async(
 ) -> Result<String> {
     // A macro invoked from another macro's default argument does not see that macro's
     // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let _eval_records = crate::renderer::MacroEvalRecords::enter();
     let hidden_outer = outer.take_default_scope();
     let res = render_macro_body_shared_scoped_async(
         env,
@@ -742,12 +750,12 @@ async fn render_caller_invocation_scoped_async(
     });
     for (i, p) in frame.params.iter().enumerate() {
         let val = if let Some(v) = positional.get(i) {
-            Arc::new(v.clone())
+            crate::renderer::clone_shared_with_identity(v)
         } else if let Some(v) = kw_lookup
             .as_ref()
             .and_then(|lookup| lookup.get(p.name.as_str()))
         {
-            Arc::new((*v).clone())
+            crate::renderer::clone_shared_with_identity(v)
         } else if let Some(ref d) = p.default {
             match eval_to_value_async(env, state, d, stack).await {
                 Ok(v) => Arc::new(v),

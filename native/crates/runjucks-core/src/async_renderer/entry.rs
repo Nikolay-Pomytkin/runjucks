@@ -28,35 +28,39 @@ pub async fn render_entry_async(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    let has_extends =
-        matches!(root, Node::Root(children) if crate::renderer::nodes_contain_extends(children));
-    if !has_extends {
-        return render_node_async(env, state, root, ctx_stack).await;
-    }
-    let macro_base = state.macro_scopes.len();
-    let prev_track = std::mem::replace(&mut state.track_extends, true);
-    let prev_parent = state.dynamic_parent.take();
-    let result = async {
-        let rendered = render_node_async(env, state, root, ctx_stack).await?;
-        let Some(parent_value) = state.dynamic_parent.take() else {
-            return Ok(rendered);
-        };
-        let parent_name = state.resolve_template_ref(&parent_value);
-        state.pending_child_nested = crate::renderer::collect_block_nesting_in_root(root);
-        render_extends_async(
-            env,
-            state,
-            &parent_name,
-            crate::renderer::collect_blocks_in_root(root),
-            ctx_stack,
-        )
-        .await
-    }
-    .await;
-    state.track_extends = prev_track;
-    state.dynamic_parent = prev_parent;
-    state.macro_scopes.truncate(macro_base);
-    result
+    crate::renderer::isolate_async_identities(async move {
+        let _obj_ids = crate::renderer::ObjIdScope::enter();
+        let has_extends =
+            matches!(root, Node::Root(children) if crate::renderer::nodes_contain_extends(children));
+        if !has_extends {
+            return render_node_async(env, state, root, ctx_stack).await;
+        }
+        let macro_base = state.macro_scopes.len();
+        let prev_track = std::mem::replace(&mut state.track_extends, true);
+        let prev_parent = state.dynamic_parent.take();
+        let result = async {
+            let rendered = render_node_async(env, state, root, ctx_stack).await?;
+            let Some(parent_value) = state.dynamic_parent.take() else {
+                return Ok(rendered);
+            };
+            let parent_name = state.resolve_template_ref(&parent_value);
+            state.pending_child_nested = crate::renderer::collect_block_nesting_in_root(root);
+            render_extends_async(
+                env,
+                state,
+                &parent_name,
+                crate::renderer::collect_blocks_in_root(root),
+                ctx_stack,
+            )
+            .await
+        }
+        .await;
+        state.track_extends = prev_track;
+        state.dynamic_parent = prev_parent;
+        state.macro_scopes.truncate(macro_base);
+        result
+    })
+    .await
 }
 
 /// Like [render_entry_async], but appends into `out` so `include` avoids an

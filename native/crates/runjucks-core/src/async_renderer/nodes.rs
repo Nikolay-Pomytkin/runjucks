@@ -157,7 +157,7 @@ async fn render_node_into_inner(
         } => {
             state.note_set_export(stack, targets);
             if let Some(expr) = value {
-                let shared_binding = if let Expr::Variable(src) = expr {
+                let shared_binding = if let Expr::Variable(src) = crate::renderer::unwrap_group_expr(expr) {
                     if !state.macro_namespaces.contains_key(src)
                         && !state.macro_namespace_values.contains_key(src)
                         && !(src == "loop"
@@ -171,14 +171,31 @@ async fn render_node_into_inner(
                 } else {
                     None
                 };
+                let copied = shared_binding.is_none();
+                let alias_src = match crate::renderer::unwrap_group_expr(expr) {
+                    Expr::Variable(src) if shared_binding.is_some() => Some(src.clone()),
+                    _ => None,
+                };
                 let binding = match shared_binding {
                     Some(b) => b,
                     None => crate::renderer::Binding::Owned(std::sync::Arc::new(
                         eval_to_value_async(env, state, expr, stack).await?,
                     )),
                 };
+                let pending = if copied {
+                    let v = crate::renderer::binding_value_for_identity(&binding);
+                    Some(crate::renderer::prepare_set_identity(env, state, stack, expr, v))
+                } else {
+                    None
+                };
                 for t in targets {
                     stack.set_binding(t, binding.clone());
+                    if let Some(pending) = pending.as_ref() {
+                        crate::renderer::apply_set_identity(stack, t, pending);
+                    }
+                    if let Some(src) = alias_src.as_deref() {
+                        crate::renderer::register_alias_clone(stack, t, src);
+                    }
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -247,6 +264,7 @@ async fn render_node_into_inner(
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                crate::renderer::transfer_snapshot_identities(stack, &scoped);
                 scoped.module_owner = Some(state.next_template_context());
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };

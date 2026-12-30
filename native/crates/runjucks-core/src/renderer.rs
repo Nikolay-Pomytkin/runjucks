@@ -1,13 +1,15 @@
 //! Walks [`crate::ast::Node`] trees and produces output strings using an [`crate::Environment`] and JSON context.
 
-use crate::ast::{BinOp, Expr, ForVars, MacroDef, MacroParam, Node, SwitchCase, UnaryOp};
+use crate::ast::{
+    BinOp, CompareOp, Expr, ForVars, MacroDef, MacroParam, Node, SwitchCase, UnaryOp,
+};
 use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState, RJ_CALLABLE};
 use crate::loader::TemplateLoader;
 use crate::render_common::{
     add_like_js, apply_builtin_filter_chain_on_cow_value, compare_values, eval_in, is_test_parts,
-    is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, js_to_number, json_num,
+    is_truthy, iterable_empty, iterable_from_value, js_to_number, json_num,
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
@@ -21,6 +23,102 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
+
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EvalRecordKind {
+    Identity,
+    Branch,
+    Index,
+    Meta,
+    Random,
+    Groupby,
+}
+
+enum EvalRecordUndo {
+    Identity(usize, Option<ObjId>),
+    Branch(usize, Option<bool>),
+    Index(usize, Option<String>),
+    Meta(usize, Option<ResultMeta>),
+    Random(usize, Option<ObjId>),
+    Groupby(usize, Option<HashMap<String, Vec<usize>>>),
+}
+
+#[derive(Default)]
+struct EvalRecordFrame {
+    seen: ahash::AHashSet<(EvalRecordKind, usize)>,
+    undo: Vec<EvalRecordUndo>,
+}
+
+thread_local! {
+    static EVAL_RECORD_FRAMES: std::cell::RefCell<Vec<EvalRecordFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Macro calls return rendered output; the caller retains the evaluation records
+/// of expressions it evaluated before that call, even when the call is recursive.
+pub(crate) struct MacroEvalRecords;
+
+impl MacroEvalRecords {
+    pub(crate) fn enter() -> Self {
+        EVAL_RECORD_FRAMES.with(|f| f.borrow_mut().push(EvalRecordFrame::default()));
+        Self
+    }
+}
+
+fn restore_eval_record<T>(map: &std::cell::RefCell<AHashMap<usize, T>>, key: usize, value: Option<T>) {
+    let mut map = map.borrow_mut();
+    if let Some(value) = value {
+        map.insert(key, value);
+    } else {
+        map.remove(&key);
+    }
+}
+
+impl Drop for MacroEvalRecords {
+    fn drop(&mut self) {
+        let frame = EVAL_RECORD_FRAMES.try_with(|f| f.borrow_mut().pop()).ok().flatten();
+        let Some(frame) = frame else { return };
+        for undo in frame.undo.into_iter().rev() {
+            match undo {
+                EvalRecordUndo::Identity(k, v) => { let _ = EXPR_IDS.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Branch(k, v) => { let _ = BRANCH_TAKEN.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Index(k, v) => { let _ = INDEX_KEYS.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Meta(k, v) => { let _ = RESULT_META.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Random(k, v) => { let _ = RANDOM_RESULTS.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Groupby(k, v) => { let _ = GROUPBY_RESULTS.try_with(|m| restore_eval_record(m, k, v)); }
+            }
+        }
+    }
+}
+
+fn save_eval_record(
+    kind: EvalRecordKind,
+    key: usize,
+    previous: impl FnOnce() -> EvalRecordUndo,
+) {
+    EVAL_RECORD_FRAMES.with(|f| {
+        if let Some(frame) = f.borrow_mut().last_mut() {
+            if frame.seen.insert((kind, key)) {
+                frame.undo.push(previous());
+            }
+        }
+    });
+}
+
+
+macro_rules! write_eval_record {
+    ($map:ident, $variant:ident, $key:expr, $value:expr) => {{
+        let key = $key;
+        let value = $value;
+        $map.with(|m| {
+            save_eval_record(EvalRecordKind::$variant, key, || {
+                EvalRecordUndo::$variant(key, m.borrow().get(&key).cloned())
+            });
+            restore_eval_record(m, key, value);
+        });
+    }};
+}
 
 type MacroScopeMap = HashMap<String, Arc<MacroDef>>;
 
@@ -1968,6 +2066,126 @@ pub fn render(
     render_entry(env, &mut state, root, ctx_stack)
 }
 
+#[cfg(feature = "async")]
+#[derive(Default)]
+struct RenderIdentityState {
+    obj_id_map: AHashMap<usize, ObjId>,
+    obj_id_depth: u32,
+    eval_record_frames: Vec<EvalRecordFrame>,
+    last_sort_order: Option<Vec<usize>>,
+    last_kept: Option<Vec<usize>>,
+    random_index: Option<usize>,
+    random_results: AHashMap<usize, ObjId>,
+    last_groupby: Option<HashMap<String, Vec<usize>>>,
+    groupby_results: AHashMap<usize, HashMap<String, Vec<usize>>>,
+    branch_taken: AHashMap<usize, bool>,
+    index_keys: AHashMap<usize, String>,
+    heap_ids: AHashMap<usize, ObjId>,
+    pending_cycler_id: Option<ObjId>,
+    expr_ids: AHashMap<usize, ObjId>,
+    result_meta: AHashMap<usize, ResultMeta>,
+    logical_members: AHashMap<(ObjId, String), ObjId>,
+}
+
+#[cfg(feature = "async")]
+impl RenderIdentityState {
+    fn swap(&mut self) {
+        let _ = OBJ_ID_MAP.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.obj_id_map));
+        let _ = EVAL_RECORD_FRAMES.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.eval_record_frames));
+        let _ = OBJ_ID_DEPTH.try_with(|v| { let old = v.replace(self.obj_id_depth); self.obj_id_depth = old; });
+        let _ = LAST_SORT_ORDER.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_sort_order));
+        let _ = LAST_KEPT.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_kept));
+        let _ = RANDOM_INDEX.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.random_index));
+        let _ = RANDOM_RESULTS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.random_results));
+        let _ = LAST_GROUPBY.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_groupby));
+        let _ = GROUPBY_RESULTS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.groupby_results));
+        let _ = BRANCH_TAKEN.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.branch_taken));
+        let _ = INDEX_KEYS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.index_keys));
+        let _ = HEAP_IDS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.heap_ids));
+        let _ = PENDING_CYCLER_ID.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.pending_cycler_id));
+        let _ = EXPR_IDS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.expr_ids));
+        let _ = RESULT_META.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.result_meta));
+        let _ = LOGICAL_MEMBERS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.logical_members));
+    }
+}
+
+#[cfg(feature = "async")]
+struct IdentityPollGuard<'a> {
+    state: &'a mut RenderIdentityState,
+}
+
+#[cfg(feature = "async")]
+impl Drop for IdentityPollGuard<'_> {
+    fn drop(&mut self) {
+        self.state.swap();
+    }
+}
+
+#[cfg(feature = "async")]
+#[derive(PartialEq, Eq)]
+enum IdentityFutureMode {
+    New,
+    Isolated,
+    Shared,
+}
+
+#[cfg(feature = "async")]
+struct IsolatedIdentityFuture<F> {
+    inner: Option<std::pin::Pin<Box<F>>>,
+    state: RenderIdentityState,
+    mode: IdentityFutureMode,
+}
+
+#[cfg(feature = "async")]
+impl<F: std::future::Future> std::future::Future for IsolatedIdentityFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = &mut *self;
+        if this.mode == IdentityFutureMode::New {
+            this.mode = if OBJ_ID_DEPTH.with(|d| d.get() == 0) {
+                IdentityFutureMode::Isolated
+            } else {
+                IdentityFutureMode::Shared
+            };
+        }
+        let inner = this.inner.as_mut().expect("render future must exist").as_mut();
+        if this.mode == IdentityFutureMode::Shared {
+            return inner.poll(cx);
+        }
+        this.state.swap();
+        let _guard = IdentityPollGuard { state: &mut this.state };
+        inner.poll(cx)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<F> Drop for IsolatedIdentityFuture<F> {
+    fn drop(&mut self) {
+        if self.mode == IdentityFutureMode::Isolated {
+            self.state.swap();
+            let _guard = IdentityPollGuard { state: &mut self.state };
+            drop(self.inner.take());
+        } else {
+            drop(self.inner.take());
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn isolate_async_identities<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    IsolatedIdentityFuture {
+        inner: Some(Box::pin(future)),
+        state: RenderIdentityState::default(),
+        mode: IdentityFutureMode::New,
+    }
+}
+
 /// Entry: handle `{% extends %}` child templates, otherwise normal render.
 pub fn render_entry(
     env: &Environment,
@@ -1975,6 +2193,7 @@ pub fn render_entry(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
+    let _obj_ids = ObjIdScope::enter();
     let has_extends = matches!(root, Node::Root(children) if nodes_contain_extends(children));
     if !has_extends {
         return render_with_state(env, state, root, ctx_stack);
@@ -3028,7 +3247,7 @@ fn render_node_into_deep(
         } => {
             state.note_set_export(stack, targets);
             if let Some(expr) = value {
-                let shared_binding = if let Expr::Variable(src) = expr {
+                let shared_binding = if let Expr::Variable(src) = unwrap_group(expr) {
                     if !state.macro_namespaces.contains_key(src)
                         && !state.macro_namespace_values.contains_key(src)
                         && !(src == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some())
@@ -3040,12 +3259,29 @@ fn render_node_into_deep(
                 } else {
                     None
                 };
+                let copied = shared_binding.is_none();
+                let alias_src = match unwrap_group(expr) {
+                    Expr::Variable(src) if shared_binding.is_some() => Some(src.clone()),
+                    _ => None,
+                };
                 let binding = match shared_binding {
                     Some(b) => b,
                     None => Binding::Owned(Arc::new(eval_to_value(env, state, expr, stack)?)),
                 };
+                let pending = if copied {
+                    let v = binding_value_for_identity(&binding);
+                    Some(prepare_set_identity(env, state, stack, expr, v))
+                } else {
+                    None
+                };
                 for t in targets {
                     stack.set_binding(t, binding.clone());
+                    if let Some(pending) = pending.as_ref() {
+                        apply_set_identity(stack, t, pending);
+                    }
+                    if let Some(src) = alias_src.as_deref() {
+                        register_alias_clone(stack, t, src);
+                    }
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -3117,6 +3353,7 @@ fn render_node_into_deep(
                 render_entry(env, state, included.as_ref(), &mut isolated)
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                transfer_snapshot_identities(stack, &scoped);
                 scoped.module_owner = Some(state.next_template_context());
                 render_entry(env, state, included.as_ref(), &mut scoped)
             };
@@ -3726,6 +3963,7 @@ fn expr_calls_caller_deep(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_calls_caller(base),
         Expr::GetItem { base, index } => expr_calls_caller(base) || expr_calls_caller(index),
+        Expr::Comma(items) => items.iter().any(expr_calls_caller),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_calls_caller)
                 || stop.as_deref().is_some_and(expr_calls_caller)
@@ -3946,6 +4184,7 @@ fn render_for_into(
                 for i in 0..len {
                     stack.set_loop_index(i);
                     stack.set_local_root_array_elem(x, &root, &key, i);
+                    register_loop_binding(env, state, stack, x, iter_expr, i, None);
                     render_children_into(env, state, body, stack, out)?;
                 }
                 stack.pop_loop_frame();
@@ -3981,6 +4220,7 @@ fn render_for_into(
                     for (i, item) in items.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(x, item);
+                        register_loop_binding(env, state, stack, x, iter_expr, i, None);
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();
@@ -3996,6 +4236,11 @@ fn render_for_into(
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
+                                if let Some(source) = cols.get(u) {
+                                     register_loop_cell_binding(
+                                        env, state, stack, name, iter_expr, i, u, source,
+                                    );
+                                }
                             }
                         } else {
                             for name in names {
@@ -4014,7 +4259,20 @@ fn render_for_into(
                     for (i, (k, v)) in pairs.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(&names[0], Value::String(k));
+                        let pair_key = match stack.get_ref(&names[0]) {
+                            Some(Value::String(pk)) => pk.clone(),
+                            _ => String::new(),
+                        };
                         stack.set_local(&names[1], v);
+                        register_loop_binding(
+                            env,
+                            state,
+                            stack,
+                            &names[1],
+                            iter_expr,
+                            i,
+                            Some(&pair_key),
+                        );
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();
@@ -4065,6 +4323,7 @@ fn render_for_into(
                     for i in 0..len {
                         stack.set_loop_index(i);
                         stack.set_local_array_elem(x, &arc_v, i);
+                        register_loop_binding(env, state, stack, x, iter_expr, i, None);
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();
@@ -4080,6 +4339,11 @@ fn render_for_into(
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
+                                if let Some(source) = cols.get(u) {
+                                     register_loop_cell_binding(
+                                        env, state, stack, name, iter_expr, i, u, source,
+                                    );
+                                }
                             }
                         } else {
                             for name in names {
@@ -4100,6 +4364,15 @@ fn render_for_into(
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());
+                            register_loop_binding(
+                                env,
+                                state,
+                                stack,
+                                &names[1],
+                                iter_expr,
+                                i,
+                                Some(k),
+                            );
                             render_children_into(env, state, body, stack, out)?;
                         }
                     } else {
@@ -4109,6 +4382,15 @@ fn render_for_into(
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
                             stack.set_local(&names[0], Value::String(k.to_string()));
                             stack.set_local(&names[1], v);
+                            register_loop_binding(
+                                env,
+                                state,
+                                stack,
+                                &names[1],
+                                iter_expr,
+                                i,
+                                Some(k),
+                            );
                             render_children_into(env, state, body, stack, out)?;
                         }
                     }
@@ -4355,9 +4637,10 @@ fn eval_for_output_into_deep(
                                         write!(out, "{}", len.saturating_sub(1).saturating_sub(i));
                                 }
                                 // Unknown `loop` attributes are `undefined` in Nunjucks.
-                                _ => {
-                                    crate::render_common::check_output_defined(env, &undefined_value())?
-                                }
+                                _ => crate::render_common::check_output_defined(
+                                    env,
+                                    &undefined_value(),
+                                )?,
                             }
                             return Ok(());
                         }
@@ -4403,7 +4686,11 @@ fn eval_for_output_into_deep(
                     }
                     if let Expr::Literal(k @ (Value::Number(_) | Value::String(_))) = index.as_ref()
                     {
-                        let item = crate::render_common::js_member_lookup_in_state(state, base_val.as_ref(), k);
+                        let item = crate::render_common::js_member_lookup_in_state(
+                            state,
+                            base_val.as_ref(),
+                            k,
+                        );
                         crate::render_common::push_output_value(env, out, &item, env.autoescape)?;
                     }
                     return Ok(());
@@ -4698,7 +4985,9 @@ fn populate_macro_frame(
             } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
                 v.clone()
             } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
+                let binding = Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?));
+                register_default_identity(env, state, outer, &binding, d);
+                binding
             } else {
                 Binding::Owned(Arc::new(undefined_value()))
             };
@@ -4729,6 +5018,7 @@ fn render_macro_body_shared_into(
 ) -> Result<()> {
     // A macro invoked from another macro's default argument does not see that macro's
     // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let _eval_records = MacroEvalRecords::enter();
     let hidden_default_scope = outer.take_default_scope();
     let res = render_macro_body_shared_scoped_into(
         env,
@@ -4884,6 +5174,7 @@ fn expr_contains_call_deep(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_contains_call(base),
         Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Comma(items) => items.iter().any(expr_contains_call),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_contains_call)
                 || stop.as_deref().is_some_and(expr_contains_call)
@@ -5213,6 +5504,24 @@ fn eval_to_binding(
     e: &Expr,
     stack: &mut CtxStack,
 ) -> Result<Binding> {
+    let binding = eval_to_binding_inner(env, state, e, stack)?;
+    register_binding_identity(env, state, stack, &binding, e);
+    Ok(binding)
+}
+
+fn eval_to_binding_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Binding> {
+    if let Expr::Unary {
+        op: UnaryOp::Group,
+        expr,
+    } = e
+    {
+        return eval_to_binding_inner(env, state, expr, stack);
+    }
     match e {
         Expr::Variable(name) => {
             if name == "loop" {
@@ -5243,6 +5552,12 @@ fn eval_to_shared_value(
     e: &Expr,
     stack: &mut CtxStack,
 ) -> Result<Arc<Value>> {
+    if matches!(e, Expr::Unary { op: UnaryOp::Group, .. }) {
+        let inner = unwrap_group(e);
+        if matches!(inner, Expr::Variable(_)) {
+            return eval_to_shared_value(env, state, inner, stack);
+        }
+    }
     match e {
         Expr::Variable(name) => {
             if name == "loop" {
@@ -5253,7 +5568,9 @@ fn eval_to_shared_value(
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
             } else if let Some(v) = env.globals.get(name) {
-                Ok(Arc::new(v.clone()))
+                let cloned = Arc::new(v.clone());
+                inherit_global_clone(v, &cloned);
+                Ok(cloned)
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
             } else {
@@ -5330,7 +5647,12 @@ fn eval_to_value(
     e: &Expr,
     stack: &mut CtxStack,
 ) -> Result<Value> {
-    crate::stack_guard::grow(|| eval_to_value_deep(env, state, e, stack))
+    crate::stack_guard::grow(|| {
+        let v = eval_to_value_deep(env, state, e, stack)?;
+        propagate_filter_member_identities(env, state, stack, e, &v);
+        note_result_identity(env, state, stack, e, &v);
+        Ok(v)
+    })
 }
 
 fn eval_to_value_deep(
@@ -5430,14 +5752,18 @@ fn eval_to_value_deep(
             }),
             BinOp::And => {
                 let l = eval_to_value(env, state, left, stack)?;
-                if !is_truthy(&l) {
+                let truthy = is_truthy(&l);
+                record_branch(left, truthy);
+                if !truthy {
                     return Ok(l);
                 }
                 eval_to_value(env, state, right, stack)
             }
             BinOp::Or => {
                 let l = eval_to_value(env, state, left, stack)?;
-                if is_truthy(&l) {
+                let truthy = is_truthy(&l);
+                record_branch(left, truthy);
+                if truthy {
                     return Ok(l);
                 }
                 eval_to_value(env, state, right, stack)
@@ -5634,14 +5960,20 @@ fn eval_to_value_deep(
         Expr::Compare { head, rest } => {
             if rest.len() == 1 {
                 let (op, rhs_e) = &rest[0];
-                return eval_binary_pair(env, state, stack, head, rhs_e, |l, r| {
-                    Ok(Value::Bool(compare_values(l, *op, r)))
-                });
+                let l = eval_to_value(env, state, head, stack)?;
+                let captured = capture_comparison_identity(env, state, stack, head, &l, *op);
+                let r = eval_to_value(env, state, rhs_e, stack)?;
+                return Ok(Value::Bool(compare_exprs_captured(
+                    env, state, stack, head, *op, rhs_e, &l, &r, captured,
+                )?));
             }
             let mut acc = eval_to_value(env, state, head, stack)?;
+            let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
+                let captured = capture_comparison_identity(env, state, stack, acc_e, &acc, *op);
                 let r = eval_to_value(env, state, rhs_e, stack)?;
-                let ok = compare_values(&acc, *op, &r);
+                let ok = compare_exprs_captured(env, state, stack, acc_e, *op, rhs_e, &acc, &r, captured)?;
+                acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }
             Ok(acc)
@@ -5651,12 +5983,14 @@ fn eval_to_value_deep(
             then_expr,
             else_expr,
         } => {
-            if eval_is_truthy(env, state, cond, stack)? {
+            let taken = eval_is_truthy(env, state, cond, stack)?;
+            record_branch(cond, taken);
+            if taken {
                 eval_to_value(env, state, then_expr, stack)
             } else if let Some(els) = else_expr {
                 eval_to_value(env, state, els, stack)
             } else {
-                Ok(Value::Null)
+                Ok(Value::String(String::new()))
             }
         }
         Expr::GetAttr { base, attr } => {
@@ -5692,8 +6026,12 @@ fn eval_to_value_deep(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+            match &b {
+                Value::Object(o) => {
+                    let out = o.get(attr).cloned().unwrap_or_else(undefined_value);
+                    copy_attr_identity(&b, attr, &out);
+                    Ok(out)
+                }
                 _ => Ok(undefined_value()),
             }
         }
@@ -5712,7 +6050,10 @@ fn eval_to_value_deep(
                         return Ok(undefined_value());
                     }
                     if let Value::Array(a) = base_val.as_ref() {
-                        return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
+                        let (out, indices) = clone_slice_with_known_identity(a, start_v, stop_v, step_v);
+                        drop(base_val);
+                        complete_slice_identities(env, state, stack, base, &out, &indices);
+                        return Ok(Value::Array(out));
                     }
                     return Ok(Value::Null);
                 }
@@ -5723,7 +6064,9 @@ fn eval_to_value_deep(
                 let Value::Array(a) = &b else {
                     return Ok(Value::Null);
                 };
-                Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
+                Ok(Value::Array(slice_array_with_identity(
+                    env, state, stack, base, a, start_v, stop_v, step_v,
+                )))
             }
             idx_e => {
                 if let Expr::Variable(name) = base.as_ref() {
@@ -5733,7 +6076,7 @@ fn eval_to_value_deep(
                     }
                     match idx_e {
                         Expr::Literal(k @ (Value::Number(_) | Value::String(_))) => {
-                            return Ok(crate::render_common::js_member_lookup_in_state(
+                            return Ok(lookup_member_with_identity(
                                 state,
                                 base_val.as_ref(),
                                 k,
@@ -5747,11 +6090,19 @@ fn eval_to_value_deep(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
-                Ok(crate::render_common::js_member_lookup_in_state(
+                record_index_key(idx_e, &i);
+                Ok(lookup_member_with_identity(
                     state, &b, &i,
                 ))
             }
         },
+        Expr::Comma(items) => {
+            let mut last = Value::Null;
+            for it in items {
+                last = eval_to_value(env, state, it, stack)?;
+            }
+            Ok(last)
+        }
         Expr::Slice { .. } => Err(RunjucksError::new(
             "slice expression is only valid inside `[ ]`",
         )),
@@ -5851,7 +6202,9 @@ fn eval_to_value_deep(
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
                     let b = eval_to_value(env, state, base, stack)?;
                     if let Some(id) = parse_cycler_id(&b) {
-                        return Ok(crate::globals::call_cycler(state, id, attr));
+                        let result = crate::globals::call_cycler(state, id, attr);
+                        record_cycler_result(state, id, &result);
+                        return Ok(result);
                     }
                     if let Some(result) = crate::globals::call_joiner_property(state, &b, attr) {
                         return Ok(result);
@@ -5934,6 +6287,11 @@ fn eval_to_value_deep(
                     }
                 }
                 if let Some(r) = try_dispatch_builtin(state, stack, name, &arg_vals) {
+                    if name == "cycler" {
+                        if let Ok(handle) = &r {
+                            register_cycler_args(env, state, stack, handle, args, &arg_vals);
+                        }
+                    }
                     return r;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
@@ -6267,6 +6625,7 @@ fn eval_to_value_deep(
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
+            register_literal_members(env, state, stack, items, &out);
             crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
@@ -6282,11 +6641,1718 @@ fn eval_to_value_deep(
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }
-            crate::value::checked_literal(Value::Object(m))
+            let out = crate::value::checked_literal(Value::Object(m))?;
+            register_dict_members(env, state, stack, pairs, &out);
+            Ok(out)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
         }
+    }
+}
+
+/// JavaScript object identity for `==` / `===` between arrays, plain objects, SafeStrings,
+/// and regexes. Nunjucks compares those by reference, which the JSON value model does not
+/// track, so identity is recovered from the expression that produced the value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ObjId {
+    Ptr(usize),
+    Fresh(u64),
+    Slot(Box<ObjId>, String),
+}
+
+thread_local! {
+    static OBJ_ID_MAP: std::cell::RefCell<AHashMap<usize, ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+    static OBJ_ID_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn fresh_obj_id() -> ObjId {
+    ObjId::Fresh(OBJ_ID_NEXT.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    }))
+}
+
+fn ptr_obj_id(v: &Value) -> ObjId {
+    let p = v as *const Value as usize;
+    OBJ_ID_MAP
+        .with(|m| m.borrow().get(&p).cloned())
+        .unwrap_or(ObjId::Ptr(p))
+}
+
+fn remember_obj_id(v: &Value, id: ObjId) {
+    let p = v as *const Value as usize;
+    OBJ_ID_MAP.with(|m| {
+        m.borrow_mut().insert(p, id);
+    });
+}
+
+fn is_ref_object(v: &Value) -> bool {
+    match v {
+        Value::Array(_) => true,
+        Value::Object(_) => {
+            !crate::value::is_undefined_value(v) && crate::value::nonfinite_kind(v).is_none()
+        }
+        _ => false,
+    }
+}
+
+fn dict_key_name(k: &Expr) -> Option<String> {
+    match k {
+        Expr::Variable(n) => Some(n.clone()),
+        Expr::Literal(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn literal_index(v: &Value) -> Option<usize> {
+    let f = js_to_number(v);
+    if f >= 0.0 && f.fract() == 0.0 && f < usize::MAX as f64 {
+        Some(f as usize)
+    } else {
+        None
+    }
+}
+
+/// Identity of `cycler.current`, which is the item most recently returned by `next()`.
+fn cycler_current_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &CtxStack,
+    base: &Expr,
+) -> Option<ObjId> {
+    let handle = stored_expr_ref(env, stack, base)?;
+    let id = crate::globals::parse_cycler_id(handle)?;
+    let stored = crate::globals::cycler_current_ref(state, id)?;
+    if !is_ref_object(stored) {
+        return None;
+    }
+    Some(mapped_ptr_id(stored).unwrap_or_else(|| ptr_obj_id(stored)))
+}
+
+/// Identity of a literal member expression. A member produced by a call (such as
+/// `cycler.next()`) carries the identity recorded while it was evaluated, which
+/// expression-based recovery cannot reconstruct without evaluating again.
+fn literal_member_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<ObjId> {
+    if let Some(id) = recorded_expr_id(e) {
+        return Ok(id);
+    }
+    object_identity(env, state, e, stack)
+}
+
+pub(crate) fn object_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<ObjId> {
+    match expr {
+        Expr::Variable(name) => {
+            if let Some(v) = stack.get_ref(name) {
+                return Ok(ptr_obj_id(v));
+            }
+            if let Some(v) = env.globals.get(name) {
+                return Ok(ptr_obj_id(v));
+            }
+            Ok(fresh_obj_id())
+        }
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => {
+            if let Expr::Comma(items) = expr.as_ref() {
+                if let Some(last) = items.last() {
+                    return literal_member_identity(env, state, last, stack);
+                }
+            }
+            object_identity(env, state, expr, stack)
+        }
+        Expr::Comma(items) => match items.last() {
+            Some(last) => literal_member_identity(env, state, last, stack),
+            None => Ok(fresh_obj_id()),
+        },
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let Some(taken) = branch_outcome(env, state, cond, stack)? else {
+                return Ok(fresh_obj_id());
+            };
+            if taken {
+                literal_member_identity(env, state, then_expr, stack)
+            } else if let Some(e) = else_expr {
+                literal_member_identity(env, state, e, stack)
+            } else {
+                Ok(fresh_obj_id())
+            }
+        }
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            let Some(truthy) = branch_outcome(env, state, left, stack)? else {
+                return Ok(fresh_obj_id());
+            };
+            if truthy {
+                literal_member_identity(env, state, right, stack)
+            } else {
+                literal_member_identity(env, state, left, stack)
+            }
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => {
+            let Some(truthy) = branch_outcome(env, state, left, stack)? else {
+                return Ok(fresh_obj_id());
+            };
+            if truthy {
+                literal_member_identity(env, state, left, stack)
+            } else {
+                literal_member_identity(env, state, right, stack)
+            }
+        }
+        Expr::GetAttr { base, attr } => {
+            if attr == "current" {
+                if let Some(id) = cycler_current_identity(env, state, stack, base) {
+                    return Ok(id);
+                }
+            }
+            if let Some(id) = namespace_export_identity(env, state, stack, base, attr) {
+                return Ok(id);
+            }
+            if let Some(v) = literal_container_member(base, attr) {
+                return literal_member_identity(env, state, v, stack);
+            }
+            if dict_literal_of(base).is_some() || list_literal_of(base).is_some() {
+                return Ok(fresh_obj_id());
+            }
+            if let Some(id) = mapped_member_identity(env, state, stack, base, attr) {
+                return Ok(id);
+            }
+            if let Some(base_id) = recorded_expr_id(base) {
+                if let Some(id) = logical_member_id(&base_id, attr) {
+                    return Ok(id);
+                }
+                if matches!(unwrap_group(base), Expr::Call { .. }) {
+                    return Ok(ObjId::Slot(Box::new(base_id), attr.clone()));
+                }
+            }
+            let base_id = object_identity(env, state, base, stack)?;
+            if let Some(id) = logical_member_id(&base_id, attr) {
+                return Ok(id);
+            }
+            Ok(ObjId::Slot(Box::new(base_id), attr.clone()))
+        }
+        Expr::GetItem { base, index } => {
+            if matches!(index.as_ref(), Expr::Slice { .. }) {
+                return Ok(fresh_obj_id());
+            }
+            let idx_v = match index_key_without_eval(env, stack, index) {
+                Some(k) => k,
+                None => return Ok(fresh_obj_id()),
+            };
+            if let Some(i) = literal_index(&idx_v) {
+                if let Some(el) = literal_container_member(base, &i.to_string()) {
+                    return literal_member_identity(env, state, el, stack);
+                }
+            }
+            if list_literal_of(base).is_some() {
+                return Ok(fresh_obj_id());
+            }
+            if let Some(dict) = dict_literal_of(base) {
+                let key = crate::value::js_to_string(&idx_v);
+                for (k, v) in dict.iter().rev() {
+                    if dict_key_name(k).as_deref() == Some(key.as_str()) {
+                        return literal_member_identity(env, state, v, stack);
+                    }
+                }
+                return Ok(fresh_obj_id());
+            }
+            if let Expr::Filter { name, input, .. } = unwrap_group(base) {
+                if name == "reverse" {
+                    if let Some(len) = array_len_without_eval(env, state, stack, input)? {
+                        if let Some(i) = literal_index(&idx_v) {
+                            if i < len {
+                                let orig = len - 1 - i;
+                                if let Some(id) = filter_input_member_identity(env, state, stack, input, &orig.to_string()) {
+                                    return Ok(id);
+                                }
+                                return member_identity_or_slot(env, state, stack, input, &orig.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let key = crate::value::js_to_string(&idx_v);
+            if let Some(id) = namespace_export_identity(env, state, stack, base, &key) {
+                return Ok(id);
+            }
+            member_identity_or_slot(env, state, stack, base, &key)
+        }
+        Expr::Filter {
+            name, input, args, ..
+        } => match name.as_str() {
+            "default" | "d" => {
+                // `default(x, true)` substitutes the fallback for any falsy input.
+                let boolean_default = match args.get(1) {
+                    None => false,
+                    Some(flag) => match truthy_without_eval(env, state, stack, flag)? {
+                        Some(t) => t,
+                        None => return Ok(fresh_obj_id()),
+                    },
+                };
+                let missing = if boolean_default {
+                    match truthy_without_eval(env, state, stack, input)? {
+                        Some(t) => !t,
+                        None => return Ok(fresh_obj_id()),
+                    }
+                } else {
+                    let Some(missing) = undefined_without_eval(env, state, stack, input)? else {
+                        return Ok(fresh_obj_id());
+                    };
+                    missing
+                };
+                if missing {
+                    if let Some(a) = args.first() {
+                        return literal_member_identity(env, state, a, stack);
+                    }
+                    return Ok(fresh_obj_id());
+                }
+                literal_member_identity(env, state, input, stack)
+            }
+            "list" => {
+                let Some(is_array) = array_kind_without_eval(env, state, stack, input)? else {
+                    return Ok(fresh_obj_id());
+                };
+                if is_array {
+                    if let Some(id) = recorded_expr_id(input) {
+                        Ok(id)
+                    } else {
+                        object_identity(env, state, input, stack)
+                    }
+                } else {
+                    Ok(fresh_obj_id())
+                }
+            }
+            "first" => element_identity(env, state, input, stack, false),
+            "last" => element_identity(env, state, input, stack, true),
+            _ => Ok(fresh_obj_id()),
+        },
+        Expr::List(_) | Expr::Dict(_) | Expr::RegexLiteral { .. } => Ok(fresh_obj_id()),
+        _ => Ok(fresh_obj_id()),
+    }
+}
+
+/// Registers each literal element's identity on the evaluated element, so member
+/// lookups still see aliases after the literal passes through filters such as `list`.
+pub(crate) fn register_literal_members(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    items: &[Expr],
+    out: &[Value],
+) {
+    for (item, value) in items.iter().zip(out.iter()) {
+        if !is_ref_object(value) || mapped_ptr_id(value).is_some() {
+            continue;
+        }
+        let id = recorded_expr_id(item).or_else(|| object_identity(env, state, item, stack).ok());
+        if let Some(id) = id {
+            remember_obj_id(value, id);
+        }
+    }
+}
+
+/// A repeated dictionary key keeps the position of its first occurrence and the
+/// value of its last occurrence. Identity registration must use the surviving value.
+fn surviving_dict_pairs(pairs: &[(Expr, Expr)]) -> Vec<(String, &Expr)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs.iter().rev() {
+        if let Some(name) = dict_key_name(k) {
+            if seen.insert(name.clone()) {
+                result.push((name, v));
+            }
+        }
+    }
+    result.reverse();
+    result
+}
+
+pub(crate) fn register_dict_members(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    pairs: &[(Expr, Expr)],
+    out: &Value,
+) {
+    let Value::Object(map) = out else {
+        return;
+    };
+    for (name, vexpr) in surviving_dict_pairs(pairs) {
+        let Some(value) = map.get(&name) else { continue };
+        if !is_ref_object(value) || mapped_ptr_id(value).is_some() {
+            continue;
+        }
+        let id = recorded_expr_id(vexpr).or_else(|| object_identity(env, state, vexpr, stack).ok());
+        if let Some(id) = id {
+            remember_obj_id(value, id);
+        }
+    }
+}
+
+fn list_literal_of(e: &Expr) -> Option<&Vec<Expr>> {
+    match e {
+        Expr::List(items) => Some(items),
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => list_literal_of(expr),
+        _ => None,
+    }
+}
+
+fn dict_literal_of(e: &Expr) -> Option<&Vec<(Expr, Expr)>> {
+    match e {
+        Expr::Dict(p) => Some(p),
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => dict_literal_of(expr),
+        _ => None,
+    }
+}
+
+fn element_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    input: &Expr,
+    stack: &mut CtxStack,
+    last: bool,
+) -> Result<ObjId> {
+    let Some(len) = array_len_without_eval(env, state, stack, input)? else {
+        return Ok(fresh_obj_id());
+    };
+    if len == 0 {
+        return Ok(fresh_obj_id());
+    }
+    let i = if last { len - 1 } else { 0 };
+    if let Expr::Filter { name, .. } = unwrap_group(input) {
+        if matches!(name.as_str(), "reverse" | "list") && !is_custom_filter_override(env, name) {
+            if let Some(id) = filter_input_member_identity(env, state, stack, input, &i.to_string()) {
+                return Ok(id);
+            }
+        }
+    }
+    if let Some(items) = list_literal_of(input) {
+        if let Some(el) = items.get(i) {
+            return literal_member_identity(env, state, el, stack);
+        }
+    }
+    member_identity_or_slot(env, state, stack, input, &i.to_string())
+}
+
+/// Identity of `container[key]`: the recorded member identity when known (by stored
+/// address or by the container's logical identity), otherwise a slot identity.
+fn member_identity_or_slot(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    container: &Expr,
+    key: &str,
+) -> Result<ObjId> {
+    if let Some(id) = mapped_member_identity(env, state, stack, container, key) {
+        return Ok(id);
+    }
+    // Calls such as `cycler.next()` are not stored expressions; use the identity
+    // recorded when the call was evaluated.
+    if let Some(base_id) = recorded_expr_id(container) {
+        if let Some(id) = logical_member_id(&base_id, key) {
+            return Ok(id);
+        }
+        if matches!(unwrap_group(container), Expr::Call { .. }) {
+            return Ok(ObjId::Slot(Box::new(base_id), key.to_string()));
+        }
+    }
+    let base_id = object_identity(env, state, container, stack)?;
+    if let Some(id) = logical_member_id(&base_id, key) {
+        return Ok(id);
+    }
+    Ok(ObjId::Slot(Box::new(base_id), key.to_string()))
+}
+
+/// Capture the left operand before evaluating the right operand, which may
+/// recursively evaluate the same expression and overwrite its identity record.
+pub(crate) fn capture_comparison_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    v: &Value,
+    op: CompareOp,
+) -> Option<ObjId> {
+    if is_ref_object(v)
+        && matches!(
+            op,
+            CompareOp::Eq | CompareOp::Ne | CompareOp::StrictEq | CompareOp::StrictNe
+        )
+    {
+        result_identity(env, state, stack, e, v).ok()
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_exprs_captured(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    left_e: &Expr,
+    op: CompareOp,
+    right_e: &Expr,
+    left: &Value,
+    right: &Value,
+    captured: Option<ObjId>,
+) -> Result<bool> {
+    if let Some(left_id) = captured {
+        if is_ref_object(left) && is_ref_object(right) {
+            let right_id = result_identity(env, state, stack, right_e, right)?;
+            let eq = left_id == right_id;
+            return Ok(if matches!(op, CompareOp::Eq | CompareOp::StrictEq) {
+                eq
+            } else {
+                !eq
+            });
+        }
+    }
+    compare_exprs(env, state, stack, left_e, op, right_e, left, right)
+}
+
+/// Equality / inequality with JavaScript reference semantics for objects and arrays.
+pub(crate) fn compare_exprs(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    left_e: &Expr,
+    op: CompareOp,
+    right_e: &Expr,
+    left: &Value,
+    right: &Value,
+) -> Result<bool> {
+    if matches!(
+        op,
+        CompareOp::Eq | CompareOp::Ne | CompareOp::StrictEq | CompareOp::StrictNe
+    ) && is_ref_object(left)
+        && is_ref_object(right)
+    {
+        // SafeString vs plain object is not reference equality in the same way; keep value rules
+        // unless both are reference types. SafeString is an object, and Nunjucks compares it by
+        // reference too, so identity applies.
+        let left_id = result_identity(env, state, stack, left_e, left)?;
+        let right_id = result_identity(env, state, stack, right_e, right)?;
+        let eq = left_id == right_id;
+        return Ok(if matches!(op, CompareOp::Eq | CompareOp::StrictEq) {
+            eq
+        } else {
+            !eq
+        });
+    }
+    Ok(compare_values(left, op, right))
+}
+
+thread_local! {
+    static OBJ_ID_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Clears recorded object identities at the start of a top-level render so pointers
+/// freed by an earlier render cannot be mistaken for identities in this one.
+pub(crate) struct ObjIdScope;
+
+impl ObjIdScope {
+    pub(crate) fn enter() -> Self {
+        OBJ_ID_DEPTH.with(|d| {
+            if d.get() == 0 {
+                OBJ_ID_MAP.with(|m| m.borrow_mut().clear());
+                EVAL_RECORD_FRAMES.with(|f| f.borrow_mut().clear());
+                clear_eval_records();
+                HEAP_IDS.with(|m| m.borrow_mut().clear());
+                EXPR_IDS.with(|m| m.borrow_mut().clear());
+                RANDOM_INDEX.with(|m| *m.borrow_mut() = None);
+                RANDOM_RESULTS.with(|m| m.borrow_mut().clear());
+                LAST_GROUPBY.with(|m| *m.borrow_mut() = None);
+                GROUPBY_RESULTS.with(|m| m.borrow_mut().clear());
+                RESULT_META.with(|m| m.borrow_mut().clear());
+                LOGICAL_MEMBERS.with(|m| m.borrow_mut().clear());
+                PENDING_CYCLER_ID.with(|p| *p.borrow_mut() = None);
+            }
+            d.set(d.get() + 1);
+        });
+        ObjIdScope
+    }
+}
+
+impl Drop for ObjIdScope {
+    fn drop(&mut self) {
+        OBJ_ID_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn unwrap_group_expr(e: &Expr) -> &Expr {
+    unwrap_group(e)
+}
+
+fn unwrap_group(e: &Expr) -> &Expr {
+    match e {
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => unwrap_group(expr),
+        _ => e,
+    }
+}
+
+/// Records the JavaScript identity of a loop variable after it has been bound.
+pub(crate) fn register_loop_binding(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    name: &str,
+    iter_expr: &Expr,
+    index: usize,
+    key: Option<&str>,
+) {
+    let Some(bound) = stack.get_ref(name) else {
+        return;
+    };
+    if !is_ref_object(bound) {
+        return;
+    }
+    // Do not trust an address recorded earlier: a cloned loop element can reuse the
+    // address of a temporary freed earlier in this render.
+    let id = loop_element_identity(env, state, stack, iter_expr, index, key);
+    if let (Some(bound), Ok(id)) = (stack.get_ref(name), id) {
+        remember_obj_id(bound, id);
+    }
+    if key.is_none() {
+        if let Expr::List(items) = unwrap_group(iter_expr) {
+            if let Some(el) = items.get(index) {
+                if let Some(b) = stack.get_binding(name) {
+                    register_binding_identity(env, state, stack, &b, el);
+                }
+            }
+        }
+    }
+}
+
+/// Records the JavaScript identity of one destructured cell (`a` in
+/// `{% for a, b in rows %}`) after it has been bound as a clone of `source`.
+pub(crate) fn register_loop_cell_binding(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    name: &str,
+    iter_expr: &Expr,
+    row_index: usize,
+    cell_index: usize,
+    source: &Value,
+) {
+    if !is_ref_object(source) {
+        return;
+    }
+    // Prefer the identity recorded on the stored cell; otherwise derive it from the
+    // iterable expression (`rows[row][cell]`).
+    let id = mapped_ptr_id(source).or_else(|| {
+        loop_cell_identity(env, state, stack, iter_expr, row_index, cell_index).ok()
+    });
+    let Some(bound) = stack.get_ref(name) else {
+        return;
+    };
+    if let Some(id) = id {
+        remember_obj_id(bound, id);
+    }
+    // The bound clone must also carry the cell's own member aliases.
+    let bound_ptr = bound as *const Value;
+    unsafe {
+        copy_member_ids(source, &*bound_ptr);
+    }
+}
+
+fn loop_cell_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    iter_expr: &Expr,
+    row_index: usize,
+    cell_index: usize,
+) -> Result<ObjId> {
+    let iter_expr = selected_value_expr(env, state, stack, iter_expr);
+    let cell_key = cell_index.to_string();
+    if let Expr::List(rows) = iter_expr {
+        if let Some(row_expr) = rows.get(row_index) {
+            if let Some(cell) = literal_container_member(row_expr, &cell_key) {
+                return literal_member_identity(env, state, cell, stack);
+            }
+            return member_identity_or_slot(env, state, stack, row_expr, &cell_key);
+        }
+    }
+    if let Expr::Filter { name, input, .. } = iter_expr {
+        if name == "reverse" {
+            if let Some(len) = array_len_without_eval(env, state, stack, input)? {
+                if row_index < len {
+                    return loop_cell_identity(
+                        env,
+                        state,
+                        stack,
+                        input,
+                        len - 1 - row_index,
+                        cell_index,
+                    );
+                }
+            }
+        }
+    }
+    // Identity of the row, then of the cell inside that row.
+    let row_id = loop_element_identity(env, state, stack, iter_expr, row_index, None)?;
+    if let Some(id) = logical_member_id(&row_id, &cell_key) {
+        return Ok(id);
+    }
+    if let Some(rows) = stored_expr_ref(env, stack, iter_expr) {
+        if let Some(row) = stored_member(rows, &row_index.to_string()) {
+            if let Some(cell) = stored_member(row, &cell_key) {
+                if let Some(id) = mapped_ptr_id(cell) {
+                    return Ok(id);
+                }
+            }
+        }
+    }
+    Ok(ObjId::Slot(Box::new(row_id), cell_key))
+}
+
+fn loop_element_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    iter_expr: &Expr,
+    index: usize,
+    key: Option<&str>,
+) -> Result<ObjId> {
+    let iter_expr = unwrap_group(iter_expr);
+    if let Some(k) = key {
+        if let Some(v) = literal_container_member(iter_expr, k) {
+            return literal_member_identity(env, state, v, stack);
+        }
+        if let Some(id) = mapped_member_identity(env, state, stack, iter_expr, k) {
+            return Ok(id);
+        }
+        return Ok(ObjId::Slot(
+            Box::new(object_identity(env, state, iter_expr, stack)?),
+            k.to_string(),
+        ));
+    }
+    if let Expr::List(items) = iter_expr {
+        if let Some(el) = items.get(index) {
+            return literal_member_identity(env, state, el, stack);
+        }
+    }
+    if let Expr::Filter { name, input, .. } = iter_expr {
+        if name == "reverse" {
+            if let Some(len) = array_len_without_eval(env, state, stack, input)? {
+                if index < len {
+                    let orig = len - 1 - index;
+                    return loop_element_identity(env, state, stack, input, orig, None);
+                }
+            }
+        }
+    }
+    if let Some(id) = mapped_member_identity(env, state, stack, iter_expr, &index.to_string()) {
+        return Ok(id);
+    }
+    member_identity_or_slot(env, state, stack, iter_expr, &index.to_string())
+}
+
+/// Maps the stored elements of a container literal assigned by `{% set %}` to the
+/// identities of the expressions that produced them, so `a[0] == arr` after
+/// `{% set a = [arr] %}` compares the same reference.
+fn collect_literal_children(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    stored: &Value,
+    expr: &Expr,
+    out: &mut Vec<(usize, ObjId)>,
+) {
+    let expr = unwrap_group(expr);
+    match (stored, expr) {
+        (Value::Array(vals), Expr::List(items)) => {
+            for (v, e) in vals.iter().zip(items.iter()) {
+                if is_ref_object(v) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
+                        out.push((v as *const Value as usize, id));
+                    }
+                }
+                collect_literal_children(env, state, stack, v, e, out);
+            }
+        }
+        (Value::Object(map), Expr::Dict(pairs)) => {
+            for (name, e) in surviving_dict_pairs(pairs) {
+                let Some(v) = map.get(&name) else { continue };
+                if is_ref_object(v) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
+                        out.push((v as *const Value as usize, id));
+                    }
+                }
+                collect_literal_children(env, state, stack, v, e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remap_literal_children(
+    stored: &Value,
+    snapshot: &Value,
+    expr: &Expr,
+    found: &[(usize, ObjId)],
+    out: &mut Vec<(usize, ObjId)>,
+) {
+    let expr = unwrap_group(expr);
+    match (stored, snapshot, expr) {
+        (Value::Array(vals), Value::Array(snaps), Expr::List(items)) => {
+            for ((v, sv), e) in vals.iter().zip(snaps.iter()).zip(items.iter()) {
+                let sp = sv as *const Value as usize;
+                if let Some((_, id)) = found.iter().find(|(p, _)| *p == sp) {
+                    out.push((v as *const Value as usize, id.clone()));
+                }
+                remap_literal_children(v, sv, e, found, out);
+            }
+        }
+        (Value::Object(map), Value::Object(smap), Expr::Dict(pairs)) => {
+            for (name, e) in surviving_dict_pairs(pairs) {
+                let (Some(v), Some(sv)) = (map.get(&name), smap.get(&name)) else {
+                    continue;
+                };
+                let sp = sv as *const Value as usize;
+                if let Some((_, id)) = found.iter().find(|(p, _)| *p == sp) {
+                    out.push((v as *const Value as usize, id.clone()));
+                }
+                remap_literal_children(v, sv, e, found, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mapped_ptr_id(v: &Value) -> Option<ObjId> {
+    let p = v as *const Value as usize;
+    OBJ_ID_MAP.with(|m| m.borrow().get(&p).cloned())
+}
+
+fn stored_member<'a>(base: &'a Value, key: &str) -> Option<&'a Value> {
+    match base {
+        Value::Array(a) => {
+            let i: usize = key.parse().ok()?;
+            a.get(i)
+        }
+        Value::Object(m) => m.get(key),
+        _ => None,
+    }
+}
+
+/// Stored value of an expression, borrowed from the context when possible so that
+/// recorded member identities (keyed by address) remain visible.
+fn stored_expr_ref<'a>(
+    env: &'a Environment,
+    stack: &'a CtxStack,
+    expr: &Expr,
+) -> Option<&'a Value> {
+    match unwrap_group(expr) {
+        Expr::Variable(name) => stack.get_ref(name).or_else(|| env.globals.get(name)),
+        Expr::GetAttr { base, attr } => stored_member(stored_expr_ref(env, stack, base)?, attr),
+        Expr::GetItem { base, index } => {
+            let key = match unwrap_group(index) {
+                Expr::Literal(v) => crate::value::js_to_string(v),
+                Expr::Variable(n) => {
+                    let v = stack.get_ref(n).or_else(|| env.globals.get(n))?;
+                    crate::value::js_to_string(v)
+                }
+                _ => return None,
+            };
+            stored_member(stored_expr_ref(env, stack, base)?, &key)
+        }
+        _ => None,
+    }
+}
+
+/// Identity recorded for a member stored inside a container, without cloning it.
+fn mapped_member_identity(
+    env: &Environment,
+    _state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    base: &Expr,
+    key: &str,
+) -> Option<ObjId> {
+    let container = stored_expr_ref(env, stack, base)?;
+    mapped_ptr_id(stored_member(container, key)?)
+}
+
+/// Expression that produced a member when the container is a literal, possibly
+/// reached through further literal lookups (`{k: [arr]}.k`).
+fn literal_container_member<'a>(container: &'a Expr, key: &str) -> Option<&'a Expr> {
+    match unwrap_group(container) {
+        Expr::List(items) => {
+            let i: usize = key.parse().ok()?;
+            items.get(i)
+        }
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| dict_key_name(k).as_deref() == Some(key))
+            .map(|(_, v)| v),
+        Expr::GetAttr { base, attr } => {
+            let inner = literal_container_member(base, attr)?;
+            literal_container_member(inner, key)
+        }
+        Expr::GetItem { base, index } => {
+            let k = match unwrap_group(index) {
+                Expr::Literal(v) => crate::value::js_to_string(v),
+                _ => return None,
+            };
+            let inner = literal_container_member(base, &k)?;
+            literal_container_member(inner, key)
+        }
+        _ => None,
+    }
+}
+
+/// Records identity for a value held by `binding` as if it were produced by `expr`,
+/// including members of container literals.
+/// A macro default is always stored as an owned clone, even when it is a plain
+/// variable, so (unlike explicit arguments) it must record the source identity.
+pub(crate) fn register_default_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    binding: &Binding,
+    expr: &Expr,
+) {
+    let v = binding.as_value();
+    if is_ref_object(v) && mapped_ptr_id(v).is_none() {
+        if let Ok(id) = literal_member_identity(env, state, expr, stack) {
+            remember_obj_id(binding.as_value(), id);
+        }
+    }
+    register_binding_identity(env, state, stack, binding, expr);
+}
+
+/// A cloned binding must retain the identity of its source and of the source's members.
+pub(crate) fn inherit_global_clone(src: &Value, dst: &Value) {
+    let mut pending = vec![(src, dst, ptr_obj_id(src))];
+    while let Some((src, dst, fallback)) = pending.pop() {
+        if !is_ref_object(src) || !is_ref_object(dst) {
+            continue;
+        }
+        let id = mapped_ptr_id(src).unwrap_or(fallback);
+        remember_obj_id(dst, id.clone());
+        remember_heap_id(dst, id.clone());
+        let mut child = |key: String, x, y| {
+            let child_id = logical_member_id(&id, &key)
+                .unwrap_or_else(|| ObjId::Slot(Box::new(id.clone()), key));
+            pending.push((x, y, child_id));
+        };
+        match (src, dst) {
+            (Value::Array(a), Value::Array(b)) => {
+                for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    if is_ref_object(x) {
+                        child(i.to_string(), x, y);
+                    }
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                for (k, x) in a {
+                    if is_ref_object(x) {
+                        if let Some(y) = b.get(k) {
+                            child(k.clone(), x, y);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn register_caller_variable_identity(
+    env: &Environment,
+    stack: &CtxStack,
+    expr: &Expr,
+    value: &Value,
+) {
+    if !is_ref_object(value) {
+        return;
+    }
+    let src = match unwrap_group(expr) {
+        Expr::Variable(name) => stack.get_ref(name).or_else(|| env.globals.get(name)),
+        _ => None,
+    };
+    if let Some(src) = src {
+        if !std::ptr::eq(src, value) {
+            inherit_global_clone(src, value);
+        }
+    }
+}
+
+pub(crate) fn clone_shared_with_identity(src: &Value) -> Arc<Value> {
+    let dst = Arc::new(src.clone());
+    if is_ref_object(src) {
+        let id = mapped_ptr_id(src).or_else(|| heap_obj_id(src));
+        if let Some(id) = id {
+            remember_obj_id(&dst, id.clone());
+            remember_heap_id(&dst, id);
+        }
+        copy_member_ids(src, &dst);
+    }
+    dst
+}
+
+pub(crate) fn register_binding_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    binding: &Binding,
+    expr: &Expr,
+) {
+    let v = binding.as_value();
+    if let Expr::Variable(name) = unwrap_group(expr) {
+        if is_ref_object(v) {
+            if let Some(src) = stack.get_ref(name).or_else(|| env.globals.get(name)) {
+                if !std::ptr::eq(src, v) && !matches!(name.as_str(), "loop") {
+                    inherit_global_clone(src, v);
+                }
+            }
+        }
+    }
+    if is_ref_object(v) && !matches!(unwrap_group(expr), Expr::Variable(_)) {
+        if let Ok(id) = literal_member_identity(env, state, expr, stack) {
+            remember_obj_id(binding.as_value(), id);
+        }
+    }
+    if !matches!(unwrap_group(expr), Expr::List(_) | Expr::Dict(_)) {
+        return;
+    }
+    let v = binding.as_value();
+    if !matches!(v, Value::Array(_) | Value::Object(_)) {
+        return;
+    }
+    let snapshot = v.clone();
+    let mut found = Vec::new();
+    collect_literal_children(env, state, stack, &snapshot, expr, &mut found);
+    let v = binding.as_value();
+    let mut mapped = Vec::new();
+    remap_literal_children(v, &snapshot, expr, &found, &mut mapped);
+    for (p, id) in mapped {
+        OBJ_ID_MAP.with(|m| {
+            m.borrow_mut().insert(p, id);
+        });
+    }
+}
+
+thread_local! {
+    /// Source indices of the elements returned by the most recent `sort`, in result order.
+    static LAST_SORT_ORDER: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Remembers which input index each `sort` result element came from.
+pub(crate) fn record_sort_order(order: Vec<usize>) {
+    LAST_SORT_ORDER.with(|o| *o.borrow_mut() = Some(order));
+}
+
+fn take_sort_order() -> Option<Vec<usize>> {
+    LAST_SORT_ORDER.with(|o| o.borrow_mut().take())
+}
+
+thread_local! {
+    /// Input indices kept by the most recent `select`/`reject`, in result order.
+    static LAST_KEPT: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn record_kept_indices(kept: Vec<usize>) {
+    LAST_KEPT.with(|o| *o.borrow_mut() = Some(kept));
+}
+
+fn take_kept_indices() -> Option<Vec<usize>> {
+    LAST_KEPT.with(|o| o.borrow_mut().take())
+}
+
+/// Identity that a lookup of `input[key]` yields, used for elements that filters copy.
+fn filter_input_member_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    key: &str,
+) -> Option<ObjId> {
+    if let Some(v) = literal_container_member(input, key) {
+        return literal_member_identity(env, state, v, stack).ok();
+    }
+    // `reverse` keeps its elements; map the index back to the reversed input.
+    if let Expr::Filter { name, input: inner, .. } = unwrap_group(input) {
+        if name == "reverse" {
+            if let Some(len) = array_len_without_eval(env, state, stack, inner).ok().flatten() {
+                if let Ok(i) = key.parse::<usize>() {
+                    if i < len {
+                        return filter_input_member_identity(
+                            env,
+                            state,
+                            stack,
+                            inner,
+                            &(len - 1 - i).to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Expr::Filter { name, input: inner, .. } = unwrap_group(input) {
+        if name == "list"
+            && !is_custom_filter_override(env, name)
+            && array_kind_without_eval(env, state, stack, inner).ok().flatten() == Some(true)
+        {
+            return filter_input_member_identity(env, state, stack, inner, key);
+        }
+    }
+    member_identity_or_slot(env, state, stack, input, key).ok()
+}
+
+fn attach_identity(dst: &Value, id: ObjId, src: Option<&Value>) {
+    if is_ref_object(dst) {
+        remember_obj_id(dst, id);
+    }
+    if let Some(src) = src {
+        copy_member_ids(src, dst);
+    }
+}
+
+/// A slice creates a new array, but retains the identities of its elements.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slice_array_with_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    base: &Expr,
+    source: &[Value],
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+) -> Vec<Value> {
+    let (out, indices) = clone_slice_with_known_identity(source, start, stop, step);
+    complete_slice_identities(env, state, stack, base, &out, &indices);
+    out
+}
+
+pub(crate) fn clone_slice_with_known_identity(
+    source: &[Value],
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+) -> (Vec<Value>, Vec<usize>) {
+    let indices = crate::render_common::jinja_slice_indices(source.len(), start, stop, step);
+    let out: Vec<Value> = indices.iter().map(|&i| source[i].clone()).collect();
+    for (&i, y) in indices.iter().zip(out.iter()) {
+        // A newly allocated element may reuse an address from a dropped value.
+        OBJ_ID_MAP.with(|m| m.borrow_mut().remove(&(y as *const Value as usize)));
+        copy_known_identity(&source[i], y);
+    }
+    (out, indices)
+}
+
+pub(crate) fn complete_slice_identities(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    base: &Expr,
+    out: &[Value],
+    indices: &[usize],
+) {
+    for (&i, y) in indices.iter().zip(out.iter()) {
+        if !is_ref_object(y) || mapped_ptr_id(y).is_some() {
+            continue;
+        }
+        let key = i.to_string();
+        if let Some(id) = filter_input_member_identity(env, state, stack, base, &key) {
+            let src = stored_expr_ref(env, stack, base).and_then(|c| stored_member(c, &key));
+            attach_identity(y, id, src);
+        }
+    }
+}
+
+thread_local! {
+    /// Selected source index of the most recent random filter.
+    static RANDOM_INDEX: std::cell::RefCell<Option<usize>> = const { std::cell::RefCell::new(None) };
+    /// Identity of a random result, keyed by the expression that produced it.
+    static RANDOM_RESULTS: std::cell::RefCell<AHashMap<usize, ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+pub(crate) fn record_random_index(index: usize) {
+    RANDOM_INDEX.with(|m| *m.borrow_mut() = Some(index));
+}
+
+thread_local! {
+    /// Input indices of the most recent groupby result, grouped by output key.
+    static LAST_GROUPBY: std::cell::RefCell<Option<HashMap<String, Vec<usize>>>> =
+        std::cell::RefCell::new(None);
+    /// Group mappings retained for surrounding grouped expressions.
+    static GROUPBY_RESULTS: std::cell::RefCell<AHashMap<usize, HashMap<String, Vec<usize>>>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+pub(crate) fn record_groupby_indices(indices: HashMap<String, Vec<usize>>) {
+    LAST_GROUPBY.with(|m| *m.borrow_mut() = Some(indices));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_retained_filter_member(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    container: &Value,
+    container_key: &str,
+    y: &Value,
+    source_key: &str,
+) {
+    if !is_ref_object(y) {
+        return;
+    }
+    OBJ_ID_MAP.with(|m| {
+        m.borrow_mut().remove(&(y as *const Value as usize));
+    });
+    let src = stored_expr_ref(env, stack, input).and_then(|c| stored_member(c, source_key));
+    let id = src
+        .and_then(mapped_ptr_id)
+        .or_else(|| filter_input_member_identity(env, state, stack, input, source_key));
+    if let Some(id) = id {
+        let src = stored_expr_ref(env, stack, input).and_then(|c| stored_member(c, source_key));
+        attach_identity(y, id.clone(), src);
+        record_logical_members(y, &id);
+        record_logical_member(ptr_obj_id(container), container_key, id);
+    }
+}
+
+fn is_custom_filter_override(env: &Environment, name: &str) -> bool {
+    #[cfg(feature = "async")]
+    if env.async_custom_filters.contains_key(name) {
+        return true;
+    }
+    env.custom_filters.contains_key(name)
+}
+
+fn fresh_filter_container(container: &Value, grouped: bool) {
+    // A surrounding group moves the same result; retain its nested container identities.
+    if grouped {
+        if let Some(id) = heap_obj_id(container) {
+            remember_obj_id(container, id);
+            return;
+        }
+    }
+    let id = fresh_obj_id();
+    remember_obj_id(container, id.clone());
+    remember_heap_id(container, id);
+}
+
+fn propagate_dictsort_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    result: &Value,
+    grouped: bool,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    for pair in out {
+        let Value::Array(items) = pair else {
+            continue;
+        };
+        if let (Some(Value::String(key)), Some(y)) = (items.first(), items.get(1)) {
+            fresh_filter_container(pair, grouped);
+            attach_retained_filter_member(env, state, stack, input, pair, "1", y, key);
+        }
+    }
+}
+
+fn propagate_groupby_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    input: &Expr,
+    result: &Value,
+) {
+    let Value::Object(out) = result else {
+        return;
+    };
+    let key = expr_key(unwrap_group(e));
+    let grouped = matches!(e, Expr::Unary { op: UnaryOp::Group, .. });
+    let groups = if grouped {
+        GROUPBY_RESULTS.with(|m| m.borrow().get(&key).cloned())
+    } else {
+        let groups = LAST_GROUPBY.with(|m| m.borrow_mut().take());
+        write_eval_record!(GROUPBY_RESULTS, Groupby, key, groups.clone());
+        groups
+    };
+    let Some(groups) = groups else {
+        return;
+    };
+    for (name, group) in out {
+        let (Value::Array(items), Some(indices)) = (group, groups.get(name)) else {
+            continue;
+        };
+        fresh_filter_container(group, grouped);
+        for (j, (y, &i)) in items.iter().zip(indices.iter()).enumerate() {
+            attach_retained_filter_member(
+                env, state, stack, input, group, &j.to_string(), y, &i.to_string(),
+            );
+        }
+    }
+}
+
+/// After a container-producing filter runs, give copied elements the identity of the
+/// input element they came from, so `(items | sort)[0] == items[0]` holds.
+pub(crate) fn propagate_filter_member_identities(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    result: &Value,
+) {
+    let Expr::Filter { name, input, args, .. } = unwrap_group(e) else {
+        take_sort_order();
+        return;
+    };
+    let input = input.as_ref();
+    match name.as_str() {
+        "sort" => {
+            let Some(order) = take_sort_order() else {
+                return;
+            };
+            let Value::Array(out) = result else {
+                return;
+            };
+            for (y, &i) in out.iter().zip(order.iter()) {
+                if !is_ref_object(y) {
+                    continue;
+                }
+                let idd = filter_input_member_identity(env, state, stack, input, &i.to_string());
+                if let Some(id) = idd {
+                    let src_el = stored_expr_ref(env, stack, input)
+                        .and_then(|c| stored_member(c, &i.to_string()));
+                    attach_identity(y, id, src_el);
+                }
+            }
+        }
+        "list" => {
+            let Value::Array(out) = result else {
+                return;
+            };
+            if matches!(stored_expr_ref(env, stack, input), Some(Value::Array(_))) {
+                for (i, y) in out.iter().enumerate() {
+                    if !is_ref_object(y) {
+                        continue;
+                    }
+                    if let Some(id) = filter_input_member_identity(env, state, stack, input, &i.to_string()) {
+                        let x = stored_expr_ref(env, stack, input)
+                            .and_then(|c| stored_member(c, &i.to_string()));
+                        attach_identity(y, id, x);
+                    }
+                }
+            } else if list_literal_of(input).is_some()
+                || matches!(unwrap_group(input), Expr::Filter { .. })
+            {
+                for (i, y) in out.iter().enumerate() {
+                    if !is_ref_object(y) {
+                        continue;
+                    }
+                    if let Some(id) = filter_input_member_identity(env, state, stack, input, &i.to_string()) {
+                        attach_identity(y, id, None);
+                    }
+                }
+            }
+        }
+        "select" | "reject" | "selectattr" | "rejectattr" => {
+            let Some(kept) = take_kept_indices() else {
+                return;
+            };
+            let Value::Array(out) = result else {
+                return;
+            };
+            for (y, &i) in out.iter().zip(kept.iter()) {
+                if !is_ref_object(y) {
+                    continue;
+                }
+                if let Some(id) = filter_input_member_identity(env, state, stack, input, &i.to_string()) {
+                    let x = stored_expr_ref(env, stack, input)
+                        .and_then(|c| stored_member(c, &i.to_string()));
+                    attach_identity(y, id, x);
+                }
+            }
+        }
+        "slice" => {
+            let _ = args;
+            propagate_slice_filter(env, state, stack, input, args, result);
+        }
+        "batch" => propagate_batch_filter(env, state, stack, input, args, result),
+        "dictsort" | "groupby" if is_custom_filter_override(env, name) => {}
+        "dictsort" => propagate_dictsort_filter(
+            env,
+            state,
+            stack,
+            input,
+            result,
+            matches!(e, Expr::Unary { op: UnaryOp::Group, .. }),
+        ),
+        "groupby" => propagate_groupby_filter(env, state, stack, e, input, result),
+        "random" => {
+            // The inner filter already recorded this result; a surrounding group
+            // forwards the same result and must keep its identity.
+            if matches!(e, Expr::Unary { op: UnaryOp::Group, .. }) {
+                return;
+            }
+            let index = RANDOM_INDEX.with(|m| m.borrow_mut().take());
+            let key = expr_key(unwrap_group(e));
+            write_eval_record!(RANDOM_RESULTS, Random, key, None);
+            if let Some(index) = index {
+                if is_ref_object(result) {
+                    let member = index.to_string();
+                    if let Some(id) = filter_input_member_identity(env, state, stack, input, &member) {
+                        let src = stored_expr_ref(env, stack, input)
+                            .and_then(|c| stored_member(c, &member));
+                        attach_identity(result, id.clone(), src);
+                        record_logical_members(result, &id);
+                        write_eval_record!(RANDOM_RESULTS, Random, key, Some(id));
+                    }
+                }
+            }
+        }
+        _ => {
+            take_sort_order();
+        }
+    }
+}
+
+/// `batch` and `slice` lay input elements out in order across their chunks; `select`
+/// and `reject` keep a subsequence. Match result elements back to input indices by
+/// position, using the evaluated input only to count elements.
+fn propagate_positional_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    name: &str,
+    input: &Expr,
+    result: &Value,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    let Some(src_len) = stored_expr_ref(env, stack, input).and_then(|v| match v {
+        Value::Array(a) => Some(a.len()),
+        _ => None,
+    }) else {
+        return;
+    };
+    match name {
+        "batch" | "slice" => {
+            let mut next = 0usize;
+            for chunk in out.iter() {
+                let Value::Array(items) = chunk else {
+                    continue;
+                };
+                for y in items.iter() {
+                    if next >= src_len {
+                        break;
+                    }
+                    if is_ref_object(y) {
+                        if let Some(id) = filter_input_member_identity(env, state, stack, input, &next.to_string()) {
+                            let x = stored_expr_ref(env, stack, input)
+                                .and_then(|c| stored_member(c, &next.to_string()));
+                            attach_identity(y, id, x);
+                        }
+                    }
+                    next += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Batch lays input elements out in order. Only the final chunk can be padded,
+/// and every padded entry is a reference to the fill argument.
+fn propagate_batch_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    args: &[Expr],
+    result: &Value,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    let src_len = match stored_expr_ref(env, stack, input) {
+        Some(Value::Array(a)) => a.len(),
+        Some(Value::String(s)) => s.encode_utf16().count(),
+        _ => match unwrap_group(input) {
+            Expr::List(items) => items.len(),
+            Expr::Literal(Value::String(s)) => s.encode_utf16().count(),
+            _ => match recorded_meta(input) {
+                Some(meta) if meta.is_array => meta.array_len,
+                _ => {
+                    propagate_positional_filter(env, state, stack, "batch", input, result);
+                    return;
+                }
+            },
+        },
+    };
+    let mut next = 0usize;
+    let mut fill_identity: Option<ObjId> = None;
+    for chunk in out.iter() {
+        let Value::Array(items) = chunk else {
+            continue;
+        };
+        for y in items.iter() {
+            if next < src_len {
+                if is_ref_object(y) {
+                    let key = next.to_string();
+                    if let Some(id) = filter_input_member_identity(env, state, stack, input, &key) {
+                        let x = stored_expr_ref(env, stack, input)
+                            .and_then(|c| stored_member(c, &key));
+                        attach_identity(y, id, x);
+                    }
+                }
+                next += 1;
+            } else if is_ref_object(y) {
+                if let Some(f) = args.get(1) {
+                    if fill_identity.is_none() {
+                        fill_identity = literal_member_identity(env, state, f, stack).ok();
+                    }
+                    if let Some(id) = &fill_identity {
+                        let src = stored_expr_ref(env, stack, f);
+                        attach_identity(y, id.clone(), src);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `slice` distributes input elements across chunks in order, but chunks that do not
+/// receive an extra element are padded with the fill argument. Padding carries the
+/// fill's identity, and the source index only advances for real elements.
+fn propagate_slice_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    args: &[Expr],
+    result: &Value,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    let Some(src_len) = stored_expr_ref(env, stack, input).and_then(|v| match v {
+        Value::Array(a) => Some(a.len()),
+        _ => None,
+    }) else {
+        return;
+    };
+    let fill = args.get(1).filter(|f| {
+        stored_expr_ref(env, stack, f)
+            .map(crate::render_common::is_truthy)
+            .unwrap_or(true)
+    });
+    // Mirror `filter_slice_`: the first `extra` chunks hold one more source element,
+    // and every other chunk is padded with the fill when a truthy fill is given.
+    let slices_count = out.len();
+    let slice_length = src_len / slices_count.max(1);
+    let extra = src_len % slices_count.max(1);
+    let mut next = 0usize;
+    for (ci, chunk) in out.iter().enumerate() {
+        let Value::Array(items) = chunk else {
+            continue;
+        };
+        let real = (slice_length + usize::from(ci < extra)).min(items.len());
+        for (k, y) in items.iter().enumerate() {
+            if k >= real {
+                if let Some(f) = fill {
+                    if is_ref_object(y) {
+                        if let Ok(id) = literal_member_identity(env, state, f, stack) {
+                            let src = stored_expr_ref(env, stack, f);
+                            attach_identity(y, id, src);
+                        }
+                    }
+                }
+                continue;
+            }
+            if !is_ref_object(y) {
+                next += 1;
+                continue;
+            }
+            if next < src_len {
+                if let Some(id) =
+                    filter_input_member_identity(env, state, stack, input, &next.to_string())
+                {
+                    let x = stored_expr_ref(env, stack, input)
+                        .and_then(|c| stored_member(c, &next.to_string()));
+                    attach_identity(y, id, x);
+                }
+                next += 1;
+            }
+        }
+    }
+}
+
+/// An included template runs on a snapshot (`stack.flatten()`), which clones every
+/// context value. Carry each binding's JavaScript identity and member identities onto
+/// the snapshot so aliases compare equal inside the included template.
+pub(crate) fn transfer_snapshot_identities(source: &CtxStack, snapshot: &CtxStack) {
+    let names: Vec<String> = snapshot.root.keys().cloned().collect();
+    for name in names {
+        let (Some(src), Some(dst)) = (source.get_ref(&name), snapshot.root.get(&name)) else {
+            continue;
+        };
+        if is_ref_object(src) {
+            inherit_identity(src, dst);
+            record_logical_members(dst, &ptr_obj_id(dst));
+        }
+    }
+}
+
+/// Copies the identity recorded on `src` (if any) and its members' identities onto
+/// `dst`, a clone of `src` in its final location.
+fn transfer_value_identity(src: &Value, dst: &Value) {
+    if is_ref_object(src) && is_ref_object(dst) {
+        inherit_identity(src, dst);
+        record_logical_members(dst, &ptr_obj_id(dst));
+    }
+}
+
+fn transfer_map_identities(src: &Map<String, Value>, dst: &Map<String, Value>) {
+    for (name, d) in dst.iter() {
+        if let Some(s) = src.get(name) {
+            transfer_value_identity(s, d);
+        }
+    }
+}
+
+fn transfer_context_to_map(src: &CtxStack, dst: &Map<String, Value>) {
+    for (name, d) in dst.iter() {
+        if let Some(s) = src.get_ref(name) {
+            transfer_value_identity(s, d);
+        }
+    }
+}
+
+pub(crate) fn copy_known_identity(src: &Value, dst: &Value) {
+    if let Some(id) = mapped_ptr_id(src) {
+        if is_ref_object(dst) {
+            remember_obj_id(dst, id);
+        }
+    }
+    copy_member_ids(src, dst);
+}
+
+/// Member lookup that keeps the stored member's recorded identity on the returned clone.
+pub(crate) fn lookup_member_with_identity(
+    state: &RenderState<'_>,
+    base: &Value,
+    key: &Value,
+) -> Value {
+    let out = crate::render_common::js_member_lookup_in_state(state, base, key);
+    let k = crate::value::js_to_string(key);
+    if let Some(src) = stored_member(base, &k) {
+        copy_known_identity(src, &out);
+    }
+    out
+}
+
+/// Attribute lookup clone that keeps the stored member's recorded identity.
+pub(crate) fn copy_attr_identity(base: &Value, attr: &str, out: &Value) {
+    if let Some(src) = stored_member(base, attr) {
+        copy_known_identity(src, out);
+    }
+}
+
+/// Records `src`'s JavaScript identity (and its members' identities) on `dst`, a clone
+/// of `src` that sits in its final location. Filters such as `sort` or `batch` return
+/// clones of their input's elements, which must compare equal to the originals.
+pub(crate) fn inherit_identity(src: &Value, dst: &Value) {
+    if is_ref_object(src) && is_ref_object(dst) {
+        remember_obj_id(dst, ptr_obj_id(src));
+    }
+    copy_member_ids(src, dst);
+}
+
+/// Copies identities recorded on members of `src` onto the members of `dst`,
+/// which holds a clone of the same container.
+fn copy_member_ids(src: &Value, dst: &Value) {
+    match (src, dst) {
+        (Value::Array(a), Value::Array(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                if let Some(id) = mapped_ptr_id(x) {
+                    remember_obj_id(y, id);
+                }
+                copy_member_ids(x, y);
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, x) in a.iter() {
+                let Some(y) = b.get(k) else { continue };
+                if let Some(id) = mapped_ptr_id(x) {
+                    remember_obj_id(y, id);
+                }
+                copy_member_ids(x, y);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `{% set target = source %}` normally shares the binding, but assigning over a root
+/// context key stores a clone. Record the source identity (and member identities) on
+/// that clone so alias comparisons still see the same reference.
+pub(crate) fn register_alias_clone(stack: &mut CtxStack, target: &str, source: &str) {
+    let Some(src) = stack.get_ref(source) else {
+        return;
+    };
+    let src_ptr = src as *const Value;
+    let src_id = ptr_obj_id(src);
+    let Some(dst) = stack.get_ref(target) else {
+        return;
+    };
+    let dst_ptr = dst as *const Value;
+    if std::ptr::eq(src_ptr, dst_ptr) {
+        return;
+    }
+    if is_ref_object(dst) {
+        remember_obj_id(dst, src_id);
+    }
+    // Both pointers refer to values stored in `stack`, which is only read here.
+    unsafe {
+        copy_member_ids(&*src_ptr, &*dst_ptr);
     }
 }
 
@@ -6530,6 +8596,26 @@ pub(crate) fn begin_module_execution(
         Map::new()
     };
     let mut module_stack = CtxStack::from_root(root);
+    if let Some(true) = with_context {
+        for (name, dst) in module_stack.root.iter() {
+            let mut src = stack.root_lookup(name);
+            if stack.top_level_frame {
+                if let Some(v) = stack.frames.first().and_then(|f| f.get(name)) {
+                    src = Some(v.as_value());
+                }
+            }
+            if let Some(previous) = saved.parent_frame_reads.get(name) {
+                if let (Some(previous), Some(src)) = (previous, src) {
+                    transfer_value_identity(src, previous);
+                }
+                src = stack.frames.iter().skip(usize::from(stack.top_level_frame))
+                    .rev().find_map(|f| f.get(name)).map(Binding::as_value);
+            }
+            if let Some(src) = src {
+                transfer_value_identity(src, dst);
+            }
+        }
+    }
     module_stack.module_owner = Some(state.next_template_context());
     if let Some(capture) = state.module_capture.as_mut() {
         capture.context_owner = module_stack.module_owner;
@@ -6545,6 +8631,7 @@ pub(crate) fn finish_module_execution(
 ) -> (Arc<ModuleScope>, Map<String, Value>) {
     // Top-level assignments may live in the first frame, so snapshot every visible binding.
     let values = module_stack.flatten();
+    transfer_context_to_map(module_stack, &values);
     let capture = state.module_capture.take().unwrap_or_default();
     let exports_set = capture.exports;
     let assigned_set = capture.assigned;
@@ -6578,6 +8665,7 @@ pub(crate) fn finish_module_execution(
             exports.insert(name.clone(), v.clone());
         }
     }
+    transfer_map_identities(&values, &exports);
     // Drop parent-frame reads the module did not assign, restoring any root value they shadowed.
     let mut values = values;
     for (name, previous) in saved.parent_frame_reads {
@@ -6586,7 +8674,10 @@ pub(crate) fn finish_module_execution(
         }
         match previous {
             Some(v) => {
-                values.insert(name, v);
+                values.insert(name.clone(), v.clone());
+                if let Some(dst) = values.get(&name) {
+                    transfer_value_identity(&v, dst);
+                }
             }
             None => {
                 values.remove(&name);
@@ -6642,9 +8733,48 @@ pub(crate) fn attach_module_scope(
     for v in values.values_mut() {
         attach_module_scope_in_value(state, module, v);
     }
+    transfer_module_clone_identities(&module.values.borrow(), &values);
     *module.values.borrow_mut() = values;
     for v in exports.values_mut() {
         attach_module_scope_in_value(state, module, v);
+    }
+}
+
+/// Transfer identities through the rewrite that attaches a module to its macros.
+/// Replaced macro references are new values and do not inherit the old reference.
+fn transfer_module_clone_identities(src: &Map<String, Value>, dst: &Map<String, Value>) {
+    fn walk(src: &Value, dst: &Value) {
+        match (src, dst) {
+            (Value::Array(a), Value::Array(b)) => {
+                transfer_module_self(src, dst);
+                for (x, y) in a.iter().zip(b.iter()) {
+                    walk(x, y);
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                transfer_module_self(src, dst);
+                for (k, x) in a.iter() {
+                    if let Some(y) = b.get(k) {
+                        walk(x, y);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (k, d) in dst.iter() {
+        if let Some(s) = src.get(k) {
+            walk(s, d);
+            if is_ref_object(d) {
+                record_logical_members(d, &ptr_obj_id(d));
+            }
+        }
+    }
+}
+
+fn transfer_module_self(src: &Value, dst: &Value) {
+    if let Some(id) = mapped_ptr_id(src) {
+        remember_obj_id(dst, id);
     }
 }
 
@@ -6811,6 +8941,7 @@ pub(crate) fn enter_module_scope(
     });
     state.active_modules.push(Arc::clone(module));
     let mut stack = CtxStack::from_root(module.values.borrow().clone());
+    transfer_map_identities(&module.values.borrow(), &stack.root);
     stack.module_owner = Some(Arc::as_ptr(module) as usize);
     stack
 }
@@ -7063,6 +9194,19 @@ pub(crate) fn bound_to_non_macro(state: &RenderState<'_>, stack: &CtxStack, name
     }
 }
 
+/// Identity of an object or array exported through an imported module namespace.
+fn namespace_export_identity(
+    env: &Environment,
+    state: &RenderState<'_>,
+    stack: &CtxStack,
+    base: &Expr,
+    key: &str,
+) -> Option<ObjId> {
+    let ns = stored_expr_ref(env, stack, base)?;
+    let value = state.module_namespace(ns)?.exports.get(key)?;
+    is_ref_object(value).then(|| ptr_obj_id(value))
+}
+
 /// Looks up a namespace member on a namespace marker.
 pub(crate) fn namespace_member(state: &RenderState<'_>, base: &Value, attr: &str) -> Option<Value> {
     let ns = state.module_namespace(base)?;
@@ -7072,4 +9216,712 @@ pub(crate) fn namespace_member(state: &RenderState<'_>, base: &Value, attr: &str
             .cloned()
             .unwrap_or_else(undefined_value),
     )
+}
+
+/// Identities of a `{% set %}` right-hand side, computed before the assignment
+/// overwrites any binding the expression reads.
+pub(crate) struct PendingSetIdentity {
+    id: Option<ObjId>,
+    children: Vec<(Vec<String>, ObjId)>,
+}
+
+fn literal_child_paths(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    stored: &Value,
+    expr: &Expr,
+    path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, ObjId)>,
+) {
+    let expr = unwrap_group(expr);
+    match (stored, expr) {
+        (Value::Array(vals), Expr::List(items)) => {
+            for (i, (v, e)) in vals.iter().zip(items.iter()).enumerate() {
+                path.push(i.to_string());
+                if is_ref_object(v) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
+                        out.push((path.clone(), id));
+                    }
+                }
+                literal_child_paths(env, state, stack, v, e, path, out);
+                path.pop();
+            }
+        }
+        (Value::Object(map), Expr::Dict(pairs)) => {
+            for (name, e) in surviving_dict_pairs(pairs) {
+                let Some(v) = map.get(&name) else { continue };
+                path.push(name);
+                if is_ref_object(v) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
+                        out.push((path.clone(), id));
+                    }
+                }
+                literal_child_paths(env, state, stack, v, e, path, out);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reverse_child_paths(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    stored: &Value,
+    expr: &Expr,
+    out: &mut Vec<(Vec<String>, ObjId)>,
+) {
+    let Expr::Filter { name, input, .. } = unwrap_group(expr) else {
+        return;
+    };
+    if name != "reverse" {
+        return;
+    }
+    let Value::Array(vals) = stored else {
+        return;
+    };
+    let len = vals.len();
+    for (i, v) in vals.iter().enumerate() {
+        if !is_ref_object(v) {
+            continue;
+        }
+        let orig = len - 1 - i;
+        if let Ok(id) = loop_element_identity(env, state, stack, input, orig, None) {
+            out.push((vec![i.to_string()], id));
+        }
+    }
+}
+
+/// Expression that produced the value of `expr`, following groups, comma
+/// expressions, inline `if`, and `and`/`or` through recorded branch outcomes.
+fn selected_value_expr<'a>(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    expr: &'a Expr,
+) -> &'a Expr {
+    let mut cur = expr;
+    for _ in 0..64 {
+        let next = match cur {
+            Expr::Unary {
+                op: UnaryOp::Group,
+                expr,
+            } => expr.as_ref(),
+            Expr::Comma(items) => match items.last() {
+                Some(last) => last,
+                None => return cur,
+            },
+            Expr::InlineIf {
+                cond,
+                then_expr,
+                else_expr,
+            } => match branch_outcome(env, state, cond, stack) {
+                Ok(Some(true)) => then_expr.as_ref(),
+                Ok(Some(false)) => match else_expr {
+                    Some(e) => e.as_ref(),
+                    None => return cur,
+                },
+                _ => return cur,
+            },
+            Expr::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => match branch_outcome(env, state, left, stack) {
+                Ok(Some(true)) => right.as_ref(),
+                Ok(Some(false)) => left.as_ref(),
+                _ => return cur,
+            },
+            Expr::Binary {
+                op: BinOp::Or,
+                left,
+                right,
+            } => match branch_outcome(env, state, left, stack) {
+                Ok(Some(true)) => left.as_ref(),
+                Ok(Some(false)) => right.as_ref(),
+                _ => return cur,
+            },
+            _ => return cur,
+        };
+        cur = next;
+    }
+    cur
+}
+
+/// Computes set identities against the pre-assignment scope. `value` is the evaluated RHS.
+pub(crate) fn prepare_set_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    expr: &Expr,
+    value: &Value,
+) -> PendingSetIdentity {
+    // Follow the branch, `and`/`or` operand, or comma element that actually produced
+    // `value`, using the recorded branch outcome instead of evaluating again.
+    let expr = selected_value_expr(env, state, stack, expr);
+    let mut children = Vec::new();
+    if matches!(unwrap_group(expr), Expr::List(_) | Expr::Dict(_)) {
+        literal_child_paths(env, state, stack, value, expr, &mut Vec::new(), &mut children);
+    }
+    reverse_child_paths(env, state, stack, value, expr, &mut children);
+    if matches!(unwrap_group(expr), Expr::GetItem { index, .. } if matches!(index.as_ref(), Expr::Slice { .. })) {
+        collect_known_child_paths(value, &mut Vec::new(), &mut children);
+    }
+    let id = if is_ref_object(value) {
+        if let Some(id) = recorded_expr_id(expr) {
+            Some(id)
+        } else if matches!(unwrap_group(expr), Expr::Variable(_)) {
+            // A copied variable (e.g. a macro default) still aliases its source.
+            object_identity(env, state, expr, stack).ok()
+        } else {
+            object_identity(env, state, expr, stack).ok()
+        }
+    } else {
+        None
+    };
+    PendingSetIdentity { id, children }
+}
+
+fn collect_known_child_paths(
+    value: &Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, ObjId)>,
+) {
+    let mut visit = |key: String, child: &Value, path: &mut Vec<String>| {
+        path.push(key);
+        if let Some(id) = mapped_ptr_id(child) {
+            out.push((path.clone(), id));
+        }
+        collect_known_child_paths(child, path, out);
+        path.pop();
+    };
+    match value {
+        Value::Array(a) => {
+            for (i, child) in a.iter().enumerate() {
+                visit(i.to_string(), child, path);
+            }
+        }
+        Value::Object(o) => {
+            for (k, child) in o.iter() {
+                visit(k.clone(), child, path);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn value_at_path<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
+    let mut cur = root;
+    for key in path {
+        cur = stored_member(cur, key)?;
+    }
+    Some(cur)
+}
+
+/// Attaches identities computed by [`prepare_set_identity`] to the stored binding.
+pub(crate) fn apply_set_identity(stack: &CtxStack, target: &str, pending: &PendingSetIdentity) {
+    let Some(bound) = stack.get_ref(target) else {
+        return;
+    };
+    if let Some(id) = &pending.id {
+        if is_ref_object(bound) {
+            remember_obj_id(bound, id.clone());
+        }
+    }
+    for (path, id) in &pending.children {
+        if let Some(member) = value_at_path(bound, path) {
+            remember_obj_id(member, id.clone());
+        }
+        if let Some((key, parent_path)) = path.split_last() {
+            let parent_id = if parent_path.is_empty() {
+                Some(ptr_obj_id(bound))
+            } else {
+                value_at_path(bound, parent_path).map(ptr_obj_id)
+            };
+            if let Some(parent_id) = parent_id {
+                record_logical_member(parent_id, key, id.clone());
+            }
+        }
+    }
+    record_logical_members(bound, &ptr_obj_id(bound));
+}
+
+pub(crate) fn binding_value_for_identity(binding: &Binding) -> &Value {
+    binding.as_value()
+}
+
+thread_local! {
+    static BRANCH_TAKEN: std::cell::RefCell<AHashMap<usize, bool>> =
+        std::cell::RefCell::new(AHashMap::new());
+    static INDEX_KEYS: std::cell::RefCell<AHashMap<usize, String>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+fn expr_key(e: &Expr) -> usize {
+    e as *const Expr as usize
+}
+
+/// Remembers which branch an inline `if`, `and`, or `or` selected so identity
+/// recovery does not evaluate a stateful condition a second time.
+pub(crate) fn record_branch(key_expr: &Expr, taken: bool) {
+    write_eval_record!(BRANCH_TAKEN, Branch, expr_key(key_expr), Some(taken));
+}
+
+fn recorded_branch(key_expr: &Expr) -> Option<bool> {
+    BRANCH_TAKEN.with(|m| m.borrow().get(&expr_key(key_expr)).copied())
+}
+
+/// Remembers the key an index expression produced during evaluation.
+pub(crate) fn record_index_key(index: &Expr, value: &Value) {
+    if matches!(unwrap_group(index), Expr::Literal(_)) {
+        return;
+    }
+    let key = crate::value::js_to_string(value);
+    write_eval_record!(INDEX_KEYS, Index, expr_key(index), Some(key));
+}
+
+fn recorded_index_key(index: &Expr) -> Option<String> {
+    INDEX_KEYS.with(|m| m.borrow().get(&expr_key(index)).cloned())
+}
+
+fn clear_eval_records() {
+    BRANCH_TAKEN.with(|m| m.borrow_mut().clear());
+    INDEX_KEYS.with(|m| m.borrow_mut().clear());
+}
+
+thread_local! {
+    static HEAP_IDS: std::cell::RefCell<AHashMap<usize, ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+fn heap_key(v: &Value) -> Option<usize> {
+    match v {
+        Value::Array(a) if !a.is_empty() => Some(a.as_ptr() as usize),
+        Value::Object(m) if !m.is_empty() => Some(m.keys().next().map(|k| k.as_ptr() as usize).unwrap_or(0)).filter(|k| *k != 0),
+        _ => None,
+    }
+}
+
+fn heap_obj_id(v: &Value) -> Option<ObjId> {
+    let k = heap_key(v)?;
+    HEAP_IDS.with(|m| m.borrow().get(&k).cloned())
+}
+
+fn remember_heap_id(v: &Value, id: ObjId) {
+    if let Some(k) = heap_key(v) {
+        HEAP_IDS.with(|m| {
+            m.borrow_mut().insert(k, id);
+        });
+    }
+}
+
+/// Records the identity of a value returned by `cycler.next()`, which clones the stored item.
+pub(crate) fn record_cycler_result(state: &RenderState<'_>, id: usize, result: &Value) {
+    if !is_ref_object(result) {
+        return;
+    }
+    let Some(stored) = crate::globals::cycler_current_ref(state, id) else {
+        return;
+    };
+    let ident = mapped_ptr_id(stored).unwrap_or_else(|| ptr_obj_id(stored));
+    // Address mapping also covers empty arrays and objects, which have no heap key.
+    remember_obj_id(result, ident.clone());
+    copy_member_ids(stored, result);
+    remember_heap_id(result, ident.clone());
+    PENDING_CYCLER_ID.with(|p| *p.borrow_mut() = Some(ident));
+}
+
+thread_local! {
+    /// Identity of the most recent `cycler.next()` result. The returned `Value` is moved
+    /// before `note_result_identity` sees it, so its address mapping does not survive;
+    /// empty arrays and objects also have no heap key.
+    static PENDING_CYCLER_ID: std::cell::RefCell<Option<ObjId>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_pending_cycler_id() -> Option<ObjId> {
+    PENDING_CYCLER_ID.with(|p| p.borrow_mut().take())
+}
+
+/// `cycler(...)` stores clones of its arguments. Give each stored item the identity
+/// (and member identities) of the argument that produced it, so `next()` returns
+/// the same reference JavaScript would.
+pub(crate) fn register_cycler_args(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    handle: &Value,
+    args: &[Expr],
+    arg_vals: &[Value],
+) {
+    let Some(id) = crate::globals::parse_cycler_id(handle) else {
+        return;
+    };
+    let mut ids = Vec::with_capacity(args.len());
+    for (arg, val) in args.iter().zip(arg_vals.iter()) {
+        if !is_ref_object(val) {
+            ids.push(None);
+            continue;
+        }
+        let ident = recorded_expr_id(arg)
+            .or_else(|| mapped_ptr_id(val))
+            .or_else(|| object_identity(env, state, arg, stack).ok());
+        ids.push(ident);
+    }
+    let Some(cycler) = state.cyclers.get(id) else {
+        return;
+    };
+    for ((stored, val), ident) in cycler.items.iter().zip(arg_vals.iter()).zip(ids) {
+        if let Some(ident) = ident {
+            if is_ref_object(stored) {
+                remember_obj_id(stored, ident.clone());
+                record_logical_members(stored, &ident);
+            }
+        }
+        copy_member_ids(val, stored);
+        record_logical_members(val, &ptr_obj_id(val));
+        copy_member_ids(val, stored);
+    }
+}
+
+thread_local! {
+    static EXPR_IDS: std::cell::RefCell<AHashMap<usize, ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+fn recorded_expr_id(e: &Expr) -> Option<ObjId> {
+    EXPR_IDS.with(|m| m.borrow().get(&expr_key(unwrap_group(e))).cloned())
+}
+
+fn remember_expr_id(e: &Expr, id: ObjId) {
+    write_eval_record!(EXPR_IDS, Identity, expr_key(unwrap_group(e)), Some(id));
+}
+
+/// Records identities produced while evaluating, without evaluating anything again.
+pub(crate) fn note_result_identity(
+    env: &Environment,
+    _state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    v: &Value,
+) {
+    record_result_meta(e, v);
+    if !is_ref_object(v) {
+        return;
+    }
+    let e = unwrap_group(e);
+    let id = match e {
+        Expr::Variable(name) => {
+            let bound = stack.get_ref(name).or_else(|| env.globals.get(name));
+            if let Some(bound) = bound {
+                // Carry member identities of the binding onto this clone.
+                if !std::ptr::eq(bound, v) {
+                    copy_member_ids(bound, v);
+                }
+                record_logical_members(bound, &ptr_obj_id(bound));
+            }
+            bound.map(ptr_obj_id)
+        }
+        Expr::Call { .. } => take_pending_cycler_id()
+            .or_else(|| mapped_ptr_id(v))
+            .or_else(|| heap_obj_id(v)),
+        Expr::Literal(_) => None,
+        Expr::Filter { name, .. } if name == "random" => {
+            RANDOM_RESULTS.with(|m| m.borrow().get(&expr_key(e)).cloned())
+                .or_else(|| object_identity(env, _state, e, stack).ok())
+        }
+        _ => object_identity(env, _state, e, stack).ok(),
+    };
+    if let Some(id) = id {
+        remember_expr_id(e, id.clone());
+        remember_heap_id(v, id.clone());
+        record_logical_members(v, &id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation records used by identity recovery.
+//
+// Identity recovery must never evaluate an expression again: doing so repeats
+// side effects (e.g. `cycler.next()`), and the repeated evaluation can observe a
+// different state than the one that produced the compared value. Instead, the
+// evaluators record what they observed, and identity recovery reads those records.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static RESULT_META: std::cell::RefCell<AHashMap<usize, ResultMeta>> =
+        std::cell::RefCell::new(AHashMap::new());
+    /// Member identities keyed by the logical identity of the container, so clones of a
+    /// container (lookups, loop variables, literal elements) still find alias members.
+    static LOGICAL_MEMBERS: std::cell::RefCell<AHashMap<(ObjId, String), ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+#[derive(Clone, Copy, Default)]
+struct ResultMeta {
+    is_undefined: bool,
+    is_array: bool,
+    array_len: usize,
+}
+
+fn record_result_meta(e: &Expr, v: &Value) {
+    let meta = ResultMeta {
+        is_undefined: crate::value::is_undefined_value(v),
+        is_array: matches!(v, Value::Array(_)),
+        array_len: match v {
+            Value::Array(a) => a.len(),
+            _ => 0,
+        },
+    };
+    write_eval_record!(RESULT_META, Meta, expr_key(unwrap_group(e)), Some(meta));
+}
+
+fn recorded_meta(e: &Expr) -> Option<ResultMeta> {
+    RESULT_META.with(|m| m.borrow().get(&expr_key(unwrap_group(e))).copied())
+}
+
+fn logical_member_id(container: &ObjId, key: &str) -> Option<ObjId> {
+    LOGICAL_MEMBERS.with(|m| m.borrow().get(&(container.clone(), key.to_string())).cloned())
+}
+
+fn record_logical_member(container: ObjId, key: &str, id: ObjId) {
+    LOGICAL_MEMBERS.with(|m| {
+        m.borrow_mut().insert((container, key.to_string()), id);
+    });
+}
+
+/// Records `(container identity, key) -> member identity` for every member of `container`
+/// whose identity is known, including nested containers.
+fn record_logical_members(container: &Value, container_id: &ObjId) {
+    let mut entries: Vec<(String, ObjId, &Value)> = Vec::new();
+    match container {
+        Value::Array(a) => {
+            for (i, m) in a.iter().enumerate() {
+                if let Some(id) = mapped_ptr_id(m) {
+                    entries.push((i.to_string(), id, m));
+                } else if is_ref_object(m) {
+                    entries.push((i.to_string(), ptr_obj_id(m), m));
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, m) in map.iter() {
+                if let Some(id) = mapped_ptr_id(m) {
+                    entries.push((k.clone(), id, m));
+                } else if is_ref_object(m) {
+                    entries.push((k.clone(), ptr_obj_id(m), m));
+                }
+            }
+        }
+        _ => return,
+    }
+    for (key, id, member) in entries {
+        if mapped_ptr_id(member).is_some() {
+            record_logical_member(container_id.clone(), &key, id.clone());
+        }
+        if is_ref_object(member) && matches!(member, Value::Array(_) | Value::Object(_)) {
+            record_logical_members(member, &id);
+        }
+    }
+}
+
+/// Whether evaluating `e` can change render state (calls such as `cycler.next()`), so
+/// identity recovery must not evaluate it again.
+fn expr_may_have_side_effects(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Variable(_) | Expr::RegexLiteral { .. } => false,
+        Expr::Call { .. } => true,
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            expr_may_have_side_effects(input)
+                || args.iter().any(expr_may_have_side_effects)
+                || kwargs.iter().any(|(_, v)| expr_may_have_side_effects(v))
+        }
+        Expr::GetAttr { base, .. } => expr_may_have_side_effects(base),
+        Expr::GetItem { base, index } => {
+            expr_may_have_side_effects(base) || expr_may_have_side_effects(index)
+        }
+        Expr::Slice { start, stop, step } => [start, stop, step]
+            .iter()
+            .any(|b| b.as_deref().is_some_and(expr_may_have_side_effects)),
+        Expr::List(items) => items.iter().any(expr_may_have_side_effects),
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_may_have_side_effects(k) || expr_may_have_side_effects(v)),
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_may_have_side_effects(cond)
+                || expr_may_have_side_effects(then_expr)
+                || else_expr.as_deref().is_some_and(expr_may_have_side_effects)
+        }
+        Expr::Unary { expr, .. } => expr_may_have_side_effects(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_may_have_side_effects(left) || expr_may_have_side_effects(right)
+        }
+        Expr::Compare { head, rest } => {
+            expr_may_have_side_effects(head)
+                || rest.iter().any(|(_, e)| expr_may_have_side_effects(e))
+        }
+        Expr::Comma(items) => items.iter().any(expr_may_have_side_effects),
+    }
+}
+
+/// Truthiness observed when `cond` was evaluated. Falls back to evaluating only when
+/// that cannot repeat a side effect.
+fn branch_outcome(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    cond: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Option<bool>> {
+    if let Some(t) = recorded_branch(cond) {
+        return Ok(Some(t));
+    }
+    if expr_may_have_side_effects(cond) {
+        return Ok(None);
+    }
+    Ok(Some(eval_is_truthy(env, state, cond, stack)?))
+}
+
+/// Index value observed during evaluation, without evaluating the index again.
+fn index_key_without_eval(env: &Environment, stack: &CtxStack, index: &Expr) -> Option<Value> {
+    if let Expr::Literal(v) = unwrap_group(index) {
+        return Some(v.clone());
+    }
+    if let Some(k) = recorded_index_key(index) {
+        return Some(Value::String(k));
+    }
+    if let Expr::Variable(n) = unwrap_group(index) {
+        if let Some(v) = stack.get_ref(n).or_else(|| env.globals.get(n)) {
+            return Some(v.clone());
+        }
+    }
+    None
+}
+
+/// Stored or recorded value of an expression, without evaluating it.
+fn observed_value<'a>(
+    env: &'a Environment,
+    stack: &'a CtxStack,
+    e: &Expr,
+) -> Option<std::borrow::Cow<'a, Value>> {
+    if let Some(v) = stored_expr_ref(env, stack, e) {
+        return Some(std::borrow::Cow::Borrowed(v));
+    }
+    None
+}
+
+fn array_len_without_eval(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+) -> Result<Option<usize>> {
+    if let Some(items) = list_literal_of(input) {
+        return Ok(Some(items.len()));
+    }
+    if let Some(v) = observed_value(env, stack, input) {
+        return Ok(match v.as_ref() {
+            Value::Array(a) => Some(a.len()),
+            _ => None,
+        });
+    }
+    if let Some(meta) = recorded_meta(input) {
+        return Ok(if meta.is_array { Some(meta.array_len) } else { None });
+    }
+    if expr_may_have_side_effects(input) {
+        return Ok(None);
+    }
+    let v = eval_to_value(env, state, input, stack)?;
+    Ok(match v {
+        Value::Array(a) => Some(a.len()),
+        _ => None,
+    })
+}
+
+fn array_kind_without_eval(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+) -> Result<Option<bool>> {
+    if list_literal_of(input).is_some() {
+        return Ok(Some(true));
+    }
+    if let Some(v) = observed_value(env, stack, input) {
+        return Ok(Some(matches!(v.as_ref(), Value::Array(_))));
+    }
+    if let Some(meta) = recorded_meta(input) {
+        return Ok(Some(meta.is_array));
+    }
+    if expr_may_have_side_effects(input) {
+        return Ok(None);
+    }
+    let v = eval_to_value(env, state, input, stack)?;
+    Ok(Some(matches!(v, Value::Array(_))))
+}
+
+fn truthy_without_eval(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+) -> Result<Option<bool>> {
+    if let Expr::Literal(v) = unwrap_group(e) {
+        return Ok(Some(crate::render_common::is_truthy(v)));
+    }
+    if let Some(v) = observed_value(env, stack, e) {
+        return Ok(Some(crate::render_common::is_truthy(v.as_ref())));
+    }
+    if let Some(t) = recorded_branch(e) {
+        return Ok(Some(t));
+    }
+    if expr_may_have_side_effects(e) {
+        return Ok(None);
+    }
+    Ok(Some(eval_is_truthy(env, state, e, stack)?))
+}
+
+fn undefined_without_eval(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+) -> Result<Option<bool>> {
+    if let Expr::Literal(v) = unwrap_group(input) {
+        return Ok(Some(crate::value::is_undefined_value(v)));
+    }
+    if let Some(v) = observed_value(env, stack, input) {
+        return Ok(Some(crate::value::is_undefined_value(v.as_ref())));
+    }
+    if let Some(meta) = recorded_meta(input) {
+        return Ok(Some(meta.is_undefined));
+    }
+    if expr_may_have_side_effects(input) {
+        return Ok(None);
+    }
+    let v = eval_to_value(env, state, input, stack)?;
+    Ok(Some(crate::value::is_undefined_value(&v)))
+}
+
+/// Identity of an already evaluated comparison operand.
+fn result_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    _v: &Value,
+) -> Result<ObjId> {
+    if let Some(id) = recorded_expr_id(e) {
+        return Ok(id);
+    }
+    object_identity(env, state, e, stack)
 }

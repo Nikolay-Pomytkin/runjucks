@@ -196,6 +196,13 @@ impl CyclerState {
         self.current()
     }
 
+    pub(crate) fn current_ref(&self) -> Option<&Value> {
+        if self.pos < 0 {
+            return None;
+        }
+        self.items.get(self.pos as usize)
+    }
+
     /// `null` initially and after reset; otherwise the value returned by the last `next()`.
     pub fn current(&self) -> Value {
         if self.pos < 0 {
@@ -433,4 +440,9 @@ pub(crate) fn jinja_compat_value(name: &str) -> Option<&'static serde_json::Valu
         "None" => Some(&values[2]),
         _ => None,
     }
+}
+
+/// The stored item a cycler most recently returned, so callers can recover its identity.
+pub(crate) fn cycler_current_ref<'a>(state: &'a crate::renderer::RenderState<'_>, id: usize) -> Option<&'a Value> {
+    state.cyclers.get(id)?.current_ref()
 }

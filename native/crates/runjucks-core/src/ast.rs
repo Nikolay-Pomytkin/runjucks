@@ -260,6 +260,9 @@ pub enum Expr {
         head: Box<Expr>,
         rest: Vec<(CompareOp, Expr)>,
     },
+    /// Parenthesized comma sequence `(a, b, …)`: JavaScript comma operator, evaluates every
+    /// element left to right and yields the last one. Always wrapped in [`UnaryOp::Group`].
+    Comma(Vec<Expr>),
     /// JavaScript-style regex literal `r/pattern/flags` ([Nunjucks lexer](https://github.com/mozilla/nunjucks/blob/master/nunjucks/src/lexer.js)).
     RegexLiteral {
         /// Raw pattern body between slashes (may contain `\/` escapes).
@@ -438,7 +441,7 @@ mod iterative_drop {
                     take_expr(v, out);
                 }
             }
-            Expr::List(items) => take_exprs(items, out),
+            Expr::List(items) | Expr::Comma(items) => take_exprs(items, out),
             Expr::Dict(pairs) => {
                 for (k, v) in pairs.iter_mut() {
                     take_expr(k, out);
@@ -714,6 +717,7 @@ mod guarded_clone {
                     kwargs: kwargs.clone(),
                 },
                 Expr::List(items) => Expr::List(items.clone()),
+                Expr::Comma(items) => Expr::Comma(items.clone()),
                 Expr::Dict(pairs) => Expr::Dict(pairs.clone()),
                 Expr::InlineIf {
                     cond,

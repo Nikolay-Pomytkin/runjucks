@@ -149,7 +149,7 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
         Value::Number(n) => out.push_str(&js_number_to_string(n)),
         Value::String(s) => {
             if autoescape {
-                crate::filters::push_escaped_html(out, s);
+                push_autoescaped(out, s);
             } else {
                 out.push_str(s);
             }
@@ -167,7 +167,7 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
                 return;
             }
             let s = js_to_string(v);
-            crate::filters::push_escaped_html(out, &s);
+            push_autoescaped(out, &s);
         }
     }
 }
@@ -390,6 +390,25 @@ fn drop_value_iteratively(value: Value) {
                 pending.extend(map.into_values().filter(|v| v.is_array() || v.is_object()))
             }
             _ => {}
+        }
+    }
+}
+
+/// Nunjucks autoescape (`lib.escape`) encodes `& " ' < >` and also `\` as `&#92;`.
+fn push_autoescaped(out: &mut String, s: &str) {
+    if !s.contains('\\') {
+        crate::filters::push_escaped_html(out, s);
+        return;
+    }
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\\' => out.push_str("&#92;"),
+            _ => out.push(c),
         }
     }
 }

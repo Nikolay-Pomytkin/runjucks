@@ -429,7 +429,8 @@ fn nested_literal(n: usize, kind: usize) -> String {
     for i in 0..n {
         let dict = kind == 1 || (kind == 2 && i % 2 == 1);
         out.push_str(if dict { "{a: " } else { "[" });
-        close.push(if dict { "}" } else { "]" });
+        // Adjacent closing braces would terminate a Nunjucks tag early.
+        close.push(if dict { " }" } else { "]" });
     }
     out.push('1');
     while let Some(c) = close.pop() {

@@ -279,7 +279,9 @@ test('nested list and dictionary literals respect the depth limit', async () => 
   const env = new rj.Environment(null, { autoescape: false })
   for (const kind of ['lists', 'dicts']) {
     for (const n of [128, 129, 3000]) {
-      const tpl = '{% set v = ' + deepGens[kind](n).slice(3, -3) + ' %}{{ v | length }}'
+      // Separate closing braces so Nunjucks does not treat them as the end of the tag.
+      const literal = kind === 'dicts' ? '{a: '.repeat(n) + '1' + ' }'.repeat(n) : deepGens[kind](n).slice(3, -3)
+      const tpl = '{% set v = ' + literal + ' %}{{ v | length }}'
       for (const mode of ['sync', 'async']) {
         const render = async () => mode === 'async' ? env.renderStringAsync(tpl, {}) : env.renderString(tpl, {})
         if (n <= 128) assert.equal(await render(), '1', kind + ' ' + n + ' ' + mode)

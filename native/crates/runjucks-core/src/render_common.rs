@@ -21,7 +21,10 @@ use crate::globals::{
 use ahash::AHashMap;
 
 /// Parent expression for an extending template, plus its block bodies.
-pub type ExtendsLayout = (Expr, std::collections::HashMap<String, Vec<crate::ast::Node>>);
+pub type ExtendsLayout = (
+    Expr,
+    std::collections::HashMap<String, Vec<crate::ast::Node>>,
+);
 
 /// Nunjucks truthiness: `null`, `false`, `0`/`NaN`, and `""` are falsy.
 pub fn is_truthy(v: &Value) -> bool {
@@ -89,6 +92,10 @@ pub fn add_like_js(a: &Value, b: &Value) -> Value {
 pub fn json_num(x: f64) -> Value {
     if let Some(v) = crate::value::nonfinite_value(x) {
         return v;
+    }
+    // Keep `-0`: JavaScript distinguishes it (`1 / -0` is `-Infinity`).
+    if x == 0.0 && x.is_sign_negative() {
+        return json!(x);
     }
     if x.fract() == 0.0 && x >= i64::MIN as f64 && x <= i64::MAX as f64 {
         json!(x as i64)
@@ -200,7 +207,20 @@ pub fn jinja_slice_array(
     stop: Option<i64>,
     step: Option<i64>,
 ) -> Vec<Value> {
-    let len = obj.len() as i64;
+    jinja_slice_indices(obj.len(), start, stop, step)
+        .into_iter()
+        .map(|i| obj[i].clone())
+        .collect()
+}
+
+/// Source indices selected by a Jinja-compatible array slice.
+pub fn jinja_slice_indices(
+    len: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+) -> Vec<usize> {
+    let len = len as i64;
     let step = step.unwrap_or(1);
     if step == 0 {
         return vec![];
@@ -236,8 +256,8 @@ pub fn jinja_slice_array(
         if step < 0 && i <= stop {
             break;
         }
-        if let Some(item) = obj.get(i as usize) {
-            results.push(item.clone());
+        if i < len {
+            results.push(i as usize);
         }
         i += step;
     }
@@ -489,7 +509,8 @@ where
                 return Ok(None);
             }
 
-            if !stack.loop_stack.is_empty() && root_name == "loop" && stack.active_loop().is_some() {
+            if !stack.loop_stack.is_empty() && root_name == "loop" && stack.active_loop().is_some()
+            {
                 if inline_len == 1 && overflow_attrs.is_empty() {
                     if let Some(v) = stack.resolve_loop_attr(inline_attrs[0]) {
                         return Ok(Some(Cow::Owned(v)));
@@ -668,17 +689,18 @@ pub fn apply_builtin_filter_chain_on_cow_value(
                 current = Cow::Owned(t);
             }
             "length" => {
-                return Ok(match crate::filters::value_length_nullable(current.as_ref()) {
-                    Some(n) => json!(n),
-                    None => crate::value::undefined_value(),
-                });
+                return Ok(
+                    match crate::filters::value_length_nullable(current.as_ref()) {
+                        Some(n) => json!(n),
+                        None => crate::value::undefined_value(),
+                    },
+                );
             }
             _ => unreachable!(),
         }
     }
     Ok(current.into_owned())
 }
-
 
 /// Stack-allocated builtin filter chain (up to 8 filters) to avoid heap `Vec` allocation on hot paths.
 pub enum SmallBuiltinFilterChain<'a> {
@@ -1193,7 +1215,8 @@ pub fn concat_chain_sub(acc: &Value, rhs: &Value) -> Value {
 
 /// Canonical array index string (`"0"`, `"1"`, … `< 2^32 - 1`, no leading zeros).
 fn canonical_index(k: &str) -> Option<usize> {
-    if k.is_empty() || (k.len() > 1 && k.starts_with('0')) || !k.bytes().all(|b| b.is_ascii_digit()) {
+    if k.is_empty() || (k.len() > 1 && k.starts_with('0')) || !k.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let n: u64 = k.parse().ok()?;

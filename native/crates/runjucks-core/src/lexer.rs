@@ -85,11 +85,7 @@ struct Delims {
 
 impl Delims {
     fn new(tags: &Tags) -> Self {
-        let openers = [
-            &tags.comment_start,
-            &tags.block_start,
-            &tags.variable_start,
-        ];
+        let openers = [&tags.comment_start, &tags.block_start, &tags.variable_start];
         let mut first_bytes = [0u8; 3];
         let mut first_len = 0usize;
         let mut has_empty = false;
@@ -338,6 +334,17 @@ fn find_tag_close(after_open: &str, d: &Delims) -> Result<(usize, usize)> {
                 }
                 if rest.starts_with(block_end) {
                     return Ok((i, block_end.len()));
+                }
+                // Nunjucks ends code mode at variable-end delimiters even inside a block tag,
+                // but a variable end cannot close a block tag.
+                if rest.starts_with(d.variable_end_trim.as_str())
+                    || rest.starts_with(d.variable_end.as_str())
+                {
+                    return Err(RunjucksError::new(format!(
+                        "expected block end {}, found {}",
+                        block_end, d.variable_end
+                    ))
+                    .with_offset(i));
                 }
                 if is_regex_literal_start(after_open, i) {
                     state = StringScan::Regex;
