@@ -126,3 +126,54 @@ test('nested loops iterate direct surrogate units as one-unit strings', async ()
   const t = '{% for c in text %}{% for k, d in c %}{{ k }}={{ d|unitCode }};{% endfor %}{% endfor %}'
   await both(rj2, t, { text: '😀' }, nj2.renderString(t, { text: '😀' }))
 })
+
+test('join ignores falsy optional arguments for encoded captures', async () => {
+  const rj = new Environment()
+  rj.setAutoescape(false)
+  const nj = new nunjucks.Environment(null, { autoescape: false })
+  for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1), 'plain']) {
+    for (const falsy of ['0', 'false', 'none', '""', 'missing']) {
+      for (const expr of [
+        "[x, 'b']|join(" + falsy + ")",
+        "[x, 'b']|join(',', " + falsy + ")",
+        "[{k: x}, {k: 'b'}]|join('-', 'k')",
+        "[x, 'b']|join(x)",
+      ]) {
+        const t = '{% set x %}{{ icon }}{% endset %}{{ ' + expr + ' }}'
+        await both(rj, t, { icon }, nj.renderString(t, { icon }))
+      }
+    }
+  }
+})
+
+test('urlencode rejects lone surrogate units from string iteration', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const text of ['😀', 'a😀b', String.fromCharCode(0xE000), 'a b']) {
+    for (const t of [
+      '{% for c in text %}{{ c|urlencode }}{% endfor %}',
+      '{% set x %}{{ text }}{% endset %}{% for c in x %}{{ c|urlencode }}{% endfor %}',
+      '{% set x %}{{ text }}{% endset %}{{ x|urlencode }}',
+      '{{ text|urlencode }}',
+    ]) {
+      let expected
+      try {
+        expected = { ok: true, value: nj.renderString(t, { text }) }
+      } catch (e) {
+        expected = { ok: false, error: 'URI malformed' }
+        assert.match(e.message, /URI malformed/)
+      }
+      for (const mode of ['sync', 'async']) {
+        let actual
+        try {
+          const value = mode === 'sync' ? rj.renderString(t, { text }) : await rj.renderStringAsync(t, { text })
+          actual = { ok: true, value }
+        } catch (e) {
+          assert.match(e.message, /URI malformed/)
+          actual = { ok: false, error: 'URI malformed' }
+        }
+        assert.deepEqual(actual, expected, mode + ': ' + JSON.stringify({ t, text }))
+      }
+    }
+  }
+})

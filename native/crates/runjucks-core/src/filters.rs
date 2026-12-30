@@ -1974,8 +1974,15 @@ fn apply_surrogate_filter(
             "default" | "d" => return Ok(filter_default(input, args)),
             "dump" => return Ok(filter_dump(input, args)),
             "join" => {
-                let sep = args.first().map(value_to_string).unwrap_or_default();
-                let attr = args.get(1).map(value_to_string);
+                let sep = args
+                    .first()
+                    .filter(|v| crate::render_common::is_truthy(v))
+                    .map(value_to_string)
+                    .unwrap_or_default();
+                let attr = args
+                    .get(1)
+                    .filter(|v| crate::render_common::is_truthy(v))
+                    .map(value_to_string);
                 let mut acc: Option<Value> = None;
                 for it in items {
                     let piece = match &attr {
@@ -2018,6 +2025,9 @@ fn apply_surrogate_filter(
     }
     if crate::value::surrogate_unit_of(input).is_some() {
         match name {
+            "urlencode" if !is_marked_safe(input) => {
+                return Err(RunjucksError::new("URI malformed"));
+            }
             "length" => return Ok(Value::from(1)),
             "upper" | "lower" | "capitalize" | "title" | "trim" | "string" | "first" | "last" => {
                 return Ok(input.clone())
