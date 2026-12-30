@@ -6,14 +6,13 @@ use crate::errors::Result;
 use crate::render_common::{
     iterable_empty, iterable_from_value, resolve_plain_value_or_attr_chain_ref, Iterable,
 };
-use crate::renderer::{CtxStack, RenderState};
+use crate::renderer::{Binding, CtxStack, RenderState};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use super::eval::eval_to_value_async;
 use super::nodes::render_children_into_async;
-
-
 
 pub(super) async fn render_for_async_into(
     env: &Environment,
@@ -25,74 +24,189 @@ pub(super) async fn render_for_async_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    let v = eval_to_value_async(env, state, iter_expr, stack).await?;
-    let it = iterable_from_value(v);
-    if iterable_empty(&it) {
-        return if let Some(eb) = else_body {
-            render_children_into_async(env, state, eb, stack, out).await
-        } else {
-            Ok(())
-        };
-    }
-
-    stack.push_frame();
-
-    match (vars, it) {
-        (ForVars::Single(x), Iterable::Rows(items)) => {
-            let len = items.len();
-            out.reserve(len.saturating_mul(16));
-            stack.push_loop_frame(len);
-            for (i, item) in items.into_iter().enumerate() {
-                stack.set_loop_index(i);
-                stack.set_local(x, item);
-                render_children_into_async(env, state, body, stack, out).await?;
-            }
-            stack.pop_loop_frame();
-        }
-        (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
-            let len = rows.len();
-            out.reserve(len.saturating_mul(16));
-            stack.push_loop_frame(len);
-            for (i, row) in rows.into_iter().enumerate() {
-                stack.set_loop_index(i);
-                if let Value::Array(cols) = row {
-                    for (u, name) in names.iter().enumerate() {
-                        let cell = cols.get(u).cloned().unwrap_or(Value::Null);
-                        stack.set_local(name, cell);
-                    }
-                } else {
-                    for name in names {
-                        stack.set_local(name, Value::Null);
-                    }
+    // Zero-copy fast path: iterating a root context array binds each element by
+    // (root, key, index) instead of deep-cloning the array and every element.
+    if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
+        // An active lazy loop (the metadata object) shadows a root binding named loop.
+        let lazy_loop_shadows_root =
+            var_name == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some();
+        if let (false, Some(Binding::RootKey { root, key })) =
+            (lazy_loop_shadows_root, stack.get_binding(var_name))
+        {
+            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+                let len = items.len();
+                if len == 0 {
+                    return if let Some(eb) = else_body {
+                        render_children_into_async(env, state, eb, stack, out).await
+                    } else {
+                        Ok(())
+                    };
                 }
-                render_children_into_async(env, state, body, stack, out).await?;
+                stack.push_frame_with_capacity(1);
+                out.reserve(len.saturating_mul(16));
+                stack.push_loop_frame(len);
+                for i in 0..len {
+                    stack.set_loop_index(i);
+                    stack.set_local_root_array_elem(x, &root, &key, i);
+                    render_children_into_async(env, state, body, stack, out).await?;
+                }
+                stack.pop_loop_frame();
+                stack.pop_frame();
+                return Ok(());
             }
-            stack.pop_loop_frame();
-        }
-        (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
-            let len = pairs.len();
-            out.reserve(len.saturating_mul(16));
-            stack.push_loop_frame(len);
-            for (i, (k, v)) in pairs.into_iter().enumerate() {
-                stack.set_loop_index(i);
-                stack.set_local(&names[0], Value::String(k));
-                stack.set_local(&names[1], v);
-                render_children_into_async(env, state, body, stack, out).await?;
-            }
-            stack.pop_loop_frame();
-        }
-        (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
-            stack.pop_frame();
-            return if let Some(eb) = else_body {
-                render_children_into_async(env, state, eb, stack, out).await
-            } else {
-                Ok(())
-            };
         }
     }
 
-    stack.pop_frame();
-    Ok(())
+    let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
+    match Arc::try_unwrap(shared) {
+        Ok(v) => {
+            let it = iterable_from_value(v);
+            if iterable_empty(&it) {
+                return if let Some(eb) = else_body {
+                    render_children_into_async(env, state, eb, stack, out).await
+                } else {
+                    Ok(())
+                };
+            }
+
+            stack.push_frame();
+
+            match (vars, it) {
+                (ForVars::Single(x), Iterable::Rows(items)) => {
+                    let len = items.len();
+                    out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
+                    for (i, item) in items.into_iter().enumerate() {
+                        stack.set_loop_index(i);
+                        stack.set_local(x, item);
+                        render_children_into_async(env, state, body, stack, out).await?;
+                    }
+                    stack.pop_loop_frame();
+                }
+                (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
+                    let len = rows.len();
+                    out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
+                    for (i, row) in rows.into_iter().enumerate() {
+                        stack.set_loop_index(i);
+                        if let Value::Array(cols) = row {
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else {
+                            for name in names {
+                                stack.set_local(name, Value::Null);
+                            }
+                        }
+                        render_children_into_async(env, state, body, stack, out).await?;
+                    }
+                    stack.pop_loop_frame();
+                }
+                (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
+                    let len = pairs.len();
+                    out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
+                    for (i, (k, v)) in pairs.into_iter().enumerate() {
+                        stack.set_loop_index(i);
+                        stack.set_local(&names[0], Value::String(k));
+                        stack.set_local(&names[1], v);
+                        render_children_into_async(env, state, body, stack, out).await?;
+                    }
+                    stack.pop_loop_frame();
+                }
+                (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
+                    stack.pop_frame();
+                    return if let Some(eb) = else_body {
+                        render_children_into_async(env, state, eb, stack, out).await
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+
+            stack.pop_frame();
+            Ok(())
+        }
+        Err(arc_v) => {
+            // The iterable is still shared with a context binding: bind array
+            // elements by index instead of cloning them.
+            let empty = match arc_v.as_ref() {
+                Value::Array(a) => a.is_empty(),
+                Value::Object(o) => o.is_empty(),
+                _ => true,
+            };
+            if empty {
+                return if let Some(eb) = else_body {
+                    render_children_into_async(env, state, eb, stack, out).await
+                } else {
+                    Ok(())
+                };
+            }
+
+            stack.push_frame();
+
+            match (vars, arc_v.as_ref()) {
+                (ForVars::Single(x), Value::Array(items)) => {
+                    let len = items.len();
+                    out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
+                    for i in 0..len {
+                        stack.set_loop_index(i);
+                        stack.set_local_array_elem(x, &arc_v, i);
+                        render_children_into_async(env, state, body, stack, out).await?;
+                    }
+                    stack.pop_loop_frame();
+                }
+                (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
+                    let len = rows.len();
+                    out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
+                    for (i, row) in rows.iter().enumerate() {
+                        stack.set_loop_index(i);
+                        if let Value::Array(cols) = row {
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else {
+                            for name in names {
+                                stack.set_local(name, Value::Null);
+                            }
+                        }
+                        render_children_into_async(env, state, body, stack, out).await?;
+                    }
+                    stack.pop_loop_frame();
+                }
+                (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
+                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    let len = keys.len();
+                    out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
+                    for (i, k) in keys.into_iter().enumerate() {
+                        stack.set_loop_index(i);
+                        let v = obj.get(k).cloned().unwrap_or(Value::Null);
+                        stack.set_local(&names[0], Value::String(k.to_string()));
+                        stack.set_local(&names[1], v);
+                        render_children_into_async(env, state, body, stack, out).await?;
+                    }
+                    stack.pop_loop_frame();
+                }
+                (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
+                    stack.pop_frame();
+                    return if let Some(eb) = else_body {
+                        render_children_into_async(env, state, eb, stack, out).await
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+
+            stack.pop_frame();
+            Ok(())
+        }
+    }
 }
 
 pub(super) async fn render_switch_async_into(
