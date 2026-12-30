@@ -43,6 +43,9 @@ const FACTORY: &str = r#"
       for (let i = 0; i < v.length; i++) v[i] = restore(v[i]);
       return v;
     }
+    if (has(v, '__runjucks_json_array') && Array.isArray(v.__runjucks_json_array)) {
+      return restore(v.__runjucks_json_array);
+    }
     if (has(v, '__runjucks_undefined') && v.__runjucks_undefined === true) return undefined;
     if (has(v, '__runjucks_nonfinite')) {
       switch (v.__runjucks_nonfinite) {
@@ -74,6 +77,10 @@ const FACTORY: &str = r#"
       return copy(re, v, ['__runjucks_regexp', 'pattern', 'flags']);
     }
     for (const k of Object.keys(v)) {
+      if (k === '__runjucks_tojson' || k === '__runjucks_tojson_undefined' || k === '__runjucks_tojson_error') {
+        delete v[k];
+        continue;
+      }
       const restored = restore(v[k]);
       if (!Object.is(restored, v[k])) set(v, k, restored);
     }

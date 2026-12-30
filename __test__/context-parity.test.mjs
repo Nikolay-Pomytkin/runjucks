@@ -1137,3 +1137,34 @@ test('random reads SafeString index properties rather than characters', async ()
     }
   }
 })
+
+test('dump preserves custom JSON serialization', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    () => ({ a: 1, toJSON() { return { b: 2 } } }),
+    () => ({ z: { a: 1, toJSON() { return { b: 2 } } } }),
+    () => [{ a: 1, toJSON() { return 7 } }],
+    () => Buffer.from('hi'),
+    () => ({ toJSON() { return undefined } }),
+    () => ({ nested: { toJSON() { return undefined } }, b: 2 }),
+    () => Object.assign([1, 2], { toJSON() { return 'arr' } }),
+    () => Object.assign(new Date('2020-01-01T00:00:00Z'), { toJSON() { return 'custom' } }),
+  ]
+  for (const make of cases) {
+    for (const t of ['[{{ x | dump }}]', '[{{ x | dump(2) }}]']) {
+      const want = expected.renderString(t, { x: make() })
+      const sync = actual.renderString(t, { x: make() })
+      const asyncResult = await actual.renderStringAsync(t, { x: make() })
+      const sortKeys = (v) => Array.isArray(v) ? v.map(sortKeys) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v)
+      const norm = (s) => {
+        try { return JSON.stringify(sortKeys(JSON.parse(s.slice(1, -1)))) } catch { return s }
+      }
+      assert.equal(norm(sync), norm(want), t)
+      assert.equal(norm(asyncResult), norm(want), t + ' (async)')
+    }
+  }
+  const x = Object.assign([1, 2], { toJSON() { return 'arr' } })
+  assert.equal(actual.renderString('{% for i in x %}{{ i }},{% endfor %}', { x }), '1,2,')
+  assert.equal(await actual.renderStringAsync('{% for i in x %}{{ i }},{% endfor %}', { x }), '1,2,')
+})

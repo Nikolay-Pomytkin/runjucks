@@ -234,6 +234,9 @@ pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
+        Value::Object(_) if crate::value::json_array_items(&v).is_some() => {
+            Iterable::Rows(crate::value::json_array_items(&v).cloned().unwrap_or_default())
+        }
         Value::Object(_)
             if crate::value::is_undefined_value(&v)
                 || crate::value::nonfinite_kind(&v).is_some() =>
@@ -1274,6 +1277,15 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
     use crate::value::undefined_value;
     if is_undefined_value(base) || base.is_null() {
         return undefined_value();
+    }
+    if let Some(a) = crate::value::json_array_items(base) {
+        let k = crate::value::js_to_string(key);
+        if k == "length" {
+            return json!(a.len());
+        }
+        return canonical_index(&k)
+            .and_then(|i| a.get(i).cloned())
+            .unwrap_or_else(undefined_value);
     }
     match base {
         Value::Array(a) => {

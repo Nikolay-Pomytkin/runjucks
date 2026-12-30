@@ -8,17 +8,27 @@ use runjucks_core::value::{
     mark_boxed, mark_safe, nonfinite_value, undefined_value, RJ_BOXED, RJ_REGEXP,
 };
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::ptr;
 
 /// Internal marker for a JS `Date` passed in the render context.
 /// Shape: `{ "__runjucks_date": <Date.prototype.toString()>, "iso": <toISOString() | null> }`.
 pub const RJ_DATE: &str = "__runjucks_date";
 
+
+/// Marker holding the result of JSON.stringify for a context value whose toJSON is callable.
+/// dump uses it; ordinary lookups ignore it.
+pub const RJ_TOJSON: &str = "__runjucks_tojson_ref";
+/// Converted elements of an array that defines toJSON, kept so non-dump uses stay array-like.
+pub const RJ_JSON_ARRAY: &str = "__runjucks_json_array";
+
 /// Render context argument. Accepts any JS value and converts it like Nunjucks would see it.
 pub struct JsContext(pub Value);
 
 impl FromNapiValue for JsContext {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
+        install_tojson_hook();
+        clear_tojson_refs(env);
         let mut c = Converter {
             env,
             stack: Vec::new(),
@@ -601,7 +611,7 @@ impl Converter {
             self.stack.pop();
             return match failure {
                 Some(e) => Err(e),
-                None => Ok(Value::Array(out)),
+                None => unsafe { self.capture_to_json(obj, Value::Array(out)) },
             };
         }
 
@@ -614,14 +624,42 @@ impl Converter {
                 self.enter(obj)?;
                 let result = unsafe { self.with_extra_properties(obj, v) };
                 self.stack.pop();
-                return result;
+                return match result {
+                    Ok(v) => unsafe { self.capture_to_json(obj, v) },
+                    Err(e) => Err(e),
+                };
             }
         }
 
         self.enter(obj)?;
         let result = unsafe { self.convert_plain_object(obj) };
         self.stack.pop();
-        result
+        match result {
+            Ok(v) => unsafe { self.capture_to_json(obj, v) },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// If obj.toJSON is callable, keep a reference so dump can call JSON.stringify later.
+    /// Conversion itself must not call toJSON: Nunjucks only does that from dump.
+    unsafe fn capture_to_json(&mut self, obj: sys::napi_value, converted: Value) -> Result<Value> {
+        let env = self.env;
+        let mut key = ptr::null_mut();
+        if unsafe { sys::napi_create_string_utf8(env, c"toJSON".as_ptr(), 6, &mut key) }
+            != sys::Status::napi_ok
+        {
+            return Ok(converted);
+        }
+        let mut tj = ptr::null_mut();
+        if unsafe { sys::napi_get_property(env, obj, key, &mut tj) } != sys::Status::napi_ok {
+            unsafe { clear_exception(env) };
+            return Ok(converted);
+        }
+        if unsafe { typeof_(env, tj) }.ok() != Some(7) {
+            return Ok(converted);
+        }
+        let id = remember_tojson_object(env, obj);
+        Ok(attach_tojson_ref(converted, id))
     }
 
     /// Handles SafeString, Date, RegExp, and boxed primitives. Returns Ok(None) for ordinary objects.
@@ -803,4 +841,122 @@ impl Converter {
         }
         Ok(Value::Object(map))
     }
+}
+
+unsafe fn take_exception_message(env: sys::napi_env) -> String {
+    let mut exc = ptr::null_mut();
+    if unsafe { sys::napi_get_and_clear_last_exception(env, &mut exc) } != sys::Status::napi_ok
+        || exc.is_null()
+    {
+        return "toJSON threw".into();
+    }
+    let mut msg_key = ptr::null_mut();
+    unsafe { sys::napi_create_string_utf8(env, c"message".as_ptr(), 7, &mut msg_key) };
+    let mut msg = ptr::null_mut();
+    if unsafe { sys::napi_get_property(env, exc, msg_key, &mut msg) } == sys::Status::napi_ok
+        && unsafe { typeof_(env, msg) }.ok() == Some(4)
+    {
+        if let Ok(text) = unsafe { read_js_string(env, msg) } {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    unsafe { coerce_to_string(env, exc) }.unwrap_or_else(|| "toJSON threw".into())
+}
+
+thread_local! {
+    static TOJSON_REFS: RefCell<Vec<(u64, sys::napi_ref)>> = const { RefCell::new(Vec::new()) };
+    static TOJSON_NEXT: RefCell<u64> = const { RefCell::new(1) };
+    static TOJSON_ENV: RefCell<sys::napi_env> = const { RefCell::new(ptr::null_mut()) };
+}
+
+fn remember_tojson_object(env: sys::napi_env, obj: sys::napi_value) -> u64 {
+    let mut reference = ptr::null_mut();
+    if unsafe { sys::napi_create_reference(env, obj, 1, &mut reference) } != sys::Status::napi_ok {
+        return 0;
+    }
+    TOJSON_ENV.with(|e| *e.borrow_mut() = env);
+    let id = TOJSON_NEXT.with(|n| {
+        let mut n = n.borrow_mut();
+        let id = *n;
+        *n += 1;
+        id
+    });
+    TOJSON_REFS.with(|refs| refs.borrow_mut().push((id, reference)));
+    id
+}
+
+fn attach_tojson_ref(converted: Value, id: u64) -> Value {
+    if id == 0 {
+        return converted;
+    }
+    let mut m = match converted {
+        Value::Object(m) => m,
+        Value::Array(items) => {
+            let mut m = Map::new();
+            m.insert(RJ_JSON_ARRAY.to_string(), Value::Array(items));
+            m
+        }
+        other => {
+            let mut m = Map::new();
+            m.insert(RJ_JSON_ARRAY.to_string(), other);
+            m
+        }
+    };
+    m.insert(RJ_TOJSON.to_string(), Value::Number(id.into()));
+    Value::Object(m)
+}
+
+/// Drop references retained for dump from the previous render.
+pub(crate) fn clear_tojson_refs(env: sys::napi_env) {
+    TOJSON_REFS.with(|refs| {
+        for (_, reference) in refs.borrow_mut().drain(..) {
+            unsafe { sys::napi_delete_reference(env, reference) };
+        }
+    });
+}
+
+pub(crate) fn stringify_tojson_ref(id: u64) -> std::result::Result<Option<Value>, String> {
+    let env = TOJSON_ENV.with(|e| *e.borrow());
+    if env.is_null() {
+        return Err("toJSON reference is unavailable".into());
+    }
+    let reference = TOJSON_REFS.with(|refs| {
+        refs.borrow().iter().find(|(stored, _)| *stored == id).map(|(_, r)| *r)
+    });
+    let Some(reference) = reference else {
+        return Err("toJSON reference is unavailable".into());
+    };
+    let mut obj = ptr::null_mut();
+    if unsafe { sys::napi_get_reference_value(env, reference, &mut obj) } != sys::Status::napi_ok {
+        return Err("toJSON reference is unavailable".into());
+    }
+    let mut global = ptr::null_mut();
+    unsafe { sys::napi_get_global(env, &mut global) };
+    let mut json_key = ptr::null_mut();
+    unsafe { sys::napi_create_string_utf8(env, c"JSON".as_ptr(), 4, &mut json_key) };
+    let mut json_obj = ptr::null_mut();
+    unsafe { sys::napi_get_property(env, global, json_key, &mut json_obj) };
+    let mut stringify_key = ptr::null_mut();
+    unsafe { sys::napi_create_string_utf8(env, c"stringify".as_ptr(), 9, &mut stringify_key) };
+    let mut stringify = ptr::null_mut();
+    unsafe { sys::napi_get_property(env, json_obj, stringify_key, &mut stringify) };
+    let mut ret = ptr::null_mut();
+    let status = unsafe { sys::napi_call_function(env, json_obj, stringify, 1, &obj, &mut ret) };
+    if status != sys::Status::napi_ok {
+        return Err(unsafe { take_exception_message(env) });
+    }
+    if ret.is_null() || unsafe { typeof_(env, ret) }.ok() == Some(0) {
+        return Ok(None);
+    }
+    if unsafe { typeof_(env, ret) }.ok() != Some(4) {
+        return Ok(None);
+    }
+    let text = unsafe { read_js_string(env, ret) }.map_err(|e| e.to_string())?;
+    serde_json::from_str::<Value>(&text).map(Some).map_err(|e| e.to_string())
+}
+
+pub(crate) fn install_tojson_hook() {
+    runjucks_core::filters::set_tojson_resolver(stringify_tojson_ref);
 }

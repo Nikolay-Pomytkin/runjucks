@@ -1190,19 +1190,72 @@ fn filter_center(input: &Value, args: &[Value]) -> Value {
     copy_safeness(input, format!("{sp_pre}{s}{sp_post}"))
 }
 
-fn filter_dump(input: &Value, args: &[Value]) -> Value {
+fn filter_dump(input: &Value, args: &[Value]) -> Result<Value> {
     let spaces = args
         .first()
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(0) as usize;
-    if is_undefined_value(input) {
+    if is_undefined_value(input) || tojson_is_undefined(input) {
         // JSON.stringify(undefined) is undefined, which renders as empty.
-        return Value::String(String::new());
+        return Ok(Value::String(String::new()));
+    }
+    let resolved = resolve_tojson_refs(input).map_err(RunjucksError::new)?;
+    let input = &resolved;
+    if is_undefined_value(input) {
+        return Ok(Value::String(String::new()));
     }
     let cleaned = dump_normalize(input);
     let mut s = String::new();
     dump_write(&cleaned, spaces, 0, &mut s);
-    Value::String(s)
+    Ok(Value::String(s))
+}
+
+fn tojson_is_undefined(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if o.get("__runjucks_tojson_undefined") == Some(&Value::Bool(true)))
+}
+
+fn tojson_ref(v: &Value) -> Option<u64> {
+    match v {
+        Value::Object(o) => o.get("__runjucks_tojson_ref").and_then(|x| x.as_u64()),
+        _ => None,
+    }
+}
+
+type ToJsonResolver = fn(u64) -> std::result::Result<Option<Value>, String>;
+
+static TOJSON_RESOLVER: OnceLock<ToJsonResolver> = OnceLock::new();
+
+pub fn set_tojson_resolver(resolver: ToJsonResolver) {
+    let _ = TOJSON_RESOLVER.set(resolver);
+}
+
+fn resolve_tojson_refs(v: &Value) -> std::result::Result<Value, String> {
+    if let Some(id) = tojson_ref(v) {
+        let Some(resolver) = TOJSON_RESOLVER.get() else {
+            return Ok(v.clone());
+        };
+        return match resolver(id)? {
+            Some(json) => Ok(json),
+            None => Ok(crate::value::undefined_value()),
+        };
+    }
+    match v {
+        Value::Array(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for el in a {
+                out.push(resolve_tojson_refs(el)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(o) => {
+            let mut m = serde_json::Map::new();
+            for (k, val) in o {
+                m.insert(k.clone(), resolve_tojson_refs(val)?);
+            }
+            Ok(Value::Object(m))
+        }
+        _ => Ok(v.clone()),
+    }
 }
 
 /// Serialize like `JSON.stringify`, keeping SafeString key order (`val`, `length`).
@@ -1259,11 +1312,14 @@ fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
 /// NaN/Infinity become `null`; `undefined` object properties are omitted; SafeString
 /// serializes as `{ val, length }`; RegExp as `{}`.
 fn dump_normalize(v: &Value) -> Value {
+        if tojson_is_undefined(v) {
+        return crate::value::undefined_value();
+    }
     match v {
         Value::Array(a) => Value::Array(
             a.iter()
                 .map(|el| {
-                    if is_undefined_value(el) {
+                    if is_undefined_value(el) || tojson_is_undefined(el) {
                         Value::Null
                     } else {
                         dump_normalize(el)
@@ -1314,7 +1370,7 @@ fn dump_normalize(v: &Value) -> Value {
             }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                if is_undefined_value(val) {
+                if k.starts_with("__runjucks_") || is_undefined_value(val) || tojson_is_undefined(val) {
                     continue;
                 }
                 m.insert(k.clone(), dump_normalize(val));
@@ -1726,6 +1782,23 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    let unwrapped_input;
+    let input = if name != "dump" {
+        unwrapped_input = crate::value::unwrap_json_array(input).clone();
+        &unwrapped_input
+    } else {
+        input
+    };
+    let unwrapped_args: Vec<Value>;
+    let args = if name != "dump" && args.iter().any(|a| crate::value::json_array_items(a).is_some()) {
+        unwrapped_args = args
+            .iter()
+            .map(|a| crate::value::unwrap_json_array(a).clone())
+            .collect();
+        unwrapped_args.as_slice()
+    } else {
+        args
+    };
     if let Some(f) = env.custom_filters.get(name) {
         return f(input, args);
     }
@@ -1849,7 +1922,7 @@ pub fn apply_builtin(
         "sort" => filter_sort(input, args),
         "dictsort" => filter_dictsort(input, args),
         "center" => Ok(filter_center(input, args)),
-        "dump" => Ok(filter_dump(input, args)),
+        "dump" => filter_dump(input, args),
         "list" => match boxed_string(input) {
             Some(s) => filter_list(&Value::String(s)),
             None => filter_list(input),

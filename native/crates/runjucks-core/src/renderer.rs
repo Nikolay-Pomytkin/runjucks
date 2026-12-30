@@ -2185,6 +2185,7 @@ fn render_for_into(
                 || crate::value::boxed_primitive(&arc).is_some()
                 || crate::value::is_regexp_value(&arc)
                 || crate::value::is_marked_safe(&arc)
+                || crate::value::json_array_items(&arc).is_some()
                 || crate::value::is_undefined_value(&arc)
                 || crate::value::nonfinite_kind(&arc).is_some() =>
         {

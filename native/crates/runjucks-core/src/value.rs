@@ -324,6 +324,9 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
         Value::Number(n) => out.push_str(&js_number_to_string(n)),
         Value::String(s) => out.push_str(s),
         Value::Array(a) => push_js_array_join(out, a),
+        Value::Object(_) if json_array_items(v).is_some() => {
+            push_js_array_join(out, json_array_items(v).unwrap());
+        }
         Value::Object(o) => {
             if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
                 out.push_str("undefined");
@@ -380,4 +383,25 @@ pub fn js_output_string(v: &Value) -> String {
         return String::new();
     }
     js_to_string(v)
+}
+
+/// Elements of an array that carried a callable toJSON.
+pub fn json_array_items(v: &Value) -> Option<&Vec<Value>> {
+    match v {
+        Value::Object(o) => match o.get("__runjucks_json_array") {
+            Some(Value::Array(a)) => Some(a),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn unwrap_json_array(v: &Value) -> &Value {
+    match v {
+        Value::Object(o) => match o.get("__runjucks_json_array") {
+            Some(a @ Value::Array(_)) => a,
+            _ => v,
+        },
+        _ => v,
+    }
 }
