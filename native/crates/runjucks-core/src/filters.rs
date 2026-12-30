@@ -1571,7 +1571,16 @@ fn apply_surrogate_filter(
                         ),
                     });
                 }
-                return Ok(acc.unwrap_or_else(|| Value::String(String::new())));
+                // Join always produces a plain string: preserve encoded units, but never
+                // inherit the safeness or non-string representation of a singleton element.
+                let joined = match acc {
+                    Some(v) if items.len() == 1 => {
+                        crate::value::concat_values(&Value::String(String::new()), &v)
+                    }
+                    Some(v) => v,
+                    None => Value::String(String::new()),
+                };
+                return Ok(joined);
             }
             _ => {}
         }

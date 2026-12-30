@@ -214,4 +214,60 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     await assertSame("{% for c in '😀' %}{{ ([c]|first) == c }}|{{ ([c]|sort|first) == c }}{% endfor %}")
     await assertSame('{% set x %}😀{% endset %}{{ [x]|join }}|{{ [x]|first == x }}')
   })
+
+  test('macro definitions inside a macro do not overwrite the caller root', async () => {
+    const def = '{% macro a() %}B{% endmacro %}'
+    const innerBodies = [
+      def,
+      '{% if true %}' + def + '{% endif %}',
+      '{% if false %}x{% elif true %}' + def + '{% endif %}',
+      '{% if false %}x{% else %}' + def + '{% endif %}',
+      '{% switch 1 %}{% case 1 %}' + def + '{% endswitch %}',
+      '{% switch 2 %}{% case 1 %}x{% default %}' + def + '{% endswitch %}',
+      '{% block b %}{% endblock %}' + def,
+    ]
+    for (const body of innerBodies) {
+      const t = '{% macro a() %}A{% endmacro %}{% macro outer() %}' + body +
+        '{{ a() }}{% endmacro %}{{ outer() }}|{{ a() }}'
+      const { nj, rj, renv } = renderBoth(t)
+      assert.equal(nj, 'B|A', t)
+      assert.equal(rj, 'B|A', t)
+      assert.equal(await renv.renderStringAsync(t, {}), 'B|A', 'async ' + t)
+    }
+    await assertSame('{% macro a() %}A{% endmacro %}{% macro c() %}{{ caller() }}{% endmacro %}{% macro outer() %}{% call c() %}' + def + '{{ a() }}{% endcall %}{% endmacro %}{{ outer() }}|{{ a() }}')
+    for (const body of [
+      '{% for i in [1] %}' + def + '{% endfor %}',
+      '{% for i in [] %}x{% else %}' + def + '{% endfor %}',
+      '{% block b %}' + def + '{% endblock %}',
+    ]) {
+      const t = '{% macro a() %}A{% endmacro %}{% macro outer() %}' + body +
+        '{% endmacro %}{{ outer() }}|{{ a() }}'
+      await assertSame(t)
+    }
+  })
+
+  test('joining a singleton encoded value clears its HTML safeness', async () => {
+    const m = '{% macro m() %}<b>{{ icon }}</b>{% endmacro %}'
+    for (const icon of ['\uE000', 'x', '\u0001']) {
+      for (const expr of [
+        "[m()] | join",
+        "[m()] | join(',')",
+        "[m(), m()] | join(',')",
+      ]) {
+        const t = m + '{{ ' + expr + ' }}'
+        const { nj, rj, renv } = renderBoth(t, { icon }, { autoescape: true })
+        const one = '&lt;b&gt;' + icon + '&lt;/b&gt;'
+        const expected = expr.includes('m(), m()') ? one + ',' + one : one
+        assert.equal(nj, expected, t)
+        assert.equal(rj, expected, t)
+        assert.equal(await renv.renderStringAsync(t, { icon }), expected, 'async ' + t)
+      }
+      await assertSame(m + '{{ m() }}|{{ [m()] | join | safe }}', { icon }, { autoescape: true })
+      await assertSame(m + '{{ [m()] | join }}', { icon }, { autoescape: false })
+    }
+    await assertSame(
+      "{% for c in '😀' %}{{ [c] | join }}{% endfor %}{% set x %}<b>😀</b>{% endset %}{{ [x] | join }}",
+      {},
+    )
+  })
 })

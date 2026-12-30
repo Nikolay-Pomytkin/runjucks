@@ -2104,9 +2104,11 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
-        Node::Text(_) | Node::MacroDef(_) => false,
+        Node::Text(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
-        Node::Set { .. }
+        // Macro definitions write bindings, so the enclosing macro needs its own scope.
+        Node::MacroDef(_)
+        | Node::Set { .. }
         | Node::Include { .. }
         | Node::Import { .. }
         | Node::FromImport { .. }
