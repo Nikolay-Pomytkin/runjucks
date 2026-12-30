@@ -145,7 +145,7 @@ pub(super) async fn render_switch_async_into(
                     }
                 }
             };
-            if case_val.as_ref() == disc.as_ref() {
+            if crate::render_common::js_strict_eq(case_val.as_ref(), disc.as_ref()) {
                 start = Some(i);
                 break;
             }

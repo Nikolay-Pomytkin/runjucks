@@ -277,6 +277,17 @@ pub fn js_number_to_string(n: &serde_json::Number) -> String {
         if f.is_finite() && (1e-6..1e-5).contains(&a) {
             return format!("{f}");
         }
+        // Whole-number floats (`1.0`) print like JS `String(1.0)` → "1"; `serde_json` keeps
+        // the `.0`. Only floats reach here with a fractional marker, and JS switches to
+        // exponential notation at 1e21 (which `serde_json` already does).
+        if n.as_i64().is_none() && n.as_u64().is_none() && f.is_finite() && f.fract() == 0.0 {
+            if f == 0.0 {
+                return "0".to_string();
+            }
+            if a < 1e21 {
+                return format!("{f}");
+            }
+        }
     }
     n.to_string()
 }

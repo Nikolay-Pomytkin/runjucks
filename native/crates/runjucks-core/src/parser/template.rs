@@ -905,53 +905,75 @@ fn parse_switch_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
     let rest = strip_keyword_prefix(body, &["switch"])?;
     let expr = parse_expr(rest)?;
     *i += 1;
+    // Content before the first `case` / `default` is dropped (Nunjucks `parseSwitch`).
+    while *i < tokens.len()
+        && !matches!(peek_tag_keyword(tokens, *i, ctx), Some("case" | "default" | "endswitch"))
+    {
+        parse_node(tokens, i, ctx)?;
+    }
     let mut cases: Vec<SwitchCase> = Vec::new();
     let mut default_body: Option<Vec<Node>> = None;
-    loop {
-        if *i >= tokens.len() {
+    // Nunjucks always parses the first branch as a `case`: a leading `{% default %}` becomes a
+    // case whose condition is the variable `default` (and its body is not a default branch).
+    if matches!(peek_tag_keyword(tokens, *i, ctx), Some("case" | "default")) {
+        loop {
+            let Token::Tag(b) = &tokens[*i] else {
+                return Err(RunjucksError::new("internal parse state"));
+            };
+            let cond = if peek_tag_keyword(tokens, *i, ctx) == Some("case") {
+                parse_expr(strip_keyword_prefix(b, &["case"])?)?
+            } else {
+                if !strip_keyword_prefix(b, &["default"])?.is_empty() {
+                    return Err(RunjucksError::new("unexpected content after `default`"));
+                }
+                Expr::Variable("default".to_string())
+            };
+            *i += 1;
+            let body = parse_until_tags(tokens, i, &["case", "default", "endswitch"], ctx)?;
+            cases.push(SwitchCase { cond, body });
+            if *i >= tokens.len() {
+                return Err(RunjucksError::new(
+                    "unclosed `{% switch %}`: missing `{% endswitch %}`",
+                ));
+            }
+            if peek_tag_keyword(tokens, *i, ctx) != Some("case") {
+                break;
+            }
+        }
+    }
+    if *i >= tokens.len() {
+        return Err(RunjucksError::new(
+            "unclosed `{% switch %}`: missing `{% endswitch %}`",
+        ));
+    }
+    match peek_tag_keyword(tokens, *i, ctx) {
+        Some("default") => {
+            let Token::Tag(b) = &tokens[*i] else {
+                return Err(RunjucksError::new("internal parse state"));
+            };
+            if !strip_keyword_prefix(b, &["default"])?.is_empty() {
+                return Err(RunjucksError::new("unexpected content after `default`"));
+            }
+            *i += 1;
+            // The default body runs until `{% endswitch %}`; a `case`/`default` inside it is an
+            // unexpected tag, as in Nunjucks.
+            default_body = Some(parse_until_tags(tokens, i, &["endswitch"], ctx)?);
+            expect_tag(tokens, i, &["endswitch"], ctx)?;
+        }
+        Some("endswitch") => {
+            *i += 1;
+        }
+        _ => {
             return Err(RunjucksError::new(
                 "unclosed `{% switch %}`: missing `{% endswitch %}`",
             ));
         }
-        let kw = peek_tag_keyword(tokens, *i, ctx)
-            .ok_or_else(|| RunjucksError::new("expected tag inside `switch`"))?;
-        match kw {
-            "case" => {
-                let Token::Tag(b) = &tokens[*i] else {
-                    return Err(RunjucksError::new("internal parse state"));
-                };
-                let r = strip_keyword_prefix(b, &["case"])?;
-                let cond = parse_expr(r)?;
-                *i += 1;
-                let body = parse_until_tags(tokens, i, &["case", "default", "endswitch"], ctx)?;
-                cases.push(SwitchCase { cond, body });
-            }
-            "default" => {
-                *i += 1;
-                let body = parse_until_tags(tokens, i, &["endswitch"], ctx)?;
-                default_body = Some(body);
-                expect_tag(tokens, i, &["endswitch"], ctx)?;
-                return Ok(Node::Switch {
-                    expr,
-                    cases,
-                    default_body,
-                });
-            }
-            "endswitch" => {
-                *i += 1;
-                return Ok(Node::Switch {
-                    expr,
-                    cases,
-                    default_body,
-                });
-            }
-            _ => {
-                return Err(RunjucksError::new(format!(
-                    "unexpected tag `{kw}` inside `switch`"
-                )));
-            }
-        }
     }
+    Ok(Node::Switch {
+        expr,
+        cases,
+        default_body,
+    })
 }
 
 fn parse_extends_stmt(tokens: &[Token], i: &mut usize, _ctx: &ParseCtx<'_>) -> Result<Node> {

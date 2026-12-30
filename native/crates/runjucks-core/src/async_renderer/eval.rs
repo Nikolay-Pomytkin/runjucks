@@ -276,6 +276,7 @@ async fn eval_to_value_inner(
                 let v = eval_to_value_async(env, state, expr, stack).await?;
                 Ok(json_num(js_to_number(&v)))
             }
+            UnaryOp::Group => eval_to_value_async(env, state, expr, stack).await,
         },
         Expr::Binary { op, left, right } => match op {
             BinOp::Add => {
@@ -283,11 +284,34 @@ async fn eval_to_value_inner(
                     .await
             }
             BinOp::Concat => {
-                let a = eval_to_value_async(env, state, left, stack).await?;
-                let b = eval_to_value_async(env, state, right, stack).await?;
-                let mut s = crate::value::js_to_string(&a);
-                s.push_str(&crate::value::js_to_string(&b));
-                Ok(Value::String(s))
+                if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
+                    let mut acc = Value::String(crate::value::js_to_string(
+                        &eval_to_value_async(env, state, left, stack).await?,
+                    ));
+                    for step in steps {
+                        match step {
+                            crate::render_common::ConcatChainStep::First(e) => {
+                                let v = eval_to_value_async(env, state, e, stack).await?;
+                                acc = crate::render_common::concat_chain_add(acc, &v);
+                            }
+                            crate::render_common::ConcatChainStep::Add(e) => {
+                                let v = eval_to_value_async(env, state, e, stack).await?;
+                                acc = crate::render_common::concat_chain_add(acc, &v);
+                            }
+                            crate::render_common::ConcatChainStep::Sub(e) => {
+                                let v = eval_to_value_async(env, state, e, stack).await?;
+                                acc = crate::render_common::concat_chain_sub(&acc, &v);
+                            }
+                        }
+                    }
+                    Ok(acc)
+                } else {
+                    let a = eval_to_value_async(env, state, left, stack).await?;
+                    let b = eval_to_value_async(env, state, right, stack).await?;
+                    let mut s = crate::value::js_to_string(&a);
+                    s.push_str(&crate::value::js_to_string(&b));
+                    Ok(Value::String(s))
+                }
             }
             BinOp::Sub => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
@@ -560,33 +584,13 @@ async fn eval_to_value_inner(
                         return Ok(undefined_value());
                     }
                     match idx_e {
-                        Expr::Literal(Value::Number(n)) => {
-                            let idx = n
-                                .as_u64()
-                                .or_else(|| n.as_f64().map(|x| x as u64))
-                                .unwrap_or(0) as usize;
-                            match base_val.as_ref() {
-                                Value::Array(a) => {
-                                    return Ok(a.get(idx).cloned().unwrap_or_else(undefined_value));
-                                }
-                                v if matches!(crate::value::boxed_primitive(v), Some(Value::String(_))) => {
-                                    return Ok(crate::value::boxed_string_numeric_index(v, n)
-                                        .unwrap_or_else(undefined_value));
-                                }
-                                _ => return Ok(undefined_value()),
-                            }
+                        Expr::Literal(k @ (Value::Number(_) | Value::String(_))) => {
+                            return Ok(crate::render_common::js_member_lookup_in_state(
+                                state,
+                                base_val.as_ref(),
+                                k,
+                            ));
                         }
-                        Expr::Literal(Value::String(k)) => match base_val.as_ref() {
-                            Value::Object(o) => {
-                                if let Some(v) =
-                                    crate::globals::dynamic_property(state, base_val.as_ref(), k)
-                                {
-                                    return Ok(v);
-                                }
-                                return Ok(o.get(k).cloned().or_else(|| crate::value::safe_string_attr(base_val.as_ref(), k)).unwrap_or_else(undefined_value));
-                            }
-                            _ => return Ok(undefined_value()),
-                        },
                         _ => {}
                     }
                 }
@@ -595,27 +599,7 @@ async fn eval_to_value_inner(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value_async(env, state, idx_e, stack).await?;
-                match (&b, &i) {
-                    (Value::Array(a), Value::Number(n)) => {
-                        let idx = n
-                            .as_u64()
-                            .or_else(|| n.as_f64().map(|x| x as u64))
-                            .unwrap_or(0) as usize;
-                        Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
-                    }
-                    (Value::Object(_), Value::Number(n))
-                        if matches!(crate::value::boxed_primitive(&b), Some(Value::String(_))) =>
-                    {
-                        Ok(crate::value::boxed_string_numeric_index(&b, n).unwrap_or_else(undefined_value))
-                    }
-                    (Value::Object(o), Value::String(k)) => {
-                        if let Some(v) = crate::globals::dynamic_property(state, &b, k) {
-                            return Ok(v);
-                        }
-                        Ok(o.get(k).cloned().or_else(|| crate::value::safe_string_attr(&b, k)).unwrap_or_else(undefined_value))
-                    }
-                    _ => Ok(undefined_value()),
-                }
+                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(
