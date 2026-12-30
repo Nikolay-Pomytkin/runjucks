@@ -135,18 +135,10 @@ impl JsFnRef {
         if vtype == 0 {
             return Ok(Some(runjucks_core::value::undefined_value()));
         }
-        // napi_object = 6
-        if vtype != 6 || !Self::is_nunjucks_safe_string(env, ret) {
-            return Ok(None);
-        }
-        let Some(val) = Self::get_named(env, ret, "val") else {
-            return Ok(None);
-        };
-        let s = serde_json::Value::from_napi_value(env, val)?;
-        Ok(Some(match s {
-            serde_json::Value::String(s) => runjucks_core::value::mark_safe(s),
-            other => other,
-        }))
+        // SafeString results, including extra enumerable properties, are converted by
+        // context::callback_return so identity filters keep those properties.
+        let _ = ret;
+        Ok(None)
     }
 
     unsafe fn get_named(

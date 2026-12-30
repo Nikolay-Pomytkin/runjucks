@@ -323,8 +323,7 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
         return filter_batch(&Value::String(s), args);
     }
     if is_marked_safe(input) {
-        // SafeString has no `length`, so the loop never runs.
-        return Ok(Value::Array(vec![]));
+        return filter_batch(&Value::Array(safe_string_index_values(input)), args);
     }
     let owned;
     let arr: &[Value] = match input {
@@ -416,6 +415,12 @@ fn filter_first(input: &Value) -> Result<Value> {
     if is_nullish(input) {
         return Err(type_error("first"));
     }
+    if is_marked_safe(input) {
+        return Ok(safe_string_index_values(input)
+            .into_iter()
+            .next()
+            .unwrap_or_else(crate::value::undefined_value));
+    }
     if let Value::String(s) = input {
         return Ok(utf16_units(s).into_iter().next().unwrap_or(Value::Null));
     }
@@ -430,6 +435,12 @@ fn filter_last(input: &Value) -> Result<Value> {
     if is_nullish(input) {
         return Err(type_error("last"));
     }
+    if is_marked_safe(input) {
+        return Ok(safe_string_index_values(input)
+            .into_iter()
+            .last()
+            .unwrap_or_else(crate::value::undefined_value));
+    }
     if let Value::String(s) = input {
         return Ok(utf16_units(s).into_iter().last().unwrap_or(Value::Null));
     }
@@ -442,8 +453,9 @@ fn filter_last(input: &Value) -> Result<Value> {
 
 fn filter_reverse(input: &Value) -> Value {
     if is_marked_safe(input) {
-        // SafeString is an object without `length`: `lib.map` yields [].
-        return Value::Array(vec![]);
+        let mut values = safe_string_index_values(input);
+        values.reverse();
+        return Value::Array(values);
     }
     match input {
         Value::String(s) => {
@@ -714,6 +726,56 @@ fn striptags_preserve_linebreaks_nunjucks(s: &str) -> String {
     re_nl.replace_all(&res, "\n\n").into_owned()
 }
 
+/// Own enumerable properties of a SafeString, in Nunjucks insertion order:
+/// array indices, then val, length, then other properties.
+fn safe_string_entries(input: &Value) -> Vec<(String, Value)> {
+    let Value::Object(o) = input else {
+        return Vec::new();
+    };
+    let s = value_to_string_raw(input);
+    let index = |k: &str| -> Option<u32> {
+        k.parse::<u32>()
+            .ok()
+            .filter(|i| *i != u32::MAX && i.to_string() == k)
+    };
+    let mut indices: Vec<(u32, String, Value)> = Vec::new();
+    let mut extras: Vec<(String, Value)> = Vec::new();
+    for (k, v) in o {
+        if k.starts_with("__runjucks_") || k == "val" || k == "length" {
+            continue;
+        }
+        if let Some(i) = index(k) {
+            indices.push((i, k.clone(), v.clone()));
+        } else {
+            extras.push((k.clone(), v.clone()));
+        }
+    }
+    indices.sort_by_key(|(i, _, _)| *i);
+    let mut out: Vec<(String, Value)> = indices
+        .into_iter()
+        .map(|(_, k, v)| (k, v))
+        .collect();
+    out.push(("val".to_string(), Value::String(s.to_string())));
+    out.push((
+        "length".to_string(),
+        Value::Number(s.encode_utf16().count().into()),
+    ));
+    out.extend(extras);
+    out
+}
+
+/// Values Nunjucks reads with obj[i] for i in 0..length on a SafeString.
+fn safe_string_index_values(input: &Value) -> Vec<Value> {
+    let len = value_to_string_raw(input).encode_utf16().count();
+    let obj = input.as_object();
+    (0..len)
+        .map(|i| {
+            obj.and_then(|o| o.get(&i.to_string()).cloned())
+                .unwrap_or_else(crate::value::undefined_value)
+        })
+        .collect()
+}
+
 fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
     let enc = |v: &Value| encode_uri_component(&crate::value::js_to_string(v));
     let undef = crate::value::undefined_value();
@@ -748,13 +810,12 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
         _ if boxed_string(input).is_some() => {
             Value::String(encode_uri_component(&boxed_string(input).unwrap_or_default()))
         }
-        Value::Object(o) if is_marked_safe(input) => {
-            let val = o.get(crate::value::RJ_SAFE).cloned().unwrap_or(Value::Null);
-            let len = crate::value::js_to_string(&val).encode_utf16().count();
-            Value::String(format!(
-                "val={}&length={len}",
-                enc(&val)
-            ))
+        Value::Object(_) if is_marked_safe(input) => {
+            let parts: Vec<String> = safe_string_entries(input)
+                .into_iter()
+                .map(|(k, v)| format!("{}={}", enc(&Value::String(k)), enc(&v)))
+                .collect();
+            Value::String(parts.join("&"))
         }
         Value::Object(o) => {
             let is_date = crate::value::date_display(input).is_some();
@@ -955,7 +1016,7 @@ fn filter_int(input: &Value, args: &[Value]) -> Value {
 
 fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
     if is_marked_safe(input) {
-        return Ok(Value::Array(vec![]));
+        return filter_sort(&Value::Array(safe_string_index_values(input)), args);
     }
     let Some(arr) = string_units_or_array(input) else {
         return Ok(Value::Array(vec![]));
@@ -1026,12 +1087,32 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
         return Err(RunjucksError::new("dictsort filter: val must be an object"));
     }
     if is_marked_safe(input) {
-        // SafeString own/prototype keys in Nunjucks: length, toString, val, valueOf.
-        let raw = value_to_string_raw(input);
-        return Ok(Value::Array(vec![
-            Value::Array(vec![Value::String("length".into()), json!(raw.encode_utf16().count())]),
-            Value::Array(vec![Value::String("val".into()), Value::String(raw.into_owned())]),
-        ]));
+        let case_sensitive = args
+            .first()
+            .map(|v| v.as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        let by_value = args
+            .get(1)
+            .map(|v| value_to_string(v) == "value")
+            .unwrap_or(false);
+        let mut pairs = safe_string_entries(input);
+        pairs.sort_by(|(k1, v1), (k2, v2)| {
+            if by_value {
+                compare_sort_keys(v1, v2, case_sensitive)
+            } else {
+                let (mut a, mut b) = (k1.clone(), k2.clone());
+                if !case_sensitive {
+                    a = a.to_lowercase();
+                    b = b.to_lowercase();
+                }
+                a.cmp(&b)
+            }
+        });
+        let out = pairs
+            .into_iter()
+            .map(|(k, v)| Value::Array(vec![Value::String(k), v]))
+            .collect();
+        return Ok(Value::Array(out));
     }
     let Value::Object(o) = input else {
         return Err(RunjucksError::new("dictsort filter: val must be an object"));

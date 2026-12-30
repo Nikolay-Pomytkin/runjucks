@@ -117,8 +117,13 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
                 return Ok(s.contains(&frag));
             }
             if crate::value::is_marked_safe(container) {
-                let frag = crate::value::js_to_string(key);
-                return Ok(crate::value::value_to_string_raw(container).contains(&frag));
+                // SafeString is an object: membership checks property names, not substrings.
+                let k = crate::value::js_to_string(key);
+                const SAFE_PROTO: [&str; 4] = ["toString", "valueOf", "constructor", "hasOwnProperty"];
+                return Ok(k == "val"
+                    || k == "length"
+                    || o.contains_key(&k)
+                    || SAFE_PROTO.contains(&k.as_str()));
             }
             let k = crate::value::js_to_string(key);
             const PROTO: [&str; 12] = [

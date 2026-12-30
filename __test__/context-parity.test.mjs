@@ -1070,3 +1070,46 @@ test('dump preserves extra SafeString properties (sync and async)', async () => 
     }
   }
 })
+
+test('SafeString extra properties survive callback returns and enumerating filters', async () => {
+  const make = (Safe) => Object.assign(new Safe('<ab>'), { label: 'hello', zeta: 1, 2: 'two' })
+  for (const autoescape of [false, true]) {
+    const actual = rjEnv(autoescape)
+    const expected = njEnv(autoescape)
+    actual.addFilter('id', (x) => x)
+    expected.addFilter('id', (x) => x)
+    actual.addAsyncFilter('aid', (x) => x)
+    for (const Safe of [NjSafe, RjSafe]) {
+      const templates = [
+        '{{ (x | id).label }}|{{ (x | id).zeta }}|{{ (x | id)[2] }}',
+        '{{ x | urlencode }}',
+        '{{ x | dictsort | dump }}',
+        '{{ x | list | dump }}',
+        '{{ "label" in x }}|{{ "val" in x }}|{{ "a" in x }}|{{ "zeta" in x }}',
+        '{{ x | reverse | dump }}',
+        '{{ x | batch(2) | dump }}',
+        '{{ x | first | default("missing") }}|{{ x | last | default("missing") }}',
+        '{{ x.val }}|{{ x.length }}|{{ x.label }}|{{ x[2] }}|{{ x[0] }}',
+      ]
+      for (const t of templates) {
+        const x = make(Safe)
+        const y = make(NjSafe)
+        const want = expected.renderString(t, { x: y })
+        const sync = actual.renderString(t, { x })
+        const asyncResult = await actual.renderStringAsync(t, { x })
+        const normalize = (s) => t.includes('urlencode') ? s.split('&').sort().join('&').toLowerCase() : s
+        if (t.includes('dictsort')) {
+          const entries = (s) => JSON.parse(s.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&'))
+            .filter(([k]) => k !== 'toString' && k !== 'valueOf')
+          assert.deepEqual(entries(sync), entries(want), t)
+          assert.deepEqual(entries(asyncResult), entries(want), t + ' (async)')
+        } else {
+          assert.equal(normalize(sync), normalize(want), t)
+          assert.equal(normalize(asyncResult), normalize(want), t + ' (async)')
+        }
+      }
+      const x = make(Safe)
+      assert.equal(await actual.renderStringAsync('{{ (x | aid).label }}', { x }), 'hello')
+    }
+  }
+})
