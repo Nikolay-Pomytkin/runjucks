@@ -1412,12 +1412,12 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     assert.equal(await env.renderTemplateAsync('t', {}), expected)
   })
 
-  test('urlencode keeps query-pair arrays when they contain captured strings', async () => {
+  test('urlencode keeps query-pair arrays and dictionaries when they contain captured strings', async () => {
     const renv = new runjucks.Environment()
     // Runjucks percent-escapes with lowercase hex while Nunjucks uses uppercase.
     const norm = (s) => s.replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase())
     for (const icon of ['\uE000', '\u0001', '\uE7FF']) {
-      for (const expr of ["[['a', x]]", "[['a', x], ['b', 'c']]", "[[x, 'a']]", "[['a', x, 'extra']]", '[x, 1]']) {
+      for (const expr of ["[['a', x]]", "[['a', x], ['b', 'c']]", "[[x, 'a']]", "[['a', x, 'extra']]", '[x, 1]', "{'q': x}", "{'q': x, 'b': 'c'}", "{'q': [x]}"]) {
         const template = '{% set x %}{{ icon }}{% endset %}{{ ' + expr + ' | urlencode }}'
         const expected = norm(nunjucks.renderString(template, { icon }))
         assert.equal(norm(renv.renderString(template, { icon })), expected, template)

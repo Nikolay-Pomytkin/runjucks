@@ -2207,6 +2207,20 @@ fn apply_builtin_dispatch(
             return f(&decoded, args);
         }
     }
+    // Builtin `urlencode` on a query dictionary reads each value; decode captured
+    // strings stored in it so they are URL-encoded instead of stringified as objects.
+    if name == "urlencode" && env.custom_filters.get(name).is_none() {
+        if let Value::Object(obj) = input {
+            if crate::value::encoded_output_of(input).is_none()
+                && crate::value::surrogate_unit_of(input).is_none()
+                && !is_marked_safe(input)
+                && obj.values().any(crate::value::contains_internal_encoding)
+            {
+                let decoded = crate::value::decode_custom_filter_value(input.clone());
+                return apply_builtin(env, rng, name, &decoded, args);
+            }
+        }
+    }
     if let Value::Object(obj) = input {
         if crate::value::encoded_output_of(input).is_none()
             && crate::value::surrogate_unit_of(input).is_none()
