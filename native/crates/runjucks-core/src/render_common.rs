@@ -419,6 +419,8 @@ where
                 v
             } else if let Some(v) = env.globals.get(root_name) {
                 v
+            } else if let Some(v) = crate::globals::jinja_compat_value(root_name) {
+                v
             } else if env.throw_on_undefined {
                 return Err(RunjucksError::new(format!(
                     "undefined variable: `{root_name}`"

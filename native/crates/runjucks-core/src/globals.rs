@@ -191,3 +191,33 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
         _ => None,
     }
 }
+
+
+static JINJA_COMPAT_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable or disable Nunjucks-compatible Jinja constants as fallback variable values.
+pub fn set_jinja_compat(enabled: bool) {
+    JINJA_COMPAT_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Resolve True, False, and None when Jinja compatibility is enabled.
+pub(crate) fn jinja_compat_value(name: &str) -> Option<&'static serde_json::Value> {
+    if !JINJA_COMPAT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    static VALUES: std::sync::OnceLock<[serde_json::Value; 3]> = std::sync::OnceLock::new();
+    let values = VALUES.get_or_init(|| {
+        [
+            serde_json::Value::Bool(true),
+            serde_json::Value::Bool(false),
+            serde_json::Value::Null,
+        ]
+    });
+    match name {
+        "True" => Some(&values[0]),
+        "False" => Some(&values[1]),
+        "None" => Some(&values[2]),
+        _ => None,
+    }
+}

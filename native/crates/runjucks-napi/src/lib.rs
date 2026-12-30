@@ -1769,13 +1769,6 @@ impl JsTemplate {
     pub fn get_path(&self) -> Option<String> {
         self.path.clone()
     }
-
-    /// Internal support for install-jinja-compat: Jinja constant names registered on this template's environment.
-    #[napi(js_name = "__jinjaGlobalNames")]
-    pub fn jinja_global_names(&self) -> Result<Vec<String>> {
-        let inner = self.env.lock().map_err(|e| Error::from_reason(e.to_string()))?;
-        Ok(jinja_global_names(&inner))
-    }
 }
 
 #[napi(js_name = "Environment")]
@@ -1786,13 +1779,6 @@ pub struct JsEnvironment {
 #[napi]
 #[allow(clippy::new_without_default)]
 impl JsEnvironment {
-    /// Internal support for install-jinja-compat: Jinja constant names registered as globals.
-    #[napi(js_name = "__jinjaGlobalNames")]
-    pub fn jinja_global_names(&self) -> Result<Vec<String>> {
-        let inner = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
-        Ok(jinja_global_names(&inner))
-    }
-
     #[napi(constructor)]
     pub fn new() -> Self {
         Self {
@@ -2296,18 +2282,8 @@ pub fn reset() {
     *global_env_mutex().lock().unwrap() = None;
 }
 
-fn jinja_global_names(env: &Environment) -> Vec<String> {
-    ["True", "False", "None"]
-        .iter()
-        .filter(|name| env.globals.contains_key(**name))
-        .map(|name| (*name).to_string())
-        .collect()
-}
-
-/// Internal support for install-jinja-compat on the default environment.
-#[napi(js_name = "__defaultJinjaGlobalNames")]
-pub fn default_jinja_global_names() -> Result<Vec<String>> {
-    let env = global_env();
-    let inner = env.lock().map_err(|e| Error::from_reason(e.to_string()))?;
-    Ok(jinja_global_names(&inner))
+/// Internal support for the process-wide install-jinja-compat switch.
+#[napi(js_name = "__setJinjaCompat")]
+pub fn set_jinja_compat(enabled: bool) {
+    runjucks_core::globals::set_jinja_compat(enabled);
 }

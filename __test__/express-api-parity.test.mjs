@@ -842,3 +842,24 @@ test('Jinja compatibility invokes root context toJSON only once', () => {
     uninstall()
   }
 })
+
+test('Jinja compatibility affects functions imported before installation', async (t) => {
+  const f = fixture(t, { 'p.njk': '{{ True }}|{{ False }}|{{ None }}' })
+  const imported = await import('../api.js')
+  const { render, renderString } = runjucks
+  runjucks.configure(f.dir)
+
+  const uninstall = installJinjaCompat()
+  try {
+    assert.equal(imported.renderString('{{ True }}|{{ False }}', {}), 'true|false')
+    assert.equal(renderString('{{ True }}', {}), 'true')
+    assert.equal(render('p.njk', {}), 'true|false|')
+    const env = new runjucks.Environment()
+    assert.equal(env.renderString('{{ True }}|{{ None is none }}|{{ False }}', { True: undefined }), 'true|true|false')
+    env.configure({ throwOnUndefined: true })
+    assert.equal(await env.renderStringAsync('{{ True }}|{{ False }}|{{ None }}', {}), 'true|false|')
+  } finally {
+    uninstall()
+  }
+  assert.equal(imported.renderString('{{ True }}', {}), '')
+})

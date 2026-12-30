@@ -3090,6 +3090,8 @@ fn eval_to_binding(
                 Ok(b)
             } else if let Some(v) = env.globals.get(name) {
                 Ok(Binding::Owned(Arc::new(v.clone())))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
+                Ok(Binding::Owned(Arc::new(v.clone())))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
@@ -3117,6 +3119,8 @@ fn eval_to_shared_value(
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
             } else if let Some(v) = env.globals.get(name) {
+                Ok(Arc::new(v.clone()))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
