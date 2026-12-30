@@ -247,6 +247,26 @@ fn number_value(n: f64) -> Value {
         .unwrap_or(Value::Null)
 }
 
+unsafe fn boxed_from_napi(env: sys::napi_env, v: sys::napi_value, expected: i32) -> Option<Value> {
+    if unsafe { typeof_(env, v) }.ok()? != expected {
+        return None;
+    }
+    match expected {
+        4 => unsafe { read_js_string(env, v) }.ok().map(Value::String),
+        3 => {
+            let mut n = 0f64;
+            unsafe { sys::napi_get_value_double(env, v, &mut n) };
+            Some(number_value(n))
+        }
+        2 => {
+            let mut b = false;
+            unsafe { sys::napi_get_value_bool(env, v, &mut b) };
+            Some(Value::Bool(b))
+        }
+        _ => None,
+    }
+}
+
 impl Converter {
     fn string_proto(&mut self) -> sys::napi_value {
         if self.string_proto.is_null() {
@@ -515,29 +535,44 @@ impl Converter {
         // Boxed primitives (`new String`, `new Number`, `new Boolean`).
         let proto = unsafe { proto_of(env, obj) };
         if !proto.is_null() && unsafe { typeof_(env, proto) }.ok() == Some(6) {
-            let sp = self.string_proto();
-            if unsafe { strict_eq(env, proto, sp) } {
-                if let Some(s) = unsafe { call_string_method(env, obj, "toString") } {
-                    return Ok(Some(mark_boxed(Value::String(s))));
+            let types = [
+                (self.string_proto(), 4),
+                (self.number_proto(), 3),
+                (self.boolean_proto(), 2),
+            ];
+            for (base, primitive_type) in types {
+                let direct = unsafe { strict_eq(env, proto, base) };
+                if !direct && !unsafe { self.proto_chain_has(obj, base) } {
+                    continue;
                 }
-            }
-            let np = self.number_proto();
-            if unsafe { strict_eq(env, proto, np) } {
-                if let Some(ret) = unsafe { call_value_of(env, obj) } {
-                    if unsafe { typeof_(env, ret) }.ok() == Some(3) {
-                        let mut n = 0f64;
-                        unsafe { sys::napi_get_value_double(env, ret, &mut n) };
-                        return Ok(Some(mark_boxed(number_value(n))));
+                if direct {
+                    if primitive_type == 4 {
+                        if let Some(s) = unsafe { call_string_method(env, obj, "toString") } {
+                            return Ok(Some(mark_boxed(Value::String(s))));
+                        }
+                        continue;
                     }
-                }
-            }
-            let bp = self.boolean_proto();
-            if unsafe { strict_eq(env, proto, bp) } {
-                if let Some(ret) = unsafe { call_value_of(env, obj) } {
-                    if unsafe { typeof_(env, ret) }.ok() == Some(2) {
-                        let mut b = false;
-                        unsafe { sys::napi_get_value_bool(env, ret, &mut b) };
-                        return Ok(Some(mark_boxed(Value::Bool(b))));
+                    let Some(ret) = (unsafe { call_value_of(env, obj) }) else {
+                        continue;
+                    };
+                    if let Some(v) = unsafe { boxed_from_napi(env, ret, primitive_type) } {
+                        return Ok(Some(mark_boxed(v)));
+                    }
+                } else if let Some(value_of) = unsafe { named(env, base, "valueOf") } {
+                    // Use the base prototype's valueOf to verify the internal primitive slot.
+                    if unsafe { typeof_(env, value_of) }.ok() != Some(7) {
+                        continue;
+                    }
+                    let mut result = ptr::null_mut();
+                    let status = unsafe {
+                        sys::napi_call_function(env, obj, value_of, 0, ptr::null(), &mut result)
+                    };
+                    if status != sys::Status::napi_ok {
+                        unsafe { clear_exception(env) };
+                        continue;
+                    }
+                    if let Some(v) = unsafe { boxed_from_napi(env, result, primitive_type) } {
+                        return Ok(Some(mark_boxed(v)));
                     }
                 }
             }

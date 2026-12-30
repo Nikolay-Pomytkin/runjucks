@@ -979,8 +979,50 @@ fn prim_to_number(p: &Prim<'_>) -> f64 {
     }
 }
 
+/// Parse the UTC ISO representation stored on a Date marker into milliseconds since the epoch.
+fn date_timestamp(v: &Value) -> f64 {
+    fn parse(s: &str) -> Option<i64> {
+        // Extended years start with '+' or '-' and contain six digits.
+        let (year, rest) = if s.starts_with('+') || s.starts_with('-') {
+            (s.get(..7)?.parse::<i64>().ok()?, s.get(7..)?)
+        } else {
+            (s.get(..4)?.parse::<i64>().ok()?, s.get(4..)?)
+        };
+        let rest = rest.strip_prefix('-')?;
+        let month = rest.get(0..2)?.parse::<i64>().ok()?;
+        let day = rest.get(3..5)?.parse::<i64>().ok()?;
+        let hour = rest.get(6..8)?.parse::<i64>().ok()?;
+        let minute = rest.get(9..11)?.parse::<i64>().ok()?;
+        let second = rest.get(12..14)?.parse::<i64>().ok()?;
+        let millis = rest.get(15..18)?.parse::<i64>().ok()?;
+        let y = year - i64::from(month <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = month + if month > 2 { -3 } else { 9 };
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis)
+    }
+    v.get("iso")
+        .and_then(Value::as_str)
+        .and_then(parse)
+        .map_or(f64::NAN, |n| n as f64)
+}
+
 /// JavaScript abstract relational comparison: ordering, or None when undefined (NaN).
 fn js_relational(left: &Value, right: &Value) -> Option<Ordering> {
+    // Relational comparison converts Date objects with the numeric hint.
+    if crate::value::date_display(left).is_some() || crate::value::date_display(right).is_some() {
+        let num = |v: &Value| {
+            if crate::value::date_display(v).is_some() {
+                date_timestamp(v)
+            } else {
+                prim_to_number(&to_primitive(v))
+            }
+        };
+        return num(left).partial_cmp(&num(right));
+    }
     let a = to_primitive(left);
     let b = to_primitive(right);
     if let (Prim::Str(x), Prim::Str(y)) = (&a, &b) {

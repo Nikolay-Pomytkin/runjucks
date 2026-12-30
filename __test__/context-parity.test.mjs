@@ -648,3 +648,57 @@ test('custom JS tests treat NaN results as falsy', async () => {
     assert.equal(await e.renderStringAsync(tpl, {}), expected, 'async ' + name)
   }
 })
+
+test('Date comparisons use chronological timestamps', async () => {
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  const pairs = [
+    [new Date('2025-01-01'), new Date('2025-02-01')],
+    [new Date('2025-02-01'), new Date('2025-01-01')],
+    [new Date(0), new Date(0)],
+    [new Date('1969-12-31T23:59:59.999Z'), new Date(0)],
+    [new Date('-000001-01-01T00:00:00.000Z'), new Date('0000-01-01')],
+    [new Date('+010000-01-01T00:00:00.000Z'), new Date(0)],
+    [new Date('2024-02-29'), Date.UTC(2024, 2, 1)],
+    [new Date(NaN), new Date(0)],
+    [new Date(1000), 1000],
+  ]
+  for (const [a, b] of pairs) {
+    for (const op of ['<', '<=', '>', '>=']) {
+      const tpl = '{{ a ' + op + ' b }}'
+      const expected = n.renderString(tpl, { a, b })
+      assert.equal(e.renderString(tpl, { a, b }), expected, tpl + ' ' + String(a) + ', ' + String(b))
+      assert.equal(await e.renderStringAsync(tpl, { a, b }), expected, 'async ' + tpl)
+    }
+  }
+  assert.equal(e.renderString('{{ a + "" }}', { a: new Date(0) }), String(new Date(0)))
+})
+
+test('subclasses of boxed primitives retain their primitive values', async () => {
+  class S extends String {}
+  class N extends Number {}
+  class B extends Boolean {}
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  const makers = [
+    () => Object.assign(new S('<b>'), { val: '<i>' }),
+    () => new N(5),
+    () => new N(NaN),
+    () => new B(false),
+  ]
+  for (const make of makers) {
+    for (const tpl of [
+      '{{ x }}',
+      '{{ x + 1 }}',
+      '{% if x %}yes{% else %}no{% endif %}',
+      '{{ x is escaped }}',
+      '{{ x.val | default("none") }}',
+    ]) {
+      const expected = n.renderString(tpl, { x: make() })
+      assert.equal(e.renderString(tpl, { x: make() }), expected, tpl)
+      assert.equal(await e.renderStringAsync(tpl, { x: make() }), expected, 'async ' + tpl)
+    }
+  }
+  e.addFilter('subReturn', () => new N(7))
+  assert.equal(e.renderString('{{ 1 | subReturn }}', {}), '7')
+})
