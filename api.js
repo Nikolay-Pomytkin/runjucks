@@ -336,11 +336,32 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   // Templates loaded through the native loaders (setTemplateMap, setLoaderRoot,
   // setLoaderCallback) are remembered so Template.render callbacks can dispatch
   // them to the worker by their loading identity.
+  function resolveRelativeLookup(name, parent) {
+    const parts = String(parent).split('\\').join('/').split('/')
+    parts.pop()
+    for (const part of name.split('/')) {
+      if (part === '.' || part === '') continue
+      if (part === '..') parts.pop()
+      else parts.push(part)
+    }
+    return parts.join('/') || '.'
+  }
+
+  function nativeLookupName(args) {
+    let name = rawName(args[0])
+    if (typeof name !== 'string') return null
+    const parentName = typeof args[1] === 'function' || typeof args[2] === 'function' ? undefined : args[2]
+    if (typeof parentName === 'string' && parentName && (name.startsWith('./') || name.startsWith('../'))) {
+      name = resolveRelativeLookup(name, parentName)
+    }
+    return name
+  }
+
   function recordNativeTemplate(env, args, result) {
+    const lookup = nativeLookupName(args)
     const remember = (tmpl) => {
       if (tmpl && typeof tmpl === 'object' && !templateSources.has(tmpl)) {
-        const name = typeof tmpl.path === 'string' && tmpl.path !== '' ? tmpl.path : null
-        if (name) templateSources.set(tmpl, { env, named: name })
+        if (lookup) templateSources.set(tmpl, { env, named: lookup })
       }
       return tmpl
     }
@@ -597,7 +618,8 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
           setup.globals.push({ name, id: gid, callable: true })
           fns.globals.set(gid, value)
         } else if (value !== undefined) {
-          setup.globals.push({ name, callable: false, value })
+          // Structured clone drops SafeString prototypes; transfer the safe marker instead.
+          setup.globals.push({ name, callable: false, value: markSafeStrings(value, new Set()) })
         }
       }
     }
@@ -807,15 +829,19 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       cb = ctx
       ctx = {}
     }
-    if (typeof cb === 'function' && (usesAsyncLoader(this) || hasDeferredAsyncFilter(this))) {
+    const passedTemplate = name instanceof api.Template ? templateSources.get(name) : null
+    const owner = passedTemplate && passedTemplate.env ? passedTemplate.env : this
+    if (typeof cb === 'function' && (usesAsyncLoader(this) || hasDeferredAsyncFilter(this) || (owner !== this && (usesAsyncLoader(owner) || hasDeferredAsyncFilter(owner))))) {
       if (name instanceof api.Template) {
-        const stored = templateSources.get(name)
+        const stored = passedTemplate
+        // A template renders with the environment it was compiled/loaded in, even
+        // when passed to another environment's render().
         if (stored && stored.named) {
-          runInWorker(this, 'named', stored.named, ctx, cb)
+          runInWorker(owner, 'named', stored.named, ctx, cb)
           return null
         }
         if (stored && stored.src !== undefined) {
-          runInWorker(this, 'string', stored.src, ctx, cb, stored.path)
+          runInWorker(owner, 'string', stored.src, ctx, cb, stored.path)
           return null
         }
       } else {

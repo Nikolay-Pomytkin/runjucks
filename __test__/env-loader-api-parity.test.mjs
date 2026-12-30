@@ -558,3 +558,51 @@ test('filter, test, and global getters return composable Nunjucks values', () =>
     assert.equal(j() + '|' + j() + '|' + j(), '|;|;')
   }
 })
+
+test('worker callback rendering preserves SafeString globals', async () => {
+  const SafeString = require('../node_modules/nunjucks/src/runtime.js').SafeString
+  for (const lib of [runjucks, nunjucks]) {
+    const env = new lib.Environment(null)
+    env.addGlobal('s', new SafeString('<b>'))
+    env.addGlobal('n', { s: new SafeString('<i>') })
+    const sync = env.renderString('{{ s }}|{{ n.s }}')
+    assert.equal(sync, '<b>|<i>')
+    env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+    assert.deepEqual(await cbOutcome((cb) => env.renderString('{{ s }}|{{ n.s }}', {}, cb)), { value: sync })
+  }
+})
+
+test('template objects render with their owning environment in callbacks', async () => {
+  for (const lib of [runjucks, nunjucks]) {
+    const a = new lib.Environment(null)
+    a.addGlobal('g', 'A')
+    const b = new lib.Environment(null)
+    b.addGlobal('g', 'B')
+    b.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+    const t = lib.compile('{{ g }}', a)
+    assert.equal(b.render(t, {}), 'A')
+    assert.deepEqual(await cbOutcome((cb) => b.render(t, {}, cb)), { value: 'A' })
+  }
+})
+
+test('native loader templates are dispatched by lookup name, not loader path metadata', async () => {
+  const env = new runjucks.Environment(null)
+  env.setLoaderCallback((n) => (n === 'main' ? { src: '{{ "a" | later }}', path: '/v/main' } : n === 'sub/child' ? 'C' : null))
+  env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+  assert.deepEqual(await cbOutcome((cb) => env.render('main', {}, cb)), { value: 'a!' })
+  assert.deepEqual(await cbOutcome((cb) => env.getTemplate('main').render({}, cb)), { value: 'a!' })
+  const viaCb = await new Promise((resolve) => {
+    env.getTemplate('main', (err, tmpl) => {
+      if (err) return resolve({ error: err.message })
+      tmpl.render({}, (e, html) => resolve(e ? { error: e.message } : { value: html }))
+    })
+  })
+  assert.deepEqual(viaCb, { value: 'a!' })
+  const rel = await new Promise((resolve) => {
+    env.getTemplate('./child', false, 'sub/main', false, (err, tmpl) => {
+      if (err) return resolve({ error: err.message })
+      tmpl.render({}, (e, html) => resolve(e ? { error: e.message } : { value: html }))
+    })
+  })
+  assert.deepEqual(rel, { value: 'C' })
+})
