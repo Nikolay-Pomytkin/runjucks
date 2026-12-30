@@ -1,6 +1,6 @@
 //! Postfix access, aggregates, and filter pipelines (`parse_expr` / full template).
 
-use runjucks_core::ast::{Expr, Node};
+use runjucks_core::ast::{Expr, Node, UnaryOp};
 use runjucks_core::environment::Environment;
 use runjucks_core::lexer::tokenize;
 use runjucks_core::parser::{parse, parse_expr};
@@ -191,8 +191,12 @@ fn filter_replace_roundtrip() {
 
 #[test]
 fn unary_not_then_filter() {
+    // Nunjucks applies filters before prefix not: not true | upper is not (true | upper).
     let e = parse_expr("not true | upper").unwrap();
-    assert!(matches!(e, Expr::Filter { .. }));
+    assert!(
+        matches!(&e, Expr::Unary { op: UnaryOp::Not, expr } if matches!(&**expr, Expr::Filter { .. })),
+        "{e:?}"
+    );
 }
 
 #[test]
@@ -218,9 +222,7 @@ fn filter_keyword_arguments_sync_builtin_and_custom() {
     let mut env = Environment::default();
     env.add_filter(
         "inspect",
-        std::sync::Arc::new(|input, args| {
-            Ok(json!({ "input": input, "args": args }))
-        }),
+        std::sync::Arc::new(|input, args| Ok(json!({ "input": input, "args": args }))),
     );
     env.add_filter(
         "ns.tag",
@@ -235,27 +237,41 @@ fn filter_keyword_arguments_sync_builtin_and_custom() {
     );
 
     assert_eq!(
-        env.render_string(r#"{{ "abc" | int(default=7) }}"#.into(), json!({})).unwrap(),
+        env.render_string(r#"{{ "abc" | int(default=7) }}"#.into(), json!({}))
+            .unwrap(),
         "7"
     );
     assert_eq!(
-        env.render_string(r#"{{ "ff" | int(base=16) }}"#.into(), json!({})).unwrap(),
+        env.render_string(r#"{{ "ff" | int(base=16) }}"#.into(), json!({}))
+            .unwrap(),
         "255"
     );
     assert_eq!(
-        env.render_string("{{ [1, 3, 2] | sort(reverse=true) }}".into(), json!({})).unwrap(),
+        env.render_string("{{ [1, 3, 2] | sort(reverse=true) }}".into(), json!({}))
+            .unwrap(),
         "3,2,1"
     );
     assert_eq!(
-        env.render_string("{% filter int(default=9) %}bad{% endfilter %}".into(), json!({})).unwrap(),
+        env.render_string(
+            "{% filter int(default=9) %}bad{% endfilter %}".into(),
+            json!({})
+        )
+        .unwrap(),
         "9"
     );
     assert_eq!(
-        env.render_string(r#"{% filter ns.tag(suffix="!") %}ok{% endfilter %}"#.into(), json!({})).unwrap(),
+        env.render_string(
+            r#"{% filter ns.tag(suffix="!") %}ok{% endfilter %}"#.into(),
+            json!({})
+        )
+        .unwrap(),
         "ok!"
     );
     let custom = env
-        .render_string(r#"{{ 1 | inspect(2, k=3, m="x") | dump | safe }}"#.into(), json!({}))
+        .render_string(
+            r#"{{ 1 | inspect(2, k=3, m="x") | dump | safe }}"#.into(),
+            json!({}),
+        )
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&custom).unwrap();
     assert_eq!(
