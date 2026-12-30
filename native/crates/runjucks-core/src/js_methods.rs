@@ -485,7 +485,17 @@ fn has_own_property(recv: &Value, kind: Kind, key: Option<&Value>) -> bool {
                 _ => false,
             }
         }
-        Kind::Str => string_own_index(recv.as_str().unwrap_or(""), &k),
+        Kind::Str => {
+                if let Value::String(s) = recv {
+                    string_own_index(s, &k)
+                } else {
+                    k == "length"
+                        || canonical_index(&k).is_some_and(|i| {
+                            crate::value::value_utf16_units(recv)
+                                .is_some_and(|u| i < u.len())
+                        })
+                }
+            }
         _ => false,
     }
 }

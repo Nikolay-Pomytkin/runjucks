@@ -254,7 +254,10 @@ pub fn jinja_slice_array(
     let len = obj.len() as i64;
     let step = step.unwrap_or(1);
     if step == 0 {
-        return vec![];
+        let mut empty = Value::Array(Vec::new());
+        crate::value::tag_new_ref(&mut empty);
+        let Value::Array(empty) = empty else { unreachable!() };
+        return empty;
     }
     let mut start = start;
     let mut stop = stop;
@@ -292,7 +295,12 @@ pub fn jinja_slice_array(
         }
         i += step;
     }
-    results
+    let mut result = Value::Array(results);
+    crate::value::tag_new_ref(&mut result);
+    match result {
+        Value::Array(a) => a,
+        _ => unreachable!(),
+    }
 }
 
 /// Iteration abstraction for `for` loops.

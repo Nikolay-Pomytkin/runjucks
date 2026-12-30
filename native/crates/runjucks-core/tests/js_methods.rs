@@ -1934,6 +1934,17 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1e+21}", false, Some("1e+21|1e+21|x1e+21")),
     ("{{ (0.0000001).toString() }}", "{}", false, Some("1e-7")),
     ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1e-07}", false, Some("1e-7|1e-7|x1e-7")),
+    ("{% set a=[1,2][0:1] %}{{ [a].includes(a) }}|{{ [a].indexOf(a) }}|{{ [a].lastIndexOf(a) }}", "{}", false, Some("true|0|0")),
+    ("{% set x=[1,2,3] %}{% set a=x[::-1] %}{% set b=x[::-1] %}{{ a }}|{{ [a].includes(a) }}|{{ [a].includes(b) }}", "{}", false, Some("3,2,1|true|false")),
+    ("{% set x={'items':[[1],[2]]} %}{% set a=x.items[1:] %}{{ [a].includes(a) }}|{{ a[0] == x.items[1] }}|{{ [a[0]].includes(x.items[1]) }}", "{}", false, Some("true|true|true")),
+    ("{% set a=[1,2][1:1] %}{{ a | length }}|{{ [a].includes(a) }}|{{ a | dump }}", "{}", false, Some("0|true|[]")),
+    ("{% set x=[1,2] %}{% set a=x[9:] %}{{ [a].indexOf(a) }}|{{ a }}", "{}", false, Some("0|")),
+    ("{{ [1,2,3][::2] }}|{{ [1,2,3][::-1] | join(',') }}", "{}", false, Some("1,3|3,2,1")),
+    ("{{ '😀'[0].hasOwnProperty('0') }}|{{ '😀'[1].hasOwnProperty('0') }}|{{ '😀'[0].hasOwnProperty('1') }}", "{}", false, Some("true|true|false")),
+    ("{{ '😀'[0].hasOwnProperty('length') }}|{{ '😀'[0].hasOwnProperty('00') }}|{{ '😀'[0].hasOwnProperty('-1') }}", "{}", false, Some("true|false|false")),
+    ("{% set s='😀a'[0].concat('bc') %}{{ s.hasOwnProperty(0) }}|{{ s.hasOwnProperty(1) }}|{{ s.hasOwnProperty(2) }}|{{ s.hasOwnProperty(3) }}", "{}", false, Some("true|true|true|false")),
+    ("{{ 'a😀b'.substring(0,2).hasOwnProperty('1') }}|{{ '😀a'.split('a')[0][0].hasOwnProperty([0]) }}", "{}", false, Some("true|true")),
+    ("{{ 'abc'.hasOwnProperty('2') }}|{{ 'abc'.hasOwnProperty('3') }}|{{ ''.hasOwnProperty('0') }}", "{}", false, Some("true|false|false")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {
@@ -2079,4 +2090,52 @@ async fn registered_globals_and_custom_filters_match_nunjucks_async() {
             assert_eq!(&actual, expected, "direct={direct}: {template}");
         }
     }
+}
+
+fn cross_thread_environment() -> Environment {
+    let mut env = Environment::default();
+    env.autoescape = false;
+    env.add_global("g", serde_json::json!({"name": "global"}));
+    env.add_global("ga", serde_json::json!([1]));
+    env
+}
+
+const CROSS_THREAD_TEMPLATE: &str = "{{ [g].includes(c) }}|{{ [g].indexOf(c) }}|{{ [g].includes(g) }}|{{ [ga].includes(ca) }}|{{ [ga].includes(ga) }}";
+const CROSS_THREAD_EXPECTED: &str = "false|-1|true|false|true";
+
+#[test]
+fn reference_identities_are_unique_across_threads() {
+    let env = cross_thread_environment();
+    std::thread::spawn(move || {
+        let actual = env
+            .render_string(
+                CROSS_THREAD_TEMPLATE.to_string(),
+                serde_json::json!({"c": {"name": "context"}, "ca": [2]}),
+            )
+            .unwrap();
+        assert_eq!(actual, CROSS_THREAD_EXPECTED);
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn reference_identities_are_unique_across_threads_async() {
+    let env = cross_thread_environment();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let actual = runtime
+            .block_on(env.render_string_async(
+                CROSS_THREAD_TEMPLATE.to_string(),
+                serde_json::json!({"c": {"name": "context"}, "ca": [2]}),
+            ))
+            .unwrap();
+        assert_eq!(actual, CROSS_THREAD_EXPECTED);
+    })
+    .join()
+    .unwrap();
 }

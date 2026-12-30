@@ -75,9 +75,8 @@ pub const RJ_MATCH: &str = "__runjucks_match";
 /// values copied into containers or re-read from bindings still compare equal by identity.
 pub const RJ_RID: &str = "__runjucks_rid";
 
-thread_local! {
-    static NEXT_RID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-}
+// Tagged values can move between threads, so identities must be process-wide.
+static NEXT_RID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// True for the internal identity-tag key, which is not an observable property.
 #[inline]
@@ -91,11 +90,7 @@ pub fn visible_key_count(o: &Map<String, Value>) -> usize {
 }
 
 pub fn fresh_rid() -> u64 {
-    NEXT_RID.with(|c| {
-        let n = c.get();
-        c.set(n + 1);
-        n
-    })
+    NEXT_RID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn rid_marker(n: u64) -> Value {

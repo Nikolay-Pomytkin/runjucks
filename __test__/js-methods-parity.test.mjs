@@ -1936,6 +1936,11 @@ const cases = [
   ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1e+21}, false],
   ["{{ (0.0000001).toString() }}", {}, false],
   ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1e-07}, false],
+  ["{{ '\ud83d\ude00'[0].hasOwnProperty('0') }}|{{ '\ud83d\ude00'[1].hasOwnProperty('0') }}|{{ '\ud83d\ude00'[0].hasOwnProperty('1') }}", {}, false],
+  ["{{ '\ud83d\ude00'[0].hasOwnProperty('length') }}|{{ '\ud83d\ude00'[0].hasOwnProperty('00') }}|{{ '\ud83d\ude00'[0].hasOwnProperty('-1') }}", {}, false],
+  ["{% set s='\ud83d\ude00a'[0].concat('bc') %}{{ s.hasOwnProperty(0) }}|{{ s.hasOwnProperty(1) }}|{{ s.hasOwnProperty(2) }}|{{ s.hasOwnProperty(3) }}", {}, false],
+  ["{{ 'a\ud83d\ude00b'.substring(0,2).hasOwnProperty('1') }}|{{ '\ud83d\ude00a'.split('a')[0][0].hasOwnProperty([0]) }}", {}, false],
+  ["{{ 'abc'.hasOwnProperty('2') }}|{{ 'abc'.hasOwnProperty('3') }}|{{ ''.hasOwnProperty('0') }}", {}, false],
 ]
 
 function attempt(fn) {
@@ -1973,7 +1978,7 @@ test('JavaScript value methods match Nunjucks 3.2.4 (sync and async)', async () 
       !template.includes('minimumFractionDigits')
     ) {
       const specTemplate = template.replace(
-        scientificCurrency,
+        new RegExp(scientificCurrency.source, 'g'),
         '$&' + ', minimumFractionDigits: 0, maximumFractionDigits: 3',
       )
       reference = attempt(() => njEnv.renderString(specTemplate, structuredClone(context)))
@@ -2087,4 +2092,31 @@ const setup = (env) => {
    assert.equal(env.renderString(template, {}), expected, 'sync: ' + template)
    assert.equal(await env.renderStringAsync(template, {}), expected, 'async: ' + template)
  }
+})
+
+test('slice expressions preserve array identity', async () => {
+  const { installJinjaCompat } = await import('../install-jinja-compat.js')
+  const templates = [
+  "{% set a=[1,2][0:1] %}{{ [a].includes(a) }}|{{ [a].indexOf(a) }}|{{ [a].lastIndexOf(a) }}",
+  "{% set x=[1,2,3] %}{% set a=x[::-1] %}{% set b=x[::-1] %}{{ a }}|{{ [a].includes(a) }}|{{ [a].includes(b) }}",
+  "{% set x={'items':[[1],[2]]} %}{% set a=x.items[1:] %}{{ [a].includes(a) }}|{{ a[0] == x.items[1] }}|{{ [a[0]].includes(x.items[1]) }}",
+  "{% set a=[1,2][1:1] %}{{ a | length }}|{{ [a].includes(a) }}|{{ a | dump }}",
+  "{% set x=[1,2] %}{% set a=x[9:] %}{{ [a].indexOf(a) }}|{{ a }}",
+  "{{ [1,2,3][::2] }}|{{ [1,2,3][::-1] | join(',') }}"
+]
+  const uninstallNj = nunjucks.installJinjaCompat()
+  const uninstallRj = installJinjaCompat()
+  try {
+    const reference = new nunjucks.Environment(null, { autoescape: false })
+    const env = new runjucks.Environment()
+    env.setAutoescape(false)
+    for (const template of templates) {
+      const expected = reference.renderString(template, {})
+      assert.equal(env.renderString(template, {}), expected, 'sync: ' + template)
+      assert.equal(await env.renderStringAsync(template, {}), expected, 'async: ' + template)
+    }
+  } finally {
+    uninstallRj()
+    uninstallNj()
+  }
 })
