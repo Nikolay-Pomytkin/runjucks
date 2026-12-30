@@ -37,7 +37,8 @@ fn normalized_string_input(input: &Value) -> Cow<'_, Value> {
 pub(crate) fn requires_string_method(input: &Value) -> bool {
     !(is_nullish(input)
         || matches!(input, Value::Bool(false) | Value::String(_))
-        || is_marked_safe(input))
+        || is_marked_safe(input)
+        || crate::value::is_utf16_string(input))
 }
 
 fn check_string_method(filter: &str, input: &Value) -> Result<()> {
@@ -49,7 +50,10 @@ fn check_string_method(filter: &str, input: &Value) -> Result<()> {
 
 /// `trim` calls `str.replace` without `normalize`, and SafeString has `replace`.
 fn check_trim_input(input: &Value) -> Result<()> {
-    if matches!(input, Value::String(_)) || is_marked_safe(input) {
+    if matches!(input, Value::String(_))
+        || is_marked_safe(input)
+        || crate::value::is_utf16_string(input)
+    {
         Ok(())
     } else {
         Err(type_error("trim"))
@@ -547,13 +551,74 @@ fn push_lowercase(out: &mut String, s: &str) {
 }
 
 /// Built-in `capitalize` for fused chains (same as `apply_builtin` `capitalize`).
+/// String filters for values containing unpaired UTF-16 surrogates.
+pub(crate) fn utf16_filter(name: &str, input: &Value) -> Option<Value> {
+    if !matches!(name, "upper" | "lower" | "capitalize" | "title" | "trim" | "reverse" | "string") {
+        return None;
+    }
+    let units = crate::value::utf16_units_value(input)?;
+    let mut out = Vec::with_capacity(units.len());
+    match name {
+        "upper" => out = crate::value::transform_utf16(&units, str::to_uppercase),
+        "lower" => out = crate::value::transform_utf16(&units, str::to_lowercase),
+        "capitalize" | "title" => {
+            // Only the beginning of the string (capitalize) or of each word (title)
+            // is uppercased. A leading unpaired surrogate occupies that position.
+            let mut start = 0;
+            let mut first = true;
+            while start < units.len() {
+                let end = if name == "title" {
+                    units[start..]
+                        .iter()
+                        .position(|u| *u == b' ' as u16)
+                        .map(|i| start + i)
+                        .unwrap_or(units.len())
+                } else {
+                    units.len()
+                };
+                let word = &units[start..end];
+                if first || name == "title" {
+                    if !word.is_empty() {
+                        let lower = crate::value::transform_utf16(word, str::to_lowercase);
+                        let width = if (0xD800..=0xDBFF).contains(&lower[0])
+                            && lower.get(1).is_some_and(|u| (0xDC00..=0xDFFF).contains(u))
+                        {
+                            2
+                        } else {
+                            1
+                        };
+                        out.extend(crate::value::transform_utf16(&lower[..width], str::to_uppercase));
+                        out.extend_from_slice(&lower[width..]);
+                    }
+                }
+                first = false;
+                if end < units.len() {
+                    out.push(units[end]);
+                }
+                start = end + 1;
+            }
+        }
+        "trim" => out = crate::value::trim_utf16(&units, true, true, char::is_whitespace).to_vec(),
+        "reverse" => out = units.into_iter().rev().collect(),
+        "string" => out = units,
+        _ => unreachable!(),
+    }
+    Some(crate::value::string_from_utf16(&out))
+}
+
 pub(crate) fn chain_capitalize_like_builtin(input: &Value) -> Value {
+    if let Some(v) = utf16_filter("capitalize", input) {
+        return v;
+    }
     let input = normalized_string_input(input);
     copy_safeness(&input, capitalize_string_slice(&value_to_string(&input)))
 }
 
 /// Built-in `trim` body; shared with fused filter chains in [`crate::renderer`].
 pub(crate) fn chain_trim_like_builtin(input: &Value) -> Value {
+    if let Some(v) = utf16_filter("trim", input) {
+        return v;
+    }
     copy_safeness(
         input,
         value_to_string_raw(input)
@@ -622,6 +687,9 @@ fn filter_sum(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn filter_wordcount(input: &Value) -> Result<Value> {
+    if let Some(u) = crate::value::utf16_units_value(input) {
+        return filter_wordcount(&Value::String(String::from_utf16_lossy(&u)));
+    }
     // Nunjucks: str = normalize(str, ''); var words = str ? str.match(/\w+/g) : null;
     if !crate::render_common::is_truthy(input) {
         return Ok(Value::Null);
@@ -734,6 +802,9 @@ pub(crate) fn title_string_slice(s: &str) -> String {
 }
 
 pub(crate) fn filter_title(input: &Value) -> Value {
+    if let Some(v) = utf16_filter("title", input) {
+        return v;
+    }
     let input = normalized_string_input(input);
     let input = input.as_ref();
     let s = value_to_string_raw(input);
@@ -741,6 +812,48 @@ pub(crate) fn filter_title(input: &Value) -> Value {
 }
 
 fn filter_truncate(input: &Value, args: &[Value]) -> Result<Value> {
+    if let Some(units) = crate::value::utf16_units_value(input) {
+        let len = match args.first() {
+            Some(v) if crate::render_common::is_truthy(v) => crate::render_common::js_to_number(v),
+            _ => 255.0,
+        };
+        if units.len() as f64 <= len {
+            return Ok(input.clone());
+        }
+        let killwords = args.get(1).is_some_and(crate::render_common::is_truthy);
+        let mut keep = if len.is_nan() || len <= 0.0 {
+            0
+        } else if len >= units.len() as f64 {
+            units.len()
+        } else {
+            len.trunc() as usize
+        };
+        if !killwords {
+            let search = if len.is_nan() || len >= units.len() as f64 {
+                units.len()
+            } else {
+                keep + 1
+            };
+            if let Some(i) = units[..search.min(units.len())]
+                .iter()
+                .rposition(|u| *u == b' ' as u16)
+            {
+                keep = i;
+            }
+        }
+        let mut out = units[..keep].to_vec();
+        match args.get(2) {
+            Some(v) if !v.is_null() && !is_undefined_value(v) => {
+                if let Some(u) = crate::value::utf16_units_value(v) {
+                    out.extend(u);
+                } else {
+                    out.extend(crate::value::js_to_string(v).encode_utf16());
+                }
+            }
+            _ => out.extend("...".encode_utf16()),
+        }
+        return Ok(crate::value::string_from_utf16(&out));
+    }
     if !matches!(input, Value::Array(_)) {
         check_string_method("truncate", input)?;
     }
@@ -1927,6 +2040,9 @@ pub fn apply_builtin(
     };
     if let Some(f) = env.custom_filters.get(name) {
         return f(input, args);
+    }
+    if let Some(v) = utf16_filter(name, input) {
+        return Ok(v);
     }
     match name {
         "upper" => {

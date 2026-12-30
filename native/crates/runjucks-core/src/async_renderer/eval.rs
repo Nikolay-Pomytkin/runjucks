@@ -1665,6 +1665,9 @@ async fn eval_to_value_inner(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if let Some(v) = crate::filters::utf16_filter(name, input_v.as_ref()) {
+                        return Ok(v);
+                    }
                     match name.as_str() {
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
@@ -2050,6 +2053,10 @@ async fn eval_for_output_into_inner(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if let Some(v) = crate::filters::utf16_filter(name, input_v.as_ref()) {
+                        crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
+                        return Ok(());
+                    }
                     match name.as_str() {
                         "upper" => {
                             let s =

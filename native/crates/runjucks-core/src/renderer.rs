@@ -4486,6 +4486,9 @@ pub(crate) fn eval_to_value(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if let Some(v) = crate::filters::utf16_filter(name, input_v.as_ref()) {
+                        return Ok(v);
+                    }
                     match name.as_str() {
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;

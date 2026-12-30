@@ -271,6 +271,51 @@ pub fn string_from_utf16(units: &[u16]) -> Value {
     }
 }
 
+/// Apply a case transformation to valid segments and preserve unpaired surrogates.
+pub(crate) fn transform_utf16(units: &[u16], mut f: impl FnMut(&str) -> String) -> Vec<u16> {
+    if let Ok(s) = String::from_utf16(units) {
+        return f(&s).encode_utf16().collect();
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let mut segment = String::new();
+    for c in char::decode_utf16(units.iter().copied()) {
+        match c {
+            Ok(c) => segment.push(c),
+            Err(e) => {
+                if !segment.is_empty() {
+                    out.extend(f(&segment).encode_utf16());
+                    segment.clear();
+                }
+                out.push(e.unpaired_surrogate());
+            }
+        }
+    }
+    if !segment.is_empty() {
+        out.extend(f(&segment).encode_utf16());
+    }
+    out
+}
+
+pub(crate) fn trim_utf16(
+    mut units: &[u16],
+    start: bool,
+    end: bool,
+    whitespace: impl Fn(char) -> bool,
+) -> &[u16] {
+    let ws = |u: &u16| char::from_u32(*u as u32).is_some_and(&whitespace);
+    if start {
+        while units.first().is_some_and(ws) {
+            units = &units[1..];
+        }
+    }
+    if end {
+        while units.last().is_some_and(ws) {
+            units = &units[..units.len() - 1];
+        }
+    }
+    units
+}
+
 /// UTF-16 code units of a string, safe string, or surrogate wrapper.
 pub fn value_utf16_units(v: &Value) -> Option<Vec<u16>> {
     if let Some(u) = utf16_units_value(v) {

@@ -456,6 +456,9 @@ fn to_string_method(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
         }
         return Ok(Value::String(number_to_radix_string(x, radix as u32)));
     }
+    if let Some(u) = crate::value::utf16_units_value(recv) {
+        return Ok(from_units(&u));
+    }
     Ok(Value::String(js_str(recv)))
 }
 
@@ -481,7 +484,9 @@ fn to_locale_string(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
             }
             Ok(Value::String(parts.join(",")))
         }
-        _ => Ok(Value::String(js_str(recv))),
+        _ => Ok(crate::value::utf16_units_value(recv)
+            .map(|u| from_units(&u))
+            .unwrap_or_else(|| Value::String(js_str(recv)))),
     }
 }
 
@@ -787,17 +792,21 @@ fn string_method_units(
     let len = u.len();
     let str_val = |v: Vec<u16>| Ok(from_units(&v));
     match name {
-        "trim" => Ok(Value::String(s.trim_matches(is_js_whitespace).to_string())),
-        "trimStart" | "trimLeft" => Ok(Value::String(
-            s.trim_start_matches(is_js_whitespace).to_string(),
-        )),
-        "trimEnd" | "trimRight" => Ok(Value::String(
-            s.trim_end_matches(is_js_whitespace).to_string(),
-        )),
-        "toLowerCase" => Ok(Value::String(s.to_lowercase())),
-        "toUpperCase" => Ok(Value::String(s.to_uppercase())),
-        "toLocaleLowerCase" => Ok(Value::String(locale_case(s, args, false))),
-        "toLocaleUpperCase" => Ok(Value::String(locale_case(s, args, true))),
+        "trim" => str_val(crate::value::trim_utf16(u, true, true, is_js_whitespace).to_vec()),
+        "trimStart" | "trimLeft" => {
+            str_val(crate::value::trim_utf16(u, true, false, is_js_whitespace).to_vec())
+        }
+        "trimEnd" | "trimRight" => {
+            str_val(crate::value::trim_utf16(u, false, true, is_js_whitespace).to_vec())
+        }
+        "toLowerCase" => str_val(crate::value::transform_utf16(u, str::to_lowercase)),
+        "toUpperCase" => str_val(crate::value::transform_utf16(u, str::to_uppercase)),
+        "toLocaleLowerCase" => {
+            str_val(crate::value::transform_utf16(u, |s| locale_case(s, args, false)))
+        }
+        "toLocaleUpperCase" => {
+            str_val(crate::value::transform_utf16(u, |s| locale_case(s, args, true)))
+        }
         "slice" => {
             let start = slice_index(to_integer(args.first(), 0.0), len);
             let end = match args.get(1) {
@@ -934,7 +943,7 @@ fn string_method_units(
                 return Err(RunjucksError::new("RangeError: Invalid count value"));
             }
             let n = n.min(1e8) as usize;
-            Ok(Value::String(s.repeat(n)))
+            str_val(u.repeat(n))
         }
         "padStart" => str_val(pad(&u, args, true)),
         "padEnd" => str_val(pad(&u, args, false)),
@@ -981,7 +990,7 @@ fn string_method_units(
                 if limit == 0 {
                     return Ok(Value::Array(vec![]));
                 }
-                return Ok(Value::Array(vec![Value::String(s.to_string())]));
+                return Ok(Value::Array(vec![from_units(u)]));
             }
             if let Some(re) = sep.filter(|v| is_regexp_value(v)) {
                 return crate::js_regex::regexp_split(re, s, limit);
@@ -2214,20 +2223,16 @@ fn locale_case(s: &str, args: &[Value], upper: bool) -> String {
             s.to_lowercase()
         };
     }
+    if !upper {
+        // Preserve contextual mappings such as Greek final sigma.
+        return s.replace('I', "ı").replace('İ', "i").to_lowercase();
+    }
     let mut out = String::new();
     for c in s.chars() {
-        if upper {
-            match c {
-                'i' => out.push('İ'),
-                'ı' => out.push('I'),
-                _ => out.extend(c.to_uppercase()),
-            }
-        } else {
-            match c {
-                'I' => out.push('ı'),
-                'İ' => out.push('i'),
-                _ => out.extend(c.to_lowercase()),
-            }
+        match c {
+            'i' => out.push('İ'),
+            'ı' => out.push('I'),
+            _ => out.extend(c.to_uppercase()),
         }
     }
     out

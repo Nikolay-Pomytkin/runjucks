@@ -706,6 +706,10 @@ pub fn apply_builtin_filter_chain_on_cow_value(
 ) -> Result<Value> {
     for n in rev_names {
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
+        if let Some(v) = crate::filters::utf16_filter(n, current.as_ref()) {
+            current = Cow::Owned(v);
+            continue;
+        }
         match *n {
             "upper" => {
                 let t = crate::filters::case_filter_input(current.as_ref()).to_uppercase();
