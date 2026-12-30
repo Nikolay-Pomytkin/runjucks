@@ -316,4 +316,26 @@ mod tests {
             .unwrap();
         assert_eq!(out, "parent|outer");
     }
+
+    /// Loop metadata refresh and lazy loop shadowing of a root loop array (async).
+    #[tokio::test]
+    async fn async_loop_assignment_refresh_and_root_loop_shadowing() {
+        let env = Environment::default();
+        let out = env
+            .render_string_async(
+                "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}".to_string(),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "1;2;");
+        let out = env
+            .render_string_async(
+                "{% for x in items %}{% for y in loop %}{{ y }}{% else %}empty{% endfor %}{% endfor %}".to_string(),
+                json!({ "items": [1], "loop": ["wrong"] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "empty");
+    }
 }

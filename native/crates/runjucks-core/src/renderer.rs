@@ -171,9 +171,42 @@ impl CtxStack {
 
     #[inline]
     pub(crate) fn set_loop_index(&mut self, index0: usize) {
-        if let Some(lf) = self.loop_stack.last_mut() {
-            lf.index0 = index0;
-            self.bump_revision();
+        let Some(lf) = self.loop_stack.last_mut() else {
+            return;
+        };
+        lf.index0 = index0;
+        let (depth, len) = (lf.frame_depth, lf.len);
+        self.bump_revision();
+        // A loop body may have assigned to loop in the previous iteration. Like the old
+        // per-iteration inject_loop, refresh that explicit binding's metadata at the start
+        // of each iteration (updating objects in place, replacing non-objects).
+        let Some(frame) = self.frames.get_mut(depth) else {
+            return;
+        };
+        if !frame.contains_key("loop") {
+            return;
+        }
+        let frame = Arc::make_mut(frame);
+        match frame.get_mut("loop") {
+            Some(Binding::Owned(arc)) => match Arc::make_mut(arc) {
+                Value::Object(m) => crate::render_common::fill_loop_object(m, index0, len),
+                other => {
+                    let mut m = Map::with_capacity(7);
+                    crate::render_common::fill_loop_object(&mut m, index0, len);
+                    *other = Value::Object(m);
+                }
+            },
+            Some(binding) => {
+                let mut m = Map::with_capacity(7);
+                crate::render_common::fill_loop_object(&mut m, index0, len);
+                if let Value::Object(src) = binding.as_value() {
+                    for (k, v) in src {
+                        m.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                *binding = Binding::Owned(Arc::new(Value::Object(m)));
+            }
+            None => {}
         }
     }
 
@@ -1661,7 +1694,13 @@ fn render_for_into(
     out: &mut String,
 ) -> Result<()> {
     if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
-        if let Some(Binding::RootKey { root, key }) = stack.get_binding(var_name) {
+        // An active lazy loop (the metadata object) shadows a root binding named loop.
+        let lazy_loop_shadows_root = var_name == "loop"
+            && !stack.loop_stack.is_empty()
+            && stack.active_loop().is_some();
+        if let (false, Some(Binding::RootKey { root, key })) =
+            (lazy_loop_shadows_root, stack.get_binding(var_name))
+        {
             if let Some(Value::Array(items)) = root.get(key.as_ref()) {
                 let len = items.len();
                 if len == 0 {

@@ -1085,9 +1085,10 @@ fn lazy_loop_shadowed_by_set_does_not_clobber_outer_loop_context() {
         )
         .unwrap();
     // On iter 0: loop.first is true, sets loop in loop frame -> loop.index == 99.
-    // On iter 1: loop is still shadowed in loop frame -> loop.index == 99.
+    // On iter 1: loop metadata is refreshed at the start of the iteration -> loop.index == 2
+    // (matches main and Nunjucks).
     // After loop: outer context loop.tag is untouched!
-    assert_eq!(out, "outer|9999|outer");
+    assert_eq!(out, "outer|992|outer");
 }
 
 #[test]
@@ -1271,5 +1272,61 @@ fn macro_with_block_overridden_by_child_keeps_override_set_isolated() {
     assert_eq!(
         env.render_template("child.html", json!({ "x": "outer" })).unwrap(),
         "child|outer"
+    );
+}
+
+#[test]
+fn loop_assignment_is_refreshed_at_start_of_next_iteration() {
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string(
+            "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}".into(),
+            json!({})
+        )
+        .unwrap(),
+        "1;2;"
+    );
+    // Within the same iteration the assignment stays visible.
+    assert_eq!(
+        env.render_string(
+            "{% for x in [1,2] %}{% set loop = {'index': 99, 'tag': 't'} %}{{ loop.index }}{{ loop.tag }};{% endfor %}".into(),
+            json!({})
+        )
+        .unwrap(),
+        "99t;99t;"
+    );
+    // A loop variable named loop still yields the items.
+    assert_eq!(
+        env.render_string("{% for loop in [1,2] %}{{ loop }}{% endfor %}".into(), json!({}))
+            .unwrap(),
+        "12"
+    );
+}
+
+#[test]
+fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{% for y in loop %}{{ y }}{% else %}empty{% endfor %}{% endfor %}".into(),
+            json!({ "items": [1], "loop": ["wrong"] })
+        )
+        .unwrap(),
+        "empty"
+    );
+    // Outside any loop, a root array named loop is iterated normally.
+    assert_eq!(
+        env.render_string("{% for loop in loop %}{{ loop }}{% endfor %}".into(), json!({ "loop": ["a", "b"] }))
+            .unwrap(),
+        "ab"
+    );
+    // An explicit array assigned to loop inside the loop is iterated.
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{% set loop = ['s'] %}{% for y in loop %}{{ y }}{% endfor %}{% endfor %}".into(),
+            json!({ "items": [1], "loop": ["wrong"] })
+        )
+        .unwrap(),
+        "s"
     );
 }
