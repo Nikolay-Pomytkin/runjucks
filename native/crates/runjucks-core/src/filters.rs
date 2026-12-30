@@ -1329,7 +1329,8 @@ fn filter_list(input: &Value) -> Result<Value> {
     }
     match input {
         Value::String(s) => Ok(Value::Array(utf16_units(s))),
-        Value::Array(a) => Ok(Value::Array(crate::value::array_elems_owned(a))),
+        // Nunjucks list returns an array input itself.
+        Value::Array(_) => Ok(input.clone()),
         _ if crate::value::match_items(input).is_some() => Ok(input.clone()),
         Value::Object(_) if is_marked_safe(input) => {
             Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
@@ -1672,6 +1673,23 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).
 ///
 /// Resolves user filters from [`Environment`] first; built-ins are used when no custom filter matches.
+/// Apply a filter during template evaluation, tagging arrays/objects in the result
+/// with internal identity tags. Direct callers of apply_builtin get untagged values.
+pub fn apply_filter_tagged(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    apply_builtin(env, rng, name, input, args).map(|mut v| {
+        // Arrays/objects produced by filters get identity tags; results that alias
+        // their input keep the input's identity.
+        crate::value::tag_refs(&mut v);
+        v
+    })
+}
+
 pub fn apply_builtin(
     env: &Environment,
     rng: &mut impl Rng,

@@ -170,6 +170,28 @@ pub fn eq_ignoring_rid(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Remove internal identity tags recursively before a value leaves the engine
+/// (for example, as an argument to a registered JS callback).
+pub fn strip_identity_tags(v: &mut Value) {
+    match v {
+        Value::Array(a) => {
+            if a.last().is_some_and(is_rid_marker) {
+                a.pop();
+            }
+            for el in a.iter_mut() {
+                strip_identity_tags(el);
+            }
+        }
+        Value::Object(o) => {
+            o.remove(RJ_RID);
+            for val in o.values_mut() {
+                strip_identity_tags(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Marker for a string value that contains unpaired UTF-16 surrogate code units,
 /// which a Rust `String` cannot hold. Shape: `{ "__runjucks_utf16": [code units...] }`.
 pub const RJ_UTF16: &str = "__runjucks_utf16";

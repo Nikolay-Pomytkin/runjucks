@@ -83,7 +83,9 @@ impl JsFnRef {
             )?;
             let mut raw_args: Vec<sys::napi_value> = Vec::with_capacity(args.len());
             for a in args {
-                raw_args.push(serde_json::Value::to_napi_value(self.env, a.clone())?);
+                let mut a = a.clone();
+                runjucks_core::value::strip_identity_tags(&mut a);
+                raw_args.push(serde_json::Value::to_napi_value(self.env, a)?);
             }
             let mut ret = ptr::null_mut();
             check_pending_exception!(

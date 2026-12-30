@@ -1432,10 +1432,16 @@ async fn eval_to_value_inner(
                 // Check async globals first, then sync
                 #[cfg(feature = "async")]
                 if let Some(f) = env.async_custom_globals.get(name) {
-                    return f(&arg_vals, &kw_vals).await;
+                    return f(&arg_vals, &kw_vals).await.map(|mut v| {
+                        crate::value::tag_refs(&mut v);
+                        v
+                    });
                 }
                 if let Some(f) = env.custom_globals.get(name) {
-                    return f(&arg_vals, &kw_vals);
+                    return f(&arg_vals, &kw_vals).map(|mut v| {
+                        crate::value::tag_refs(&mut v);
+                        v
+                    });
                 }
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -1635,7 +1641,10 @@ async fn eval_to_value_inner(
                     }
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
-                return af(&input_v, &arg_vals).await;
+                return af(&input_v, &arg_vals).await.map(|mut v| {
+                    crate::value::tag_refs(&mut v);
+                    v
+                });
             }
             let input_v = eval_to_value_async(env, state, input, stack).await?;
             let mut arg_vals = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
@@ -1654,7 +1663,7 @@ async fn eval_to_value_inner(
             {
                 return result;
             }
-            crate::filters::apply_builtin(env, state.rng(), name, &input_v, &arg_vals)
+            crate::filters::apply_filter_tagged(env, state.rng(), name, &input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());

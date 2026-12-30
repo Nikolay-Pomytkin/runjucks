@@ -458,7 +458,10 @@ pub fn try_dispatch_builtin(
         return None;
     }
     match name {
-        "range" => Some(builtin_range(arg_vals)),
+        "range" => Some(builtin_range(arg_vals).map(|mut v| {
+            crate::value::tag_new_ref(&mut v);
+            v
+        })),
         "cycler" => {
             let id = cyclers.len();
             cyclers.push(CyclerState::new(arg_vals.to_vec()));

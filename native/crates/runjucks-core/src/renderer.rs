@@ -1698,7 +1698,7 @@ fn render_node_into(
                     .collect::<Result<_>>()?;
                 crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
-            let v = crate::filters::apply_builtin(
+            let v = crate::filters::apply_filter_tagged(
                 env,
                 state.rng(),
                 name,
@@ -4019,7 +4019,10 @@ pub(crate) fn eval_to_value(
                     return r;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
-                    return f(&arg_vals, &kw_vals);
+                    return f(&arg_vals, &kw_vals).map(|mut v| {
+                        crate::value::tag_refs(&mut v);
+                        v
+                    });
                 }
                 #[cfg(feature = "async")]
                 if env.async_custom_globals.contains_key(name) {
@@ -4219,7 +4222,7 @@ pub(crate) fn eval_to_value(
                     }
                     _ => Cow::Owned(eval_to_value(env, state, input, stack)?),
                 };
-                return crate::filters::apply_builtin(
+                return crate::filters::apply_filter_tagged(
                     env,
                     state.rng(),
                     name,
@@ -4244,7 +4247,7 @@ pub(crate) fn eval_to_value(
                 {
                     return result;
                 }
-                return crate::filters::apply_builtin(env, state.rng(), name, lit, &arg_vals);
+                return crate::filters::apply_filter_tagged(env, state.rng(), name, lit, &arg_vals);
             }
             // Literal arguments cannot mutate the input, so it can remain borrowed.
             if !env.throw_on_undefined
@@ -4277,10 +4280,10 @@ pub(crate) fn eval_to_value(
                             env, state, name, &owned, &arg_vals,
                         )
                         .unwrap_or_else(|| {
-                            crate::filters::apply_builtin(env, state.rng(), name, &owned, &arg_vals)
+                            crate::filters::apply_filter_tagged(env, state.rng(), name, &owned, &arg_vals)
                         });
                     }
-                    return crate::filters::apply_builtin(
+                    return crate::filters::apply_filter_tagged(
                         env,
                         state.rng(),
                         name,
@@ -4376,9 +4379,9 @@ pub(crate) fn eval_to_value(
                 {
                     return result;
                 }
-                return crate::filters::apply_builtin(env, state.rng(), name, &owned, &arg_vals);
+                return crate::filters::apply_filter_tagged(env, state.rng(), name, &owned, &arg_vals);
             }
-            crate::filters::apply_builtin(env, state.rng(), name, input_v, &arg_vals)
+            crate::filters::apply_filter_tagged(env, state.rng(), name, input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());

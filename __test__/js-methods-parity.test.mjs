@@ -1154,6 +1154,18 @@ const cases = [
   ["{{ '😀'[0] in ['😀'[0]] }}|{{ '😀'[0] not in ['x'] }}|{{ '😀'.charAt(0) in '😀' }}|{{ '😀'[0] in '😀' }}", {}, false],
   ["{{ '😀'[0] is string }}|{{ '😀'[0] is iterable }}|{{ '😀'[0] is mapping }}|{{ '😀'[0] is lower }}|{{ '😀'[0] is upper }}", {}, false],
   ["{{ '😀'[0] is equalto('😀'[0]) }}|{{ '😀'[0] is sameas('😀'.charAt(0)) }}|{{ '😀'[0] is equalto('x') }}", {}, false],
+  ["{% set a = 'a,b'.split(',') %}{{ [a].includes(a) }}|{{ [a].indexOf(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = [1].slice() %}{{ [a].indexOf(a) }}|{{ a | length }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = [1].concat([2]) %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = [[1]].flat() %}{{ [a].includes(a) }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = 'ab'.match(r/a/g) %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = range(2) %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = arr | list %}{{ [a].includes(a) }}|{{ [arr].includes(a) }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = arr | sort %}{{ [a].includes(a) }}|{{ [arr].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = arr | reverse %}{{ [a].includes(a) }}|{{ [arr].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = s | list %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = arr | batch(2) | first %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% set a = arr | default([1]) %}{{ [arr].includes(a) }}", { arr: [2, 1], s: 'ab' }, false],
 ]
 
 function attempt(fn) {
@@ -1212,4 +1224,20 @@ test('async imported macro calls with keyword arguments work under throwOnUndefi
     assert.equal(env.renderString(template, {}), expected, `sync: ${template}`)
     assert.equal(await env.renderStringAsync(template, {}), expected, `async: ${template}`)
   }
+})
+
+test('registered JS callbacks do not see internal identity tags', async () => {
+  const show = (v) => JSON.stringify(v) + ' len=' + (v && v.length) + ' keys=' + (v && typeof v === 'object' ? Object.keys(v).join(',') : '')
+  const template = '{{ arr | show }}|{{ obj | show }}|{{ mk() | show }}|{% set a = mk() %}{{ [a].includes(a) }}|{{ a | dump }}'
+  const context = { arr: [1, 2], obj: { a: 1, b: [3] } }
+  const setup = (env) => {
+    env.addFilter('show', show)
+    env.addGlobal('mk', () => [1, 2, 3])
+    return env
+  }
+  const expected = setup(new nunjucks.Environment(null, { autoescape: false })).renderString(template, context)
+  const rjEnv = setup(new runjucks.Environment())
+  rjEnv.setAutoescape(false)
+  assert.equal(rjEnv.renderString(template, context), expected)
+  assert.equal(await rjEnv.renderStringAsync(template, context), expected)
 })

@@ -296,7 +296,12 @@ pub(crate) fn call_value_method(
     if !METHODS.contains(&name) {
         return None;
     }
-    Some(dispatch(state, recv, name, args))
+    Some(dispatch(state, recv, name, args).map(|mut v| {
+        // Newly built arrays/objects get their own identity; results that alias the
+        // receiver (already tagged) keep theirs.
+        crate::value::tag_refs(&mut v);
+        v
+    }))
 }
 
 fn dispatch(

@@ -1152,6 +1152,18 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ '😀'[0] in ['😀'[0]] }}|{{ '😀'[0] not in ['x'] }}|{{ '😀'.charAt(0) in '😀' }}|{{ '😀'[0] in '😀' }}", "{}", false, Some("true|true|true|true")),
     ("{{ '😀'[0] is string }}|{{ '😀'[0] is iterable }}|{{ '😀'[0] is mapping }}|{{ '😀'[0] is lower }}|{{ '😀'[0] is upper }}", "{}", false, Some("true|true|false|true|true")),
     ("{{ '😀'[0] is equalto('😀'[0]) }}|{{ '😀'[0] is sameas('😀'.charAt(0)) }}|{{ '😀'[0] is equalto('x') }}", "{}", false, Some("true|true|false")),
+    ("{% set a = 'a,b'.split(',') %}{{ [a].includes(a) }}|{{ [a].indexOf(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|0|[\"a\",\"b\"]")),
+    ("{% set a = [1].slice() %}{{ [a].indexOf(a) }}|{{ a | length }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("0|1")),
+    ("{% set a = [1].concat([2]) %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[1,2]")),
+    ("{% set a = [[1]].flat() %}{{ [a].includes(a) }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true")),
+    ("{% set a = 'ab'.match(r/a/g) %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[\"a\"]")),
+    ("{% set a = range(2) %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[0,1]")),
+    ("{% set a = arr | list %}{{ [a].includes(a) }}|{{ [arr].includes(a) }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|true")),
+    ("{% set a = arr | sort %}{{ [a].includes(a) }}|{{ [arr].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|false|[1,2]")),
+    ("{% set a = arr | reverse %}{{ [a].includes(a) }}|{{ [arr].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|false|[1,2]")),
+    ("{% set a = s | list %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[\"a\",\"b\"]")),
+    ("{% set a = arr | batch(2) | first %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[2,1]")),
+    ("{% set a = arr | default([1]) %}{{ [arr].includes(a) }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {
