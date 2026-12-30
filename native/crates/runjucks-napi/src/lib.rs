@@ -112,12 +112,6 @@ impl JsFnRef {
                      refers to the async rendering mode, not the callback itself.",
                 ));
             }
-            if refs.is_empty() {
-                if let Some(v) = Self::convert_special_return(self.env, ret)? {
-                    return Ok(v);
-                }
-                return serde_json::Value::from_napi_value(self.env, ret);
-            }
             let lookup = CallbackLookup::new(refs);
             if let Some(mut v) = Self::convert_special_return(self.env, ret)? {
                 if matches!(v, serde_json::Value::Object(_)) {
@@ -526,7 +520,42 @@ impl<'a> CallbackLookup<'a> {
     ) -> Result<serde_json::Value> {
         use runjucks_core::value as rv;
         rv::with_value_stack(|| {
-            if js.is_null() || Self::kind(env, js)? != 6 {
+            if !js.is_null() {
+                match Self::kind(env, js)? {
+                    // napi_undefined = 0
+                    0 => return Ok(rv::undefined_value()),
+                    // napi_string = 4
+                    4 => {
+                        let mut len = 0usize;
+                        check_status!(
+                            sys::napi_get_value_string_utf16(
+                                env,
+                                js,
+                                ptr::null_mut(),
+                                0,
+                                &mut len
+                            ),
+                            "read callback string length"
+                        )?;
+                        let mut units = vec![0u16; len + 1];
+                        let mut written = 0usize;
+                        check_status!(
+                            sys::napi_get_value_string_utf16(
+                                env,
+                                js,
+                                units.as_mut_ptr(),
+                                units.len(),
+                                &mut written
+                            ),
+                            "read callback string"
+                        )?;
+                        units.truncate(written);
+                        return Ok(rv::string_from_utf16(&units));
+                    }
+                    6 => {}
+                    _ => return serde_json::Value::from_napi_value(env, js),
+                }
+            } else {
                 return serde_json::Value::from_napi_value(env, js);
             }
             let mut is_array = false;

@@ -2493,3 +2493,84 @@ test('Unicode regex splits and locale grouping modes match Nunjucks in sync and 
     }
   }
 })
+
+test('locale rounding priority matches Nunjucks in sync and async', async () => {
+  const ns = [0, 1, 1.234, -1.234, 0.0001234, 0.99, 0.9999, 9.999, 12.345, 1234.567, 999.99, 1.2e-08]
+  const options = [
+    {},
+    {"maximumSignificantDigits": 2},
+    {"maximumFractionDigits": 2},
+    {"maximumFractionDigits": 2, "maximumSignificantDigits": 2},
+    {"minimumFractionDigits": 2, "minimumSignificantDigits": 3},
+    {"minimumFractionDigits": 0, "maximumFractionDigits": 1, "minimumSignificantDigits": 3, "maximumSignificantDigits": 4},
+    {"maximumSignificantDigits": 1, "minimumSignificantDigits": 1, "maximumFractionDigits": 1, "minimumFractionDigits": 1},
+    {"maximumFractionDigits": 2, "maximumSignificantDigits": 3, "roundingMode": "trunc"},
+    {"notation": "compact"},
+    {"notation": "compact", "maximumSignificantDigits": 3},
+    {"notation": "compact", "maximumFractionDigits": 2},
+    {"notation": "scientific", "maximumFractionDigits": 2, "maximumSignificantDigits": 2},
+    {"notation": "engineering", "maximumFractionDigits": 1, "maximumSignificantDigits": 3},
+    {"style": "percent", "maximumFractionDigits": 2, "maximumSignificantDigits": 2},
+    {"style": "currency", "currency": "USD", "maximumSignificantDigits": 2},
+    {"maximumFractionDigits": 1, "minimumFractionDigits": 1, "roundingIncrement": 5},
+    {"maximumFractionDigits": -1, "maximumSignificantDigits": 2},
+    {"minimumFractionDigits": 3, "maximumFractionDigits": 1, "maximumSignificantDigits": 2},
+  ]
+  const template = "{% for n in ns %}{{ n.toLocaleString('en-US', opts) }};{% endfor %}"
+  const reference = new nunjucks.Environment(null, { autoescape: false })
+  const env = new runjucks.Environment()
+  env.setAutoescape(false)
+  for (const roundingPriority of ['auto', 'morePrecision', 'lessPrecision']) {
+    for (const option of options) {
+      const context = { ns, opts: { ...option, roundingPriority } }
+      const expected = attempt(() => reference.renderString(template, structuredClone(context)))
+      const label = JSON.stringify(context.opts)
+      assert.deepEqual(attempt(() => env.renderString(template, structuredClone(context))), expected, 'sync: ' + label)
+      assert.deepEqual(await attemptAsync(() => env.renderStringAsync(template, structuredClone(context))), expected, 'async: ' + label)
+    }
+  }
+  const invalid = { ns, opts: { roundingPriority: 'invalid' } }
+  assert.deepEqual(attempt(() => env.renderString(template, invalid)), attempt(() => reference.renderString(template, invalid)))
+  assert.deepEqual(await attemptAsync(() => env.renderStringAsync(template, invalid)), { error: true })
+})
+
+test('callback results preserve nested undefined values and UTF-16 strings', async () => {
+  const high = '😀'[0]
+  const low = '😀'[1]
+  const setup = (env) => {
+    env.addFilter('identity', (v) => v)
+    env.addFilter('makeUndefined', () => [undefined, 1, [undefined]])
+    env.addFilter('makeSparse', () => [, 2])
+    env.addFilter('makeObject', () => ({ a: [undefined, high], b: undefined }))
+    env.addFilter('low', () => low)
+    env.addFilter('unicode', () => '😀\u0000é')
+    env.addGlobal('globalUndefined', () => [undefined])
+    env.addGlobal('globalSurrogate', () => [high, { low }])
+    return env
+  }
+  const encode = (expr) =>
+    '{% set result=' + expr + ' %}{{ result.charCodeAt(0) }}:{{ result.length }}'
+  const templates = [
+    '{% set a=[missing] %}{{ a|identity|length }}',
+    encode("'😀'[0] | identity"),
+    encode('x|low'),
+    encode('[x]|low'),
+    '{% set a=[x] %}{{ a|makeUndefined|length }}|{% for v in a|makeUndefined %}{{ v is undefined }};{% endfor %}',
+    '{{ x|makeUndefined|length }}|{% for v in x|makeUndefined %}{{ v is undefined }};{% endfor %}',
+    '{% for v in x|makeSparse %}{{ v is undefined }};{% endfor %}',
+    '{% set o=x|makeObject %}{{ o.a[0] is undefined }}|{{ o.a[1].charCodeAt(0) }}',
+    '{% set o=[x]|makeObject %}{{ o.a[0] is undefined }}|{{ o.a[1].charCodeAt(0) }}',
+    '{{ x|unicode }}|{{ [x]|unicode }}',
+    '{{ globalUndefined()|length }}|{{ globalSurrogate()[0].charCodeAt(0) }}|{{ globalSurrogate()[1].low.charCodeAt(0) }}',
+    '{% set a=[missing, "😀"[0]] %}{% set b=a|identity %}{{ b[0] is undefined }}|{{ b[1].charCodeAt(0) }}',
+  ]
+  for (const template of templates) {
+    const reference = setup(new nunjucks.Environment(null, { autoescape: false }))
+    const env = setup(new runjucks.Environment())
+    env.setAutoescape(false)
+    const expected = attempt(() => reference.renderString(template, { x: 1 }))
+    assert.equal(expected.error, undefined, 'reference: ' + template)
+    assert.deepEqual(attempt(() => env.renderString(template, { x: 1 })), expected, 'sync: ' + template)
+    assert.deepEqual(await attemptAsync(() => env.renderStringAsync(template, { x: 1 })), expected, 'async: ' + template)
+  }
+})

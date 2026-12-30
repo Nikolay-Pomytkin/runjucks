@@ -2262,10 +2262,21 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         3
     };
     let default_min = if currency && notation == "standard" { currency_digits } else { 0 };
-    // Significant-digit precision, when requested, takes precedence over
+    // By default, significant-digit precision takes precedence over
     // fractional-digit precision.
+    let rounding_priority = locale_enum_option(
+        opts,
+        "roundingPriority",
+        &["auto", "morePrecision", "lessPrecision"],
+        "auto",
+    )?;
+    let combined_rounding = rounding_priority != "auto";
     let significant = significant_digits(opts)?;
-    let fraction_opts = if significant.is_some() { None } else { opts };
+    let fraction_opts = if significant.is_some() && !combined_rounding {
+        None
+    } else {
+        opts
+    };
     let explicit_max = fraction_digits_option(fraction_opts, "maximumFractionDigits")?;
     let explicit_min = fraction_digits_option(fraction_opts, "minimumFractionDigits")?;
     let mut max_frac = explicit_max.unwrap_or(default_max);
@@ -2321,6 +2332,7 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         frac_part = shifted.1;
     }
     let default_compact_rounding = notation == "compact"
+        && !combined_rounding
         && significant.is_none()
         && explicit_max.is_none()
         && explicit_min.is_none();
@@ -2331,7 +2343,7 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
                 "RangeError: maximumFractionDigits value is out of range.",
             ));
         }
-        if significant.is_some() {
+        if significant.is_some() || combined_rounding {
             return Err(RunjucksError::new("TypeError: RoundingType is not fractionDigits"));
         }
     }
@@ -2355,7 +2367,31 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         negative: neg,
     };
     let round = |i: &str, f: &str| -> (String, String) {
-        if let Some((min, max)) = significant {
+        if combined_rounding {
+            let (min, max) = significant.unwrap_or((1, 21));
+            let significant_result = round_significant_digits(i, f, min, max, rounding);
+            // Compare rounding magnitudes after significant-digit carry.
+            let significant_magnitude =
+                crate::js_locale::magnitude(&significant_result.0, &significant_result.1)
+                    .unwrap_or(0)
+                    - max as i32
+                    + 1;
+            let fixed_is_more_precise = -(max_frac as i32) < significant_magnitude;
+            let use_fixed = if rounding_priority == "morePrecision" {
+                fixed_is_more_precise
+            } else {
+                !fixed_is_more_precise
+            };
+            if use_fixed {
+                let (fixed_int, mut fixed_frac) = round_decimal_mode(i, f, max_frac, rounding);
+                while fixed_frac.len() < min_frac {
+                    fixed_frac.push('0');
+                }
+                (fixed_int, fixed_frac)
+            } else {
+                significant_result
+            }
+        } else if let Some((min, max)) = significant {
             round_significant_digits(i, f, min, max, rounding)
         } else if default_compact_rounding {
             if crate::js_locale::magnitude(i, f).is_some_and(|m| m >= 2) {
