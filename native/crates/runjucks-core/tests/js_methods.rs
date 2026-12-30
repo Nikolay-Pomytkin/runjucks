@@ -1135,6 +1135,9 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ ['banana'.match(r/a/)] | dump }}", "{}", true, Some("[[&quot;a&quot;]]")),
     ("{{ {m: 'banana'.match(r/a/)} | dump }}", "{}", true, Some("{&quot;m&quot;:[&quot;a&quot;]}")),
     ("{{ [['banana'.match(r/a/)]] | dump }}", "{}", true, Some("[[[&quot;a&quot;]]]")),
+    ("{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", "{}", false, Some("an|a")),
+    ("{% set rows = ['an'.match(r/(a)(n)/)] %}{% for a,b in rows %}{{ a }}|{{ b }}{% endfor %}", "{}", false, Some("an|a")),
+    ("{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", "{}", true, Some("an|a")),
     ("{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", true, None),
     ("{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", true, None),
 ];

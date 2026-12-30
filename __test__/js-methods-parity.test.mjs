@@ -1139,6 +1139,9 @@ const cases = [
   ["{{ [['banana'.match(r/a/)]] | dump }}", {}, true],
   ["{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", {}, true],
   ["{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", {}, true],
+  ["{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", {}, false],
+  ["{% set rows = ['an'.match(r/(a)(n)/)] %}{% for a,b in rows %}{{ a }}|{{ b }}{% endfor %}", {}, false],
+  ["{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", {}, true],
 ]
 
 function attempt(fn) {
@@ -1174,5 +1177,27 @@ test('JavaScript value methods match Nunjucks 3.2.4 (sync and async)', async () 
     const label = `${template} ${JSON.stringify(context)} autoescape=${autoescape}`
     assert.deepEqual(sync, expected, `sync: ${label}`)
     assert.deepEqual(asyncResult, expected, `async: ${label}`)
+  }
+})
+
+test('async imported macro calls with keyword arguments work under throwOnUndefined', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'rj-macro-'))
+  writeFileSync(join(dir, 'macros.njk'), '{% macro f(x) %}F{{ x }}{% endmacro %}')
+  const templates = [
+    "{% import 'macros.njk' as m %}{% set v = m.f(x=1) %}{{ v }}",
+    "{% import 'macros.njk' as m %}{{ [m.f(x=1)] }}",
+    "{% import 'macros.njk' as m %}{{ m.f(x=1) }}",
+  ]
+  for (const template of templates) {
+    const nj = new nunjucks.Environment(new nunjucks.FileSystemLoader(dir), { autoescape: false, throwOnUndefined: true })
+    const expected = nj.renderString(template, {})
+    const env = new runjucks.Environment(null, { autoescape: false })
+    env.setLoaderRoot(dir)
+    env.configure({ throwOnUndefined: true })
+    assert.equal(env.renderString(template, {}), expected, `sync: ${template}`)
+    assert.equal(await env.renderStringAsync(template, {}), expected, `async: ${template}`)
   }
 })

@@ -1221,9 +1221,15 @@ async fn eval_to_value_inner(
             // arguments, so `j().replace(j(), 'x')` runs the receiver's `j()` first.
             let mut method_base: Option<Value> = None;
             let mut prepared_member: Option<String> = None;
-            let member_callee = matches!(callee.as_ref(), Expr::GetAttr { .. })
-                || matches!(callee.as_ref(), Expr::GetItem { index, .. }
-                    if !matches!(index.as_ref(), Expr::Slice { .. }));
+            // Imported macros (`m.f(...)`) are dispatched later; their namespace is not a
+            // context variable, so do not evaluate it as a method receiver here.
+            let namespaced_macro = matches!(callee.as_ref(), Expr::GetAttr { base, attr }
+                if matches!(base.as_ref(), Expr::Variable(ns)
+                    if state.lookup_namespaced_macro(ns, attr).is_some()));
+            let member_callee = !namespaced_macro
+                && (matches!(callee.as_ref(), Expr::GetAttr { .. })
+                    || matches!(callee.as_ref(), Expr::GetItem { index, .. }
+                        if !matches!(index.as_ref(), Expr::Slice { .. })));
             if member_callee {
                 if let Some((base, attr, key_expr)) =
                     crate::js_methods::member_call_target_async(env, state, callee, stack).await?
