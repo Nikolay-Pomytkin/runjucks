@@ -85,7 +85,7 @@ impl JsFnRef {
             for a in args {
                 let mut a = a.clone();
                 runjucks_core::value::strip_identity_tags(&mut a);
-                raw_args.push(serde_json::Value::to_napi_value(self.env, a)?);
+                raw_args.push(Self::callback_arg_to_napi(self.env, &a)?);
             }
             let mut ret = ptr::null_mut();
             check_pending_exception!(
@@ -164,6 +164,102 @@ impl JsFnRef {
             return None;
         }
         Some(out)
+    }
+
+    /// Convert a template value into the JavaScript value a registered callback
+    /// should observe. Internal wrappers become their JavaScript equivalents:
+    /// non-global match results become arrays carrying own index/input/groups
+    /// properties, unpaired-surrogate strings become JS strings, and the
+    /// undefined sentinel becomes undefined.
+    unsafe fn callback_arg_to_napi(
+        env: sys::napi_env,
+        v: &serde_json::Value,
+    ) -> Result<sys::napi_value> {
+        use runjucks_core::value as rv;
+        if rv::is_undefined_value(v) {
+            let mut out = ptr::null_mut();
+            check_status!(sys::napi_get_undefined(env, &mut out), "get undefined")?;
+            return Ok(out);
+        }
+        if let Some(units) = rv::utf16_units_value(v) {
+            let mut out = ptr::null_mut();
+            check_status!(
+                sys::napi_create_string_utf16(env, units.as_ptr(), units.len() as isize, &mut out),
+                "create utf16 string"
+            )?;
+            return Ok(out);
+        }
+        if let Some(items) = rv::match_items(v) {
+            let mut arr = ptr::null_mut();
+            check_status!(
+                sys::napi_create_array_with_length(env, items.len(), &mut arr),
+                "create match array"
+            )?;
+            for (i, item) in items.iter().enumerate() {
+                let el = Self::callback_arg_to_napi(env, item)?;
+                check_status!(
+                    sys::napi_set_element(env, arr, i as u32, el),
+                    "set match element"
+                )?;
+            }
+            if let serde_json::Value::Object(o) = v {
+                for key in ["index", "input", "groups"] {
+                    if let Some(prop) = o.get(key) {
+                        let pv = Self::callback_arg_to_napi(env, prop)?;
+                        let mut k = ptr::null_mut();
+                        check_status!(
+                            sys::napi_create_string_utf8(
+                                env,
+                                key.as_ptr().cast(),
+                                key.len() as isize,
+                                &mut k
+                            ),
+                            "create property name"
+                        )?;
+                        check_status!(
+                            sys::napi_set_property(env, arr, k, pv),
+                            "set match property"
+                        )?;
+                    }
+                }
+            }
+            return Ok(arr);
+        }
+        match v {
+            serde_json::Value::Array(items) => {
+                let elems = rv::array_elems(items);
+                let mut arr = ptr::null_mut();
+                check_status!(
+                    sys::napi_create_array_with_length(env, elems.len(), &mut arr),
+                    "create array"
+                )?;
+                for (i, item) in elems.iter().enumerate() {
+                    let el = Self::callback_arg_to_napi(env, item)?;
+                    check_status!(sys::napi_set_element(env, arr, i as u32, el), "set element")?;
+                }
+                Ok(arr)
+            }
+            serde_json::Value::Object(o) => {
+                let mut obj = ptr::null_mut();
+                check_status!(sys::napi_create_object(env, &mut obj), "create object")?;
+                for (key, val) in o {
+                    let pv = Self::callback_arg_to_napi(env, val)?;
+                    let mut k = ptr::null_mut();
+                    check_status!(
+                        sys::napi_create_string_utf8(
+                            env,
+                            key.as_ptr().cast(),
+                            key.len() as isize,
+                            &mut k
+                        ),
+                        "create property name"
+                    )?;
+                    check_status!(sys::napi_set_property(env, obj, k, pv), "set property")?;
+                }
+                Ok(obj)
+            }
+            other => serde_json::Value::to_napi_value(env, other.clone()),
+        }
     }
 
     /// Detects a Nunjucks `SafeString`: an object with an own string `val` whose

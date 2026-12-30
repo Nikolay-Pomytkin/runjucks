@@ -1164,6 +1164,8 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% set a = s | list %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[\"a\",\"b\"]")),
     ("{% set a = arr | batch(2) | first %}{{ [a].includes(a) }}|{{ a | dump }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true|[2,1]")),
     ("{% set a = arr | default([1]) %}{{ [arr].includes(a) }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true")),
+    ("{% for k, v in empty %}bad{% else %}empty{% endfor %}|{% for x in empty %}bad{% else %}empty{% endfor %}", "{\"empty\":{}}", false, Some("empty|empty")),
+    ("{% set e = {} %}{% for k, v in e %}bad{% else %}empty{% endfor %}|{% set e = {a: 1} %}{% for k, v in e %}{{ k }}{% else %}empty{% endfor %}", "{}", false, Some("empty|a")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

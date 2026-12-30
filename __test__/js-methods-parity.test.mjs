@@ -1166,6 +1166,8 @@ const cases = [
   ["{% set a = s | list %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
   ["{% set a = arr | batch(2) | first %}{{ [a].includes(a) }}|{{ a | dump }}", { arr: [2, 1], s: 'ab' }, false],
   ["{% set a = arr | default([1]) %}{{ [arr].includes(a) }}", { arr: [2, 1], s: 'ab' }, false],
+  ["{% for k, v in empty %}bad{% else %}empty{% endfor %}|{% for x in empty %}bad{% else %}empty{% endfor %}", { "empty": {} }, false],
+  ["{% set e = {} %}{% for k, v in e %}bad{% else %}empty{% endfor %}|{% set e = {a: 1} %}{% for k, v in e %}{{ k }}{% else %}empty{% endfor %}", {}, false],
 ]
 
 function attempt(fn) {
@@ -1233,6 +1235,31 @@ test('registered JS callbacks do not see internal identity tags', async () => {
   const setup = (env) => {
     env.addFilter('show', show)
     env.addGlobal('mk', () => [1, 2, 3])
+    return env
+  }
+  const expected = setup(new nunjucks.Environment(null, { autoescape: false })).renderString(template, context)
+  const rjEnv = setup(new runjucks.Environment())
+  rjEnv.setAutoescape(false)
+  assert.equal(rjEnv.renderString(template, context), expected)
+  assert.equal(await rjEnv.renderStringAsync(template, context), expected)
+})
+
+test('registered JS callbacks observe match results, surrogate strings, and undefined like Nunjucks', async () => {
+  const inspect = (v) => [
+    Object.prototype.toString.call(v),
+    typeof v,
+    JSON.stringify(v, (k, x) => (x === undefined ? '<undef>' : x)),
+    Array.isArray(v),
+    v && typeof v === 'object' ? Object.keys(v).join(',') : '',
+    v && typeof v === 'object' ? String(v.index) + '/' + String(v.input) + '/' + JSON.stringify(v.groups) : '',
+  ].join(' ')
+  const template = "{{ inspect('banana'.match(r/(a)/)) }}|{{ inspect(['banana'.match(r/(a)/)]) }}|{{ inspect({m: 'a1'.match(r/(?<n>a)(?<d>[0-9])/)}) }}|{{ inspect('banana'.match(r/a/g)) }}|{{ inspect(EMOJI[0]) }}|{{ inspect([EMOJI[0]]) }}|{{ inspect(missing) }}|{{ inspect([missing]) }}|{{ 'banana'.match(r/a/) is isArr }}|{{ arr | inspect }}|{{ obj | inspect }}"
+    .replaceAll('EMOJI', "'😀'")
+  const context = { arr: [1, 2], obj: { a: 1 } }
+  const setup = (env) => {
+    env.addGlobal('inspect', inspect)
+    env.addFilter('inspect', inspect)
+    env.addTest('isArr', (v) => Array.isArray(v))
     return env
   }
   const expected = setup(new nunjucks.Environment(null, { autoescape: false })).renderString(template, context)

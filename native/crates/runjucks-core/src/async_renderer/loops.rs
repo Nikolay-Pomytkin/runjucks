@@ -139,7 +139,7 @@ pub(super) async fn render_for_async_into(
             // elements by index instead of cloning them.
             let empty = match arc_v.as_ref() {
                 Value::Array(a) => crate::value::array_elems(a).is_empty(),
-                Value::Object(o) => o.is_empty(),
+                Value::Object(o) => crate::value::visible_key_count(o) == 0,
                 _ => true,
             };
             if empty {
