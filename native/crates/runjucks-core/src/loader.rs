@@ -44,10 +44,41 @@ pub trait TemplateLoader: Send + Sync {
         None
     }
 
+    /// When true, the renderer does not resolve relative references itself; it passes the
+    /// reference unchanged and records the parent template path (see
+    /// take_relative_lookup_parent) so the loader can apply Nunjucks per-loader resolution.
+    fn handles_relative_resolution(&self) -> bool {
+        false
+    }
+
     /// Path exposed as metadata on a loaded template. Does not affect relative reference resolution.
     fn template_path(&self, name: &str) -> Option<String> {
         self.resolved_path(name)
     }
+}
+
+thread_local! {
+    /// Parent path recorded for the next loader lookup of a template name, used by loaders that
+    /// perform Nunjucks-style relative resolution themselves (see
+    /// TemplateLoader::handles_relative_resolution).
+    static RELATIVE_LOOKUP_PARENT: std::cell::RefCell<Option<(String, Option<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records the parent template path for the next lookup of NAME.
+pub fn set_relative_lookup_parent(name: &str, parent: Option<String>) {
+    RELATIVE_LOOKUP_PARENT.with(|c| *c.borrow_mut() = Some((name.to_string(), parent)));
+}
+
+/// Takes the parent template path recorded for NAME, if the pending record matches NAME.
+pub fn take_relative_lookup_parent(name: &str) -> Option<String> {
+    RELATIVE_LOOKUP_PARENT.with(|c| {
+        let mut slot = c.borrow_mut();
+        match slot.as_ref() {
+            Some((n, _)) if n == name => slot.take().and_then(|(_, p)| p),
+            _ => None,
+        }
+    })
 }
 
 impl TemplateLoader for HashMap<String, String> {

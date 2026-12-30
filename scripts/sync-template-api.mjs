@@ -74,5 +74,11 @@ update('index.d.ts', (s) => {
     .map((line) => line.startsWith('  ') ? line.slice(2) : line)
     .join('\n')
 
+  // Nunjucks `new Environment(loaders?, opts?)`.
+  s = s.replace(
+    'export declare class Environment {\n  constructor()',
+    'export declare class Environment {\n  constructor(loaders?: import("./api").EnvironmentLoaders, opts?: import("./api").EnvironmentOptions | null)',
+  )
+
   return s.trimEnd() + '\n\n' + start + '\n' + types + '\n\n' + interfaces.trimEnd() + '\n' + end + '\n'
 })

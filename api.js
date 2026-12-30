@@ -93,6 +93,7 @@ function createMultiRootLoader(roots) {
 
 function applyTemplatesPath(env, templatesPath) {
   if (templatesPath == null) return
+  markUnmanaged(env)
   if (Array.isArray(templatesPath)) {
     if (templatesPath.length === 0) {
       env.setLoaderCallback(() => null)
@@ -121,37 +122,90 @@ function configure(templatesPath, opts) {
   }
   opts = opts || {}
   const env = native.configure(opts)
-  applyTemplatesPath(env, templatesPath)
+  if (apiHelpers.recordOpts) apiHelpers.recordOpts(env, opts)
+  if (templatesPath == null) {
+    installEnvironmentLoaders(env, new FileSystemLoader('.', { noCache: opts && opts.noCache }))
+  } else {
+    applyTemplatesPath(env, templatesPath)
+    // Expose Nunjucks-shaped loader metadata without replacing the native filesystem loader.
+    const paths = templatesPath === '' ? '.' : templatesPath
+    env.loaders = [new FileSystemLoader(Array.isArray(templatesPath) && templatesPath.length === 0 ? [] : paths, { noCache: opts && opts.noCache })]
+  }
   if (opts && opts.express) {
     env.express(opts.express)
   }
   return env
 }
 
-// Nunjucks `new Environment(loaders?, opts?)`: apply `opts` at construction time.
-// Loader arguments are not wired here (loaders are configured with setLoaderRoot /
-// setTemplateMap / setLoaderCallback), matching the previous constructor behavior.
+// Nunjucks Environment loader support (new Environment(loaders, opts)).
+const loadersLib = require('./env-loaders.js')
+const { Loader, FileSystemLoader } = loadersLib
+
 const NativeEnvironment = native.Environment
+const nativeProto = NativeEnvironment.prototype
+
+function isPlainObjectOrNull(v) {
+  return v === null || v === undefined || isPlainObject(v)
+}
+
+/** Installs Nunjucks-style loaders on env (constructor argument). */
+function installEnvironmentLoaders(env, loaders) {
+  const state = loadersLib.getState(env)
+  let list
+  if (!loaders) {
+    list = [new FileSystemLoader('views')]
+  } else {
+    list = Array.isArray(loaders) ? loaders : [loaders]
+  }
+  state.loaders = list
+  state.managed = true
+  env.loaders = list
+  loadersLib.initLoaders(env, list)
+  // The implicit default loader ("views") does not count as an explicitly configured loader,
+  // so env.express(app) can still fall back to the Express views directory.
+  if (loaders) loaderConfigured.add(env)
+  nativeProto.__setNunjucksLoaderCallback.call(env, (name, parentPath) => {
+    const info = loadersLib.lookupSync(state, name, parentPath || undefined)
+    if (info && info.missing) {
+      throw new Error('template not found: ' + info.resolvedName)
+    }
+    return loadersLib.sourceResult(info)
+  })
+}
+
+function hasAsyncLoader(env) {
+  const state = loadersLib.states.get(env)
+  return Boolean(state && state.managed && state.loaders.some((l) => l && l.async))
+}
+
 class Environment extends NativeEnvironment {
   constructor(loaders, opts) {
     super()
     if (opts !== undefined && opts !== null && typeof this.configure === 'function') {
       this.configure(opts)
     }
+    if (apiHelpers.recordOpts) apiHelpers.recordOpts(this, opts)
+    installEnvironmentLoaders(this, loaders)
   }
 }
 Object.defineProperty(Environment, 'name', { value: 'Environment' })
-// `configure()` returns native instances, so keep `instanceof Environment` true for them.
+// configure() returns native instances, so keep instanceof Environment true for them.
 Object.defineProperty(Environment, Symbol.hasInstance, {
   value: (inst) => inst instanceof NativeEnvironment,
 })
 
+const templateSources = new WeakMap()
 const api = Object.assign({}, native, { configure, Environment })
 
 // (Environment is the Nunjucks-compatible subclass declared above.)
 // Track whether a loader was configured so `env.express(app)` only falls back to the
 // Express `views` directory when the environment has no loader yet.
 const loaderConfigured = new WeakSet()
+const apiHelpers = {}
+require('./env-api.js').install(NativeEnvironment.prototype, apiHelpers)
+function markUnmanaged(env) {
+  if (apiHelpers.markUnmanaged) apiHelpers.markUnmanaged(env)
+}
 if (NativeEnvironment && NativeEnvironment.prototype) {
   for (const method of ['setLoaderRoot', 'setTemplateMap', 'setLoaderCallback']) {
     const orig = NativeEnvironment.prototype[method]
@@ -184,6 +238,434 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   })
 }
 
+
+// ---- Nunjucks getTemplate / render wrappers for constructor loaders ----
+{
+  const L = loadersLib
+  const P = NativeEnvironment.prototype
+  const compatGetTemplate = P.getTemplate
+  const compatRender = P.render
+  const TemplateClass = api.Template
+
+  function managedState(env) {
+    const s = L.states.get(env)
+    return s && s.managed ? s : null
+  }
+
+  function normalizeGetTemplateArgs(args) {
+    let [name, eagerCompile, parentName, ignoreMissing, cb] = args
+    if (typeof eagerCompile === 'function') {
+      cb = eagerCompile
+      eagerCompile = false
+      parentName = undefined
+      ignoreMissing = undefined
+    } else if (typeof parentName === 'function') {
+      cb = parentName
+      eagerCompile = eagerCompile || false
+      parentName = undefined
+      ignoreMissing = undefined
+    }
+    return { name, eagerCompile, parentName, ignoreMissing, cb }
+  }
+
+  function rawName(name) {
+    if (name && typeof name === 'object' && name.raw && Object.prototype.toString.call(name) === '[object Object]') {
+      return name.raw
+    }
+    return name
+  }
+
+  function templateFromInfo(env, info, eagerCompile) {
+    const src = info.src
+    let text
+    if (typeof src === 'string') text = src
+    else if (src instanceof String) text = String(src)
+    else if (src && typeof src === 'object' && src.type === 'string' && typeof src.obj === 'string') text = src.obj
+    else throw new Error('src must be a string or an object describing the source')
+    const tmpl = api.compile(text, env, info.path)
+    templateSources.set(tmpl, { src: text, env })
+    if (eagerCompile) tmpl.compile()
+    return tmpl
+  }
+
+  function emptyTemplate(env, eagerCompile) {
+    const tmpl = api.compile('', env, '')
+    templateSources.set(tmpl, { src: '', env })
+    if (eagerCompile) tmpl.compile()
+    return tmpl
+  }
+
+  function deliver(cb, err, tmpl) {
+    if (typeof cb === 'function') {
+      cb(err, tmpl)
+      return undefined
+    }
+    if (err) throw err
+    return tmpl
+  }
+
+  P.getTemplate = function getTemplate(...args) {
+    const state = managedState(this)
+    if (!state) return compatGetTemplate.apply(this, args)
+    const a = normalizeGetTemplateArgs(args)
+    let name = a.name
+    if (name instanceof TemplateClass) {
+      return compatGetTemplate.apply(this, args)
+    }
+    name = rawName(name)
+    if (typeof name !== 'string') {
+      throw new Error('template names must be a string: ' + name)
+    }
+    const parentName = a.parentName || undefined
+    const cb = typeof a.cb === 'function' ? a.cb : null
+    const anyAsync = state.loaders.some((l) => l && l.async)
+
+    const build = (info) => {
+      if (!info || info.missing) {
+        if (a.ignoreMissing) return emptyTemplate(this, a.eagerCompile)
+        throw new Error('template not found: ' + (info ? info.resolvedName : name))
+      }
+      return templateFromInfo(this, info, a.eagerCompile)
+    }
+
+    if (cb && anyAsync) {
+      L.lookupAsync(state, name, parentName, (err, info) => {
+        if (err) return cb(err)
+        let tmpl
+        try {
+          tmpl = build(info)
+        } catch (e) {
+          return cb(e)
+        }
+        cb(null, tmpl)
+      })
+      return undefined
+    }
+
+    let info
+    try {
+      info = L.lookupSync(state, name, parentName)
+    } catch (err) {
+      if (L.isDeferred(err)) {
+        // Nunjucks sync getTemplate returns undefined when an async loader has not finished.
+        return undefined
+      }
+      if (cb && err && typeof err.message === 'string' && err.message.startsWith('template not found: ')) {
+        cb(err)
+        return undefined
+      }
+      throw err
+    }
+    let tmpl
+    try {
+      tmpl = build(info)
+    } catch (err) {
+      if (cb) {
+        cb(err)
+        return undefined
+      }
+      throw err
+    }
+    if (cb) {
+      cb(null, tmpl)
+      return undefined
+    }
+    return tmpl
+  }
+
+  const compatRenderString = P.renderString
+  P.renderString = function renderString(src, ctx, opts, cb) {
+    try {
+      return compatRenderString.call(this, src, ctx, opts, cb)
+    } catch (err) {
+      if (L.isDeferred(err) && typeof ctx !== 'function' && typeof opts !== 'function' && typeof cb !== 'function') {
+        return null
+      }
+      throw err
+    }
+  }
+
+  P.render = function render(name, ctx, cb) {
+    const state = managedState(this)
+    if (!state) return compatRender.call(this, name, ctx, cb)
+    if (typeof ctx === 'function') {
+      cb = ctx
+      ctx = {}
+    }
+    if (name instanceof TemplateClass) return compatRender.call(this, name, ctx, cb)
+    if (typeof cb === 'function') {
+      const anyAsync = state.loaders.some((l) => l && l.async)
+      if (!anyAsync) {
+        let tmpl
+        try {
+          tmpl = this.getTemplate(name)
+        } catch (err) {
+          process.nextTick(() => cb(err))
+          return null
+        }
+        return compatRender.call(this, tmpl, ctx, cb)
+      }
+      this.getTemplate(name, (err, tmpl) => {
+        if (err) {
+          process.nextTick(() => cb(err))
+          return
+        }
+        compatRender.call(this, tmpl, ctx, cb)
+      })
+      return null
+    }
+    let tmpl
+    try {
+      tmpl = this.getTemplate(name)
+    } catch (err) {
+      throw err
+    }
+    if (tmpl === undefined) return null
+    return compatRender.call(this, tmpl, ctx)
+  }
+}
+
+
+// ---- Asynchronous loader support through a worker thread ----
+{
+  const { Worker, MessageChannel } = require('node:worker_threads')
+  const loaderErrors = new Map()
+  let loaderErrorSeq = 1
+  const L = loadersLib
+  const apiRegs = require('./env-api.js')
+  const P = NativeEnvironment.prototype
+
+  function managedState(env) {
+    const s = L.states.get(env)
+    return s && s.managed ? s : null
+  }
+
+  function usesAsyncLoader(env) {
+    const s = managedState(env)
+    return Boolean(s && s.loaders.some((l) => l && l.async))
+  }
+
+  const njRuntime = (() => {
+    try {
+      return null
+    } catch {
+      return null
+    }
+  })()
+
+  function encodeReturn(v) {
+    if (v === undefined) return { __rj: 'undefined' }
+    if (v && typeof v === 'object' && typeof v.val === 'string' && Object.prototype.hasOwnProperty.call(v, 'val')) {
+      const proto = Object.getPrototypeOf(v)
+      if (proto && Object.getPrototypeOf(proto) === String.prototype) return { __rj: 'safe', value: v.val }
+    }
+    if (typeof v === 'function') return null
+    return v
+  }
+
+  function decodeArgs(args) {
+    return (args || []).map((a) => (a && typeof a === 'object' && a.__rj === 'undefined' ? undefined : a))
+  }
+
+  function setupFor(env) {
+    const r = apiRegs.regs.get(env)
+    const setup = { opts: env.opts, filters: [], globals: [] }
+    const fns = { filters: new Map(), globals: new Map() }
+    if (r) {
+      let id = 0
+      for (const [name, fn] of Object.entries(r.filters)) {
+        if (typeof fn !== 'function') continue
+        const fid = id++
+        setup.filters.push({ name, id: fid })
+        fns.filters.set(fid, fn)
+      }
+      id = 0
+      for (const [name, box] of Object.entries(r.globals)) {
+        const value = box.value
+        if (typeof value === 'function') {
+          const gid = id++
+          setup.globals.push({ name, id: gid, callable: true })
+          fns.globals.set(gid, value)
+        } else if (value !== undefined) {
+          setup.globals.push({ name, callable: false, value })
+        }
+      }
+    }
+    return { setup, fns }
+  }
+
+  function runInWorker(env, kind, source, context, cb) {
+    const state = managedState(env)
+    const sabControl = new SharedArrayBuffer(8)
+    const sabData = new SharedArrayBuffer(32 * 1024 * 1024)
+    const control = new Int32Array(sabControl)
+    const data = new Uint8Array(sabData)
+    const decoder = new TextDecoder()
+    const encoder = new TextEncoder()
+    const { port1, port2 } = new MessageChannel()
+    const worker = new Worker(require('node:path').join(__dirname, 'env-loader-worker.js'), {
+      workerData: { control: sabControl, data: sabData, port: port2 },
+      transferList: [port2],
+    })
+    const { setup, fns } = setupFor(env)
+    let finished = false
+
+    function respond(obj) {
+      const bytes = encoder.encode(JSON.stringify(obj))
+      data.set(bytes, 0)
+      Atomics.store(control, 1, bytes.length)
+      Atomics.store(control, 0, 2)
+      Atomics.notify(control, 0)
+    }
+
+    function handleRequest(msg) {
+      if (msg.type === 'load') {
+        L.lookupAsync(state, msg.name, msg.parent || undefined, (err, info) => {
+          if (err) {
+            loaderErrors.set(loaderErrorSeq, err)
+            return respond({ error: 'runjucks-loader-error:' + loaderErrorSeq++, message: err.message || String(err) })
+          }
+          if (!info || info.missing) return respond({ missing: true })
+          try {
+            const src = L.sourceResult(info)
+            respond({ src: src.src, path: src.path == null ? null : src.path })
+          } catch (e) {
+            respond({ error: e.message })
+          }
+        })
+        return
+      }
+      if (msg.type === 'filter' || msg.type === 'global') {
+        const fn = msg.type === 'filter' ? fns.filters.get(msg.id) : fns.globals.get(msg.id)
+        const args = decodeArgs(msg.args)
+        if (typeof fn !== 'function') return respond({ error: 'callback not found' })
+        // Async Nunjucks filters receive a callback as the last argument.
+        const r = apiRegs.regs.get(env)
+        const isAsyncFilter = false
+        try {
+          const value = fn.apply(null, args)
+          respond({ value: encodeReturn(value) })
+        } catch (e) {
+          respond({ error: e.message })
+        }
+        return
+      }
+      respond({ error: 'unknown rpc' })
+    }
+
+    function finish(err, html) {
+      if (finished) return
+      finished = true
+      worker.terminate()
+      process.nextTick(() => cb(err, html))
+    }
+
+    function waitForSignal() {
+      const current = Atomics.load(control, 0)
+      if (current === 1 || current === 3) {
+        onSignal()
+        return
+      }
+      const w = Atomics.waitAsync(control, 0, current)
+      if (w.async) w.value.then(onSignal)
+      else onSignal()
+    }
+
+    function onSignal() {
+      const stateNow = Atomics.load(control, 0)
+      if (stateNow === 1) {
+        Atomics.store(control, 0, 4)
+        const len = Atomics.load(control, 1)
+        const msg = JSON.parse(decoder.decode(data.subarray(0, len)))
+        handleRequest(msg)
+        waitForSignal()
+      } else if (stateNow === 3) {
+        const len = Atomics.load(control, 1)
+        const result = JSON.parse(decoder.decode(data.subarray(0, len)))
+        if (result.ok) finish(null, result.html)
+        else {
+          const m = /runjucks-loader-error:(\d+)/.exec(result.error || '')
+          if (m && loaderErrors.has(Number(m[1]))) {
+            const orig = loaderErrors.get(Number(m[1]))
+            loaderErrors.delete(Number(m[1]))
+            finish(orig)
+          } else finish(new Error(result.error))
+        }
+      } else {
+        waitForSignal()
+      }
+    }
+
+    worker.on('error', (err) => finish(err))
+    let ctx = context
+    if (ctx == null) ctx = {}
+    port1.postMessage({ type: 'render', kind, source, context: ctx, setup })
+    waitForSignal()
+  }
+
+  api.__runInWorkerForTemplate = (env, src, ctx, cb) => runInWorker(env, 'string', src, ctx, cb)
+
+  const prevRender = P.render
+  P.render = function render(name, ctx, cb) {
+    if (typeof ctx === 'function') {
+      cb = ctx
+      ctx = {}
+    }
+    if (typeof cb === 'function' && usesAsyncLoader(this)) {
+      if (name instanceof api.Template) {
+        const stored = templateSources.get(name)
+        if (stored) {
+          runInWorker(this, 'string', stored.src, ctx, cb)
+          return null
+        }
+      } else {
+        runInWorker(this, 'named', name, ctx, cb)
+        return null
+      }
+    }
+    return prevRender.call(this, name, ctx, cb)
+  }
+
+  const prevRenderString = P.renderString
+  P.renderString = function renderString(src, ctx, opts, cb) {
+    let callback = null
+    if (typeof ctx === 'function') callback = ctx
+    else if (typeof opts === 'function') callback = opts
+    else if (typeof cb === 'function') callback = cb
+    if (callback && usesAsyncLoader(this)) {
+      runInWorker(this, 'string', src, typeof ctx === 'function' ? {} : ctx, callback)
+      return null
+    }
+    return prevRenderString.call(this, src, ctx, opts, cb)
+  }
+
+}
+
+
+// Template.render callbacks must use the async-loader worker when includes load later.
+{
+  const tp = api.Template && api.Template.prototype
+  if (tp && typeof tp.render === 'function') {
+    const prev = tp.render
+    tp.render = function render(context, parentFrame, callbackArg) {
+      let cb
+      if (typeof context === 'function') cb = context
+      else if (typeof parentFrame === 'function') cb = parentFrame
+      else if (typeof callbackArg === 'function') cb = callbackArg
+      const stored = templateSources.get(this)
+      const env = stored && stored.env
+      const state = env && loadersLib.states.get(env)
+      const asyncLoader = state && state.managed && state.loaders.some((l) => l && l.async)
+      if (cb && asyncLoader && stored && typeof api.__runInWorkerForTemplate === 'function') {
+        const ctx = typeof context === 'function' ? {} : context
+        api.__runInWorkerForTemplate(env, stored.src, ctx == null ? {} : ctx, cb)
+        return null
+      }
+      return prev.apply(this, arguments)
+    }
+  }
+}
+
 module.exports = api
 // Explicit assignments keep named ESM imports (`import { Environment } from '@zneep/runjucks'`) working.
 module.exports.Environment = api.Environment
@@ -197,3 +679,5 @@ module.exports.renderString = api.renderString
 module.exports.renderStringFromJson = api.renderStringFromJson
 module.exports.renderStringFromJsonBuffer = api.renderStringFromJsonBuffer
 module.exports.reset = api.reset
+module.exports.Loader = Loader
+module.exports.FileSystemLoader = FileSystemLoader

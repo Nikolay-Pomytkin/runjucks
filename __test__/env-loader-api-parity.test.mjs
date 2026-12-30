@@ -1,0 +1,345 @@
+// Environment loader argument and Environment API parity with nunjucks@3.2.4.
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { createRequire } from 'node:module'
+import nunjucks from 'nunjucks'
+import runjucks from '../api.js'
+
+const require = createRequire(import.meta.url)
+
+function tmpdir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rj-env-loader-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function write(dir, name, content) {
+  const file = path.join(dir, name)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content)
+}
+
+function outcome(fn) {
+  try {
+    return { value: fn() }
+  } catch (err) {
+    return { error: String(err && err.message ? err.message : err).split('\n').filter(Boolean).pop().replace(/^GenericFailure, (Error|TypeError): /, '') }
+  }
+}
+
+function cbOutcome(fn) {
+  return new Promise((resolve) => {
+    try {
+      fn((err, res) => resolve(err ? { error: String(err.message).split('\n').filter(Boolean).pop().replace(/^GenericFailure, (Error|TypeError): /, '') } : { value: res }))
+    } catch (err) {
+      resolve({ thrown: String(err.message).split('\n').filter(Boolean).pop() })
+    }
+  })
+}
+
+test('new Environment() and null/undefined loaders default to FileSystemLoader("views")', (t) => {
+  const dir = tmpdir(t)
+  write(dir, 'views/v.njk', 'V')
+  write(dir, 't.njk', 'T')
+  const cwd = process.cwd()
+  process.chdir(dir)
+  t.after(() => process.chdir(cwd))
+  for (const args of [[], [null], [undefined]]) {
+    const n = new nunjucks.Environment(...args)
+    const r = new runjucks.Environment(...args)
+    assert.deepEqual(r.loaders.map((l) => [l.constructor.name, l.searchPaths]), n.loaders.map((l) => [l.constructor.name, l.searchPaths]))
+    assert.equal(r.render('v.njk'), n.render('v.njk'))
+    assert.deepEqual(outcome(() => r.render('t.njk')), outcome(() => n.render('t.njk')))
+  }
+  assert.equal(new runjucks.Environment([]).loaders.length, 0)
+  assert.deepEqual(outcome(() => new runjucks.Environment([]).render('v.njk')), outcome(() => new nunjucks.Environment([]).render('v.njk')))
+})
+
+test('FileSystemLoader searchPaths, arrays, noCache and caching match Nunjucks', (t) => {
+  const dir = tmpdir(t)
+  write(dir, 'a/x.njk', 'A-x')
+  write(dir, 'b/x.njk', 'B-x')
+  write(dir, 'b/y.njk', 'B-y')
+  write(dir, 'a/sub/rel.njk', '{% include "./x.njk" %}|{% include "../x.njk" %}')
+  write(dir, 'a/sub/x.njk', 'A-sub-x')
+  const A = path.join(dir, 'a')
+  const B = path.join(dir, 'b')
+  const cases = [
+    (lib) => new lib.Environment(new lib.FileSystemLoader(A)).render('x.njk'),
+    (lib) => new lib.Environment(new lib.FileSystemLoader([B, A])).render('x.njk'),
+    (lib) => new lib.Environment([new lib.FileSystemLoader(B), new lib.FileSystemLoader(A)]).render('x.njk'),
+    (lib) => new lib.Environment([new lib.FileSystemLoader(A), new lib.FileSystemLoader(B)]).render('y.njk'),
+    (lib) => new lib.Environment(new lib.FileSystemLoader(A)).render('sub/rel.njk'),
+    (lib) => new lib.Environment([new lib.FileSystemLoader(B), new lib.FileSystemLoader(A)]).render('sub/rel.njk'),
+    (lib) => new lib.Environment(new lib.FileSystemLoader(A)).render('missing.njk'),
+    (lib) => new lib.Environment(new lib.FileSystemLoader(path.join(dir, 'nope'))).render('x.njk'),
+    (lib) => new lib.FileSystemLoader().searchPaths,
+    (lib) => new lib.FileSystemLoader(['a/', './b']).searchPaths,
+    (lib) => new lib.FileSystemLoader(A) instanceof lib.Loader,
+  ]
+  for (const fn of cases) assert.deepEqual(outcome(() => fn(runjucks)), outcome(() => fn(nunjucks)))
+
+  write(dir, 'a/c.njk', 'one')
+  const rf = new runjucks.Environment(new runjucks.FileSystemLoader(A))
+  const nf = new nunjucks.Environment(new nunjucks.FileSystemLoader(A))
+  assert.equal(rf.render('c.njk'), nf.render('c.njk'))
+  write(dir, 'a/c.njk', 'two')
+  assert.equal(rf.render('c.njk'), nf.render('c.njk'))
+  rf.invalidateCache()
+  nf.invalidateCache()
+  assert.equal(rf.render('c.njk'), nf.render('c.njk'))
+  const rn = new runjucks.Environment(new runjucks.FileSystemLoader(A, { noCache: true }))
+  const nn = new nunjucks.Environment(new nunjucks.FileSystemLoader(A, { noCache: true }))
+  write(dir, 'a/c.njk', 'three')
+  assert.equal(rn.render('c.njk'), nn.render('c.njk'))
+  assert.equal(rn.render('c.njk'), 'three')
+})
+
+test('custom sync loaders, caching, noCache and update events match Nunjucks', () => {
+  const mk = (lib, files, opts = {}) => {
+    const calls = []
+    const base = opts.plain ? {} : new lib.Loader()
+    const loader = Object.assign(base, {
+      calls,
+      getSource(name) {
+        calls.push(name)
+        if (!(name in files)) return null
+        const out = { src: files[name], noCache: !!opts.noCache }
+        if (!opts.pathless) out.path = (opts.prefix ?? '') + name
+        return out
+      },
+    })
+    return loader
+  }
+  for (const opts of [{}, { plain: true }, { pathless: true }, { prefix: '/r/' }, { noCache: true }]) {
+    const files = {
+      'main.njk': '{% include "./p.njk" %}|{% include "../u.njk" %}|{% include "q.njk" %}|{% extends "./base.njk" %}{% block b %}B{% endblock %}',
+      'p.njk': 'P', './p.njk': 'DP', '/r/p.njk': 'RP', '../u.njk': 'U', '/u.njk': 'RU', 'q.njk': 'Q',
+      'base.njk': '[{% block b %}{% endblock %}]', './base.njk': 'DB', '/r/base.njk': 'RB',
+    }
+    const nl = mk(nunjucks, { ...files }, opts)
+    const rl = mk(runjucks, { ...files }, opts)
+    const n = outcome(() => new nunjucks.Environment(nl).render('main.njk'))
+    const r = outcome(() => new runjucks.Environment(rl).render('main.njk'))
+    assert.equal('error' in r, 'error' in n, JSON.stringify(opts))
+    if (!('error' in n)) assert.deepEqual(r, n, JSON.stringify(opts))
+    if (!('error' in n)) assert.deepEqual([...rl.calls].sort(), [...nl.calls].sort(), 'loader calls ' + JSON.stringify(opts))
+  }
+
+  // caching
+  for (const noCache of [false, true]) {
+    const mkCount = () => {
+      let n = 0
+      return { get n() { return n }, getSource(name) { n++; return { src: 'v' + n, path: name, noCache } } }
+    }
+    const nc = mkCount()
+    const rc = mkCount()
+    const ne = new nunjucks.Environment(nc)
+    const re = new runjucks.Environment(rc)
+    assert.equal(re.render('a'), ne.render('a'))
+    assert.equal(re.render('a'), ne.render('a'))
+    assert.equal(rc.n, nc.n)
+    re.invalidateCache()
+    ne.invalidateCache()
+    assert.equal(re.render('a'), ne.render('a'))
+    assert.equal(rc.n, nc.n)
+  }
+
+  class NL extends nunjucks.Loader { constructor() { super(); this.n = 0 } getSource() { this.n++; return { src: 'v' + this.n, path: 'p' } } }
+  class RL extends runjucks.Loader { constructor() { super(); this.n = 0 } getSource() { this.n++; return { src: 'v' + this.n, path: 'p' } } }
+  const nl = new NL()
+  const rl = new RL()
+  const ne = new nunjucks.Environment(nl)
+  const re = new runjucks.Environment(rl)
+  const nevents = []
+  const revents = []
+  ne.on('update', (name, full) => nevents.push([name, full]))
+  re.on('update', (name, full) => revents.push([name, full]))
+  assert.equal(re.render('x'), ne.render('x'))
+  rl.emit('update', 'x', '/full')
+  nl.emit('update', 'x', '/full')
+  assert.equal(re.render('x'), ne.render('x'))
+  assert.equal(re.render('x'), 'v2')
+  assert.deepEqual(revents, nevents)
+})
+
+test('async loaders match Nunjucks for sync and callback APIs', async () => {
+  const files = { 'm.njk': 'M{% include "a.njk" %}|{% extends "b.njk" %}{% block x %}X{% endblock %}', 'a.njk': 'ASYNC', 'b.njk': 'BASE[{% block x %}{% endblock %}]' }
+  const mkAsync = (delay) => ({ async: true, getSource(name, cb) { const done = () => cb(null, name in files ? { src: files[name], path: name } : null); if (delay) setTimeout(done, delay); else done() } })
+  for (const delay of [0, 5]) {
+    for (const name of ['m.njk', 'a.njk']) {
+      const n = outcome(() => new nunjucks.Environment(mkAsync(delay)).render(name))
+      const r = outcome(() => new runjucks.Environment(mkAsync(delay)).render(name))
+      assert.deepEqual(r, n, 'sync render ' + name + ' delay ' + delay)
+      const nc = await cbOutcome((cb) => new nunjucks.Environment(mkAsync(delay)).render(name, {}, cb))
+      const rc = await cbOutcome((cb) => new runjucks.Environment(mkAsync(delay)).render(name, {}, cb))
+      assert.deepEqual(rc, nc, 'cb render ' + name + ' delay ' + delay)
+    }
+    const src = '{% include "a.njk" %}'
+    assert.deepEqual(
+      outcome(() => new runjucks.Environment(mkAsync(delay)).renderString(src)),
+      outcome(() => new nunjucks.Environment(mkAsync(delay)).renderString(src)),
+    )
+    assert.deepEqual(
+      await cbOutcome((cb) => new runjucks.Environment(mkAsync(delay)).renderString(src, {}, cb)),
+      await cbOutcome((cb) => new nunjucks.Environment(mkAsync(delay)).renderString(src, {}, cb)),
+    )
+  }
+  const errLoader = () => ({ async: true, getSource(name, cb) { setTimeout(() => cb(new Error('loadfail')), 2) } })
+  const ne = await cbOutcome((cb) => new nunjucks.Environment(errLoader()).render('a.njk', {}, cb))
+  const re = await cbOutcome((cb) => new runjucks.Environment(errLoader()).render('a.njk', {}, cb))
+  assert.equal(Boolean(re.error), Boolean(ne.error))
+  assert.match(re.error, /loadfail/)
+
+  // callback rendering with an async loader also runs custom filters and globals
+  const withFns = (lib) => {
+    const env = new lib.Environment(mkAsync(3))
+    env.addFilter('ex', (v) => v + '!')
+    env.addGlobal('g', () => 'G')
+    return env
+  }
+  assert.deepEqual(
+    await cbOutcome((cb) => withFns(runjucks).renderString('{{ "a"|ex }}{{ g() }}{% include "a.njk" %}', {}, cb)),
+    await cbOutcome((cb) => withFns(nunjucks).renderString('{{ "a"|ex }}{{ g() }}{% include "a.njk" %}', {}, cb)),
+  )
+})
+
+test('getTemplate with parentName, ignoreMissing and callbacks matches Nunjucks', async (t) => {
+  const dir = tmpdir(t)
+  write(dir, 'a/sub/x.njk', 'SX')
+  const A = path.join(dir, 'a')
+  const cwd = process.cwd()
+  process.chdir(dir)
+  t.after(() => process.chdir(cwd))
+  const mk = (lib) => new lib.Environment(new lib.FileSystemLoader(A))
+  assert.deepEqual(
+    outcome(() => runjucks && mk(runjucks).getTemplate('./x.njk', false, 'sub/rel.njk').render()),
+    outcome(() => mk(nunjucks).getTemplate('./x.njk', false, 'sub/rel.njk').render()),
+  )
+  assert.equal(mk(runjucks).getTemplate('sub/x.njk').render(), 'SX')
+  assert.equal(mk(runjucks).getTemplate('sub/x.njk').path, mk(nunjucks).getTemplate('sub/x.njk').path)
+  assert.equal(new runjucks.Environment([]).getTemplate('zz', false, null, true).render(), '')
+  assert.deepEqual(outcome(() => new runjucks.Environment([]).getTemplate('zz')), outcome(() => new nunjucks.Environment([]).getTemplate('zz')))
+  const got = await new Promise((resolve) => mk(runjucks).getTemplate('sub/x.njk', (err, tmpl) => resolve(err ? err.message : tmpl.render())))
+  assert.equal(got, 'SX')
+  const missing = await new Promise((resolve) => mk(runjucks).getTemplate('nope', (err) => resolve(err && err.message)))
+  assert.match(missing, /template not found: nope/)
+})
+
+test('Environment filter, global, test and extension API matches Nunjucks', () => {
+  for (const lib of [nunjucks, runjucks]) {
+    const e = new lib.Environment()
+    const f = (x) => 'F' + x
+    assert.equal(e.addFilter('f1', f), e)
+    assert.equal(e.getFilter('f1'), f)
+    assert.throws(() => e.getFilter('nope'), /filter not found: nope/)
+    assert.equal(typeof e.getFilter('upper'), 'function')
+    assert.equal(e.getFilter('upper')('ab'), 'AB')
+    assert.equal(e.getFilter('upper'), e.getFilter('upper'))
+    e.addFilter('f1', (x) => 'G' + x)
+    assert.equal(e.renderString('{{ "a"|f1 }}'), 'Ga')
+
+    assert.equal(e.addGlobal('g1', 5), e)
+    assert.equal(e.getGlobal('g1'), 5)
+    assert.throws(() => e.getGlobal('nope'), /global not found: nope/)
+    assert.deepEqual(e.getGlobal('range')(3), [0, 1, 2])
+    const obj = { a: 1 }
+    e.addGlobal('o', obj)
+    assert.equal(e.getGlobal('o'), obj)
+    e.addGlobal('u', undefined)
+    assert.throws(() => e.getGlobal('u'), /global not found: u/)
+
+    assert.equal(e.addTest('t1', () => true), e)
+    assert.equal(typeof e.getTest('t1'), 'function')
+    assert.equal(e.getTest('odd')(3), true)
+    assert.throws(() => e.getTest('nope'), /test not found: nope/)
+  }
+  const e = new runjucks.Environment()
+  const ext = { tags: ['foo'], process() { return null } }
+  assert.equal(e.addExtension('foo', ext), e)
+  assert.equal(e.getExtension('foo'), ext)
+  assert.equal(e.hasExtension('foo'), true)
+  assert.equal(e.removeExtension('foo'), undefined)
+  assert.equal(e.hasExtension('foo'), false)
+  assert.equal(e.getExtension('foo'), undefined)
+  assert.equal(e.removeExtension('nope'), undefined)
+
+  // declarative extension API keeps returning descriptors
+  const d = new runjucks.Environment()
+  d.addExtension('decl', ['bar'], null, () => 'x')
+  assert.equal(d.getExtension('decl').name, 'decl')
+  assert.equal(d.removeExtension('decl'), true)
+})
+
+test('async filters registered with addFilter(name, fn, true) work in sync and callback renders', async () => {
+  const mk = (lib) => {
+    const e = new lib.Environment()
+    e.addFilter('later', (v, cb) => cb(null, v + '!'), true)
+    return e
+  }
+  assert.equal(mk(runjucks).renderString('{{ "a"|later }}'), mk(nunjucks).renderString('{{ "a"|later }}'))
+  assert.deepEqual(
+    await cbOutcome((cb) => mk(runjucks).renderString('{{ "a"|later }}', {}, cb)),
+    await cbOutcome((cb) => mk(nunjucks).renderString('{{ "a"|later }}', {}, cb)),
+  )
+})
+
+test('configure records opts and defaults to the current directory', (t) => {
+  const dir = tmpdir(t)
+  write(dir, 't.njk', 'T')
+  const cwd = process.cwd()
+  process.chdir(dir)
+  t.after(() => {
+    process.chdir(cwd)
+    runjucks.reset()
+    nunjucks.reset()
+  })
+  assert.equal(runjucks.configure().render('t.njk'), 'T')
+  assert.deepEqual(runjucks.configure({ dev: true }).opts, nunjucks.configure({ dev: true }).opts)
+  assert.deepEqual(new runjucks.Environment(null, { autoescape: false, trimBlocks: true }).opts, new nunjucks.Environment(null, { autoescape: false, trimBlocks: true }).opts)
+})
+
+test('configure exposes loaders and configure paths match Nunjucks lookup', (t) => {
+  const dir = tmpdir(t)
+  write(dir, 't.njk', 'T')
+  write(dir, 'a/x.njk', 'A')
+  const cwd = process.cwd()
+  process.chdir(dir)
+  t.after(() => {
+    process.chdir(cwd)
+    runjucks.reset()
+    nunjucks.reset()
+  })
+  for (const p of [undefined, '', '.', 'a', ['a'], []]) {
+    const n = p === undefined ? nunjucks.configure() : nunjucks.configure(p)
+    const r = p === undefined ? runjucks.configure() : runjucks.configure(p)
+    assert.deepEqual(
+      r.loaders.map((l) => l.searchPaths ?? null),
+      n.loaders.map((l) => l.searchPaths ?? null),
+      'loaders for ' + JSON.stringify(p),
+    )
+  }
+  assert.deepEqual(outcome(() => runjucks.configure('missing-dir').render('t.njk')).error !== undefined, true)
+})
+
+test('async loader errors and Template.render callbacks match Nunjucks', async () => {
+  const files = { 'm.njk': 'M{% include "a.njk" %}', 'a.njk': 'ASYNC' }
+  const mk = (delay) => ({ async: true, getSource(name, cb) { const done = () => cb(null, name in files ? { src: files[name], path: name } : null); if (delay) setTimeout(done, delay); else done() } })
+  const errLoader = () => ({ async: true, getSource(name, cb) { setTimeout(() => cb(new Error('loadfail')), 2) } })
+  const ne = await cbOutcome((cb) => new nunjucks.Environment(errLoader()).render('a.njk', {}, cb))
+  const re = await cbOutcome((cb) => new runjucks.Environment(errLoader()).render('a.njk', {}, cb))
+  assert.deepEqual(re, ne)
+
+  for (const delay of [0, 5]) {
+    const renderTmpl = (lib) => new Promise((resolve) => {
+      new lib.Environment(mk(delay)).getTemplate('m.njk', (err, tmpl) => {
+        if (err) return resolve({ error: err.message })
+        tmpl.render({}, (e, html) => resolve(e ? { error: e.message } : { value: html }))
+      })
+    })
+    assert.deepEqual(await renderTmpl(runjucks), await renderTmpl(nunjucks), 'template callback delay ' + delay)
+  }
+})

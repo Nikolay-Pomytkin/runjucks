@@ -305,6 +305,9 @@ impl Drop for JsFnRef {
 /// Nunjucks-style sync loader: JS `(name) => string | null | { src: string }` (main thread only).
 struct JsTemplateLoader {
     get_source: Arc<JsFnRef>,
+    /// Nunjucks Environment loader mode: relative references are resolved in JS, and the
+    /// callback receives the parent template path as its second argument.
+    nunjucks_mode: bool,
     /// `path` reported by the callback for each loaded name (`{ src, path }`).
     paths: Mutex<HashMap<String, String>>,
 }
@@ -317,7 +320,16 @@ impl JsTemplateLoader {
 
 impl TemplateLoader for JsTemplateLoader {
     fn load(&self, name: &str) -> runjucks_core::errors::Result<String> {
-        let v = match self.get_source.call(&[serde_json::json!(name)]) {
+        let args: Vec<serde_json::Value> = if self.nunjucks_mode {
+            let parent = runjucks_core::loader::take_relative_lookup_parent(name);
+            vec![
+                serde_json::json!(name),
+                parent.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+            ]
+        } else {
+            vec![serde_json::json!(name)]
+        };
+        let v = match self.get_source.call(&args) {
             Ok(v) => v,
             Err(e) => {
                 self.clear_path(name);
@@ -372,6 +384,10 @@ impl TemplateLoader for JsTemplateLoader {
 
     fn resolved_path(&self, name: &str) -> Option<String> {
         self.paths.lock().unwrap().get(name).cloned()
+    }
+
+    fn handles_relative_resolution(&self) -> bool {
+        self.nunjucks_mode
     }
 }
 
@@ -2148,8 +2164,29 @@ impl JsEnvironment {
         let loader: Arc<dyn TemplateLoader + Send + Sync> =
             Arc::new(JsTemplateLoader {
                 get_source: js,
+                nunjucks_mode: false,
                 paths: Mutex::new(HashMap::new()),
             });
+        let mut inner = self
+            .inner
+            .lock_mut()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        inner.loader = Some(loader);
+        inner.clear_named_parse_cache();
+        Ok(())
+    }
+
+    /// Internal: installs a loader callback used by the Nunjucks-compatible Environment loader
+    /// support in api.js. The callback is invoked as (name, parentPath | null) and performs
+    /// Nunjucks loader lookup, caching, and relative resolution itself.
+    #[napi(js_name = "__setNunjucksLoaderCallback")]
+    pub fn set_nunjucks_loader_callback(&self, env: Env, callback: Unknown) -> Result<()> {
+        let js = Arc::new(JsFnRef::new(&env, &callback)?);
+        let loader: Arc<dyn TemplateLoader + Send + Sync> = Arc::new(JsTemplateLoader {
+            get_source: js,
+            nunjucks_mode: true,
+            paths: Mutex::new(HashMap::new()),
+        });
         let mut inner = self
             .inner
             .lock_mut()

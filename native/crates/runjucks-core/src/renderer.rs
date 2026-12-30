@@ -801,17 +801,63 @@ impl<'a> RenderState<'a> {
     /// names starting with `./` or `../` are relative to the current template's directory; all
     /// other names are returned unchanged (loader-root relative).
     pub fn resolve_template_ref(&self, name: &str) -> String {
+        if self
+            .loader
+            .is_some_and(|loader| loader.handles_relative_resolution())
+        {
+            // Hand the reference to the JS loader layer unchanged, together with the parent
+            // template path, so each Nunjucks loader applies its own isRelative / resolve.
+            let parent = self
+                .defining_template
+                .as_deref()
+                .or_else(|| self.current_template());
+            let parent_path = parent.and_then(|parent| {
+                if let Some(p) = self.resolved_paths.get(parent) {
+                    Some(p.clone())
+                } else if self.inline_root
+                    && self.defining_template.is_none()
+                    && self.stack.is_empty()
+                {
+                    Some(parent.to_string())
+                } else {
+                    None
+                }
+            });
+            crate::loader::set_relative_lookup_parent(name, parent_path);
+            return name.to_string();
+        }
         if crate::loader::is_relative_template_ref(name) {
             let parent = self
                 .defining_template
                 .as_deref()
                 .or_else(|| self.current_template());
             if let Some(parent) = parent {
+                let parent_has_path = self.resolved_paths.contains_key(parent);
                 let parent = self
                     .resolved_paths
                     .get(parent)
                     .map(String::as_str)
                     .unwrap_or(parent);
+                if self
+                    .loader
+                    .is_some_and(|loader| loader.handles_relative_resolution())
+                {
+                    // Nunjucks resolves relative to the parent template's path; a loaded
+                    // parent without path metadata leaves the reference unchanged. An inline
+                    // root uses its explicit path.
+                    let parent_path = if parent_has_path {
+                        Some(parent.to_string())
+                    } else if self.inline_root
+                        && self.defining_template.is_none()
+                        && self.stack.is_empty()
+                    {
+                        Some(parent.to_string())
+                    } else {
+                        None
+                    };
+                    crate::loader::set_relative_lookup_parent(name, parent_path);
+                    return name.to_string();
+                }
                 return crate::loader::resolve_relative_template_name(parent, name);
             }
         }
