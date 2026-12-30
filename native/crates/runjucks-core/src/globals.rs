@@ -416,6 +416,11 @@ pub fn set_jinja_compat(enabled: bool) {
     JINJA_COMPAT_ENABLED.with(|flag| flag.set(enabled));
 }
 
+/// Whether Nunjucks-compatible Jinja constants are enabled on the current thread.
+pub fn is_jinja_compat_enabled() -> bool {
+    JINJA_COMPAT_ENABLED.with(|flag| flag.get())
+}
+
 /// Resolve True, False, and None when Jinja compatibility is enabled.
 pub(crate) fn jinja_compat_value(name: &str) -> Option<&'static serde_json::Value> {
     if !JINJA_COMPAT_ENABLED.with(|flag| flag.get()) {

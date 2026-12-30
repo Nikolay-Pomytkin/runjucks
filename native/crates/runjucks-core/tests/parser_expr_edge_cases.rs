@@ -77,7 +77,7 @@ fn or_and_not_precedence() {
 fn not_in_membership() {
     let tokens = tokenize("{{ 1 not in [1, 2] }}").unwrap();
     let ast = parse(&tokens).unwrap();
-    let Node::Root(ch) = ast else {
+    let Node::Root(ref ch) = ast else {
         panic!("expected root");
     };
     let Node::Output(exprs) = &ch[0] else {

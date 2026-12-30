@@ -43,7 +43,7 @@ pub(super) fn render_node_into_async<'a>(
     stack: &'a mut CtxStack,
     out: &'a mut String,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    Box::pin(render_node_into_inner(env, state, n, stack, out))
+    crate::stack_guard::grow_future(Box::pin(render_node_into_inner(env, state, n, stack, out)))
 }
 
 async fn render_node_into_inner(
@@ -241,6 +241,7 @@ async fn render_node_into_inner(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let saved_context_macros = state.context_macros.clone();
             let saved_macro_scopes = state.macro_scopes.clone();
@@ -283,6 +284,7 @@ async fn render_node_into_inner(
             }
             let rendered = rendered?;
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             Ok(())
         }
@@ -294,9 +296,8 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(
-                &eval_to_value_async(env, state, template, stack).await?,
-            );
+            let name_val = eval_to_value_async(env, state, template, stack).await?;
+            let name = crate::renderer::require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -304,12 +305,14 @@ async fn render_node_into_inner(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let import_publications_mark = state.context_publications.len();
             let executed =
                 execute_imported_module_async(env, state, imported.as_ref(), stack, *with_context)
                     .await;
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             if state.context_publications.len() > import_publications_mark {
                 crate::renderer::replay_context_publications(state, stack, import_publications_mark);
@@ -328,9 +331,8 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(
-                &eval_to_value_async(env, state, template, stack).await?,
-            );
+            let name_val = eval_to_value_async(env, state, template, stack).await?;
+            let name = crate::renderer::require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -338,12 +340,14 @@ async fn render_node_into_inner(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let import_publications_mark = state.context_publications.len();
             let executed =
                 execute_imported_module_async(env, state, imported.as_ref(), stack, *with_context)
                     .await;
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             if state.context_publications.len() > import_publications_mark {
                 crate::renderer::replay_context_publications(state, stack, import_publications_mark);
@@ -384,9 +388,10 @@ async fn render_node_into_inner(
         Node::Extends { parent } => {
             if state.track_extends {
                 if state.block_function_depth == 0 {
-                    let parent_name = crate::value::value_to_string(
-                        &super::eval::eval_to_value_async(env, state, parent, stack).await?,
-                    );
+                    let parent_val =
+                        super::eval::eval_to_value_async(env, state, parent, stack).await?;
+                    let parent_name =
+                        crate::renderer::require_template_name_string(&parent_val)?.to_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())
@@ -415,6 +420,14 @@ async fn render_node_into_inner(
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+            let block_path = if state.block_chains.is_some() {
+                None
+            } else {
+                state.defining_path.clone()
+            };
+            let prev_defining_path = std::mem::replace(&mut state.defining_path, block_path);
+            // Nunjucks renders block bodies in a frame with `isolateWrites`, so `{% set %}` inside a
+            // block stays local to the block.
             stack.enter_block_owner();
             stack.push_isolated_frame();
             stack.isolated_write_frames.push(stack.frames.len() - 1);
@@ -447,6 +460,7 @@ async fn render_node_into_inner(
             stack.pop_frame();
             stack.leave_block_owner();
             state.defining_template = prev_defining;
+            state.defining_path = prev_defining_path;
             state.super_context = prev_super;
             res
         }
@@ -544,6 +558,7 @@ async fn render_node_into_inner(
             let mdef = std::sync::Arc::clone(&mref.def);
             let frame = crate::renderer::CallerFrame {
                 defining: state.current_template_name(),
+                defining_path: state.capture_template_path(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
                 super_visible: state.super_visible.last().copied(),

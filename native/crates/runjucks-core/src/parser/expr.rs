@@ -562,12 +562,18 @@ fn parse_postfix(input: &str, mut node: Expr) -> IResult<&str, Expr> {
             let (r3, (args, kwargs)) = parse_call_argument_list(r2)?;
             // `(range)(3)` calls `range`: parentheses around a callee do not change dispatch.
             let mut callee = node;
-            while let Expr::Unary {
-                op: UnaryOp::Group,
-                expr,
-            } = callee
-            {
-                callee = *expr;
+            while matches!(
+                callee,
+                Expr::Unary {
+                    op: UnaryOp::Group,
+                    ..
+                }
+            ) {
+                let Expr::Unary { expr, .. } = &mut callee else {
+                    unreachable!();
+                };
+                let inner = take_expr(expr.as_mut());
+                callee = inner;
             }
             node = Expr::Call {
                 callee: Box::new(callee),
@@ -788,6 +794,10 @@ fn parse_dict_key(input: &str) -> IResult<&str, Expr> {
 }
 
 fn parse_atom(input: &str) -> IResult<&str, Expr> {
+    crate::stack_guard::grow(|| parse_atom_inner(input))
+}
+
+fn parse_atom_inner(input: &str) -> IResult<&str, Expr> {
     let input = trim_start(input);
     if let Some(after) = input.strip_prefix('(') {
         // Nunjucks parenthesized groups are aggregates: `(a, b)` compiles to the JavaScript
@@ -932,6 +942,10 @@ fn parse_filter_chain(input: &str, mut node: Expr) -> IResult<&str, Expr> {
 }
 
 fn parse_unary_no_filters(input: &str) -> IResult<&str, Expr> {
+    crate::stack_guard::grow(|| parse_unary_no_filters_inner(input))
+}
+
+fn parse_unary_no_filters_inner(input: &str) -> IResult<&str, Expr> {
     let t = trim_start(input);
     if let Some(rest) = t.strip_prefix('-') {
         let (rest, e) = parse_unary_no_filters(rest)?;
@@ -990,6 +1004,10 @@ fn parse_pow(input: &str) -> IResult<&str, Expr> {
 /// tighter than `===`, so `not x is odd` is `(!test) === true`, i.e. the negation of the test
 /// when the test returns a boolean. `in` compiles to a call, so `not` negates the `in` result.
 fn parse_not_prefix(input: &str) -> IResult<&str, Expr> {
+    crate::stack_guard::grow(|| parse_not_prefix_inner(input))
+}
+
+fn parse_not_prefix_inner(input: &str) -> IResult<&str, Expr> {
     let t = trim_start(input);
     let Some(rest) = parse_keyword(t, "not") else {
         return parse_pow(input);
@@ -1550,198 +1568,178 @@ fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
 
+fn take_expr(e: &mut Expr) -> Expr {
+    std::mem::replace(e, Expr::Variable(String::new()))
+}
+
 /// Rewrites children of an isolated construct (one whose compiled form is delimited).
-fn rewrite_isolated(e: Expr) -> Result<Expr> {
-    Ok(match e {
-        Expr::Unary { op, expr } => Expr::Unary {
-            op,
-            expr: boxed(rewrite_js_precedence(*expr)?),
-        },
-        Expr::Binary { op, left, right } => Expr::Binary {
-            op,
-            left: boxed(rewrite_js_precedence(*left)?),
-            right: boxed(rewrite_js_precedence(*right)?),
-        },
-        Expr::Compare { head, rest } => Expr::Compare {
-            head: boxed(rewrite_js_precedence(*head)?),
-            rest: rest
-                .into_iter()
-                .map(|(op, e)| Ok((op, rewrite_js_precedence(e)?)))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        Expr::InlineIf {
-            cond,
-            then_expr,
-            else_expr,
-        } => Expr::InlineIf {
-            cond: boxed(rewrite_js_precedence(*cond)?),
-            then_expr: boxed(rewrite_js_precedence(*then_expr)?),
-            else_expr: match else_expr {
-                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
-                None => None,
-            },
-        },
-        Expr::List(items) => Expr::List(
-            items
-                .into_iter()
-                .map(rewrite_js_precedence)
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        Expr::Comma(items) => Expr::Comma(
-            items
-                .into_iter()
-                .map(rewrite_js_precedence)
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        Expr::Dict(pairs) => Expr::Dict(
-            pairs
-                .into_iter()
-                .map(|(k, v)| Ok((rewrite_js_precedence(k)?, rewrite_js_precedence(v)?)))
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        Expr::GetAttr { base, attr } => Expr::GetAttr {
-            base: boxed(rewrite_js_precedence(*base)?),
-            attr,
-        },
-        Expr::GetItem { base, index } => Expr::GetItem {
-            base: boxed(rewrite_js_precedence(*base)?),
-            index: boxed(rewrite_js_precedence(*index)?),
-        },
-        Expr::Slice { start, stop, step } => Expr::Slice {
-            start: match start {
-                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
-                None => None,
-            },
-            stop: match stop {
-                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
-                None => None,
-            },
-            step: match step {
-                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
-                None => None,
-            },
-        },
-        Expr::Call {
-            callee,
-            args,
-            kwargs,
-        } => Expr::Call {
-            callee: boxed(rewrite_js_precedence(*callee)?),
-            args: args
-                .into_iter()
-                .map(rewrite_js_precedence)
-                .collect::<Result<Vec<_>>>()?,
-            kwargs: kwargs
-                .into_iter()
-                .map(|(k, v)| Ok((k, rewrite_js_precedence(v)?)))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        Expr::Filter {
-            name,
-            input,
-            args,
-            kwargs,
-        } => Expr::Filter {
-            name,
-            input: boxed(rewrite_js_precedence(*input)?),
-            args: args
-                .into_iter()
-                .map(rewrite_js_precedence)
-                .collect::<Result<Vec<_>>>()?,
-            kwargs: kwargs
-                .into_iter()
-                .map(|(k, v)| Ok((k, rewrite_js_precedence(v)?)))
-                .collect::<Result<Vec<_>>>()?,
-        },
-        other => other,
+fn rewrite_isolated(mut e: Expr) -> Result<Expr> {
+    crate::stack_guard::grow(|| {
+        fn rewrite(e: &mut Expr) -> Result<()> {
+            *e = rewrite_js_precedence(take_expr(e))?;
+            Ok(())
+        }
+        match &mut e {
+            Expr::Unary { expr, .. } => rewrite(expr)?,
+            Expr::Binary { left, right, .. } => {
+                rewrite(left)?;
+                rewrite(right)?;
+            }
+            Expr::Compare { head, rest } => {
+                rewrite(head)?;
+                for (_, e) in rest {
+                    rewrite(e)?;
+                }
+            }
+            Expr::InlineIf {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                rewrite(cond)?;
+                rewrite(then_expr)?;
+                if let Some(e) = else_expr {
+                    rewrite(e)?;
+                }
+            }
+            Expr::List(items) | Expr::Comma(items) => {
+                for e in items {
+                    rewrite(e)?;
+                }
+            }
+            Expr::Dict(pairs) => {
+                for (k, v) in pairs {
+                    rewrite(k)?;
+                    rewrite(v)?;
+                }
+            }
+            Expr::GetAttr { base, .. } => rewrite(base)?,
+            Expr::GetItem { base, index } => {
+                rewrite(base)?;
+                rewrite(index)?;
+            }
+            Expr::Slice { start, stop, step } => {
+                for e in [start, stop, step].into_iter().flatten() {
+                    rewrite(e)?;
+                }
+            }
+            Expr::Call {
+                callee: first,
+                args,
+                kwargs,
+                ..
+            }
+            | Expr::Filter {
+                input: first,
+                args,
+                kwargs,
+                ..
+            } => {
+                rewrite(first)?;
+                for e in args {
+                    rewrite(e)?;
+                }
+                for (_, e) in kwargs {
+                    rewrite(e)?;
+                }
+            }
+            Expr::Literal(_) | Expr::Variable(_) | Expr::RegexLiteral { .. } => {}
+        }
+        Ok(e)
     })
 }
 
-fn flatten(e: Expr, out: &mut Vec<Tok>) -> Result<()> {
+fn flatten(mut e: Expr, out: &mut Vec<Tok>) -> Result<()> {
+    crate::stack_guard::grow(|| flatten_inner(&mut e, out))
+}
+
+fn flatten_inner(e: &mut Expr, out: &mut Vec<Tok>) -> Result<()> {
     match e {
-        Expr::Binary { op, left, right } => match op {
-            BinOp::Add
-            | BinOp::Sub
-            | BinOp::Mul
-            | BinOp::Div
-            | BinOp::Mod
-            | BinOp::And
-            | BinOp::Or => {
-                flatten(*left, out)?;
-                out.push(Tok::Bin(match op {
-                    BinOp::Add => JsBin::Add,
-                    BinOp::Sub => JsBin::Sub,
-                    BinOp::Mul => JsBin::Mul,
-                    BinOp::Div => JsBin::Div,
-                    BinOp::Mod => JsBin::Mod,
-                    BinOp::And => JsBin::And,
-                    _ => JsBin::Or,
-                }));
-                flatten(*right, out)
+        Expr::Binary { op, left, right } => {
+            let op = *op;
+            let left = take_expr(left.as_mut());
+            let right = take_expr(right.as_mut());
+            match op {
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::And
+                | BinOp::Or => {
+                    flatten(left, out)?;
+                    out.push(Tok::Bin(match op {
+                        BinOp::Add => JsBin::Add,
+                        BinOp::Sub => JsBin::Sub,
+                        BinOp::Mul => JsBin::Mul,
+                        BinOp::Div => JsBin::Div,
+                        BinOp::Mod => JsBin::Mod,
+                        BinOp::And => JsBin::And,
+                        _ => JsBin::Or,
+                    }));
+                    flatten(right, out)
+                }
+                BinOp::Concat => {
+                    flatten(left, out)?;
+                    out.push(Tok::Bin(JsBin::Add));
+                    out.push(Tok::Atom(Expr::Literal(Value::String(String::new()))));
+                    out.push(Tok::Bin(JsBin::Add));
+                    flatten(right, out)
+                }
+                BinOp::FloorDiv => {
+                    let mut inner = Vec::new();
+                    flatten(left, &mut inner)?;
+                    inner.push(Tok::Bin(JsBin::Div));
+                    flatten(right, &mut inner)?;
+                    let interior = parse_js(&mut inner, &mut 0, 0)?;
+                    out.push(Tok::Atom(Expr::Binary {
+                        op: BinOp::FloorDiv,
+                        left: boxed(interior),
+                        right: boxed(Expr::Literal(json!(1))),
+                    }));
+                    Ok(())
+                }
+                BinOp::Pow | BinOp::In | BinOp::Is => {
+                    out.push(Tok::Atom(rewrite_isolated(Expr::Binary {
+                        op,
+                        left: boxed(left),
+                        right: boxed(right),
+                    })?));
+                    Ok(())
+                }
             }
-            BinOp::Concat => {
-                flatten(*left, out)?;
-                out.push(Tok::Bin(JsBin::Add));
-                out.push(Tok::Atom(Expr::Literal(Value::String(String::new()))));
-                out.push(Tok::Bin(JsBin::Add));
-                flatten(*right, out)
-            }
-            BinOp::FloorDiv => {
-                let mut inner = Vec::new();
-                flatten(*left, &mut inner)?;
-                inner.push(Tok::Bin(JsBin::Div));
-                flatten(*right, &mut inner)?;
-                let interior = parse_js(&inner, &mut 0, 0)?;
-                out.push(Tok::Atom(Expr::Binary {
-                    op: BinOp::FloorDiv,
-                    left: boxed(interior),
-                    right: boxed(Expr::Literal(json!(1))),
-                }));
-                Ok(())
-            }
-            BinOp::Pow | BinOp::In | BinOp::Is => {
-                out.push(Tok::Atom(rewrite_isolated(Expr::Binary {
-                    op,
-                    left,
-                    right,
-                })?));
-                Ok(())
-            }
-        },
+        }
         Expr::Compare { head, rest } => {
-            flatten(*head, out)?;
-            for (op, rhs) in rest {
+            flatten(take_expr(head.as_mut()), out)?;
+            for (op, rhs) in std::mem::take(rest) {
                 out.push(Tok::Bin(compare_js(op)));
                 flatten(rhs, out)?;
             }
             Ok(())
         }
-        Expr::Unary { op, expr } => match op {
-            UnaryOp::Neg => {
-                out.push(Tok::Un(JsUn::Neg));
-                flatten(*expr, out)
-            }
-            UnaryOp::Pos => {
-                out.push(Tok::Un(JsUn::Pos));
-                flatten(*expr, out)
-            }
-            UnaryOp::Not => {
-                out.push(Tok::Un(JsUn::Not));
-                flatten(*expr, out)
-            }
-            UnaryOp::Group => {
-                out.push(Tok::Atom(rewrite_isolated(Expr::Unary { op, expr })?));
-                Ok(())
-            }
-        },
-        other => {
-            out.push(Tok::Atom(rewrite_isolated(other)?));
+        Expr::Unary {
+            op: op @ (UnaryOp::Neg | UnaryOp::Pos | UnaryOp::Not),
+            expr,
+        } => {
+            out.push(Tok::Un(match op {
+                UnaryOp::Neg => JsUn::Neg,
+                UnaryOp::Pos => JsUn::Pos,
+                _ => JsUn::Not,
+            }));
+            flatten(take_expr(expr.as_mut()), out)
+        }
+        _ => {
+            out.push(Tok::Atom(rewrite_isolated(take_expr(e))?));
             Ok(())
         }
     }
 }
 
-fn parse_js(toks: &[Tok], pos: &mut usize, min_prec: u8) -> Result<Expr> {
+fn parse_js(toks: &mut [Tok], pos: &mut usize, min_prec: u8) -> Result<Expr> {
+    crate::stack_guard::grow(|| parse_js_deep(toks, pos, min_prec))
+}
+
+fn parse_js_deep(toks: &mut [Tok], pos: &mut usize, min_prec: u8) -> Result<Expr> {
     let mut left = parse_js_unary(toks, pos)?;
     while let Some(Tok::Bin(op)) = toks.get(*pos) {
         let op = *op;
@@ -1755,7 +1753,11 @@ fn parse_js(toks: &[Tok], pos: &mut usize, min_prec: u8) -> Result<Expr> {
     Ok(left)
 }
 
-fn parse_js_unary(toks: &[Tok], pos: &mut usize) -> Result<Expr> {
+fn parse_js_unary(toks: &mut [Tok], pos: &mut usize) -> Result<Expr> {
+    crate::stack_guard::grow(|| parse_js_unary_deep(toks, pos))
+}
+
+fn parse_js_unary_deep(toks: &mut [Tok], pos: &mut usize) -> Result<Expr> {
     match toks.get(*pos) {
         Some(Tok::Un(u)) => {
             let u = *u;
@@ -1771,10 +1773,15 @@ fn parse_js_unary(toks: &[Tok], pos: &mut usize) -> Result<Expr> {
             })
         }
         Some(Tok::Atom(_)) => {
-            let Some(Tok::Atom(e)) = toks.get(*pos) else {
+            // Move atoms out: cloning would repeatedly copy the whole subtree at every
+            // nesting level (parentheses, lists, calls, etc.).
+            let consumed = std::mem::replace(
+                &mut toks[*pos],
+                Tok::Atom(Expr::Literal(Value::Null)),
+            );
+            let Tok::Atom(e) = consumed else {
                 unreachable!();
             };
-            let e = e.clone();
             *pos += 1;
             Ok(e)
         }
@@ -1842,8 +1849,12 @@ fn combine_js(left: Expr, op: JsBin, right: Expr) -> Expr {
 
 /// First character of the JavaScript emitted by Nunjucks for `e`.
 fn compiled_start(e: &Expr) -> char {
+    crate::stack_guard::grow(|| compiled_start_deep(e))
+}
+
+fn compiled_start_deep(e: &Expr) -> char {
     match e {
-        Expr::Unary { op, expr } => match op {
+        Expr::Unary { op, .. } => match op {
             UnaryOp::Neg => '-',
             UnaryOp::Pos => '+',
             UnaryOp::Not => '!',
@@ -1882,6 +1893,10 @@ fn compiled_start(e: &Expr) -> char {
 }
 
 fn check_unary_syntax(e: &Expr) -> Result<()> {
+    crate::stack_guard::grow(|| check_unary_syntax_deep(e))
+}
+
+fn check_unary_syntax_deep(e: &Expr) -> Result<()> {
     match e {
         Expr::Unary { op, expr } => {
             let start = compiled_start(expr);
@@ -1976,7 +1991,7 @@ fn rewrite_js_precedence(e: Expr) -> Result<Expr> {
     let mut toks = Vec::new();
     flatten(e, &mut toks)?;
     let mut pos = 0usize;
-    let out = parse_js(&toks, &mut pos, 0)?;
+    let out = parse_js(&mut toks, &mut pos, 0)?;
     if pos != toks.len() {
         return Err(RunjucksError::new(
             "expression parse error: unexpected token",
@@ -2012,14 +2027,14 @@ mod tests {
     #[test]
     fn precedence_mul_before_add() {
         let e = parse_expression("2 + 3 * 4").unwrap();
-        match e {
+        match &e {
             Expr::Binary {
                 op: BinOp::Add,
                 left,
                 right,
             } => {
-                assert!(matches!(*left, Expr::Literal(_)));
-                assert!(matches!(*right, Expr::Binary { op: BinOp::Mul, .. }));
+                assert!(matches!(left.as_ref(), Expr::Literal(_)));
+                assert!(matches!(right.as_ref(), Expr::Binary { op: BinOp::Mul, .. }));
             }
             _ => panic!("unexpected {:?}", e),
         }
