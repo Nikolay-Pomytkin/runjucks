@@ -138,18 +138,6 @@ fn is_escape_byte(b: u8, backslash: bool) -> bool {
     matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') || (backslash && b == b'\\')
 }
 
-#[inline]
-fn escape_replacement(b: u8) -> &'static str {
-    match b {
-        b'&' => "&amp;",
-        b'<' => "&lt;",
-        b'>' => "&gt;",
-        b'"' => "&quot;",
-        b'\'' => "&#39;",
-        _ => "&#92;",
-    }
-}
-
 const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
 const SWAR_HIGHS: u64 = 0x8080_8080_8080_8080;
 
@@ -188,47 +176,61 @@ fn find_escape_byte(bytes: &[u8], from: usize, backslash: bool) -> Option<usize>
     None
 }
 
-/// Appends `s` to `out`, rewriting escapable bytes; clean spans are copied in bulk.
-#[inline]
-fn push_escaped_impl(out: &mut String, s: &str, backslash: bool) {
-    let bytes = s.as_bytes();
-    let Some(mut i) = find_escape_byte(bytes, 0, backslash) else {
-        out.push_str(s);
-        return;
-    };
-    // Each escape grows the text by at most 5 bytes.
-    out.reserve(s.len() + 8);
-    let mut last = 0;
-    loop {
-        out.push_str(&s[last..i]);
-        out.push_str(escape_replacement(bytes[i]));
-        last = i + 1;
-        match find_escape_byte(bytes, last, backslash) {
-            Some(next) => i = next,
-            None => break,
+/// Same encoding as Nunjucks `| escape` filter (entities + backslash).
+fn escape_filter_body(s: &str) -> String {
+    // Clean input: one word-at-a-time scan, then a single copy.
+    if find_escape_byte(s.as_bytes(), 0, true).is_none() {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\\' => out.push_str("&#92;"),
+            _ => out.push(c),
         }
     }
-    out.push_str(&s[last..]);
+    out
 }
 
 /// Appends HTML-escaped `s` directly into `out`, avoiding intermediate allocation and
 /// copying in one slice when no HTML-special bytes are present.
 #[inline]
 pub fn push_escaped_html(out: &mut String, s: &str) {
-    push_escaped_impl(out, s, false);
+    let bytes = s.as_bytes();
+    if find_escape_byte(bytes, 0, false).is_none() {
+        out.push_str(s);
+        return;
+    }
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
 }
 
 /// Escapes a string for safe insertion into HTML text.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     push_escaped_html(&mut out, s);
-    out
-}
-
-/// Same encoding as Nunjucks `| escape` filter (entities + backslash).
-fn escape_filter_body(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    push_escaped_impl(&mut out, s, true);
     out
 }
 
