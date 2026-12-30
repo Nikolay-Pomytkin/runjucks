@@ -168,7 +168,10 @@ function installEnvironmentLoaders(env, loaders) {
   nativeProto.__setNunjucksLoaderCallback.call(env, (name, parentPath) => {
     const info = loadersLib.lookupSync(state, name, parentPath || undefined)
     if (info && info.missing) {
-      throw new Error('template not found: ' + info.resolvedName)
+      if (typeof info.resolvedName === 'string' && info.resolvedName !== name) {
+        return { missingResolvedName: info.resolvedName }
+      }
+      return null
     }
     return loadersLib.sourceResult(info)
   })

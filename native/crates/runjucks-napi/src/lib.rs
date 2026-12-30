@@ -354,6 +354,12 @@ impl TemplateLoader for JsTemplateLoader {
                 Ok(s)
             }
             serde_json::Value::Object(o) => {
+                if self.nunjucks_mode {
+                    if let Some(serde_json::Value::String(missing)) = o.get("missingResolvedName") {
+                        self.clear_path(name);
+                        return Err(RunjucksError::new(format!("template not found: {missing}")));
+                    }
+                }
                 let Some(serde_json::Value::String(src)) = o.get("src") else {
                     self.clear_path(name);
                     return Err(RunjucksError::new(

@@ -92,7 +92,7 @@ function install(P, helpers) {
     const o = env.opts
     opts = opts || {}
     o.dev = !!opts.dev
-    o.autoescape = opts.autoescape != null ? opts.autoescape : true
+    o.autoescape = opts.autoescape !== undefined ? opts.autoescape : true
     o.throwOnUndefined = !!opts.throwOnUndefined
     o.trimBlocks = !!opts.trimBlocks
     o.lstripBlocks = !!opts.lstripBlocks
@@ -106,7 +106,7 @@ function install(P, helpers) {
       if (opts && typeof opts === 'object') {
         const o = this.opts
         if ('dev' in opts) o.dev = !!opts.dev
-        if ('autoescape' in opts) o.autoescape = opts.autoescape != null ? opts.autoescape : true
+        if ('autoescape' in opts) o.autoescape = opts.autoescape !== undefined ? opts.autoescape : true
         if ('throwOnUndefined' in opts) o.throwOnUndefined = !!opts.throwOnUndefined
         if ('trimBlocks' in opts) o.trimBlocks = !!opts.trimBlocks
         if ('lstripBlocks' in opts) o.lstripBlocks = !!opts.lstripBlocks
