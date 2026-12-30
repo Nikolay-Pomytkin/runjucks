@@ -1453,3 +1453,47 @@ test('JSON-context renders release toJSON references held for callback results',
   }
   assert.equal(finalized, 2 * n)
 })
+
+test('JSON-context renders resolve callback-result toJSON without a prior object-context render', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const apiPath = fileURLToPath(new URL('../api.js', import.meta.url))
+  const script = `
+    const rj = require(${JSON.stringify(apiPath)})
+    const e = new rj.Environment(); e.setAutoescape(false)
+    class C { constructor() { this.a = 1 } toJSON() { return { b: 2 } } }
+    e.addGlobal('mk', () => new C())
+    process.stdout.write(e.renderStringFromJson('{{ mk() | dump }}', '{}') + '|' + e.renderStringFromJsonBuffer('{{ mk() | dump }}', Buffer.from('{}')))
+  `
+  const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' })
+  const nj = njEnv(false)
+  class C { constructor() { this.a = 1 } toJSON() { return { b: 2 } } }
+  nj.addGlobal('mk', () => new C())
+  const want = nj.renderString('{{ mk() | dump }}', {})
+  assert.equal(out, want + '|' + want)
+})
+
+test('callback arguments do not expose toJSON reference metadata on exotic values', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  for (const e of [actual, expected]) {
+    e.addFilter('keys', (x) => Object.keys(x).join(','))
+    e.addGlobal('gkeys', (x) => Object.keys(x).join(','))
+  }
+  const cases = [
+    () => new Date(0),
+    () => Object.assign(new Date(0), { z: 1 }),
+    () => /a/,
+    () => new Number(5),
+    () => new String('s'),
+    () => new Boolean(true),
+    () => new NjSafe('ab'),
+  ]
+  for (const make of cases) {
+    for (const t of ['[{{ x | keys }}]', '[{{ gkeys(x) }}]']) {
+      const want = expected.renderString(t, { x: make() })
+      assert.equal(actual.renderString(t, { x: make() }), want, t + ' ' + make.toString())
+      assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+    }
+  }
+})

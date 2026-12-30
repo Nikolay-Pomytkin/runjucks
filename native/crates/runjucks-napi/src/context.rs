@@ -79,6 +79,9 @@ pub(crate) unsafe fn render_context(env: sys::napi_env, v: sys::napi_value) -> R
 }
 
 pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> Result<Value> {
+    // JSON-context renders never convert an object context, so install the dump
+    // toJSON resolver here as well.
+    install_tojson_hook();
     let mut c = Converter {
         env,
         stack: Vec::new(),
