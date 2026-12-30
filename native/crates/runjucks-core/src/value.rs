@@ -25,6 +25,151 @@ pub const RJ_NONFINITE: &str = "__runjucks_nonfinite";
 /// Shape: `{ "__runjucks_match": [items...], "index": n, "input": s, "groups": ... }`.
 pub const RJ_MATCH: &str = "__runjucks_match";
 
+/// Reference-identity tag for objects (including array-like wrappers), preserved by clones so
+/// values copied into containers or re-read from bindings still compare equal by identity.
+pub const RJ_RID: &str = "__runjucks_rid";
+
+thread_local! {
+    static NEXT_RID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// True for the internal identity-tag key, which is not an observable property.
+#[inline]
+pub fn is_rid_key(k: &str) -> bool {
+    k == RJ_RID
+}
+
+/// Number of observable own keys of an object (excluding the identity tag).
+pub fn visible_key_count(o: &Map<String, Value>) -> usize {
+    o.len() - usize::from(o.contains_key(RJ_RID))
+}
+
+pub fn fresh_rid() -> u64 {
+    NEXT_RID.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    })
+}
+
+fn rid_marker(n: u64) -> Value {
+    let mut m = Map::new();
+    m.insert(RJ_RID.to_string(), Value::Number(n.into()));
+    Value::Object(m)
+}
+
+fn is_rid_marker(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if o.len() == 1 && o.contains_key(RJ_RID))
+}
+
+/// Identity tag of an array, object, or array-like wrapper, if it has one.
+pub fn ref_id(v: &Value) -> Option<u64> {
+    match v {
+        Value::Array(a) => a
+            .last()
+            .filter(|x| is_rid_marker(x))
+            .and_then(|x| x.get(RJ_RID))
+            .and_then(Value::as_u64),
+        Value::Object(o) => o.get(RJ_RID).and_then(Value::as_u64),
+        _ => None,
+    }
+}
+
+/// Elements of an array, excluding its trailing identity tag.
+#[inline]
+pub fn array_elems(a: &[Value]) -> &[Value] {
+    match a.last() {
+        Some(x) if is_rid_marker(x) => &a[..a.len() - 1],
+        _ => a,
+    }
+}
+
+/// Owned copy of an array's elements, excluding its identity tag.
+pub fn array_elems_owned(a: &[Value]) -> Vec<Value> {
+    array_elems(a).to_vec()
+}
+
+fn is_primitive_marker(o: &Map<String, Value>) -> bool {
+    o.contains_key(RJ_UNDEFINED)
+        || o.contains_key(RJ_NONFINITE)
+        || o.contains_key(RJ_UTF16)
+        || o.contains_key(RJ_SAFE)
+}
+
+fn tag_object(o: &mut Map<String, Value>) {
+    if !is_primitive_marker(o) && !o.contains_key(RJ_RID) {
+        o.insert(RJ_RID.to_string(), Value::Number(fresh_rid().into()));
+    }
+}
+
+/// Give every untagged object reachable from the context a fresh identity tag.
+pub fn tag_refs(v: &mut Value) {
+    match v {
+        Value::Array(a) => {
+            let tagged = a.last().is_some_and(is_rid_marker);
+            let end = if tagged { a.len() - 1 } else { a.len() };
+            for el in &mut a[..end] {
+                tag_refs(el);
+            }
+            if !tagged {
+                a.push(rid_marker(fresh_rid()));
+            }
+        }
+        Value::Object(o) => {
+            let internal_array = o.contains_key(RJ_MATCH) || o.contains_key(RJ_UTF16);
+            for (k, val) in o.iter_mut() {
+                if k == RJ_RID {
+                    continue;
+                }
+                if internal_array && (k == RJ_MATCH || k == RJ_UTF16) {
+                    // Internal payload arrays are not JS arrays; tag their children only.
+                    if let Value::Array(items) = val {
+                        for el in items.iter_mut() {
+                            tag_refs(el);
+                        }
+                    }
+                    continue;
+                }
+                tag_refs(val);
+            }
+            tag_object(o);
+        }
+        _ => {}
+    }
+}
+
+/// Give a freshly built array or object (whose children are already tagged) its own identity.
+pub fn tag_new_ref(v: &mut Value) {
+    match v {
+        Value::Object(o) => tag_object(o),
+        Value::Array(a) => {
+            if !a.last().is_some_and(is_rid_marker) {
+                a.push(rid_marker(fresh_rid()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Structural equality that ignores internal identity tags.
+pub fn eq_ignoring_rid(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            let (x, y) = (array_elems(x), array_elems(y));
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| eq_ignoring_rid(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            let xn = x.keys().filter(|k| !is_rid_key(k)).count();
+            let yn = y.keys().filter(|k| !is_rid_key(k)).count();
+            xn == yn
+                && x.iter()
+                    .filter(|(k, _)| !is_rid_key(k))
+                    .all(|(k, v)| y.get(k).is_some_and(|w| eq_ignoring_rid(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Marker for a string value that contains unpaired UTF-16 surrogate code units,
 /// which a Rust `String` cannot hold. Shape: `{ "__runjucks_utf16": [code units...] }`.
 pub const RJ_UTF16: &str = "__runjucks_utf16";
@@ -79,7 +224,7 @@ pub fn match_items(v: &Value) -> Option<&[Value]> {
 /// Array elements, including non-global match results.
 pub fn array_like(v: &Value) -> Option<&[Value]> {
     match v {
-        Value::Array(a) => Some(a.as_slice()),
+        Value::Array(a) => Some(array_elems(a)),
         _ => match_items(v),
     }
 }
@@ -302,7 +447,7 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&js_number_to_string(n)),
         Value::String(s) => out.push_str(s),
-        Value::Array(a) => push_js_array_join(out, a),
+        Value::Array(a) => push_js_array_join(out, array_elems(a)),
         Value::Object(o) => {
             if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
                 out.push_str("undefined");

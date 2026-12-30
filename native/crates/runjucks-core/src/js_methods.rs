@@ -546,7 +546,8 @@ fn same_value_zero(a: &Value, b: &Value) -> bool {
         let y = crate::render_common::js_to_number(b);
         return x == y || (x.is_nan() && y.is_nan());
     }
-    crate::render_common::js_strict_eq(a, b)
+    // Non-primitive elements compare by reference identity, as in JavaScript.
+    crate::render_common::js_in_array_eq(a, b)
 }
 
 fn array_method(a: &[Value], name: &str, args: &[Value]) -> Result<Value> {
@@ -599,7 +600,7 @@ fn array_method(a: &[Value], name: &str, args: &[Value]) -> Result<Value> {
                     if name == "includes" {
                         same_value_zero(el, &needle)
                     } else {
-                        crate::render_common::js_strict_eq(el, &needle)
+                        crate::render_common::js_in_array_eq(el, &needle)
                     }
                 })
                 .map(|(i, _)| i);
@@ -631,7 +632,7 @@ fn array_method(a: &[Value], name: &str, args: &[Value]) -> Result<Value> {
                 return Ok(json_i(-1));
             }
             for i in (0..=start as usize).rev() {
-                if crate::render_common::js_strict_eq(&a[i], &needle) {
+                if crate::render_common::js_in_array_eq(&a[i], &needle) {
                     return Ok(json_i(i as i64));
                 }
             }
@@ -1467,7 +1468,7 @@ fn requested_locale(args: &[Value]) -> Result<String> {
         return Ok("en-US".to_string());
     }
     let tag = match v {
-        Value::Array(a) => a
+        Value::Array(a) => crate::value::array_elems(a)
             .first()
             .map(js_str)
             .unwrap_or_else(|| "en-US".to_string()),

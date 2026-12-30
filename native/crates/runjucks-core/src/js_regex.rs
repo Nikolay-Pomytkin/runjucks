@@ -472,7 +472,9 @@ fn match_array(text: &[u16], m: &regress::Match, input: &str) -> Value {
             crate::value::undefined_value()
         },
     );
-    Value::Object(obj)
+    let mut v = Value::Object(obj);
+    crate::value::tag_new_ref(&mut v);
+    v
 }
 
 /// `String.prototype.match`.

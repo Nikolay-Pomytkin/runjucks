@@ -611,7 +611,13 @@ fn eval_pure_sync(
                         match cur.as_ref() {
                             Value::Object(o) if !crate::value::is_utf16_string(cur.as_ref()) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
-                                    .or_else(|| o.get(*a).cloned())
+                                    .or_else(|| {
+                                        if crate::value::is_rid_key(a) {
+                                            None
+                                        } else {
+                                            o.get(*a).cloned()
+                                        }
+                                    })
                                     .unwrap_or_else(undefined_value);
                                 cur = Cow::Owned(next);
                             }
@@ -640,6 +646,9 @@ fn eval_pure_sync(
             }
             match b {
                 Value::Object(ref o) if !crate::value::is_utf16_string(&b) => {
+                    if crate::value::is_rid_key(attr) {
+                        return Ok(undefined_value());
+                    }
                     Ok(o.get(attr).cloned().unwrap_or_else(undefined_value))
                 }
                 Value::Object(o) => Ok(crate::render_common::js_member_lookup(
@@ -658,7 +667,9 @@ fn eval_pure_sync(
             for it in items {
                 out.push(eval_pure_sync(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            let mut v = Value::Array(out);
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::Dict(pairs) => {
             let mut m = Map::new();
@@ -672,7 +683,9 @@ fn eval_pure_sync(
                 };
                 m.insert(key, eval_pure_sync(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            let mut v = Value::Object(m);
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -1117,7 +1130,13 @@ async fn eval_to_value_inner(
                         match cur.as_ref() {
                             Value::Object(o) if !crate::value::is_utf16_string(cur.as_ref()) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
-                                    .or_else(|| o.get(*a).cloned())
+                                    .or_else(|| {
+                                        if crate::value::is_rid_key(a) {
+                                            None
+                                        } else {
+                                            o.get(*a).cloned()
+                                        }
+                                    })
                                     .unwrap_or_else(undefined_value);
                                 cur = Cow::Owned(next);
                             }
@@ -1146,6 +1165,9 @@ async fn eval_to_value_inner(
             }
             match b {
                 Value::Object(ref o) if !crate::value::is_utf16_string(&b) => {
+                    if crate::value::is_rid_key(attr) {
+                        return Ok(undefined_value());
+                    }
                     Ok(o.get(attr).cloned().unwrap_or_else(undefined_value))
                 }
                 Value::Object(o) => Ok(crate::render_common::js_member_lookup(
@@ -1639,7 +1661,9 @@ async fn eval_to_value_inner(
             for it in items {
                 out.push(eval_to_value_async(env, state, it, stack).await?);
             }
-            Ok(Value::Array(out))
+            let mut v = Value::Array(out);
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::Dict(pairs) => {
             let mut m = Map::new();
@@ -1653,7 +1677,9 @@ async fn eval_to_value_inner(
                 };
                 m.insert(key, eval_to_value_async(env, state, v, stack).await?);
             }
-            Ok(Value::Object(m))
+            let mut v = Value::Object(m);
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)

@@ -1142,6 +1142,18 @@ const cases = [
   ["{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", {}, false],
   ["{% set rows = ['an'.match(r/(a)(n)/)] %}{% for a,b in rows %}{{ a }}|{{ b }}{% endfor %}", {}, false],
   ["{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", {}, true],
+  ["{{ [{}].includes({}) }}|{{ [[1]].indexOf([1]) }}|{{ [[1],[2]].lastIndexOf([2]) }}", {}, false],
+  ["{{ ['a'.match(r/a/)].includes('a'.match(r/a/)) }}|{{ [{k: 1}].includes({k: 1}) }}", {}, false],
+  ["{% set m = 'a'.match(r/(a)/) %}{{ [m].includes(m) }}|{{ [m].indexOf(m) }}|{{ [m].lastIndexOf(m) }}", {}, false],
+  ["{% set m = 'a'.match(r/(a)/) %}{% set l = [m] %}{% set n = m %}{{ l.includes(n) }}|{{ n in l }}", {}, false],
+  ["{% set d = {k: 1} %}{% set l = [d] %}{{ l.includes(d) }}|{{ l.indexOf(d) }}|{{ d in l }}|{{ d | dump }}|{{ d | length }}", {}, false],
+  ["{% set a = [1] %}{% set b = [a] %}{{ b.includes(a) }}|{{ b.indexOf(a) }}|{{ a in b }}|{{ a | length }}|{{ a | dump }}", {}, false],
+  ["{% set a = arr %}{{ [a].includes(arr) }}|{{ [arr].indexOf(a) }}", { arr: [1, [2]] }, false],
+  ["{% set p = o %}{{ [o].includes(p) }}|{{ [o].lastIndexOf(o) }}|{{ o | dump }}|{% for k, v in o %}{{ k }}={{ v }}{% endfor %}", { o: { a: 1 } }, false],
+  ["{{ ['😀'[0]].includes('😀'[0]) }}|{{ ['😀'[0]].indexOf('😀'.charAt(0)) }}|{{ ['x','😀'[0]].lastIndexOf('😀'[0]) }}", {}, false],
+  ["{{ '😀'[0] in ['😀'[0]] }}|{{ '😀'[0] not in ['x'] }}|{{ '😀'.charAt(0) in '😀' }}|{{ '😀'[0] in '😀' }}", {}, false],
+  ["{{ '😀'[0] is string }}|{{ '😀'[0] is iterable }}|{{ '😀'[0] is mapping }}|{{ '😀'[0] is lower }}|{{ '😀'[0] is upper }}", {}, false],
+  ["{{ '😀'[0] is equalto('😀'[0]) }}|{{ '😀'[0] is sameas('😀'.charAt(0)) }}|{{ '😀'[0] is equalto('x') }}", {}, false],
 ]
 
 function attempt(fn) {

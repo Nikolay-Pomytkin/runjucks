@@ -277,6 +277,8 @@ fn is_test_le(value: &Value, arg_vals: &[Value]) -> bool {
 fn string_for_case_test(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
+        // Unpaired-surrogate strings are stored as wrappers but are still strings.
+        _ if crate::value::is_utf16_string(v) => Some(crate::value::js_to_string(v)),
         _ => None,
     }
 }
@@ -284,7 +286,13 @@ fn string_for_case_test(v: &Value) -> Option<String> {
 fn is_test_iterable(v: &Value) -> bool {
     match v {
         Value::String(_) | Value::Array(_) => true,
-        Value::Object(_) if is_marked_safe(v) || crate::value::match_items(v).is_some() => true,
+        Value::Object(_)
+            if is_marked_safe(v)
+                || crate::value::match_items(v).is_some()
+                || crate::value::is_utf16_string(v) =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -293,6 +301,7 @@ fn is_test_mapping(v: &Value) -> bool {
     if is_undefined_value(v)
         || crate::value::nonfinite_kind(v).is_some()
         || crate::value::match_items(v).is_some()
+        || crate::value::is_utf16_string(v)
     {
         return false;
     }
@@ -314,6 +323,10 @@ pub(crate) fn equalto_sameas_pair(
 ) -> bool {
     if same_template_variable {
         return true;
+    }
+    // Unpaired-surrogate strings are wrappers but compare as string primitives.
+    if crate::value::is_utf16_string(left) || crate::value::is_utf16_string(right) {
+        return crate::render_common::js_strict_eq(left, right);
     }
     match (left, right) {
         (Value::Object(_), Value::Object(_)) | (Value::Array(_), Value::Array(_)) => false,
@@ -792,7 +805,7 @@ impl Environment {
             "falsy" => Ok(!is_truthy_value(value)),
             "truthy" => Ok(is_truthy_value(value)),
             "number" => Ok(value.is_number() || crate::value::nonfinite_kind(value).is_some()),
-            "string" => Ok(value.is_string()),
+            "string" => Ok(value.is_string() || crate::value::is_utf16_string(value)),
             "lower" => {
                 if is_marked_safe(value) {
                     return Ok(false);

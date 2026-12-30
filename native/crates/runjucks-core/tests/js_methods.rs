@@ -1140,6 +1140,18 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% for a,b in ['an'.match(r/(a)(n)/)] %}{{ a }}|{{ b }}{% endfor %}", "{}", true, Some("an|a")),
     ("{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", true, None),
     ("{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", true, None),
+    ("{{ [{}].includes({}) }}|{{ [[1]].indexOf([1]) }}|{{ [[1],[2]].lastIndexOf([2]) }}", "{}", false, Some("false|-1|-1")),
+    ("{{ ['a'.match(r/a/)].includes('a'.match(r/a/)) }}|{{ [{k: 1}].includes({k: 1}) }}", "{}", false, Some("false|false")),
+    ("{% set m = 'a'.match(r/(a)/) %}{{ [m].includes(m) }}|{{ [m].indexOf(m) }}|{{ [m].lastIndexOf(m) }}", "{}", false, Some("true|0|0")),
+    ("{% set m = 'a'.match(r/(a)/) %}{% set l = [m] %}{% set n = m %}{{ l.includes(n) }}|{{ n in l }}", "{}", false, Some("true|true")),
+    ("{% set d = {k: 1} %}{% set l = [d] %}{{ l.includes(d) }}|{{ l.indexOf(d) }}|{{ d in l }}|{{ d | dump }}|{{ d | length }}", "{}", false, Some("true|0|true|{\"k\":1}|1")),
+    ("{% set a = [1] %}{% set b = [a] %}{{ b.includes(a) }}|{{ b.indexOf(a) }}|{{ a in b }}|{{ a | length }}|{{ a | dump }}", "{}", false, Some("true|0|true|1|[1]")),
+    ("{% set a = arr %}{{ [a].includes(arr) }}|{{ [arr].indexOf(a) }}", "{\"arr\":[1,[2]]}", false, Some("true|0")),
+    ("{% set p = o %}{{ [o].includes(p) }}|{{ [o].lastIndexOf(o) }}|{{ o | dump }}|{% for k, v in o %}{{ k }}={{ v }}{% endfor %}", "{\"o\":{\"a\":1}}", false, Some("true|0|{\"a\":1}|a=1")),
+    ("{{ ['😀'[0]].includes('😀'[0]) }}|{{ ['😀'[0]].indexOf('😀'.charAt(0)) }}|{{ ['x','😀'[0]].lastIndexOf('😀'[0]) }}", "{}", false, Some("true|0|1")),
+    ("{{ '😀'[0] in ['😀'[0]] }}|{{ '😀'[0] not in ['x'] }}|{{ '😀'.charAt(0) in '😀' }}|{{ '😀'[0] in '😀' }}", "{}", false, Some("true|true|true|true")),
+    ("{{ '😀'[0] is string }}|{{ '😀'[0] is iterable }}|{{ '😀'[0] is mapping }}|{{ '😀'[0] is lower }}|{{ '😀'[0] is upper }}", "{}", false, Some("true|true|false|true|true")),
+    ("{{ '😀'[0] is equalto('😀'[0]) }}|{{ '😀'[0] is sameas('😀'.charAt(0)) }}|{{ '😀'[0] is equalto('x') }}", "{}", false, Some("true|true|false")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

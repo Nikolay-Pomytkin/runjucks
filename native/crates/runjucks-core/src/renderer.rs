@@ -116,7 +116,10 @@ impl CtxStack {
         NEXT_STACK_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn from_root(root: Map<String, Value>) -> Self {
+    pub fn from_root(mut root: Map<String, Value>) -> Self {
+        for v in root.values_mut() {
+            crate::value::tag_refs(v);
+        }
         Self {
             root: Arc::new(root),
             root_overlay: None,
@@ -2206,7 +2209,7 @@ fn render_for_into(
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
             if let Some(Value::Array(items)) = root.get(key.as_ref()) {
-                let len = items.len();
+                let len = crate::value::array_elems(items).len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
                         render_children_into(env, state, eb, stack, out)
@@ -2307,7 +2310,7 @@ fn render_for_into(
         }
         Err(arc_v) => {
             let empty = match arc_v.as_ref() {
-                Value::Array(a) => a.is_empty(),
+                Value::Array(a) => crate::value::array_elems(a).is_empty(),
                 Value::Object(o) => o.is_empty(),
                 _ => true,
             };
@@ -2323,7 +2326,7 @@ fn render_for_into(
 
             match (vars, arc_v.as_ref()) {
                 (ForVars::Single(x), Value::Array(items)) => {
-                    let len = items.len();
+                    let len = crate::value::array_elems(items).len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     for i in 0..len {
@@ -2334,10 +2337,10 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
-                    let len = rows.len();
+                    let len = crate::value::array_elems(rows).len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
-                    for (i, row) in rows.iter().enumerate() {
+                    for (i, row) in crate::value::array_elems(rows).iter().enumerate() {
                         stack.set_loop_index(i);
                         if let Some(cols) = crate::value::array_like(&row) {
                             for (u, name) in names.iter().enumerate() {
@@ -2354,11 +2357,15 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let len = obj.len();
+                    let len = crate::value::visible_key_count(obj);
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
+                        for (i, (k, v)) in obj
+                            .iter()
+                            .filter(|(k, _)| !crate::value::is_rid_key(k))
+                            .enumerate()
+                        {
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());
@@ -3767,6 +3774,9 @@ pub(crate) fn eval_to_value(
             }
             match b {
                 Value::Object(ref o) if !crate::value::is_utf16_string(&b) => {
+                    if crate::value::is_rid_key(attr) {
+                        return Ok(undefined_value());
+                    }
                     Ok(o.get(attr).cloned().unwrap_or_else(undefined_value))
                 }
                 Value::Object(o) => Ok(crate::render_common::js_member_lookup(
@@ -4333,7 +4343,7 @@ pub(crate) fn eval_to_value(
                                 return None;
                             }
                             match parent {
-                                Value::Object(o) => o.get(attr),
+                                Value::Object(o) if !crate::value::is_rid_key(attr) => o.get(attr),
                                 _ => None,
                             }
                         }
@@ -4375,7 +4385,9 @@ pub(crate) fn eval_to_value(
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            let mut v = Value::Array(out);
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::Dict(pairs) => {
             use serde_json::Map;
@@ -4390,7 +4402,9 @@ pub(crate) fn eval_to_value(
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            let mut v = Value::Object(m);
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
