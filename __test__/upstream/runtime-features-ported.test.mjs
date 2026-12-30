@@ -481,4 +481,44 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
       }
     }
   })
+  test('synchronous and asynchronous custom filters preserve container structure', async () => {
+    const env = new runjucks.Environment()
+    env.configure({ autoescape: false })
+    const seen = []
+    env.addFilter('inspectContainer', (v) => {
+      seen.push(v)
+      return JSON.stringify(v)
+    })
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      for (const [expr, expected] of [
+        ['[x]', [icon]],
+        ['[[x, {\'a\': x}]]', [[icon, { a: icon }]]],
+        ['{\'a\': [x]}', { a: [icon] }],
+      ]) {
+        const t = '{% set x %}{{ icon }}{% endset %}{{ ' + expr + '|inspectContainer }}'
+        seen.length = 0
+        env.renderString(t, { icon })
+        await env.renderStringAsync(t, { icon })
+        assert.deepEqual(seen, [expected, expected], t)
+      }
+    }
+  })
+
+  test('extension output encodes genuine control and private-use characters', async () => {
+    const env = new runjucks.Environment()
+    env.addExtension('echo', ['echo'], { echo: 'endecho' }, (ctx, args, body) => body)
+    for (const autoescape of [false, true]) {
+      env.configure({ autoescape })
+      for (const text of ['A\u0001\u0002BB', 'A\u0001\u0003\uE000B', '<b>\uE000</b>', 'plain']) {
+        const t = '{% echo %}{{ text }}{% endecho %}'
+        let expected = text
+        if (autoescape) {
+          expected = text.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+          expected = expected.replaceAll('&', '&amp;')
+        }
+        assert.equal(env.renderString(t, { text }), expected)
+        assert.equal(await env.renderStringAsync(t, { text }), expected)
+      }
+    }
+  })
 })

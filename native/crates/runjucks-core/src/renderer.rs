@@ -1873,9 +1873,9 @@ fn render_node_into(
             let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
             state.extension_context_cache = Some((sid, rev, ctx_for_handler));
             if env.should_escape_extension_output(extension_name) {
-                out.push_str(&crate::filters::escape_html(&rendered));
+                crate::filters::push_escaped_html(out, &rendered);
             } else {
-                out.push_str(&rendered);
+                crate::value::push_genuine_output(out, &rendered);
             }
             Ok(())
         }

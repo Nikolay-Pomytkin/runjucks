@@ -326,6 +326,17 @@ pub fn encoded_units(v: &Value) -> Option<Vec<Value>> {
     Some(units.into_iter().map(utf16_unit_value).collect())
 }
 
+/// Whether a value contains an internal encoded string or surrogate, including nested containers.
+pub fn contains_internal_encoding(v: &Value) -> bool {
+    encoded_output_of(v).is_some()
+        || surrogate_unit_of(v).is_some()
+        || match v {
+            Value::Array(a) => a.iter().any(contains_internal_encoding),
+            Value::Object(o) => o.values().any(contains_internal_encoding),
+            _ => false,
+        }
+}
+
 /// Decode positional and keyword arguments for a registered global callback.
 pub fn decode_custom_global_args(
     args: Vec<Value>,

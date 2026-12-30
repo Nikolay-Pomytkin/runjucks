@@ -1814,6 +1814,24 @@ fn apply_builtin_dispatch(
     {
         return apply_surrogate_filter(env, rng, name, input, args);
     }
+    if matches!(input, Value::Array(_)) && crate::value::carries_surrogates(input) {
+        if let Some(f) = env.custom_filters.get(name) {
+            let decoded = crate::value::decode_custom_filter_value(input.clone());
+            return f(&decoded, args);
+        }
+    }
+    if let Value::Object(obj) = input {
+        if crate::value::encoded_output_of(input).is_none()
+            && crate::value::surrogate_unit_of(input).is_none()
+        {
+            if let Some(f) = env.custom_filters.get(name) {
+                if obj.values().any(crate::value::contains_internal_encoding) {
+                    let decoded = crate::value::decode_custom_filter_value(input.clone());
+                    return f(&decoded, args);
+                }
+            }
+        }
+    }
     if let Some(decoded) = crate::value::decoded_surrogate_string(input).filter(|_| {
         !(SKIP_SURROGATE.with(|f| f.get()) && matches!(input, Value::Array(_)))
     }) {
