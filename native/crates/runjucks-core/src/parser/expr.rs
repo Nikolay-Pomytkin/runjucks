@@ -106,7 +106,7 @@ fn parse_number(input: &str) -> IResult<&str, Value> {
                     && x.fract() == 0.0
                     && !(x == 0.0 && x.is_sign_negative())
                     && x >= (i64::MIN as f64)
-                    && x <= (i64::MAX as f64)
+                    && x < (i64::MAX as f64)
                 {
                     return Ok(json!(x as i64));
                 }
@@ -222,6 +222,27 @@ fn split_call_kw_seg(seg: &str) -> Option<(&str, &str)> {
             i += 1;
             continue;
         }
+        if c == b'r'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 2;
+            let mut rx_esc = false;
+            while i < bytes.len() {
+                let rc = bytes[i];
+                if rx_esc {
+                    rx_esc = false;
+                } else if rc == b'\\' {
+                    rx_esc = true;
+                } else if rc == b'/' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if c == b'"' || c == b'\'' {
             in_string = Some(c);
             i += 1;
@@ -277,6 +298,27 @@ fn split_call_inner_rest(rest_after_open_paren: &str) -> IResult<&str, &str> {
                 in_string = None;
             }
             i += 1;
+            continue;
+        }
+        if c == b'r'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 2;
+            let mut rx_esc = false;
+            while i < bytes.len() {
+                let rc = bytes[i];
+                if rx_esc {
+                    rx_esc = false;
+                } else if rc == b'\\' {
+                    rx_esc = true;
+                } else if rc == b'/' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
         if c == b'"' || c == b'\'' {

@@ -178,6 +178,20 @@ enum StringScan {
     Code,
     String(char),
     StringEscape(char),
+    Regex,
+    RegexEscape,
+}
+
+fn is_regex_literal_start(after_open: &str, i: usize) -> bool {
+    let rest = &after_open[i..];
+    if !rest.starts_with("r/") {
+        return false;
+    }
+    if i == 0 {
+        return true;
+    }
+    let prev = after_open.as_bytes()[i - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_')
 }
 
 fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
@@ -203,6 +217,21 @@ fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
                 }
                 i += c.len_utf8();
             }
+            StringScan::RegexEscape => {
+                let c = after_open[i..].chars().next().unwrap();
+                state = StringScan::Regex;
+                i += c.len_utf8();
+            }
+            StringScan::Regex => {
+                let rest = &after_open[i..];
+                let c = rest.chars().next().unwrap();
+                if c == '\\' {
+                    state = StringScan::RegexEscape;
+                } else if c == '/' {
+                    state = StringScan::Code;
+                }
+                i += c.len_utf8();
+            }
             StringScan::Code => {
                 let rest = &after_open[i..];
                 if rest.starts_with(trim_close.as_str()) {
@@ -215,6 +244,11 @@ fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
                     return Err(RunjucksError::new(format!(
                         "nested `{vs}` inside a variable expression is not allowed"
                     )));
+                }
+                if is_regex_literal_start(after_open, i) {
+                    state = StringScan::Regex;
+                    i += 2;
+                    continue;
                 }
                 if rest.starts_with('"') {
                     state = StringScan::String('"');
@@ -257,6 +291,21 @@ fn find_tag_close(after_open: &str, block_end: &str) -> Result<(usize, usize)> {
                 }
                 i += c.len_utf8();
             }
+            StringScan::RegexEscape => {
+                let c = after_open[i..].chars().next().unwrap();
+                state = StringScan::Regex;
+                i += c.len_utf8();
+            }
+            StringScan::Regex => {
+                let rest = &after_open[i..];
+                let c = rest.chars().next().unwrap();
+                if c == '\\' {
+                    state = StringScan::RegexEscape;
+                } else if c == '/' {
+                    state = StringScan::Code;
+                }
+                i += c.len_utf8();
+            }
             StringScan::Code => {
                 let rest = &after_open[i..];
                 if rest.starts_with(trim_close.as_str()) {
@@ -264,6 +313,11 @@ fn find_tag_close(after_open: &str, block_end: &str) -> Result<(usize, usize)> {
                 }
                 if rest.starts_with(block_end) {
                     return Ok((i, block_end.len()));
+                }
+                if is_regex_literal_start(after_open, i) {
+                    state = StringScan::Regex;
+                    i += 2;
+                    continue;
                 }
                 if rest.starts_with('"') {
                     state = StringScan::String('"');

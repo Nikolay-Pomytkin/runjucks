@@ -35,6 +35,27 @@ pub(crate) fn split_top_level_commas(s: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
+        if c == b'r'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 2;
+            let mut rx_esc = false;
+            while i < bytes.len() {
+                let rc = bytes[i];
+                if rx_esc {
+                    rx_esc = false;
+                } else if rc == b'\\' {
+                    rx_esc = true;
+                } else if rc == b'/' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if c == b'"' || c == b'\'' {
             in_string = Some(c);
             i += 1;

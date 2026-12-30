@@ -62,3 +62,16 @@ fn comment_whitespace_trim_markers() {
         "a   b"
     );
 }
+
+#[test]
+fn regex_literal_with_apostrophe_does_not_open_string() {
+    let env = runjucks_core::environment::Environment::default();
+    assert_eq!(
+        env.render_string(r#"{{ "a'b" | replace(r/'/g, "-") }}"#.into(), serde_json::json!({})).unwrap(),
+        "a-b"
+    );
+    assert_eq!(
+        env.render_string(r#"{% set s = "a'b" | replace(r/'/g, "-") %}{{ s }}"#.into(), serde_json::json!({})).unwrap(),
+        "a-b"
+    );
+}
