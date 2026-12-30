@@ -403,8 +403,8 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
         .cloned()
         .filter(|v| !v.is_null() && !is_undefined_value(v));
 
-    let mut res: Vec<Value> = Vec::with_capacity(arr.len().div_ceil(linecount));
-    let mut tmp: Vec<Value> = Vec::with_capacity(linecount);
+    let mut res: Vec<Value> = Vec::with_capacity(arr.len().div_ceil(linecount).min(arr.len()));
+    let mut tmp: Vec<Value> = Vec::with_capacity(linecount.min(arr.len()));
 
     for (i, item) in arr.iter().enumerate() {
         if i % linecount == 0 && !tmp.is_empty() {
