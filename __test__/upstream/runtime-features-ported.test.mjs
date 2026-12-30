@@ -853,6 +853,23 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('loops inside blocks update existing enclosing loop and macro frame variables', async () => {
+    for (const template of [
+      "{% for i in [1] %}{% set x='R' %}{% block b %}{% for j in [1] %}{% set x='M' %}{% endfor %}{{ x }}{% endblock %}{{ x }}{% endfor %}",
+      "{% for i in [1] %}{% set x='R' %}{% block b %}{% set x='M' %}{{ x }}{% endblock %}{{ x }}{% endfor %}",
+      "{% block b %}{% set x='R' %}{% block c %}{% for j in [1] %}{% set x='M' %}{% endfor %}{{ x }}{% endblock %}{{ x }}{% endblock %}",
+      "{% for i in [1] %}{% set x='R' %}{% block b %}{% set x='B' %}{% for j in [1] %}{% set x='M' %}{% endfor %}{{ x }}{% endblock %}{{ x }}{% endfor %}",
+    ]) {
+      await assertSame(template)
+    }
+    await assertSame(
+      "{% macro m(a) %}{% set x=a %}{% block b %}{% for j in [1] %}{% set x='M' %}{% set a='N' %}{% endfor %}[{{ x }}]{% endblock %}|{{ x }}{% endmacro %}{{ m('R') }}|{{ x }}",
+    )
+    await assertSame(
+      "{% for i in [1] %}{% set x='R' %}{% block b %}{% for j in [1] %}{% block c %}{% set x='C' %}{{ x }}{% endblock %}{% endfor %}{{ x }}{% endblock %}|{{ x }}{% endfor %}",
+    )
+  })
+
   test('comparisons coerce arrays containing encoded captures to their represented strings', async () => {
     for (const icon of ['\uE000', '\u0001', '1']) {
       const pre = '{% set x %}{{ icon }}{% endset %}'

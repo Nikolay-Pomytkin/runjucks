@@ -549,18 +549,20 @@ impl CtxStack {
                 }
                 _ => false,
             };
-            if loop_inside_block && self.template_root_vars.contains(name) {
+            if loop_inside_block {
                 if let Some(idx) = (0..self.frames.len())
                     .rev()
                     .find(|&idx| self.frames[idx].contains_key(name))
                 {
                     Arc::make_mut(&mut self.frames[idx])
                         .insert(name.to_string(), Binding::Owned(Arc::new(value)));
-                } else {
+                    self.bump_revision();
+                    return;
+                } else if self.template_root_vars.contains(name) {
                     self.set_root(name, value);
+                    self.bump_revision();
+                    return;
                 }
-                self.bump_revision();
-                return;
             }
             if let Some(inner) = self.frames.last_mut() {
                 Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
