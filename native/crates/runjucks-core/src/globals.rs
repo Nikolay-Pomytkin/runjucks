@@ -39,6 +39,7 @@ pub fn value_is_callable(v: &Value) -> bool {
         Value::Object(o) => {
             o.contains_key(RJ_BUILTIN)
                 || o.contains_key(RJ_CALLABLE)
+                || crate::value::macro_ref_index(v).is_some()
                 || parse_joiner_id(v).is_some()
         }
         _ => false,
