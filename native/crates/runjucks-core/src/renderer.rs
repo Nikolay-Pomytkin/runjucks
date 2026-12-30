@@ -91,6 +91,9 @@ pub(crate) struct LoopFrame {
 #[derive(Debug, Clone)]
 pub struct CtxStack {
     pub(crate) root: Arc<Map<String, Value>>,
+    /// Copy-on-write overlay for root-level assignments made while root is shared with an
+    /// isolated fork, so a write never deep-clones the whole root context.
+    root_overlay: Option<Arc<AHashMap<String, Arc<Value>>>>,
     pub(crate) frames: Vec<Arc<AHashMap<String, Binding>>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
     stack_id: u64,
@@ -108,6 +111,7 @@ impl CtxStack {
     pub fn from_root(root: Map<String, Value>) -> Self {
         Self {
             root: Arc::new(root),
+            root_overlay: None,
             frames: Vec::new(),
             loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
@@ -119,6 +123,7 @@ impl CtxStack {
     pub(crate) fn fork_isolated(&self) -> Self {
         Self {
             root: Arc::clone(&self.root),
+            root_overlay: self.root_overlay.clone(),
             frames: self.frames.clone(),
             loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
@@ -260,7 +265,40 @@ impl CtxStack {
                 return Some(v.as_value());
             }
         }
+        self.root_lookup(name)
+    }
+
+    /// Root-level lookup: overlay (newer assignments) first, then the shared root context.
+    #[inline]
+    fn root_lookup(&self, name: &str) -> Option<&Value> {
+        if let Some(overlay) = &self.root_overlay {
+            if let Some(v) = overlay.get(name) {
+                return Some(v.as_ref());
+            }
+        }
         self.root.get(name)
+    }
+
+    #[inline]
+    fn root_contains(&self, name: &str) -> bool {
+        self.root_overlay
+            .as_ref()
+            .is_some_and(|o| o.contains_key(name))
+            || self.root.contains_key(name)
+    }
+
+    /// Assigns a root-level name without deep-cloning a shared root context.
+    fn set_root(&mut self, name: &str, value: Value) {
+        if self.root_overlay.is_none() {
+            if let Some(root) = Arc::get_mut(&mut self.root) {
+                root.insert(name.to_string(), value);
+                return;
+            }
+        }
+        let overlay = self
+            .root_overlay
+            .get_or_insert_with(|| Arc::new(AHashMap::new()));
+        Arc::make_mut(overlay).insert(name.to_string(), Arc::new(value));
     }
 
     /// Clones the lightweight [`Binding`] for the innermost binding of `name`.
@@ -269,6 +307,11 @@ impl CtxStack {
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
                 return Some(v.clone());
+            }
+        }
+        if let Some(overlay) = &self.root_overlay {
+            if let Some(v) = overlay.get(name) {
+                return Some(Binding::Owned(Arc::clone(v)));
             }
         }
         if self.root.contains_key(name) {
@@ -288,6 +331,11 @@ impl CtxStack {
                 return Some(v.to_arc());
             }
         }
+        if let Some(overlay) = &self.root_overlay {
+            if let Some(v) = overlay.get(name) {
+                return Some(Arc::clone(v));
+            }
+        }
         self.root.get(name).map(|v| Arc::new(v.clone()))
     }
 
@@ -304,7 +352,7 @@ impl CtxStack {
         if !self.loop_stack.is_empty() && name == "loop" {
             return true;
         }
-        self.frames.iter().rev().any(|f| f.contains_key(name)) || self.root.contains_key(name)
+        self.frames.iter().rev().any(|f| f.contains_key(name)) || self.root_contains(name)
     }
 
     pub fn set(&mut self, name: &str, value: Value) {
@@ -333,8 +381,8 @@ impl CtxStack {
             self.bump_revision();
             return;
         }
-        if self.frames.is_empty() || self.root.contains_key(name) {
-            Arc::make_mut(&mut self.root).insert(name.to_string(), value);
+        if self.frames.is_empty() || self.root_contains(name) {
+            self.set_root(name, value);
             self.bump_revision();
             return;
         }
@@ -349,7 +397,7 @@ impl CtxStack {
         if let Some(inner) = self.frames.last_mut() {
             Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
         } else {
-            Arc::make_mut(&mut self.root).insert(name.to_string(), value);
+            self.set_root(name, value);
         }
         self.bump_revision();
     }
@@ -363,7 +411,7 @@ impl CtxStack {
         if let Some(inner) = self.frames.last_mut() {
             Arc::make_mut(inner).insert(name.to_string(), value);
         } else {
-            Arc::make_mut(&mut self.root).insert(name.to_string(), value.as_value().clone());
+            self.set_root(name, value.as_value().clone());
         }
     }
 
@@ -459,6 +507,11 @@ impl CtxStack {
     /// Outer frames first, then inner overwrites — snapshot for extensions and includes.
     pub fn flatten(&self) -> Map<String, Value> {
         let mut m = (*self.root).clone();
+        if let Some(overlay) = &self.root_overlay {
+            for (k, v) in overlay.iter() {
+                m.insert(k.clone(), v.as_ref().clone());
+            }
+        }
         for (depth, f) in self.frames.iter().enumerate() {
             if let Some(lf) = self.loop_stack.iter().rev().find(|lf| lf.frame_depth == depth) {
                 let mut lm = Map::with_capacity(7);
@@ -2392,10 +2445,18 @@ fn render_macro_body_shared_into(
     out: &mut String,
 ) -> Result<()> {
     let cap = module_closure.map_or(0, HashMap::len) + m.params.len();
-    let mut frame = AHashMap::with_capacity(cap);
-    populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
 
-    if !macro_may_mutate_outer(state, &m.body) {
+    // Defaults are evaluated against the caller's context and may run caller() (or another
+    // macro that does), which can assign outer variables. The isolated snapshot must be taken
+    // before that happens so the macro body does not observe those assignments.
+    let defaults_may_mutate = m
+        .params
+        .iter()
+        .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
+
+    if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
+        let mut frame = AHashMap::with_capacity(cap);
+        populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
         outer.frames.push(Arc::new(frame));
         outer.bump_revision();
         let res = render_children_into(env, state, &m.body, outer, out);
@@ -2404,9 +2465,47 @@ fn render_macro_body_shared_into(
     }
 
     let mut stack = outer.fork_isolated();
+    let mut frame = AHashMap::with_capacity(cap);
+    populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
     stack.frames.push(Arc::new(frame));
     stack.bump_revision();
     render_children_into(env, state, &m.body, &mut stack, out)
+}
+
+/// Returns true if the expression contains any call, which may run caller() indirectly.
+fn expr_contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Unary { expr, .. } => expr_contains_call(expr),
+        Expr::Binary { left, right, .. } => expr_contains_call(left) || expr_contains_call(right),
+        Expr::Compare { head, rest } => {
+            expr_contains_call(head) || rest.iter().any(|(_, r)| expr_contains_call(r))
+        }
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_call(cond)
+                || expr_contains_call(then_expr)
+                || else_expr.as_deref().is_some_and(expr_contains_call)
+        }
+        Expr::GetAttr { base, .. } => expr_contains_call(base),
+        Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Slice { start, stop, step } => {
+            start.as_deref().is_some_and(expr_contains_call)
+                || stop.as_deref().is_some_and(expr_contains_call)
+                || step.as_deref().is_some_and(expr_contains_call)
+        }
+        Expr::Filter { input, args, .. } => {
+            expr_contains_call(input) || args.iter().any(expr_contains_call)
+        }
+        Expr::List(items) => items.iter().any(expr_contains_call),
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_contains_call(k) || expr_contains_call(v)),
+        Expr::Variable(_) | Expr::Literal(_) | Expr::RegexLiteral { .. } => false,
+    }
 }
 
 fn render_macro_call_shared_into(

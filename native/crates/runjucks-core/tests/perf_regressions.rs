@@ -1330,3 +1330,31 @@ fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
         "s"
     );
 }
+
+#[test]
+fn macro_default_calling_caller_does_not_leak_into_macro_snapshot() {
+    let env = Environment::default();
+    let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}";
+    assert_eq!(
+        env.render_string(t.into(), json!({ "x": "old" })).unwrap(),
+        "old|changed"
+    );
+}
+
+#[test]
+fn macro_assigning_root_variable_in_loop_stays_isolated() {
+    let env = Environment::default();
+    let rows: Vec<String> = (0..50).map(|i| format!("r{i}")).collect();
+    let t = "{% macro m(row) %}{% set flag = true %}{{ row }}:{{ flag }};{% endmacro %}{% for row in rows %}{{ m(row) }}{% endfor %}|{{ flag }}";
+    let out = env
+        .render_string(t.into(), json!({ "flag": false, "rows": rows }))
+        .unwrap();
+    assert!(out.starts_with("r0:true;r1:true;"), "{out}");
+    assert!(out.ends_with("r49:true;|false"), "{out}");
+    // Root assignment outside macros is visible afterwards, including via filters and flatten paths.
+    assert_eq!(
+        env.render_string("{% set flag = true %}{{ flag }}|{{ flag | dump | safe }}".into(), json!({ "flag": false }))
+            .unwrap(),
+        "true|true"
+    );
+}

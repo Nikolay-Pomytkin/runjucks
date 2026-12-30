@@ -338,4 +338,14 @@ mod tests {
             .unwrap();
         assert_eq!(out, "empty");
     }
+
+    #[tokio::test]
+    async fn async_macro_default_calling_caller_matches_sync_snapshot() {
+        let env = Environment::default();
+        let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}".to_string();
+        let sync_out = env.render_string(t.clone(), json!({ "x": "old" })).unwrap();
+        let async_out = env.render_string_async(t, json!({ "x": "old" })).await.unwrap();
+        assert_eq!(sync_out, "old|changed");
+        assert_eq!(async_out, "old|changed");
+    }
 }
