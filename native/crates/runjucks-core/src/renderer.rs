@@ -2933,11 +2933,6 @@ fn eval_for_output_into(
                     }
                 }
             }
-            if let Expr::Call { callee, args, kwargs } = e {
-                if let Some(inst) = try_macro_handle_from_expr(env, state, callee, stack)? {
-                    return render_macro_instance_into(env, state, &inst, args, kwargs, stack, out);
-                }
-            }
             let v = eval_to_value(env, state, e, stack)?;
             push_value_for_output(out, &v, env.autoescape);
             Ok(())

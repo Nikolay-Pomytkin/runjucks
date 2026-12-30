@@ -339,4 +339,39 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     await assertSame('{{ icon }}{% for k, v in obj %}{{ k }}={{ v }}{% endfor %}',
       { icon: '\uE000', obj: { a: 1 } })
   })
+  test('dynamic output calls evaluate their callee only once', async () => {
+    await assertSame("{% set c=cycler(cycler('a'),cycler('b'),cycler('c')) %}{{ c.next().next() }}")
+    await assertSame("{% set re=r/a/ %}{{ [re][0].test('a') }}")
+    await assertSame("{% macro m(x) %}<b>{{ x }}</b>{% endmacro %}{% set c=cycler([m]) %}{{ c.next()[0]('x') }}", {}, { autoescape: true })
+    await assertSame("{% macro m() %}<b>m</b>{% endmacro %}{% set fs=[m] %}{{ fs[0]() }}", {}, { autoescape: true })
+    await assertSame("{{ range(3) | join(',') }}")
+  })
+
+  test('filters decode encoded strings passed as arguments', async () => {
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const ctx = { icon }
+      for (const autoescape of [false, true]) {
+        const opts = { autoescape }
+        const pre = '{% set x %}{{ icon }}{% endset %}'
+        await assertSame(pre + "{{ icon|replace(x, 'YES') }}", ctx, opts)
+        await assertSame(pre + "{{ 'a'|replace('a', x) }}", ctx, opts)
+        await assertSame(pre + "{{ ['a','b']|join(x) }}", ctx, opts)
+        await assertSame(pre + "{{ x|replace(x, 'YES') }}", ctx, opts)
+        await assertSame(pre + "{{ 'abcdef'|truncate(2, true, x) }}", ctx, opts)
+        await assertSame(pre + "{{ missing|default(x) }}", ctx, opts)
+      }
+    }
+    await assertSame("{% set x %}<b>{{ icon }}</b>{% endset %}{{ 'a'|replace('a', x) }}",
+      { icon: '\uE000' }, { autoescape: true })
+    const env = new runjucks.Environment()
+    for (const [t, expected] of [
+      ["{% for c in '😀' %}{{ 'a'|replace('a', c) }}{% endfor %}", '😀'],
+      ["{% for c in '😀' %}{{ ''|replace('', c) }}{% endfor %}", '😀'],
+      ["{% for c in '😀' %}{{ ['', '']|join(c) }}{% endfor %}", '😀'],
+      ["{% for c in '😀' %}{% set x %}{{ c }}{% endset %}{{ 'a'|replace('a', x) }}{% endfor %}", '😀'],
+    ]) {
+      assert.equal(env.renderString(t, {}), expected, t)
+      assert.equal(await env.renderStringAsync(t, {}), expected, 'async ' + t)
+    }
+  })
 })

@@ -326,6 +326,50 @@ pub fn encoded_units(v: &Value) -> Option<Vec<Value>> {
     Some(units.into_iter().map(utf16_unit_value).collect())
 }
 
+/// UTF-16 representation of a string-like filter operand, retaining lone surrogates.
+pub fn filter_utf16(v: &Value) -> Vec<u16> {
+    if let Some(u) = surrogate_unit_of(v) {
+        return vec![u];
+    }
+    if let Some(units) = encoded_units(v) {
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            match surrogate_unit_of(&unit) {
+                Some(u) => out.push(u),
+                None => out.extend(js_to_string(&unit).encode_utf16()),
+            }
+        }
+        return out;
+    }
+    js_to_string(v).encode_utf16().collect()
+}
+
+/// Build a string value from UTF-16 units, encoding it only when needed to retain surrogates.
+pub fn filter_value_from_utf16(units: &[u16], safe: bool) -> Value {
+    if let Ok(s) = String::from_utf16(units) {
+        return if safe { mark_safe(s) } else { Value::String(s) };
+    }
+    let mut out = String::new();
+    for chunk in char::decode_utf16(units.iter().copied()) {
+        match chunk {
+            Ok(c) => push_genuine_output(&mut out, c.encode_utf8(&mut [0; 4])),
+            Err(e) => push_surrogate_output(&mut out, e.unpaired_surrogate()),
+        }
+    }
+    if safe {
+        mark_safe_rendered(out)
+    } else {
+        encoded_value(out)
+    }
+}
+
+pub fn has_unpaired_surrogates(v: &Value) -> bool {
+    if surrogate_unit_of(v).is_some() {
+        return true;
+    }
+    encoded_output_of(v).is_some() && String::from_utf16(&filter_utf16(v)).is_err()
+}
+
 /// UTF-16 unit at idx of an encoded capture, as a loop-style unit value.
 pub fn encoded_index(v: &Value, idx: usize) -> Option<Value> {
     encoded_units(v)?.into_iter().nth(idx)
