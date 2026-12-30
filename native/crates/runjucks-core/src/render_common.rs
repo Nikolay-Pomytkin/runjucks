@@ -1039,6 +1039,7 @@ pub fn js_string_to_number(s: &str) -> f64 {
 
 /// JavaScript ToNumber over template values.
 pub fn js_to_number(v: &Value) -> f64 {
+    let v = crate::value::unwrap_json_array(v);
     if is_undefined_value(v) {
         return f64::NAN;
     }

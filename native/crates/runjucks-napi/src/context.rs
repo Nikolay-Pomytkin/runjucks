@@ -1140,6 +1140,10 @@ pub(crate) fn install_tojson_hook() {
     runjucks_core::filters::set_tojson_resolver(stringify_tojson_ref);
 }
 
+pub(crate) fn conversion_is_active() -> bool {
+    CONVERT_DEPTH.with(|d| d.get() > 0)
+}
+
 fn render_is_active() -> bool {
     crate::render_scope_active()
 }

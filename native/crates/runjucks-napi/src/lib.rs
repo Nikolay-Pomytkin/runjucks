@@ -32,9 +32,11 @@ struct RenderEnvGuard {
 impl Drop for RenderEnvGuard {
     fn drop(&mut self) {
         RENDER_NAPI_ENV.with(|c| c.set(self.previous));
-        if self.previous.is_none() {
+        if self.previous.is_none() && !context::conversion_is_active() {
             // Outermost render finished: release strong references kept for dump's toJSON
             // support, including ones created by callback results on JSON-context renders.
+            // A render triggered by a context getter must preserve the outer conversion's
+            // references until that context has finished rendering.
             context::clear_tojson_refs(self.current);
         }
     }

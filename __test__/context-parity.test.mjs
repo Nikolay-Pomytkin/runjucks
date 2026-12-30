@@ -1675,3 +1675,68 @@ test('dump applies JSON coercion to Number and String subclasses', async () => {
   assert.equal(actual.renderString('{{ x.length }}:{{ x[0] }}', { x: new Str('ab') }),
     expected.renderString('{{ x.length }}:{{ x[0] }}', { x: new Str('ab') }))
 })
+
+test('nested renders during context conversion preserve outer serialization references', async () => {
+  const expected = njEnv(false)
+  const modes = [
+    (e, t, c) => e.renderString(t, c),
+    (e, t, c) => e.renderStringAsync(t, c),
+  ]
+  for (const outer of modes) {
+    for (const nested of modes) {
+      for (const failNested of [false, true]) {
+        const make = (e) => ({
+          x: { toJSON() { return { ok: 1 } } },
+          get trigger() {
+            const nestedCtx = { y: { toJSON() { return 2 } } }
+            try {
+              const p = nested(e, failNested ? '{{ y | failNested }}' : '{{ y | dump }}', nestedCtx)
+              if (p && typeof p.catch === 'function') p.catch(() => {})
+            } catch (_) {}
+            return 1
+          },
+          get after() { return { toJSON() { return 3 } } },
+        })
+        const actual = rjEnv(false)
+        for (const e of [actual, expected]) {
+          e.addFilter('failNested', () => { throw new Error('nested failure') })
+        }
+        const t = '{{ x | dump }}|{{ after | dump }}'
+        const want = expected.renderString(t, make(expected))
+        assert.equal(await outer(actual, t, make(actual)), want)
+      }
+    }
+  }
+})
+
+test('numeric coercion treats arrays with toJSON as ordinary arrays', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const wrapped = (items) => Object.assign(items, { toJSON() { return this.slice() } })
+  const cases = [
+    () => wrapped([2]),
+    () => wrapped([]),
+    () => wrapped([null]),
+    () => wrapped(['3']),
+    () => wrapped([[4]]),
+    () => wrapped([1, 2]),
+    () => wrapped([wrapped([5])]),
+    () => [2],
+  ]
+  const templates = [
+    '{{ x - 1 }}|{{ x * 2 }}|{{ -x }}|{{ +x }}',
+    '{{ x / 2 }}|{{ x % 2 }}|{{ x ** 2 }}',
+    '{{ x + 1 }}|{{ x + 1 | dump }}',
+    '{{ x < 3 }}|{{ x >= 3 }}|{{ 3 > x }}',
+    '{{ (x | default) - 1 }}|{{ obj.arr * 3 }}',
+    '{{ x | dump }}',
+  ]
+  for (const make of cases) {
+    for (const t of templates) {
+      const x = make()
+      const want = expected.renderString(t, { x, obj: { arr: x } })
+      assert.equal(actual.renderString(t, { x, obj: { arr: x } }), want, t + ' ' + make.toString())
+      assert.equal(await actual.renderStringAsync(t, { x, obj: { arr: x } }), want, t + ' (async)')
+    }
+  }
+})
