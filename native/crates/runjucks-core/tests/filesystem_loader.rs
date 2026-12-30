@@ -42,3 +42,25 @@ fn missing_template_errors() {
     let loader = FileSystemLoader::new(&dir).unwrap();
     assert!(loader.load("nope.njk").is_err());
 }
+
+#[test]
+fn inheritance_macro_relative_include_resolves_from_defining_template() {
+    // Nunjucks 3.2.4: a macro declared by mid/page.njk resolves ./part.njk against mid/,
+    // even when a leaf extends mid/page.njk and the root ancestor lives in root/.
+    let dir = temp_dir("inherit-macro-relative");
+    fs::create_dir_all(dir.join("mid")).unwrap();
+    fs::create_dir_all(dir.join("root")).unwrap();
+    fs::write(
+        dir.join("mid/page.njk"),
+        "{% extends 'root/base.njk' %}{% macro m() %}{% include './part.njk' %}{% endmacro %}",
+    )
+    .unwrap();
+    fs::write(dir.join("root/base.njk"), "{% block b %}{{ m() }}{% endblock %}").unwrap();
+    fs::write(dir.join("mid/part.njk"), "mid/part").unwrap();
+    fs::write(dir.join("root/part.njk"), "root/part").unwrap();
+    let mut env = Environment::default();
+    env.loader = Some(file_system_loader(&dir).unwrap());
+    let leaf = "{% extends 'mid/page.njk' %}{% block b %}{{ super() }}{% endblock %}";
+    assert_eq!(env.render_string(leaf.into(), json!({})).unwrap(), "mid/part");
+    assert_eq!(env.render_template("mid/page.njk", json!({})).unwrap(), "mid/part");
+}

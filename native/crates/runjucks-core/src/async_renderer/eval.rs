@@ -491,9 +491,9 @@ fn eval_pure_sync(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
+                            || state.lookup_defined_macro(n)
                             || env.globals.contains_key(n)
-                            || crate::globals::jinja_compat_value(n).is_some()
-                            || state.lookup_macro(n).is_some();
+                            || crate::globals::jinja_compat_value(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
@@ -964,9 +964,9 @@ async fn eval_to_value_inner(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
+                            || state.lookup_defined_macro(n)
                             || env.globals.contains_key(n)
-                            || crate::globals::jinja_compat_value(n).is_some()
-                            || state.lookup_macro(n).is_some();
+                            || crate::globals::jinja_compat_value(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
@@ -1209,8 +1209,8 @@ async fn eval_to_value_inner(
             kwargs,
         } => {
             if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(v) = stack.get_ref(name) {
-                    if let Some(mref) = state.macro_ref(v) {
+                if let Some(mref) = crate::renderer::bound_macro_ref(env, state, stack, name) {
+                    {
                         let s = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
                         return Ok(mark_safe(s));
                     }
@@ -1221,7 +1221,7 @@ async fn eval_to_value_inner(
                     if let Some(mdef) = state
                         .lookup_macro(name)
                         .cloned()
-                        .filter(|_| stack.get_ref(name).is_none())
+                        .filter(|_| !crate::renderer::bound_to_non_macro(state, stack, name))
                     {
                         let s = render_macro_call_no_kwargs_async(
                             env,
@@ -1314,6 +1314,14 @@ async fn eval_to_value_inner(
                     if !args.is_empty() || !kw_vals.is_empty() {
                         return Err(RunjucksError::new("`super()` takes no arguments"));
                     }
+                    if state.super_visible.last() == Some(&-1) {
+                        return Err(RunjucksError::new(
+                            "Unable to call `super`, which is undefined or falsey",
+                        ));
+                    }
+                    if let Some(lifted) = crate::renderer::lifted_super_output(state) {
+                        return Ok(mark_safe(lifted));
+                    }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
                     })?;
@@ -1340,7 +1348,17 @@ async fn eval_to_value_inner(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     let prev_defining_path = state.defining_path.take();
+                    // The parent block is its own block function: `frame.push(true)`.
+                    stack.enter_block_owner();
+                    stack.push_isolated_frame();
+                    stack.mark_top_frame(crate::renderer::FrameRole::Block, Vec::new());
+                    state.block_function_depth += 1;
+                    state.push_lex_macros(false);
                     let s = render_children_async(env, state, &body_to_render, stack).await;
+                    state.pop_lex_macros();
+                    state.block_function_depth -= 1;
+                    stack.pop_frame();
+                    stack.leave_block_owner();
                     state.defining_template = prev_defining;
                     state.defining_path = prev_defining_path;
                     let s = s?;
@@ -1959,14 +1977,14 @@ async fn eval_for_output_into_inner(
             // Macro output is marked safe, so render it straight into the output
             // instead of building an intermediate String and SafeString wrapper.
             if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(v) = stack.get_ref(name) {
-                    if let Some(mref) = state.macro_ref(v) {
+                if let Some(mref) = crate::renderer::bound_macro_ref(env, state, stack, name) {
+                    {
                         let rendered = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
                         crate::value::push_value_for_output(out, &crate::value::mark_safe(rendered), env.autoescape);
                         return Ok(());
                     }
                 }
-                if let Some(mdef) = state.lookup_macro(name).cloned().filter(|_| stack.get_ref(name).is_none()) {
+                if let Some(mdef) = state.lookup_macro(name).cloned().filter(|_| !crate::renderer::bound_to_non_macro(state, stack, name)) {
                     return render_macro_call_bindings_into_async(
                         env,
                         state,
@@ -2018,6 +2036,83 @@ async fn eval_for_output_into_inner(
             Ok(())
         }
     }
+}
+
+pub(super) async fn render_lifted_super_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    block_name: &str,
+    layer: usize,
+    stack: &mut CtxStack,
+) -> Result<Option<String>> {
+    let out = Box::pin(render_parent_block_async(
+        env, state, block_name, layer, stack,
+    ))
+    .await?;
+    Ok(Some(out))
+}
+
+async fn render_parent_block_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    block_name: &str,
+    layer: usize,
+    stack: &mut CtxStack,
+) -> Result<String> {
+    let (body_to_render, next) = {
+        let chains = state.block_chains.as_ref().ok_or_else(|| {
+            RunjucksError::new(format!("no super block available for \"{block_name}\""))
+        })?;
+        let chain = chains.get(block_name).ok_or_else(|| {
+            RunjucksError::new(format!("no super block available for \"{block_name}\""))
+        })?;
+        let next = layer + 1;
+        if next >= chain.len() {
+            return Err(RunjucksError::new(format!(
+                "no super block available for \"{block_name}\""
+            )));
+        }
+        (chain[next].clone(), next)
+    };
+    let nested = state.block_layer_nested(block_name, next, 0);
+    let prev = state.super_context.replace((block_name.to_string(), next));
+    let owner = state.block_owner(block_name, next);
+    let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+    let prev_defining_path = state.defining_path.take();
+    stack.enter_block_owner();
+    stack.push_isolated_frame();
+    stack.isolated_write_frames.push(stack.frames.len() - 1);
+    stack.mark_top_frame(crate::renderer::FrameRole::Block, Vec::new());
+    state.block_function_depth += 1;
+    state.push_lex_macros(false);
+    state.super_visible.push(if nested { 0 } else { 1 });
+    let lifted = if !nested && crate::renderer::nodes_contain_super(&body_to_render) {
+        Box::pin(render_lifted_super_async(
+            env, state, block_name, next, stack,
+        ))
+        .await
+    } else {
+        Ok(None)
+    };
+    let res = match lifted {
+        Ok(lifted) => {
+            state.lifted_super.push(lifted);
+            let res = render_children_async(env, state, &body_to_render, stack).await;
+            state.lifted_super.pop();
+            res
+        }
+        Err(e) => Err(e),
+    };
+    state.super_visible.pop();
+    state.pop_lex_macros();
+    state.block_function_depth -= 1;
+    stack.isolated_write_frames.pop();
+    stack.pop_frame();
+    stack.leave_block_owner();
+    state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
+    state.super_context = prev;
+    res
 }
 
 /// Evaluates macro call arguments as bindings and renders the macro into the output.
