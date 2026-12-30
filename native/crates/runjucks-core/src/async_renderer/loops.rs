@@ -4,7 +4,7 @@ use crate::ast::{Expr, ForVars, Node, SwitchCase};
 use crate::environment::Environment;
 use crate::errors::Result;
 use crate::render_common::{
-    iterable_empty, iterable_from_value, resolve_plain_value_or_attr_chain_ref, Iterable,
+    iterable_empty, resolve_plain_value_or_attr_chain_ref, Iterable,
 };
 use crate::renderer::{CtxStack, RenderState};
 use serde_json::Value;
@@ -25,8 +25,24 @@ pub(super) async fn render_for_async_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    state.push_macro_scope(true);
+    let res = render_for_async_into_inner(env, state, vars, iter_expr, body, else_body, stack, out).await;
+    state.pop_macro_scope();
+    res
+}
+
+async fn render_for_async_into_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    vars: &ForVars,
+    iter_expr: &Expr,
+    body: &[Node],
+    else_body: Option<&[Node]>,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
     let v = eval_to_value_async(env, state, iter_expr, stack).await?;
-    let it = iterable_from_value(v);
+    let it = crate::render_common::iterable_from_value_for(v, matches!(vars, ForVars::Multi(_)));
     if iterable_empty(&it) {
         return if let Some(eb) = else_body {
             render_children_into_async(env, state, eb, stack, out).await
@@ -69,7 +85,7 @@ pub(super) async fn render_for_async_into(
             }
             stack.pop_loop_frame();
         }
-        (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
+        (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() >= 2 => {
             let len = pairs.len();
             out.reserve(len.saturating_mul(16));
             stack.push_loop_frame(len);
@@ -77,6 +93,9 @@ pub(super) async fn render_for_async_into(
                 stack.set_loop_index(i);
                 stack.set_local(&names[0], Value::String(k));
                 stack.set_local(&names[1], v);
+                for extra in names.iter().skip(2) {
+                    stack.set_local(extra, Value::Null);
+                }
                 render_children_into_async(env, state, body, stack, out).await?;
             }
             stack.pop_loop_frame();

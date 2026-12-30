@@ -467,6 +467,16 @@ async fn eval_to_value_inner(
             }
         }
         Expr::GetAttr { base, attr } => {
+            if attr == "current" {
+                let b = eval_to_value_async(env, state, base, stack).await?;
+                if let Some(id) = parse_cycler_id(&b) {
+                    return Ok(state
+                        .cyclers
+                        .get(id)
+                        .map(|c| c.current())
+                        .unwrap_or(Value::Null));
+                }
+            }
             if let Expr::Variable(ns) = base.as_ref() {
                 if state.macro_namespaces.contains_key(ns)
                     || state.macro_namespace_values.contains_key(ns)
@@ -597,6 +607,18 @@ async fn eval_to_value_inner(
         } => {
             if kwargs.is_empty() {
                 if let Expr::Variable(name) = callee.as_ref() {
+                    if let Some(id) = stack.get_ref(name).and_then(crate::renderer::parse_macro_id) {
+                        if let Some(inst) = state.macro_instance(id) {
+                            let s = if let Some(module_id) = inst.module {
+                                let module = state.macro_modules[module_id].clone();
+                                let mut iso = CtxStack::from_root((*module).clone());
+                                render_macro_call_no_kwargs_async(env, state, inst.def.as_ref(), args, &mut iso, None).await?
+                            } else {
+                                render_macro_call_no_kwargs_async(env, state, inst.def.as_ref(), args, stack, None).await?
+                            };
+                            return Ok(mark_safe(s));
+                        }
+                    }
                     if let Some(mdef) = state.lookup_macro(name).cloned() {
                         let s = render_macro_call_no_kwargs_async(
                             env,
@@ -659,10 +681,14 @@ async fn eval_to_value_inner(
                 }
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
-                if attr == "next" && arg_vals.is_empty() && kw_vals.is_empty() {
+                if (attr == "next" || attr == "reset") && arg_vals.is_empty() && kw_vals.is_empty() {
                     let b = eval_to_value_async(env, state, base, stack).await?;
                     if let Some(id) = parse_cycler_id(&b) {
                         if let Some(c) = state.cyclers.get_mut(id) {
+                            if attr == "reset" {
+                                c.reset();
+                                return Ok(crate::value::undefined_value());
+                            }
                             return Ok(c.next());
                         }
                         return Ok(Value::Null);
@@ -670,6 +696,18 @@ async fn eval_to_value_inner(
                 }
             }
             if let Expr::Variable(name) = callee.as_ref() {
+                if let Some(id) = stack.get_ref(name).and_then(crate::renderer::parse_macro_id) {
+                    if let Some(inst) = state.macro_instance(id) {
+                        let s = if let Some(module_id) = inst.module {
+                            let module = state.macro_modules[module_id].clone();
+                            let mut iso = CtxStack::from_root((*module).clone());
+                            render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, &mut iso, None).await?
+                        } else {
+                            render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
+                        };
+                        return Ok(mark_safe(s));
+                    }
+                }
                 if name == "super" {
                     if !args.is_empty() || !kw_vals.is_empty() {
                         return Err(RunjucksError::new("`super()` takes no arguments"));
@@ -699,7 +737,9 @@ async fn eval_to_value_inner(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    stack.push_isolated_frame();
                     let s = render_children_async(env, state, &body_to_render, stack).await;
+                    stack.pop_frame();
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
@@ -766,6 +806,19 @@ async fn eval_to_value_inner(
                         .await?;
                         return Ok(mark_safe(s));
                     }
+                }
+            }
+            let callee_v = eval_to_value_async(env, state, callee, stack).await?;
+            if let Some(id) = crate::renderer::parse_macro_id(&callee_v) {
+                if let Some(inst) = state.macro_instance(id) {
+                    let s = if let Some(module_id) = inst.module {
+                        let module = state.macro_modules[module_id].clone();
+                        let mut iso = CtxStack::from_root((*module).clone());
+                        render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, &mut iso, None).await?
+                    } else {
+                        render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
+                    };
+                    return Ok(mark_safe(s));
                 }
             }
             Err(RunjucksError::new(

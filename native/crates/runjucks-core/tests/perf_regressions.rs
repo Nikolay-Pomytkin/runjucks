@@ -1142,7 +1142,7 @@ fn root_array_cow_safe_when_mutated_during_for_loop() {
             json!({ "rows": [{"name": "a"}, {"name": "b"}] }),
         )
         .unwrap();
-    assert_eq!(out, "a,b,|replaced");
+    assert_eq!(out, "a,b,|a");
 }
 
 #[test]

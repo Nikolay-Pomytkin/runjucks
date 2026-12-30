@@ -125,9 +125,9 @@ fn lstrip_blocks_does_not_affect_variable_tags() {
 }
 
 #[test]
-fn lstrip_blocks_strips_before_comment() {
+fn lstrip_blocks_does_not_strip_before_comment() {
     let tokens = tokenize_with_options("  {# comment #}text", opts_lstrip()).unwrap();
-    assert_eq!(tokens, vec![Token::Text("text".into())]);
+    assert_eq!(tokens, vec![Token::Text("  ".into()), Token::Text("text".into())]);
 }
 
 // ── both trimBlocks + lstripBlocks ──────────────────────────────────────

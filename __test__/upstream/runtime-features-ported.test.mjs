@@ -1,0 +1,113 @@
+/**
+ * Upstream-oriented parity checks against nunjucks@3.2.4 for whitespace control,
+ * builtin globals, set scoping, macros, imports, and loops.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const nunjucks = require('nunjucks')
+const runjucks = require('../../index.js')
+
+function renderBoth(template, context = {}, opts = {}) {
+  const nenv = new nunjucks.Environment(null, { dev: true, ...opts })
+  const renv = new runjucks.Environment()
+  renv.setDev(true)
+  if (Object.keys(opts).length) renv.configure(opts)
+  const nj = nenv.renderString(template, context)
+  const rj = renv.renderString(template, context)
+  return { nj, rj, renv }
+}
+
+async function assertSame(template, context = {}, opts = {}) {
+  const { nj, rj, renv } = renderBoth(template, context, opts)
+  assert.equal(rj, nj, template)
+  const ra = await renv.renderStringAsync(template, context)
+  assert.equal(ra, nj, 'async ' + template)
+}
+
+test.describe('nunjucks 3.2.4 runtime features', () => {
+  test('comment and tag whitespace control', async () => {
+    await assertSame('a  {#- c #}  b')
+    await assertSame('a  {# c -#}  b')
+    await assertSame('a  {#- c -#}  b')
+    await assertSame('a{% if true -%}{% endif %}  b')
+    await assertSame('a{% raw -%}q{% endraw %}  b')
+    await assertSame('{% set x -%} y {% endset %}[{{ x }}]')
+  })
+
+  test('lstripBlocks does not strip indentation before comments', async () => {
+    await assertSame('  {# c #} x', {}, { lstripBlocks: true })
+    await assertSame('a\n  {% if true %}\n  x\n  {% endif %}', {}, { lstripBlocks: true })
+  })
+
+  test('range, cycler, and joiner', async () => {
+    await assertSame('{{ range(4) | join(",") }}')
+    await assertSame('{{ range(1, 5) | join(",") }}')
+    await assertSame('{{ range(1, 8, 2) | join(",") }}')
+    await assertSame('{{ range(5, 0, -1) | join(",") }}')
+    await assertSame('{{ range(0) | join(",") }}')
+    await assertSame('{% set c = cycler("a", "b") %}{{ c.current }}|{{ c.next() }}{{ c.next() }}{{ c.next() }}|{% set d = c.reset() %}{{ c.current }}')
+    await assertSame('{% set j = joiner() %}{{ j() }}{{ j() }}{{ j() }}')
+    await assertSame('{% set j = joiner("-") %}{{ j() }}{{ j() }}')
+    await assertSame('{% set j = joiner(0) %}{{ j() }}{{ j() }}')
+  })
+
+  test('set scoping across loops, blocks, and macros', async () => {
+    await assertSame('{% for i in [1] %}{% set y = 2 %}{{ y }}{% endfor %}{{ y }}', { y: 'CTX' })
+    await assertSame('{% set y = 1 %}{% for i in [1] %}{% set y = 2 %}{% endfor %}{{ y }}')
+    await assertSame('{% block b %}{% set y = "blk" %}{% endblock %}|{{ y }}', { y: 'CTX' })
+    await assertSame('{% macro m() %}{% set y = "mac" %}{% endmacro %}{% set y = "top" %}{{ m() }}{{ y }}')
+    await assertSame('{% set x %}  hi  {% endset %}[{{ x }}]')
+  })
+
+  test('macro aliases, nested macros, and definition order', async () => {
+    await assertSame('{% macro m(a) %}{{ a }}{% endmacro %}{% set f = m %}{{ f(3) }}|{{ f is callable }}')
+    await assertSame('{% macro m(a) %}{{ a }}{% endmacro %}{% set f = m %}{% set g = f %}{{ g(4) }}')
+    await assertSame('{% macro outer() %}{% macro inner(a=2) %}I{{ a }}{% endmacro %}{{ inner() }}{% endmacro %}{{ outer() }}')
+    await assertSame('{% if false %}{% macro m() %}A{% endmacro %}{% else %}{% macro m() %}B{% endmacro %}{% endif %}{{ m() }}')
+    await assertSame('{% macro m() %}A{% endmacro %}{{ m() }}{% macro m() %}B{% endmacro %}{{ m() }}')
+    await assertSame('{% macro callit(f) %}{{ f(9) }}{% endmacro %}{% macro n(x) %}N{{ x }}{% endmacro %}{{ callit(n) }}')
+    await assertSame('{% macro n(x) %}N{{ x }}{% endmacro %}{% macro callit(f=n) %}{{ f(8) }}{% endmacro %}{{ callit() }}')
+    await assertSame('{% macro m(a, b=a) %}{{ a }}{{ b }}{% endmacro %}{{ m(3) }}')
+    await assertSame('{% macro super() %}hello{% endmacro %}{{ super() }}')
+  })
+
+  test('for loops over strings and multi-target bindings', async () => {
+    await assertSame('{% for c in "ab" %}{{ c }}{% endfor %}')
+    await assertSame('{% for a, b, c in [[1, 2]] %}{{ a }}{{ b }}{{ c }}{% endfor %}')
+    await assertSame('{% for x in [] %}{{ x }}{% else %}E{% endfor %}')
+    await assertSame('{% for x in [1, 2] %}{{ loop.index }}{{ loop.first }}{{ loop.last }}{% endfor %}')
+  })
+
+  test('imports preserve module scope and context mode', async () => {
+    const map = {
+      'lib.njk': "{% macro m(x) %}M{{ x }}{% endmacro %}{% set v = 'V' %}",
+      'lib2.njk': "{% import 'lib.njk' as lib %}{% macro n() %}{{ lib.m(2) }}{% endmacro %}{% macro p() %}{{ lib.v }}{% endmacro %}",
+      'main.njk': "{% import 'lib2.njk' as l2 %}{{ l2.n() }}{{ l2.p() }}",
+      'from.njk': "{% from 'lib2.njk' import n %}{{ n() }}",
+      'uses.njk': '{% macro show() %}{{ cv }}{% endmacro %}',
+      'without.njk': "{% import 'uses.njk' as u %}{{ u.show() }}",
+      'with.njk': "{% import 'uses.njk' as u with context %}{{ u.show() }}",
+      'alias.njk': "{% import 'lib.njk' as l %}{% set f = l.m %}{{ f(6) }}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: false }
+      },
+    })
+    const nenv = new nunjucks.Environment(new L(), { dev: true })
+    const renv = new runjucks.Environment()
+    renv.setDev(true)
+    renv.setTemplateMap(map)
+    for (const name of ['main.njk', 'from.njk', 'without.njk', 'with.njk', 'alias.njk']) {
+      const nj = nenv.getTemplate(name).render({ cv: 'CV' })
+      const rj = renv.renderTemplate(name, { cv: 'CV' })
+      assert.equal(rj, nj, name)
+      const ra = await renv.renderTemplateAsync(name, { cv: 'CV' })
+      assert.equal(ra, nj, 'async ' + name)
+    }
+  })
+})

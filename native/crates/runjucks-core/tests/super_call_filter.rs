@@ -208,14 +208,15 @@ fn call_caller_passes_args_to_body() {
 #[test]
 fn call_caller_no_args_when_no_signature_errors() {
     let env = Environment::default();
-    let err = env
+    let out = env
         .render_string(
             r#"{% macro wrap() %}<div>{{ caller(1) }}</div>{% endmacro %}{% call wrap() %}in{% endcall %}"#
                 .into(),
             json!({}),
         )
-        .unwrap_err();
-    assert!(err.to_string().contains("caller()"));
+        .unwrap();
+    // Nunjucks ignores arguments to caller() when the call block declares no caller parameters.
+    assert_eq!(out, "<div>in</div>");
 }
 
 #[test]

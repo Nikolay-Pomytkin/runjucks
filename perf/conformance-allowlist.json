@@ -233,6 +233,15 @@
     "tag_extends_three_level_intermediate_macros_imports",
     "tag_extends_leaf_macros_imports_isolated_include",
     "tag_filter_block_kwargs",
-    "tag_set_single_quoted_close_delim"
-  ]
+    "tag_set_single_quoted_close_delim",
+    "tag_comment_whitespace_control",
+    "tag_range_negative_step",
+    "tag_cycler_current_reset",
+    "tag_joiner_default",
+    "tag_macro_alias_call",
+    "tag_nested_macro",
+    "tag_macro_redefinition_order",
+    "tag_for_string",
+    "tag_block_set_isolated",
+    "tag_loop_set_context_var_stays_local"  ]
 }

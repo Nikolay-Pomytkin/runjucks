@@ -221,6 +221,41 @@ pub enum Iterable {
 }
 
 /// Converts a `Value` to an `Iterable`.
+/// UTF-16 code units of a string (or marked-safe string), as Nunjucks iterates strings.
+fn string_units_for_loop(v: &Value) -> Option<Vec<String>> {
+    let s: String = match v {
+        Value::String(s) => s.clone(),
+        Value::Object(_) if crate::value::is_marked_safe(v) => crate::value::js_to_string(v),
+        _ => return None,
+    };
+    let units: Vec<u16> = s.encode_utf16().collect();
+    Some(
+        units
+            .into_iter()
+            .map(|u| String::from_utf16_lossy(&[u]))
+            .collect(),
+    )
+}
+
+/// Like iterable_from_value, but also iterates strings the way Nunjucks for loops do:
+/// a single loop variable receives each UTF-16 code unit; multiple variables receive
+/// (index, unit) pairs (for-in over a string yields index keys).
+pub fn iterable_from_value_for(v: Value, multi: bool) -> Iterable {
+    if let Some(units) = string_units_for_loop(&v) {
+        if multi {
+            return Iterable::Pairs(
+                units
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, u)| (i.to_string(), Value::String(u)))
+                    .collect(),
+            );
+        }
+        return Iterable::Rows(units.into_iter().map(Value::String).collect());
+    }
+    iterable_from_value(v)
+}
+
 pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
@@ -323,11 +358,17 @@ pub fn try_dispatch_builtin(
             let sep = match arg_vals.len() {
                 0 => ",".to_string(),
                 1 => {
-                    let s = crate::value::value_to_string(&arg_vals[0]);
-                    if s.is_empty() {
+                    // Nunjucks: sep = sep || ',' (0, false, null, undefined and '' are falsy).
+                    let v = &arg_vals[0];
+                    let falsy = matches!(v, Value::Null)
+                        || matches!(v, Value::Bool(false))
+                        || matches!(v, Value::String(s) if s.is_empty())
+                        || matches!(v, Value::Number(n) if n.as_f64() == Some(0.0))
+                        || crate::value::is_undefined_value(v);
+                    if falsy {
                         ",".to_string()
                     } else {
-                        s
+                        crate::value::value_to_string(v)
                     }
                 }
                 _ => return Some(Err(RunjucksError::new("`joiner` expects 0 or 1 arguments"))),

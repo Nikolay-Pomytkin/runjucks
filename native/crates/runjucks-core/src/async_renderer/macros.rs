@@ -42,54 +42,49 @@ pub(super) async fn render_macro_body_shared_async(
 ) -> Result<String> {
     let mut stack = outer.fork_isolated();
     stack.push_frame_with_capacity(module_closure.map_or(0, HashMap::len) + m.params.len());
-    if kwargs.is_empty() {
+    if let Some(mc) = module_closure {
         let inner = Arc::make_mut(
             stack
                 .frames
                 .last_mut()
                 .expect("macro body requires an active local frame"),
         );
-        if let Some(mc) = module_closure {
-            for (k, v) in mc {
-                inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
+        for (k, v) in mc {
+            inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
+        }
+    }
+    for (i, p) in m.params.iter().enumerate() {
+        let val = if let Some(v) = positional.get(i) {
+            Arc::clone(v)
+        } else if let Some(v) = kwargs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == p.name.as_str())
+            .map(|(_, v)| v)
+        {
+            Arc::clone(v)
+        } else if let Some(ref d) = p.default {
+            // Defaults see earlier parameters, but caller() side effects apply to the caller stack.
+            let partial = stack.frames.last().cloned();
+            let pushed = partial.is_some();
+            if let Some(frame) = partial {
+                outer.frames.push(frame);
             }
-        }
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Arc::clone(v)
-            } else if let Some(ref d) = p.default {
-                Arc::new(eval_to_value_async(env, state, d, outer).await?)
-            } else {
-                Arc::new(Value::Null)
-            };
-            inner.insert(p.name.clone(), Binding::Owned(val));
-        }
-    } else {
-        let kw_lookup: HashMap<&str, &Arc<Value>> =
-            kwargs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let evaluated = eval_to_value_async(env, state, d, outer).await;
+            if pushed {
+                outer.frames.pop();
+            }
+            Arc::new(evaluated?)
+        } else {
+            Arc::new(Value::Null)
+        };
         let inner = Arc::make_mut(
             stack
                 .frames
                 .last_mut()
                 .expect("macro body requires an active local frame"),
         );
-        if let Some(mc) = module_closure {
-            for (k, v) in mc {
-                inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
-            }
-        }
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Arc::clone(v)
-            } else if let Some(v) = kw_lookup.get(p.name.as_str()) {
-                Arc::clone(*v)
-            } else if let Some(ref d) = p.default {
-                Arc::new(eval_to_value_async(env, state, d, outer).await?)
-            } else {
-                Arc::new(Value::Null)
-            };
-            inner.insert(p.name.clone(), Binding::Owned(val));
-        }
+        inner.insert(p.name.clone(), Binding::Owned(val));
     }
     let owner = state.macro_owner(m);
     let prev_defining = if owner.is_some() {
@@ -97,7 +92,9 @@ pub(super) async fn render_macro_body_shared_async(
     } else {
         None
     };
+    state.push_macro_scope(false);
     let res = render_children_async(env, state, &m.body, &mut stack).await;
+    state.pop_macro_scope();
     if let Some(prev) = prev_defining {
         state.defining_template = prev;
     }
@@ -113,11 +110,12 @@ pub(super) async fn render_caller_invocation_async(
     stack: &mut CtxStack,
 ) -> Result<String> {
     if frame.params.is_empty() {
-        if !positional.is_empty() || !kwargs.is_empty() {
-            return Err(RunjucksError::new("`caller()` takes no arguments"));
-        }
+        // Nunjucks ignores arguments passed to caller() when the call block declares no caller parameters.
+        let _ = (&positional, &kwargs);
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        state.push_macro_scope(true);
         let res = render_children_async(env, state, &frame.body, stack).await;
+        state.pop_macro_scope();
         state.defining_template = prev_defining;
         return res;
     }
@@ -144,7 +142,9 @@ pub(super) async fn render_caller_invocation_async(
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    state.push_macro_scope(true);
     let out = render_children_async(env, state, &frame.body, stack).await;
+    state.pop_macro_scope();
     state.defining_template = prev_defining;
     let out = out?;
     stack.pop_frame();
@@ -161,7 +161,8 @@ pub(super) async fn render_inheritance_setup_node_async(
         return Ok(());
     }
     if let Node::MacroDef(def) = node {
-        crate::renderer::register_inheritance_macro(state, def);
+        let handle = state.store_macro(std::sync::Arc::new(def.clone()), None);
+        crate::renderer::assign_macro_binding(state, ctx_stack, &def.name, handle);
         return Ok(());
     }
     let prev = std::mem::replace(&mut state.inheritance_setup, true);

@@ -152,7 +152,7 @@
     },
     "expected": "",
     "compareWithNunjucks": false,
-    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags → Partial."
+    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags \u2192 Partial."
   },
   {
     "id": "tag_extends_layout_map",
@@ -817,6 +817,77 @@
     "source": "nunjucks single-quoted string containing `%}` inside statement tag",
     "template": "{% set s = 'hello %}' %}{{ s }}",
     "context": {},
-    "expected": "hello %}"
-  }
+    "expected": "hello %}",
+    "id": "tag_comment_whitespace_control",
+    "source": "upstream_runtime",
+    "template": "a  {#- c -#}  b",
+    "context": {},
+    "expected": "ab"
+  },
+  {
+    "id": "tag_range_negative_step",
+    "source": "upstream_runtime",
+    "template": "{{ range(5, 0, -1) | join(',') }}",
+    "context": {},
+    "expected": "5,4,3,2,1"
+  },
+  {
+    "id": "tag_cycler_current_reset",
+    "source": "upstream_runtime",
+    "template": "{% set c = cycler('a', 'b') %}{{ c.next() }}{{ c.next() }}|{% set d = c.reset() %}{{ c.next() }}",
+    "context": {},
+    "expected": "ab|a"
+  },
+  {
+    "id": "tag_joiner_default",
+    "source": "upstream_runtime",
+    "template": "{% set j = joiner() %}{{ j() }}{{ j() }}{{ j() }}",
+    "context": {},
+    "expected": ",,"
+  },
+  {
+    "id": "tag_macro_alias_call",
+    "source": "upstream_runtime",
+    "template": "{% macro m(a) %}{{ a }}{% endmacro %}{% set f = m %}{{ f(3) }}",
+    "context": {},
+    "expected": "3"
+  },
+  {
+    "id": "tag_nested_macro",
+    "source": "upstream_runtime",
+    "template": "{% macro outer() %}{% macro inner() %}I{% endmacro %}{{ inner() }}{% endmacro %}{{ outer() }}",
+    "context": {},
+    "expected": "I"
+  },
+  {
+    "id": "tag_macro_redefinition_order",
+    "source": "upstream_runtime",
+    "template": "{% macro m() %}A{% endmacro %}{{ m() }}{% macro m() %}B{% endmacro %}{{ m() }}",
+    "context": {},
+    "expected": "AB"
+  },
+  {
+    "id": "tag_for_string",
+    "source": "upstream_runtime",
+    "template": "{% for c in 'ab' %}{{ c }}{% endfor %}",
+    "context": {},
+    "expected": "ab"
+  },
+  {
+    "id": "tag_block_set_isolated",
+    "source": "upstream_runtime",
+    "template": "{% block b %}{% set y = 'blk' %}{% endblock %}|{{ y }}",
+    "context": {
+      "y": "CTX"
+    },
+    "expected": "|CTX"
+  },
+  {
+    "id": "tag_loop_set_context_var_stays_local",
+    "source": "upstream_runtime",
+    "template": "{% for i in [1] %}{% set y = 2 %}{% endfor %}{{ y }}",
+    "context": {
+      "y": "CTX"
+    },
+    "expected": "CTX"  }
 ]

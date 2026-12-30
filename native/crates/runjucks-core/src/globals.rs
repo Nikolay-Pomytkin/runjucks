@@ -36,7 +36,11 @@ pub fn default_globals_map() -> HashMap<String, Value> {
 /// Cycler/joiner **instances** are objects, not functions — Nunjucks `typeof` would be `object`.
 pub fn value_is_callable(v: &Value) -> bool {
     match v {
-        Value::Object(o) => o.contains_key(RJ_BUILTIN) || o.contains_key(RJ_CALLABLE),
+        Value::Object(o) => {
+            o.contains_key(RJ_BUILTIN)
+                || o.contains_key(RJ_CALLABLE)
+                || o.contains_key("__runjucks_macro")
+        }
         _ => false,
     }
 }
@@ -53,55 +57,126 @@ pub fn is_builtin_marker_value(v: &Value, expected: &str) -> bool {
     }
 }
 
-fn as_f64(v: &Value) -> Result<f64> {
+/// JS ToNumber for range operands.
+fn js_to_number(v: &Value) -> f64 {
     match v {
-        Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| RunjucksError::new("invalid number in `range`")),
-        _ => Err(RunjucksError::new("`range` expects numeric arguments")),
+        Value::Null => 0.0,
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(st) => {
+            let t = st.trim();
+            if t.is_empty() {
+                0.0
+            } else {
+                t.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        Value::Array(_) | Value::Object(_) => {
+            if crate::value::is_undefined_value(v) {
+                f64::NAN
+            } else {
+                let st = crate::value::js_to_string(v);
+                let t = st.trim();
+                if t.is_empty() {
+                    0.0
+                } else {
+                    t.parse::<f64>().unwrap_or(f64::NAN)
+                }
+            }
+        }
     }
 }
 
-/// Nunjucks `range(start, stop?, step?)` — see `globals.js`.
-pub fn builtin_range(args: &[Value]) -> Result<Value> {
-    let (start, stop, step) = match args.len() {
-        0 => {
-            return Err(RunjucksError::new("`range` expects at least one argument"));
-        }
-        1 => (0.0, as_f64(&args[0])?, 1.0),
-        2 => (as_f64(&args[0])?, as_f64(&args[1])?, 1.0),
-        3 => (
-            as_f64(&args[0])?,
-            as_f64(&args[1])?,
-            if args[2].is_null() {
-                1.0
-            } else {
-                as_f64(&args[2])?
-            },
-        ),
-        _ => {
-            return Err(RunjucksError::new(
-                "`range` expects at most three arguments",
-            ));
-        }
-    };
+fn js_is_string(v: &Value) -> bool {
+    matches!(v, Value::String(_)) || crate::value::is_marked_safe(v)
+}
 
-    if step == 0.0 {
-        return Err(RunjucksError::new("`range` step cannot be zero"));
+/// JS addition.
+fn js_add(a: &Value, b: &Value) -> Value {
+    if js_is_string(a) || js_is_string(b) {
+        return Value::String(format!(
+            "{}{}",
+            crate::value::js_to_string(a),
+            crate::value::js_to_string(b)
+        ));
+    }
+    json_num_or_nan(js_to_number(a) + js_to_number(b))
+}
+
+fn json_num_or_nan(x: f64) -> Value {
+    if x.is_finite() {
+        json_num(x)
+    } else {
+        crate::value::nonfinite_value(x).unwrap_or(Value::Null)
+    }
+}
+
+/// JS abstract relational comparison.
+fn js_lt(a: &Value, b: &Value) -> bool {
+    if let (Value::String(x), Value::String(y)) = (a, b) {
+        return x.encode_utf16().lt(y.encode_utf16());
+    }
+    js_to_number(a) < js_to_number(b)
+}
+
+fn js_gt(a: &Value, b: &Value) -> bool {
+    if let (Value::String(x), Value::String(y)) = (a, b) {
+        return x.encode_utf16().gt(y.encode_utf16());
+    }
+    js_to_number(a) > js_to_number(b)
+}
+
+fn js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(true),
+        Value::String(st) => !st.is_empty(),
+        Value::Array(_) => true,
+        Value::Object(_) => !crate::value::is_undefined_value(v),
+    }
+}
+
+/// Nunjucks range(start, stop?, step?) - see globals.js. Extra arguments are ignored and
+/// omitted / non-numeric operands follow JavaScript coercion.
+pub fn builtin_range(args: &[Value]) -> Result<Value> {
+    let undef = crate::value::undefined_value();
+    let mut start = args.first().cloned().unwrap_or_else(|| undef.clone());
+    let mut stop = args.get(1).cloned().unwrap_or_else(|| undef.clone());
+    let mut step = args.get(2).cloned().unwrap_or_else(|| undef.clone());
+    if args.len() < 2 {
+        stop = start;
+        start = json!(0);
+        step = json!(1);
+    } else if !js_truthy(&step) {
+        step = json!(1);
     }
 
     let mut out = Vec::new();
-    if step > 0.0 {
+    const LIMIT: usize = 1_000_000;
+    if js_to_number(&step) > 0.0 {
         let mut i = start;
-        while i < stop {
-            out.push(json_num(i));
-            i += step;
+        while js_lt(&i, &stop) {
+            if out.len() >= LIMIT {
+                return Err(RunjucksError::new("range produced too many values"));
+            }
+            out.push(i.clone());
+            i = js_add(&i, &step);
         }
     } else {
         let mut i = start;
-        while i > stop {
-            out.push(json_num(i));
-            i += step;
+        while js_gt(&i, &stop) {
+            if out.len() >= LIMIT {
+                return Err(RunjucksError::new("range produced too many values"));
+            }
+            out.push(i.clone());
+            i = js_add(&i, &step);
         }
     }
     Ok(Value::Array(out))
@@ -139,6 +214,20 @@ impl CyclerState {
             self.pos = 0;
         }
         self.items[self.pos as usize].clone()
+    }
+
+    /// Nunjucks cycler.current: null before the first next() / after reset().
+    pub fn current(&self) -> Value {
+        if self.pos < 0 || self.items.is_empty() {
+            Value::Null
+        } else {
+            self.items[self.pos as usize].clone()
+        }
+    }
+
+    /// Nunjucks cycler.reset().
+    pub fn reset(&mut self) {
+        self.pos = -1;
     }
 }
 
