@@ -232,6 +232,7 @@ test('seeded wild fuzz: no crashes and sync matches async', async () => {
 const deepGens = {
   parens: (n) => `{{ ${'('.repeat(n)}1${')'.repeat(n)} }}`,
   lists: (n) => `{{ ${'['.repeat(n)}1${']'.repeat(n)} }}`,
+  dicts: (n) => '{{ ' + '{a: '.repeat(n) + '1' + '}'.repeat(n) + ' }}',
   not: (n) => `{{ ${'not '.repeat(n)}true }}`,
   neg: (n) => `{{ ${'-'.repeat(n)}1 }}`,
   ifs: (n) => `${'{% if true %}'.repeat(n)}x${'{% endif %}'.repeat(n)}`,
@@ -270,6 +271,20 @@ test('deeply nested templates do not overflow the stack', () => {
       assert.equal(p.signal, null, `${kind} ${mode}: child killed by ${p.signal}: ${p.stderr}`)
       assert.equal(p.status, 0, `${kind} ${mode}: child exited ${p.status}: ${p.stderr}`)
       assert.match(p.stdout, /^(ok|err) /, `${kind} ${mode}: unexpected output ${p.stdout}`)
+    }
+  }
+})
+
+test('nested list and dictionary literals respect the depth limit', async () => {
+  const env = new rj.Environment(null, { autoescape: false })
+  for (const kind of ['lists', 'dicts']) {
+    for (const n of [128, 129, 3000]) {
+      const tpl = '{% set v = ' + deepGens[kind](n).slice(3, -3) + ' %}{{ v | length }}'
+      for (const mode of ['sync', 'async']) {
+        const render = async () => mode === 'async' ? env.renderStringAsync(tpl, {}) : env.renderString(tpl, {})
+        if (n <= 128) assert.equal(await render(), '1', kind + ' ' + n + ' ' + mode)
+        else await assert.rejects(render, /nesting exceeds the maximum depth/, kind + ' ' + n + ' ' + mode)
+      }
     }
   }
 })

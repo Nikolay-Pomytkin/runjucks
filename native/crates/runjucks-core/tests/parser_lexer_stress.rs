@@ -423,22 +423,103 @@ fn deeply_nested_templates_do_not_overflow_small_stack() {
     run_deep_cases(512 * 1024);
 }
 
+fn nested_literal(n: usize, kind: usize) -> String {
+    let mut out = String::new();
+    let mut close = Vec::with_capacity(n);
+    for i in 0..n {
+        let dict = kind == 1 || (kind == 2 && i % 2 == 1);
+        out.push_str(if dict { "{a: " } else { "[" });
+        close.push(if dict { "}" } else { "]" });
+    }
+    out.push('1');
+    while let Some(c) = close.pop() {
+        out.push_str(c);
+    }
+    out
+}
+
 #[test]
 fn deep_literal_values_survive_clone_compare_and_drop() {
     std::thread::Builder::new()
-        .stack_size(1024 * 1024)
+        .stack_size(512 * 1024)
         .spawn(|| {
             let env = Environment::default();
-            let n = 20_000;
-            let tpl = format!(
-                "{{% set v = {}1{} %}}{{{{ v == v }}}}|{{{{ v | length }}}}",
-                "[".repeat(n),
-                "]".repeat(n)
+            #[cfg(feature = "async")]
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let check = |res: Result<String, runjucks_core::RunjucksError>,
+                         n: usize,
+                         label: &str| {
+                if n <= 128 {
+                    res.unwrap_or_else(|e| panic!("supported literal failed ({label}, n={n}): {e}"))
+                } else {
+                    let err = res.expect_err("literal past the depth limit must fail");
+                    assert!(
+                        err.to_string()
+                            .contains("nesting exceeds the maximum depth"),
+                        "{label}, n={n}: {err}"
+                    );
+                    String::new()
+                }
+            };
+            for kind in 0..3 {
+                for n in [1, 128, 129, 500, 3000, 20_000] {
+                    let lit = nested_literal(n, kind);
+                    let mut templates = vec![format!(
+                        "{{% set v = {lit} %}}{{{{ v == v }}}}|{{{{ v | length }}}}"
+                    )];
+                    if n == 3000 {
+                        let dynamic = lit.replacen("1", "(1 | int)", 1);
+                        templates = vec![format!("{{% set v = {dynamic} %}}{{{{ v | length }}}}")];
+                    }
+                    if n <= 500 {
+                        templates.push(format!("{{% set v = {lit} %}}{{{{ v | dump | length }}}}"));
+                        templates.push(format!("{{% set v = {lit} %}}{{{{ v }}}}"));
+                        // A filter forces the async renderer to use its asynchronous evaluator.
+                        let dynamic = lit.replacen("1", "(1 | int)", 1);
+                        templates.push(format!("{{% set v = {dynamic} %}}{{{{ v | length }}}}"));
+                    }
+                    for (idx, tpl) in templates.into_iter().enumerate() {
+                        let label = format!("sync kind={kind} template={idx}");
+                        let out = check(env.render_string(tpl.clone(), json!({})), n, &label);
+                        if n <= 128 && idx == 0 {
+                            assert_eq!(out, "true|1", "{label}, n={n}");
+                        }
+                        #[cfg(feature = "async")]
+                        {
+                            let label = format!("async kind={kind} template={idx}");
+                            let a = check(
+                                rt.block_on(env.render_string_async(tpl, json!({}))),
+                                n,
+                                &label,
+                            );
+                            if n <= 128 {
+                                assert_eq!(out, a, "{label}, n={n}");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Wrapping an existing context value counts the depth of that value too.
+            let mut ctx = json!(1);
+            for _ in 0..128 {
+                ctx = serde_json::Value::Array(vec![ctx]);
+            }
+            for tpl in ["{{ [ctx] | length }}", "{{ {a: ctx} | length }}"] {
+                let err = env
+                    .render_string(tpl.to_string(), json!({"ctx": ctx.clone()}))
+                    .expect_err("wrapping a value at the depth limit must fail");
+                assert!(err
+                    .to_string()
+                    .contains("nesting exceeds the maximum depth"));
+            }
+            assert_eq!(
+                env.render_string("{{ ctx | length }}".to_string(), json!({"ctx": ctx}))
+                    .unwrap(),
+                "1"
             );
-            let out = env
-                .render_string(tpl, json!({}))
-                .expect("deep list literal renders");
-            assert_eq!(out, "true|1");
         })
         .unwrap()
         .join()

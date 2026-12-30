@@ -341,3 +341,55 @@ pub fn js_output_string(v: &Value) -> String {
     }
     js_to_string(v)
 }
+
+/// Maximum container nesting allowed for values constructed by list and dictionary literals.
+/// Standard serde_json::Value operations (clone, compare, serialize, drop) recurse with depth.
+pub(crate) const MAX_LITERAL_NESTING: usize = 128;
+
+/// Returns a list or dictionary literal, or a normal error if it exceeds the nesting limit.
+/// Rejected values are dismantled iteratively so returning the error cannot overflow the stack.
+pub(crate) fn checked_literal(value: Value) -> crate::errors::Result<Value> {
+    // Most literals contain only scalars; avoid recursive work for those.
+    let scalar_only = match &value {
+        Value::Array(items) => !items.iter().any(|v| v.is_array() || v.is_object()),
+        Value::Object(map) => !map.values().any(|v| v.is_array() || v.is_object()),
+        _ => true,
+    };
+    if scalar_only || crate::stack_guard::grow(|| within_literal_depth(&value, 1)) {
+        return Ok(value);
+    }
+    drop_value_iteratively(value);
+    Err(crate::errors::RunjucksError::new(format!(
+        "list or dictionary nesting exceeds the maximum depth of {MAX_LITERAL_NESTING}"
+    )))
+}
+
+fn within_literal_depth(value: &Value, depth: usize) -> bool {
+    if depth > MAX_LITERAL_NESTING {
+        return false;
+    }
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .all(|v| !(v.is_array() || v.is_object()) || within_literal_depth(v, depth + 1)),
+        Value::Object(map) => map
+            .values()
+            .all(|v| !(v.is_array() || v.is_object()) || within_literal_depth(v, depth + 1)),
+        _ => true,
+    }
+}
+
+fn drop_value_iteratively(value: Value) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => {
+                pending.extend(items.into_iter().filter(|v| v.is_array() || v.is_object()))
+            }
+            Value::Object(map) => {
+                pending.extend(map.into_values().filter(|v| v.is_array() || v.is_object()))
+            }
+            _ => {}
+        }
+    }
+}

@@ -83,10 +83,10 @@ fn try_apply_peeled_builtin_filter_chain_value(
                             current = crate::filters::capitalize_string_slice(&current);
                         }
                         "title" => {
-                            current = match &crate::filters::filter_title(&Value::String(
+                            current = match crate::filters::filter_title(&Value::String(
                                 std::mem::take(&mut current),
                             )) {
-                                Value::String(s) => s.clone(),
+                                Value::String(s) => s,
                                 o => crate::value::value_to_string(&o),
                             };
                         }
@@ -652,7 +652,7 @@ fn eval_pure_sync_deep(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match &b {
+            match b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
@@ -662,21 +662,21 @@ fn eval_pure_sync_deep(
             for it in items {
                 out.push(eval_pure_sync(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             let mut m = Map::new();
             for (k, v) in pairs {
                 let key = match k {
                     Expr::Variable(name) => name.clone(),
-                    _ => match &eval_pure_sync(env, state, k, stack)? {
-                        Value::String(s) => s.clone(),
+                    _ => match eval_pure_sync(env, state, k, stack)? {
+                        Value::String(s) => s,
                         other => crate::value::value_to_string(&other),
                     },
                 };
                 m.insert(key, eval_pure_sync(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -1153,7 +1153,7 @@ async fn eval_to_value_inner(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match &b {
+            match b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
@@ -1601,21 +1601,21 @@ async fn eval_to_value_inner(
             for it in items {
                 out.push(eval_to_value_async(env, state, it, stack).await?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             let mut m = Map::new();
             for (k, v) in pairs {
                 let key = match k {
                     Expr::Variable(name) => name.clone(),
-                    _ => match &eval_to_value_async(env, state, k, stack).await? {
-                        Value::String(s) => s.clone(),
+                    _ => match eval_to_value_async(env, state, k, stack).await? {
+                        Value::String(s) => s,
                         other => crate::value::value_to_string(&other),
                     },
                 };
                 m.insert(key, eval_to_value_async(env, state, v, stack).await?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -1831,10 +1831,10 @@ async fn eval_for_output_into_inner(
                                         current = crate::filters::capitalize_string_slice(&current);
                                     }
                                     "title" => {
-                                        current = match &crate::filters::filter_title(
+                                        current = match crate::filters::filter_title(
                                             &Value::String(std::mem::take(&mut current)),
                                         ) {
-                                            Value::String(s) => s.clone(),
+                                            Value::String(s) => s,
                                             o => crate::value::value_to_string(&o),
                                         };
                                     }

@@ -11,9 +11,8 @@ use super::nodes::{render_node_async, render_node_into_async};
 
 /// Main async entry point: parses context, creates state, renders.
 pub async fn render_async(env: &Environment, root: &Node, context: Value) -> Result<String> {
-    let mut context = context;
-    let ctx_map = match &mut context {
-        Value::Object(m) => std::mem::take(m),
+    let ctx_map = match context {
+        Value::Object(m) => m,
         _ => Map::new(),
     };
     let mut stack = CtxStack::from_root(ctx_map);

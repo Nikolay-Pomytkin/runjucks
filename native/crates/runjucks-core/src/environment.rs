@@ -541,9 +541,8 @@ impl Environment {
         if let Some(text) = Self::static_template_text(ast) {
             return Ok(text.to_owned());
         }
-        let mut context = context;
-        let root = match &mut context {
-            Value::Object(m) => std::mem::take(m),
+        let root = match context {
+            Value::Object(m) => m,
             _ => Map::new(),
         };
         let mut stack = renderer::CtxStack::from_root(root);
@@ -564,9 +563,8 @@ impl Environment {
         if let Some(text) = Self::static_template_text(ast) {
             return Ok(text.to_owned());
         }
-        let mut context = context;
-        let root = match &mut context {
-            Value::Object(m) => std::mem::take(m),
+        let root = match context {
+            Value::Object(m) => m,
             _ => Map::new(),
         };
         let mut stack = renderer::CtxStack::from_root(root);
@@ -597,9 +595,8 @@ impl Environment {
         let Some(path) = path.filter(|p| !p.is_empty()) else {
             return crate::async_renderer::render_async(self, ast, context).await;
         };
-        let mut context = context;
-        let root = match &mut context {
-            Value::Object(m) => std::mem::take(m),
+        let root = match context {
+            Value::Object(m) => m,
             _ => Map::new(),
         };
         let mut stack = renderer::CtxStack::from_root(root);
@@ -938,9 +935,8 @@ impl Environment {
             .loader
             .as_ref()
             .ok_or_else(|| RunjucksError::new("no template loader configured"))?;
-        let mut context = context;
-        let root = match &mut context {
-            Value::Object(m) => std::mem::take(m),
+        let root = match context {
+            Value::Object(m) => m,
             _ => Map::new(),
         };
         let mut stack = renderer::CtxStack::from_root(root);
@@ -1007,9 +1003,8 @@ impl Environment {
             .loader
             .as_ref()
             .ok_or_else(|| RunjucksError::new("no template loader configured"))?;
-        let mut context = context;
-        let root = match &mut context {
-            Value::Object(m) => std::mem::take(m),
+        let root = match context {
+            Value::Object(m) => m,
             _ => serde_json::Map::new(),
         };
         let mut stack = renderer::CtxStack::from_root(root);

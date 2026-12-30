@@ -298,12 +298,10 @@ pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Ve
 
 /// Converts a `Value` to an `Iterable`.
 pub fn iterable_from_value(v: Value) -> Iterable {
-    let mut v = v;
-    match &mut v {
+    match v {
         Value::Null => Iterable::Rows(vec![]),
-        Value::Array(a) => Iterable::Rows(std::mem::take(a)),
+        Value::Array(a) => Iterable::Rows(a),
         Value::Object(o) => {
-            let o = std::mem::take(o);
             if !object_has_js_array_index_key(&o) {
                 Iterable::Pairs(o.into_iter().collect())
             } else {

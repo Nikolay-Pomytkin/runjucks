@@ -66,9 +66,9 @@ fn conformance_render_matches_nunjucks_golden_outputs() {
             if let Some(s) = e.random_seed {
                 env.random_seed = Some(s);
             }
-            if let Some(Value::Object(map)) = e.globals.as_ref() {
+            if let Some(Value::Object(map)) = e.globals.clone() {
                 for (k, v) in map {
-                    env.add_global(k.clone(), v.clone());
+                    env.add_global(k, v);
                 }
             }
         }

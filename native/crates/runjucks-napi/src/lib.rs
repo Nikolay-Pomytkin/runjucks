@@ -140,10 +140,9 @@ impl JsFnRef {
             return Ok(None);
         };
         let s = serde_json::Value::from_napi_value(env, val)?;
-        let mut s = s;
-        Ok(Some(match &mut s {
-            serde_json::Value::String(s) => runjucks_core::value::mark_safe(std::mem::take(s)),
-            other => other.clone(),
+        Ok(Some(match s {
+            serde_json::Value::String(s) => runjucks_core::value::mark_safe(s),
+            other => other,
         }))
     }
 
@@ -345,14 +344,14 @@ impl TemplateLoader for JsTemplateLoader {
         } else {
             v
         };
-        match &v {
+        match v {
             serde_json::Value::Null => {
                 self.clear_path(name);
                 Err(RunjucksError::new(format!("template not found: {name}")))
             }
             serde_json::Value::String(s) => {
                 self.clear_path(name);
-                Ok(s.clone())
+                Ok(s)
             }
             serde_json::Value::Object(o) => {
                 if self.nunjucks_mode {

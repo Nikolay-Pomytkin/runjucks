@@ -3941,7 +3941,7 @@ fn render_for_into(
                     stack.mark_top_frame_loop(vars);
                     for (i, row) in rows.into_iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = &row {
+                        if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -4025,7 +4025,7 @@ fn render_for_into(
                     stack.mark_top_frame_loop(vars);
                     for (i, row) in rows.iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = &row {
+                        if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -5641,7 +5641,7 @@ fn eval_to_value_deep(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match &b {
+            match b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
@@ -6216,7 +6216,7 @@ fn eval_to_value_deep(
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             use serde_json::Map;
@@ -6224,14 +6224,14 @@ fn eval_to_value_deep(
             for (k, v) in pairs {
                 let key = match k {
                     Expr::Variable(name) => name.clone(),
-                    _ => match &eval_to_value(env, state, k, stack)? {
-                        Value::String(s) => s.clone(),
+                    _ => match eval_to_value(env, state, k, stack)? {
+                        Value::String(s) => s,
                         other => crate::value::value_to_string(&other),
                     },
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
