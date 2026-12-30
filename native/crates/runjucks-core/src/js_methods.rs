@@ -1480,6 +1480,7 @@ fn locale_spec(tag: &str) -> LocaleSpec {
     };
     let (group, decimal, min_group_digits) =
         regional.unwrap_or((group, decimal, min_group_digits));
+    let minus = if matches!(lang, "hr" | "fi") { "\u{2212}" } else { minus };
     LocaleSpec {
         group,
         decimal,
@@ -1594,7 +1595,7 @@ fn currency_fraction_digits(code: &str) -> usize {
     match code {
         "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
-        | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        | "ITL" | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
         _ => 2,
     }
 }
@@ -1833,6 +1834,12 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         "standard",
     )?;
     let compact_display = locale_enum_option(opts, "compactDisplay", &["short", "long"], "short")?;
+    let sign_display = locale_enum_option(
+        opts,
+        "signDisplay",
+        &["auto", "always", "never", "exceptZero", "negative"],
+        "auto",
+    )?;
     let loc = crate::js_locale::locale(&tag);
     let unit = if style == "unit" {
         let Some(v) = opts
@@ -1949,6 +1956,7 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
 
     let mut exponent = None;
     let mut compact_pattern: Option<&'static str> = None;
+    let mut compact_scale = 0;
     let (mut int, mut frac) = if non_finite {
         ("0".to_string(), String::new())
     } else if matches!(notation, "scientific" | "engineering") {
@@ -2001,6 +2009,7 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
                 plural = "exact1";
             }
             compact_pattern = Some(pattern);
+            compact_scale = scale;
             if let Some(m) = crate::js_locale::magnitude(&rounded.0, &rounded.1) {
                 if let Some((s, pattern)) =
                     crate::js_locale::compact(&loc, display, Some(m + scale), plural)
@@ -2027,6 +2036,17 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         spec.min_group_digits
     };
     let plural = crate::js_locale::plural(&loc, &int, &frac);
+    // Compact currency names follow the plural category of the full amount.
+    let currency_plural = if notation == "compact" && compact_scale != 0 && !non_finite {
+        let (expanded_int, expanded_frac) =
+            crate::js_locale::scale(&int, &frac, compact_scale);
+        crate::js_locale::plural(&loc, &expanded_int, &expanded_frac)
+    } else {
+        plural
+    };
+    let rounded_zero = !non_finite
+        && int.bytes().all(|b| b == b'0')
+        && frac.bytes().all(|b| b == b'0');
     let grouped = if grouping && int.len() >= min_group_digits {
         group_digits(&int, spec.group, spec.indian)
     } else {
@@ -2048,9 +2068,57 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     if let Some(pattern) = compact_pattern {
         number = pattern.replacen("{0}", &number, 1);
     }
-    let sign = if neg { spec.minus } else { "" };
+    let negative_sign = if neg { spec.minus } else { "" };
+    let signed_value = if neg { spec.minus } else { "+" };
+    let sign = match sign_display {
+        "never" => "",
+        "always" => signed_value,
+        "exceptZero" => {
+            if rounded_zero || x.is_nan() {
+                ""
+            } else {
+                signed_value
+            }
+        }
+        "negative" => {
+            if rounded_zero {
+                ""
+            } else {
+                negative_sign
+            }
+        }
+        _ => negative_sign,
+    };
     let mut out = String::new();
-    if currency {
+    if currency
+        && !currency_code.is_empty()
+        && opts.and_then(|o| o.get("currencyDisplay")).and_then(|v| v.as_str()) == Some("name")
+    {
+        let plural = if non_finite { "other" } else { currency_plural };
+        let (pattern, name) = crate::js_locale::currency_name(
+            &loc,
+            &tag,
+            plural,
+            &currency_code,
+            compact_pattern.is_some(),
+        );
+        out.push_str(sign);
+        let mut rest = pattern;
+        while let Some(i) = rest.find('{') {
+            out.push_str(&rest[..i]);
+            if rest[i..].starts_with("{0}") {
+                out.push_str(&number);
+                rest = &rest[i + 3..];
+            } else if rest[i..].starts_with("{1}") {
+                out.push_str(&name);
+                rest = &rest[i + 3..];
+            } else {
+                out.push('{');
+                rest = &rest[i + 1..];
+            }
+        }
+        out.push_str(rest);
+    } else if currency {
         if currency_code.is_empty() {
             return Err(RunjucksError::new(
                 "TypeError: Currency code is required with currency style.",
@@ -2078,9 +2146,16 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
                 out.push_str(&number);
             }
             CurrencyLayout::PrefixSpaced | CurrencyLayout::PrefixSpacedSignAfter => {
+                let lower = tag.to_ascii_lowercase().replace('_', "-");
+                let sign_after = lower == "nl" || lower.starts_with("nl-") || lower == "de-ch";
+                if !sign_after {
+                    out.push_str(sign);
+                }
                 out.push_str(&symbol);
                 out.push('\u{00a0}');
-                out.push_str(sign);
+                if sign_after {
+                    out.push_str(sign);
+                }
                 out.push_str(&number);
             }
             CurrencyLayout::Suffix => {

@@ -1,4 +1,4 @@
-//! Embedded CLDR-derived data for compact numbers, exponents, and measurement units.
+//! Embedded CLDR-derived data for compact numbers, exponents, measurement units, and currencies.
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -8,7 +8,10 @@ fn data() -> &'static Data {
     static DATA: OnceLock<Data> = OnceLock::new();
     DATA.get_or_init(|| {
         let mut map = HashMap::new();
-        for line in include_str!("js_locale_data.tsv").lines() {
+        for line in include_str!("js_locale_data.tsv")
+            .lines()
+            .chain(include_str!("js_currency_data.tsv").lines())
+        {
             let fields: Vec<&'static str> = line.split('\t').collect();
             let key_len = if fields[0] == "E" { 2 } else { 5 };
             map.insert(fields[..key_len].join("\t"), fields[key_len..].to_vec());
@@ -273,6 +276,56 @@ pub(crate) fn exponent(loc: &str, exp: i32) -> String {
     } else {
         format!("{sep}{exp}")
     }
+}
+
+/// Localized currency-name pattern and the name for the displayed plural category.
+pub(crate) fn currency_name(
+    loc: &str,
+    tag: &str,
+    plural: &str,
+    code: &str,
+    compact: bool,
+) -> (&'static str, String) {
+    let loc = if tag.to_ascii_lowercase().replace('_', "-") == "tr-tr" {
+        "tr-TR"
+    } else {
+        loc
+    };
+    let parent = match loc {
+        "en-IN" => "en",
+        "pt-PT" => "pt",
+        "tr-TR" => "tr",
+        _ => loc,
+    };
+    let name = lookup("N", loc, "name", plural, code)
+        .or_else(|| lookup("N", parent, "name", plural, code))
+        .map(|r| r[0].to_string())
+        .unwrap_or_else(|| {
+            // Romanian inserts a connective before unknown currency codes for some counts.
+            if loc == "ro" && plural == "other" {
+                format!("de {code}")
+            } else {
+                code.to_string()
+            }
+        });
+    let pattern = if compact {
+        let base = if loc == "tr-TR" { "tr" } else { loc };
+        lookup_exact("P", base, "standard", "other", "currency")
+    } else {
+        lookup_exact("P", loc, "name", plural, code)
+            .or_else(|| lookup_exact("P", loc, "name", "other", code))
+            .or_else(|| lookup_exact("P", loc, "standard", "other", "currency"))
+    }
+    .map(|r| r[0])
+    .unwrap_or("{0} {1}");
+    let name = if compact {
+        lookup("N", loc, "compact", plural, code)
+            .map(|r| r[0].to_string())
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    (pattern, name)
 }
 
 pub(crate) fn valid_unit(unit: &str) -> bool {
