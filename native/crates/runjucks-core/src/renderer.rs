@@ -1520,7 +1520,7 @@ fn render_node_into(
                 if let Some(ref chains) = state.block_chains {
                     match chains.get(name).and_then(|ch| ch.first().cloned()) {
                         Some(layer) => (layer, state.block_owner(name, 0)),
-                        None => (body.clone(), state.block_root_owner()),
+                        None => (body.clone(), state.current_template_name()),
                     }
                 } else {
                     (body.clone(), None)
@@ -1615,7 +1615,7 @@ fn render_node_into(
                         ));
                     };
                     let frame = CallerFrame {
-                        defining: state.defining_template.clone(),
+                        defining: state.current_template_name(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
                     };

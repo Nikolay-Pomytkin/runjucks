@@ -274,7 +274,7 @@ async fn render_node_into_inner(
                 if let Some(ref chains) = state.block_chains {
                     match chains.get(name).and_then(|ch| ch.first().cloned()) {
                         Some(layer) => (layer, state.block_owner(name, 0)),
-                        None => (body.clone(), state.block_root_owner()),
+                        None => (body.clone(), state.current_template_name()),
                     }
                 } else {
                     (body.clone(), None)
@@ -368,7 +368,7 @@ async fn render_node_into_inner(
             };
             let mdef = resolve_macro_target(state, macro_target)?;
             let frame = crate::renderer::CallerFrame {
-                defining: state.defining_template.clone(),
+                defining: state.current_template_name(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
             };

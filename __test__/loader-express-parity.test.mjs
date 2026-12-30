@@ -553,3 +553,44 @@ test('sequential includes keep each local macro anchored to its own template', a
     runjucks.reset()
   }
 })
+
+test('blocks inside templates included from a layout resolve against the included template', async () => {
+  const dir = makeViews({
+    'page.njk': '{% extends "layouts/base.njk" %}',
+    'layouts/base.njk': 'BASE {% include "partials/p.njk" %}',
+    'layouts/part.njk': 'LAYOUT-PART',
+    'partials/part.njk': 'PARTIAL-PART',
+    'part.njk': 'ROOT-PART',
+    'partials/p.njk': '[{% block local %}{% include "./part.njk" %}{% endblock %}]',
+  })
+  try {
+    const expected = nunjucks.configure(dir).render('page.njk')
+    assert.equal(expected, 'BASE [PARTIAL-PART]')
+    const env = runjucks.configure(dir)
+    assert.equal(env.renderTemplate('page.njk', {}), expected)
+    assert.equal(await env.renderTemplateAsync('page.njk', {}), expected)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})
+
+test('caller() bodies keep the calling template when invoked through an included helper', async () => {
+  const dir = makeViews({
+    'part.njk': 'ROOT-PART',
+    'sub/part.njk': 'SUB-PART',
+    'sub/page.njk': '{% import "../macros.njk" as mm %}{% call mm.m() %}[{% include "./part.njk" %}]{% endcall %}',
+    'macros.njk': '{% macro m() %}{% include "helper.njk" %}{% endmacro %}',
+    'helper.njk': '{{ caller() }}',
+  })
+  try {
+    const expected = nunjucks.configure(dir).render('sub/page.njk')
+    assert.equal(expected, '[SUB-PART]')
+    const env = runjucks.configure(dir)
+    assert.equal(env.renderTemplate('sub/page.njk', {}), expected)
+    assert.equal(await env.renderTemplateAsync('sub/page.njk', {}), expected)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})
