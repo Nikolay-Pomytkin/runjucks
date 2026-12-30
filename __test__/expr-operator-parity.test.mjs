@@ -457,3 +457,29 @@ test('expression parity: recursive comparisons and reverse chains preserve ident
     uninstallNj()
   }
 })
+
+test('expression parity: recursive calls preserve earlier literal member identities', async () => {
+  const { installJinjaCompat } = await import('../install-jinja-compat.js')
+  const uninstallNj = nunjucks.installJinjaCompat()
+  const uninstallRj = installJinjaCompat()
+  try {
+    const cases = [
+  "{% macro m(p,n) %}{{ [p, m(o,0) if n else \"\"][0]==p }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro m(p,n) %}{{ {a:p,b:(m(o,0) if n else '')}.a==p }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro m(p,n) %}{% set q=[p,m(o,0) if n else ''] %}{{ q[0]==p }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro m(p,n) %}{{ (p if n else o)==p }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro outer(p,n) %}{% set q={'k':p} %}{{ [q.k, (outer(o,0) if n else '')] [0] == p }} | x {% endmacro %}{{ outer(arr,1) }}",
+  "{% macro m(p,n) %}{{ (p if n >= 0 else o) == (o if n==0 else (p if m(o,0) or true else o)) }};{% endmacro %}{{ m(arr,1) }}"
+]
+    const nj = new nunjucks.Environment(null, { autoescape: false })
+    const rj = new runjucks.Environment(null, { autoescape: false })
+    for (const template of cases) {
+      const expected = nj.renderString(template, context())
+      assert.equal(rj.renderString(template, context()), expected, 'sync: ' + template)
+      assert.equal(await rj.renderStringAsync(template, context()), expected, 'async: ' + template)
+    }
+  } finally {
+    uninstallRj()
+    uninstallNj()
+  }
+})

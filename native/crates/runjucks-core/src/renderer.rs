@@ -24,6 +24,102 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EvalRecordKind {
+    Identity,
+    Branch,
+    Index,
+    Meta,
+    Random,
+    Groupby,
+}
+
+enum EvalRecordUndo {
+    Identity(usize, Option<ObjId>),
+    Branch(usize, Option<bool>),
+    Index(usize, Option<String>),
+    Meta(usize, Option<ResultMeta>),
+    Random(usize, Option<ObjId>),
+    Groupby(usize, Option<HashMap<String, Vec<usize>>>),
+}
+
+#[derive(Default)]
+struct EvalRecordFrame {
+    seen: ahash::AHashSet<(EvalRecordKind, usize)>,
+    undo: Vec<EvalRecordUndo>,
+}
+
+thread_local! {
+    static EVAL_RECORD_FRAMES: std::cell::RefCell<Vec<EvalRecordFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Macro calls return rendered output; the caller retains the evaluation records
+/// of expressions it evaluated before that call, even when the call is recursive.
+pub(crate) struct MacroEvalRecords;
+
+impl MacroEvalRecords {
+    pub(crate) fn enter() -> Self {
+        EVAL_RECORD_FRAMES.with(|f| f.borrow_mut().push(EvalRecordFrame::default()));
+        Self
+    }
+}
+
+fn restore_eval_record<T>(map: &std::cell::RefCell<AHashMap<usize, T>>, key: usize, value: Option<T>) {
+    let mut map = map.borrow_mut();
+    if let Some(value) = value {
+        map.insert(key, value);
+    } else {
+        map.remove(&key);
+    }
+}
+
+impl Drop for MacroEvalRecords {
+    fn drop(&mut self) {
+        let frame = EVAL_RECORD_FRAMES.try_with(|f| f.borrow_mut().pop()).ok().flatten();
+        let Some(frame) = frame else { return };
+        for undo in frame.undo.into_iter().rev() {
+            match undo {
+                EvalRecordUndo::Identity(k, v) => { let _ = EXPR_IDS.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Branch(k, v) => { let _ = BRANCH_TAKEN.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Index(k, v) => { let _ = INDEX_KEYS.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Meta(k, v) => { let _ = RESULT_META.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Random(k, v) => { let _ = RANDOM_RESULTS.try_with(|m| restore_eval_record(m, k, v)); }
+                EvalRecordUndo::Groupby(k, v) => { let _ = GROUPBY_RESULTS.try_with(|m| restore_eval_record(m, k, v)); }
+            }
+        }
+    }
+}
+
+fn save_eval_record(
+    kind: EvalRecordKind,
+    key: usize,
+    previous: impl FnOnce() -> EvalRecordUndo,
+) {
+    EVAL_RECORD_FRAMES.with(|f| {
+        if let Some(frame) = f.borrow_mut().last_mut() {
+            if frame.seen.insert((kind, key)) {
+                frame.undo.push(previous());
+            }
+        }
+    });
+}
+
+
+macro_rules! write_eval_record {
+    ($map:ident, $variant:ident, $key:expr, $value:expr) => {{
+        let key = $key;
+        let value = $value;
+        $map.with(|m| {
+            save_eval_record(EvalRecordKind::$variant, key, || {
+                EvalRecordUndo::$variant(key, m.borrow().get(&key).cloned())
+            });
+            restore_eval_record(m, key, value);
+        });
+    }};
+}
+
 type MacroScopeMap = HashMap<String, Arc<MacroDef>>;
 
 /// Nunjucks-style frame stack: inner frames shadow outer; `set` updates the innermost existing binding.
@@ -1781,6 +1877,7 @@ pub fn render(
 struct RenderIdentityState {
     obj_id_map: AHashMap<usize, ObjId>,
     obj_id_depth: u32,
+    eval_record_frames: Vec<EvalRecordFrame>,
     last_sort_order: Option<Vec<usize>>,
     last_kept: Option<Vec<usize>>,
     random_index: Option<usize>,
@@ -1800,6 +1897,7 @@ struct RenderIdentityState {
 impl RenderIdentityState {
     fn swap(&mut self) {
         let _ = OBJ_ID_MAP.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.obj_id_map));
+        let _ = EVAL_RECORD_FRAMES.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.eval_record_frames));
         let _ = OBJ_ID_DEPTH.try_with(|v| { let old = v.replace(self.obj_id_depth); self.obj_id_depth = old; });
         let _ = LAST_SORT_ORDER.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_sort_order));
         let _ = LAST_KEPT.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_kept));
@@ -4592,6 +4690,7 @@ fn render_macro_body_shared_into(
 ) -> Result<()> {
     // A macro invoked from another macro's default argument does not see that macro's
     // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let _eval_records = MacroEvalRecords::enter();
     let hidden_default_scope = outer.take_default_scope();
     let res = render_macro_body_shared_scoped_into(
         env,
@@ -6738,6 +6837,7 @@ impl ObjIdScope {
         OBJ_ID_DEPTH.with(|d| {
             if d.get() == 0 {
                 OBJ_ID_MAP.with(|m| m.borrow_mut().clear());
+                EVAL_RECORD_FRAMES.with(|f| f.borrow_mut().clear());
                 clear_eval_records();
                 HEAP_IDS.with(|m| m.borrow_mut().clear());
                 EXPR_IDS.with(|m| m.borrow_mut().clear());
@@ -7384,14 +7484,7 @@ fn propagate_groupby_filter(
         GROUPBY_RESULTS.with(|m| m.borrow().get(&key).cloned())
     } else {
         let groups = LAST_GROUPBY.with(|m| m.borrow_mut().take());
-        GROUPBY_RESULTS.with(|m| {
-            let mut m = m.borrow_mut();
-            if let Some(groups) = &groups {
-                m.insert(key, groups.clone());
-            } else {
-                m.remove(&key);
-            }
-        });
+        write_eval_record!(GROUPBY_RESULTS, Groupby, key, groups.clone());
         groups
     };
     let Some(groups) = groups else {
@@ -7513,7 +7606,7 @@ pub(crate) fn propagate_filter_member_identities(
             }
             let index = RANDOM_INDEX.with(|m| m.borrow_mut().take());
             let key = expr_key(unwrap_group(e));
-            RANDOM_RESULTS.with(|m| m.borrow_mut().remove(&key));
+            write_eval_record!(RANDOM_RESULTS, Random, key, None);
             if let Some(index) = index {
                 if is_ref_object(result) {
                     let member = index.to_string();
@@ -7522,7 +7615,7 @@ pub(crate) fn propagate_filter_member_identities(
                             .and_then(|c| stored_member(c, &member));
                         attach_identity(result, id.clone(), src);
                         record_logical_members(result, &id);
-                        RANDOM_RESULTS.with(|m| m.borrow_mut().insert(key, id));
+                        write_eval_record!(RANDOM_RESULTS, Random, key, Some(id));
                     }
                 }
             }
@@ -8938,9 +9031,7 @@ fn expr_key(e: &Expr) -> usize {
 /// Remembers which branch an inline `if`, `and`, or `or` selected so identity
 /// recovery does not evaluate a stateful condition a second time.
 pub(crate) fn record_branch(key_expr: &Expr, taken: bool) {
-    BRANCH_TAKEN.with(|m| {
-        m.borrow_mut().insert(expr_key(key_expr), taken);
-    });
+    write_eval_record!(BRANCH_TAKEN, Branch, expr_key(key_expr), Some(taken));
 }
 
 fn recorded_branch(key_expr: &Expr) -> Option<bool> {
@@ -8953,9 +9044,7 @@ pub(crate) fn record_index_key(index: &Expr, value: &Value) {
         return;
     }
     let key = crate::value::js_to_string(value);
-    INDEX_KEYS.with(|m| {
-        m.borrow_mut().insert(expr_key(index), key);
-    });
+    write_eval_record!(INDEX_KEYS, Index, expr_key(index), Some(key));
 }
 
 fn recorded_index_key(index: &Expr) -> Option<String> {
@@ -9071,9 +9160,7 @@ fn recorded_expr_id(e: &Expr) -> Option<ObjId> {
 }
 
 fn remember_expr_id(e: &Expr, id: ObjId) {
-    EXPR_IDS.with(|m| {
-        m.borrow_mut().insert(expr_key(unwrap_group(e)), id);
-    });
+    write_eval_record!(EXPR_IDS, Identity, expr_key(unwrap_group(e)), Some(id));
 }
 
 /// Records identities produced while evaluating, without evaluating anything again.
@@ -9152,9 +9239,7 @@ fn record_result_meta(e: &Expr, v: &Value) {
             _ => 0,
         },
     };
-    RESULT_META.with(|m| {
-        m.borrow_mut().insert(expr_key(unwrap_group(e)), meta);
-    });
+    write_eval_record!(RESULT_META, Meta, expr_key(unwrap_group(e)), Some(meta));
 }
 
 fn recorded_meta(e: &Expr) -> Option<ResultMeta> {

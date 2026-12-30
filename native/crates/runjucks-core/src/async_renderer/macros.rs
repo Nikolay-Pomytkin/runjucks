@@ -367,6 +367,7 @@ pub(super) async fn render_macro_body_bindings_into_async(
     out: &mut String,
 ) -> Result<()> {
     // A macro invoked from another macro's default argument does not see that macro's parameters.
+    let _eval_records = crate::renderer::MacroEvalRecords::enter();
     let hidden_outer = outer.take_default_scope();
     let res = render_macro_body_bindings_scoped_into_async(
         env,
@@ -526,6 +527,7 @@ pub(super) async fn render_macro_body_shared_async(
 ) -> Result<String> {
     // A macro invoked from another macro's default argument does not see that macro's
     // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let _eval_records = crate::renderer::MacroEvalRecords::enter();
     let hidden_outer = outer.take_default_scope();
     let res = render_macro_body_shared_scoped_async(
         env,

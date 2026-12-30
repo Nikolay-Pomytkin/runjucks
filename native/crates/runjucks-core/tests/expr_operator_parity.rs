@@ -941,3 +941,41 @@ async fn recursive_comparison_and_reverse_chain_parity_async() {
         );
     }
 }
+
+const RECURSIVE_LITERAL_IDENTITY_CASES: &[(&str, &str)] = &[
+    (r###"{% macro m(p,n) %}{{ [p, m(o,0) if n else ""][0]==p }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro m(p,n) %}{{ {a:p,b:(m(o,0) if n else '')}.a==p }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro m(p,n) %}{% set q=[p,m(o,0) if n else ''] %}{{ q[0]==p }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro m(p,n) %}{{ (p if n else o)==p }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro outer(p,n) %}{% set q={'k':p} %}{{ [q.k, (outer(o,0) if n else '')] [0] == p }} | x {% endmacro %}{{ outer(arr,1) }}"###, r###"true | x "###),
+    (r###"{% macro m(p,n) %}{{ (p if n >= 0 else o) == (o if n==0 else (p if m(o,0) or true else o)) }};{% endmacro %}{{ m(arr,1) }}"###, r###"true;"###),
+];
+
+#[test]
+fn recursive_literal_identity_parity_sync() {
+    let env = Environment::default();
+    for (template, expected) in RECURSIVE_LITERAL_IDENTITY_CASES {
+        assert_eq!(
+            env.render_string((*template).to_string(), context()).unwrap(),
+            *expected,
+            "{}",
+            template
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn recursive_literal_identity_parity_async() {
+    let env = Environment::default();
+    for (template, expected) in RECURSIVE_LITERAL_IDENTITY_CASES {
+        assert_eq!(
+            env.render_string_async((*template).to_string(), context())
+                .await
+                .unwrap(),
+            *expected,
+            "{}",
+            template
+        );
+    }
+}
