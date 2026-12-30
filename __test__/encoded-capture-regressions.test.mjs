@@ -309,3 +309,80 @@ test('property lookups distinguish lone surrogate keys from replacement characte
     }
   }
 })
+
+test('builtin filters normalize nested encoded arguments and retain fill values', async () => {
+  for (const autoescape of [false, true]) {
+    const rj = new Environment()
+    rj.setAutoescape(autoescape)
+    const nj = new nunjucks.Environment(null, { autoescape })
+    for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1, 2), 'plain']) {
+      for (const expr of [
+        "'a'|replace('a', [x])",
+        "'a'|replace([x], 'a')",
+        "[1,2]|join([x])",
+        "[x,2]|join([x])",
+        "[{k:1},{k:2}]|join([x], ['k'])",
+        "'abcdef'|truncate(3, true, [x])",
+        "[1]|batch(2, [m()])",
+        "[1,2,3]|slice(2, [m()])",
+        "missing|default([x])",
+        "'aa'|replace(r/a/g, [x])",
+      ]) {
+        const t = '{% set x %}{{icon}}{% endset %}{% macro m() %}<b>{{icon}}</b>{% endmacro %}{{ (' + expr + ') }}'
+        await both(rj, t, { icon }, nj.renderString(t, { icon }))
+      }
+    }
+    const templates = [
+      "{% for c in '😀' %}{{ 'a'|replace('a', [c]) }}{% endfor %}",
+      "{% for c in '😀' %}{{ ['', '']|join([c]) }}{% endfor %}",
+      "{% for c in '😀' %}{{ 'abcdef'|truncate(0, true, [c]) }}{% endfor %}",
+      "{% for c in '😀' %}{% set out = [1]|batch(2, [c]) %}{{ out|length }};{% endfor %}",
+    ]
+    for (const t of templates) {
+      await both(rj, t, {}, nj.renderString(t, {}))
+    }
+  }
+})
+
+test('urlencode rejects unpaired surrogates in dictionaries and query pairs', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  const exprs = [
+    "{'q':c}|urlencode",
+    "{'q':[c]}|urlencode",
+    "[[c,'v']]|urlencode",
+    "[['q',c]]|urlencode",
+    "[['q',[none,[c]]]]|urlencode",
+    "[c]|urlencode",
+    "{'q':{'nested':c} }|urlencode",
+    "[['q','ok',c]]|urlencode",
+    "{'q':c,'other':'ok'}|urlencode",
+  ]
+  for (const text of ['😀', 'ab', String.fromCharCode(0xE000), String.fromCharCode(1), String.fromCharCode(0xFFFD)]) {
+    for (const expr of exprs) {
+      for (const t of [
+        '{% for c in text %}{{ ' + expr + ' }};{% endfor %}',
+        '{% set c %}{{text}}{% endset %}{{ ' + expr + ' }}',
+      ]) {
+        let expected
+        try {
+          expected = { ok: true, value: nj.renderString(t, { text }) }
+        } catch (e) {
+          assert.match(e.message, /URI malformed/)
+          expected = { ok: false }
+        }
+        for (const mode of ['sync', 'async']) {
+          let actual
+          try {
+            const value = mode === 'sync' ? rj.renderString(t, { text }) : await rj.renderStringAsync(t, { text })
+            actual = { ok: true, value }
+          } catch (e) {
+            assert.match(e.message, /URI malformed/)
+            actual = { ok: false }
+          }
+          assert.deepEqual(actual, expected, mode + ': ' + JSON.stringify({ t, text }))
+        }
+      }
+    }
+  }
+})

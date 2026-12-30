@@ -2293,7 +2293,75 @@ fn replace_with_surrogate_args(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(crate::value::filter_value_from_utf16(&out, is_marked_safe(input)))
 }
 
+/// Normalize nested encoded builtin arguments while retaining the structure of containers.
+fn normalize_builtin_arg(v: &Value) -> Value {
+    if is_internal_filter_string(v) {
+        if crate::value::has_unpaired_surrogates(v) {
+            return v.clone();
+        }
+        let text = crate::value::decoded_surrogate_string(v).unwrap_or_default();
+        return if is_marked_safe(v) { mark_safe(text) } else { Value::String(text) };
+    }
+    match v {
+        Value::Array(a) if crate::value::contains_internal_encoding(v) => {
+            Value::Array(a.iter().map(normalize_builtin_arg).collect())
+        }
+        Value::Object(o) if crate::value::contains_internal_encoding(v) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), normalize_builtin_arg(v)))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
+fn coerced_builtin_arg(v: &Value) -> Value {
+    if matches!(v, Value::Array(_)) && crate::value::carries_surrogates(v) {
+        crate::value::filter_value_from_utf16(&crate::js_regex::regex_utf16(v), false)
+    } else {
+        normalize_builtin_arg(v)
+    }
+}
+
 pub fn apply_builtin(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if !args.is_empty()
+        && !matches!(name, "default" | "d")
+        && args.iter().any(|a| {
+            !is_internal_filter_string(a)
+                && matches!(a, Value::Array(_) | Value::Object(_))
+                && crate::value::contains_internal_encoding(a)
+        })
+        && !env.custom_filters.contains_key(name)
+    {
+        let normalized: Vec<Value> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if is_internal_filter_string(a) {
+                    return a.clone();
+                }
+                match (name, i) {
+                    // Fill values are stored unchanged.
+                    ("batch" | "slice", 1) => a.clone(),
+                    ("join", 0) | ("join", 1) | ("replace", 1) | ("truncate", 2) => {
+                        coerced_builtin_arg(a)
+                    }
+                    _ => normalize_builtin_arg(a),
+                }
+            })
+            .collect();
+        return apply_builtin_with_args(env, rng, name, input, &normalized);
+    }
+    apply_builtin_with_args(env, rng, name, input, args)
+}
+
+fn apply_builtin_with_args(
     env: &Environment,
     rng: &mut impl Rng,
     name: &str,
@@ -2392,6 +2460,61 @@ pub fn apply_builtin(
     apply_builtin_dispatch(env, rng, name, input, args)
 }
 
+fn validate_urlencode_value(v: &Value) -> Result<()> {
+    if crate::value::carries_surrogates(v) {
+        let units = crate::js_regex::regex_utf16(v);
+        if String::from_utf16(&units).is_err() {
+            return Err(RunjucksError::new("URI malformed"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_urlencode_input(input: &Value) -> Result<()> {
+    match input {
+        Value::Array(pairs) => {
+            for pair in pairs {
+                match pair {
+                    Value::Array(kv) => {
+                        for v in kv.iter().take(2) {
+                            validate_urlencode_value(v)?;
+                        }
+                    }
+                    _ if is_internal_filter_string(pair)
+                        || matches!(pair, Value::String(_))
+                        || is_marked_safe(pair) =>
+                    {
+                        if crate::js_regex::regex_utf16(pair)
+                            .iter()
+                            .take(2)
+                            .any(|u| (0xD800..=0xDFFF).contains(u))
+                        {
+                            return Err(RunjucksError::new("URI malformed"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ if crate::value::carries_surrogates(input) => {
+            // Preserve the existing behavior for direct safe input values.
+            if !is_marked_safe(input) {
+                validate_urlencode_value(input)?;
+            }
+        }
+        Value::Object(o) if !is_marked_safe(input) => {
+            if o.contains_key(crate::value::RJ_UNDEFINED) {
+                return Ok(());
+            }
+            for v in o.values() {
+                validate_urlencode_value(v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn apply_builtin_dispatch(
     env: &Environment,
     rng: &mut impl Rng,
@@ -2399,6 +2522,12 @@ fn apply_builtin_dispatch(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    if name == "urlencode"
+        && env.custom_filters.get(name).is_none()
+        && (matches!(input, Value::Array(_)) || crate::value::contains_internal_encoding(input))
+    {
+        validate_urlencode_input(input)?;
+    }
     // join(sep, attribute) reads values stored inside object elements.
     let joined_attribute_is_encoded = name == "join"
         && args.len() > 1
