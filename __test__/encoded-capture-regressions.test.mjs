@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import test from 'node:test'
+import { Environment } from '../index.js'
+
+const require = createRequire(import.meta.url)
+const nunjucks = require('nunjucks')
+
+async function both(env, template, context, expected) {
+  assert.equal(env.renderString(template, { ...context }), expected, 'sync: ' + JSON.stringify(template))
+  assert.equal(await env.renderStringAsync(template, { ...context }), expected, 'async: ' + JSON.stringify(template))
+}
+
+test('custom filters preserve nested arrays and objects containing captured strings', async () => {
+  for (const autoescape of [false, true]) {
+    const rj = new Environment()
+    rj.setAutoescape(autoescape)
+    const nj = new nunjucks.Environment(null, { autoescape })
+    let seen
+    const inspect = (v) => {
+      seen.push(JSON.parse(JSON.stringify(v)))
+      return JSON.stringify({ array: Array.isArray(v), value: v }).split(String.fromCharCode(92)).join('/')
+    }
+    rj.addFilter('inspectContainer', inspect)
+    nj.addFilter('inspectContainer', inspect)
+    for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1, 2), '😀', 'plain']) {
+      for (const expr of [
+        '[x]',
+        '[[x, {a: x}], 1]',
+        '{a: x, b: [x]}',
+        'x',
+      ]) {
+        for (const call of ['inspectContainer', 'inspectContainer(x)']) {
+          const t = '{% set x %}{{ icon }}{% endset %}{{ ' + expr + '|' + call + ' }}'
+          seen = []
+          const expected = nj.renderString(t, { icon })
+          const expectedSeen = seen
+          seen = []
+          await both(rj, t, { icon }, expected)
+          assert.deepEqual(seen, [expectedSeen[0], expectedSeen[0]], JSON.stringify({ t, icon }))
+        }
+      }
+    }
+  }
+})
+
+test('unescaped extension results preserve genuine control and private-use characters', async () => {
+  for (const autoescape of [false, true]) {
+    for (const extensionAutoescape of [false, true]) {
+      const rj = new Environment()
+      rj.setAutoescape(autoescape)
+      const nj = new nunjucks.Environment(null, { autoescape })
+      rj.addExtension('echo', ['echo'], { echo: 'endecho' }, (ctx, args, body) => body, {
+        autoescape: extensionAutoescape,
+      })
+      nj.addExtension('echo', {
+        tags: ['echo'],
+        parse(parser, nodes) {
+          const tok = parser.nextToken()
+          const args = parser.parseSignature(null, true)
+          parser.advanceAfterBlockEnd(tok.value)
+          const body = parser.parseUntilBlocks('endecho')
+          parser.advanceAfterBlockEnd()
+          return new nodes.CallExtension(this, 'run', args, [body])
+        },
+        run(context, body) {
+          const value = body()
+          return extensionAutoescape ? value : new nunjucks.runtime.SafeString(value)
+        },
+      })
+      for (const text of [
+        'A' + String.fromCharCode(1, 2) + 'B',
+        'A' + String.fromCharCode(1, 3, 0xE000) + 'B',
+        '<b>' + String.fromCharCode(0xE000) + '</b>',
+        '😀',
+        'plain',
+      ]) {
+        for (const t of [
+          '{% echo %}{{ text }}{% endecho %}',
+          '{% set captured %}{% echo %}{{ text }}{% endecho %}{% endset %}{{ captured }}',
+        ]) {
+          await both(rj, t, { text }, nj.renderString(t, { text }))
+        }
+      }
+    }
+  }
+})
+
+test('switch matches encoded captures as primitive strings', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1), String.fromCharCode(1, 2), '😀', 'a']) {
+    for (const t of [
+      '{% set x %}{{ icon }}{% endset %}{% switch x %}{% case icon %}YES{% default %}NO{% endswitch %}',
+      '{% set x %}{{ icon }}{% endset %}{% switch icon %}{% case x %}YES{% default %}NO{% endswitch %}',
+      '{% set x %}{{ icon }}{% endset %}{% set y %}{{ icon }}{% endset %}{% switch x %}{% case y %}YES{% default %}NO{% endswitch %}',
+      '{% set x %}{{ icon }}{% endset %}{% switch x %}{% case "other" %}A{% default %}NO{% endswitch %}',
+      '{% set x %}{{ icon }}{% endset %}{% switch x %}{% case icon|safe %}SAFE{% default %}NO{% endswitch %}',
+      '{% macro m() %}{{ icon }}{% endmacro %}{% switch m() %}{% case icon %}YES{% default %}NO{% endswitch %}',
+    ]) {
+      await both(rj, t, { icon }, nj.renderString(t, { icon }))
+    }
+  }
+})
+
+test('nested loops iterate direct surrogate units as one-unit strings', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const text of ['😀', 'a😀b', String.fromCharCode(0xE000), 'plain']) {
+    for (const t of [
+      '{% for c in text %}{% for d in c %}{{ d }}{% endfor %}{% endfor %}',
+      '{% for c in text %}{% for k, d in c %}{{ d }}{% endfor %}{% endfor %}',
+      '{% for c in text %}{% for d in c %}{% for e in d %}{{ e }}{% endfor %}{% endfor %}{% endfor %}',
+      '{% set x %}{{ text }}{% endset %}{% for c in x %}{% for d in c %}{{ d }}{% endfor %}{% endfor %}',
+      '{% set x %}{{ text|safe }}{% endset %}{% for c in x %}{% for k, d in c %}{{ d }}{% endfor %}{% endfor %}',
+    ]) {
+      await both(rj, t, { text }, nj.renderString(t, { text }))
+    }
+  }
+  // Two-variable loops yield each surrogate unit once, without exposing internal markers.
+  const rj2 = new Environment()
+  const nj2 = new nunjucks.Environment(null)
+  for (const env of [rj2, nj2]) {
+    env.addFilter('unitCode', (v) => String(v.length))
+  }
+  const t = '{% for c in text %}{% for k, d in c %}{{ k }}={{ d|unitCode }};{% endfor %}{% endfor %}'
+  await both(rj2, t, { text: '😀' }, nj2.renderString(t, { text: '😀' }))
+})

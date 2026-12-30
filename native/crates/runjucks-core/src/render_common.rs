@@ -497,6 +497,10 @@ fn string_units_for_loop(v: &Value) -> Option<Vec<Value>> {
     if let Some(units) = crate::value::encoded_units(v) {
         return Some(units);
     }
+    // A lone surrogate unit yielded by string iteration is itself a one-unit string.
+    if crate::value::surrogate_unit_of(v).is_some() {
+        return Some(vec![v.clone()]);
+    }
     let s: String = match v {
         Value::String(s) => s.clone(),
         Value::Object(_) if crate::value::is_marked_safe(v) => crate::value::js_to_string(v),
@@ -1280,6 +1284,18 @@ pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
         return js_loose_eq(left, &Value::String(p));
     }
     false
+}
+
+/// Strict equality for `{% switch %}` case matching, treating output-encoded captures as
+/// the primitive strings they represent while keeping SafeString wrappers as objects.
+pub fn switch_strict_eq(left: &Value, right: &Value) -> bool {
+    if crate::value::is_marked_safe(left) || crate::value::is_marked_safe(right) {
+        return js_strict_eq(left, right);
+    }
+    if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
+        return surrogate_strict_eq(left, right);
+    }
+    js_strict_eq(left, right)
 }
 
 /// JavaScript strict equality for JSON-shaped values (objects/arrays structural).

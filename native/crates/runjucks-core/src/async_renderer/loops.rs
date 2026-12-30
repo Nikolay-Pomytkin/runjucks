@@ -58,6 +58,10 @@ pub(super) async fn render_for_async_into(
     }
 
     let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
+    let shared = match state.module_namespace(shared.as_ref()) {
+        Some(ns) => std::sync::Arc::new(Value::Object(ns.exports.clone())),
+        None => shared,
+    };
     // Only arrays and objects use the shared fast paths. Strings and encoded captures
     // retain the generic iteration behavior.
     let shared = match shared {
@@ -281,7 +285,7 @@ pub(super) async fn render_switch_async_into(
                     }
                 }
             };
-            if crate::render_common::js_strict_eq(case_val.as_ref(), disc.as_ref()) {
+            if crate::render_common::switch_strict_eq(case_val.as_ref(), disc.as_ref()) {
                 start = Some(i);
                 break;
             }

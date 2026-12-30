@@ -107,6 +107,8 @@ pub struct CtxStack {
     stack_id: u64,
     /// Frame indices whose writes never propagate to outer frames or the root (`{% block %}` bodies).
     isolated_write_frames: Vec<usize>,
+    /// Context bindings declared by the template itself, such as imports.
+    template_context_vars: std::collections::HashSet<String>,
     /// `true` when `frames[0]` is the implicit top-level frame created by a top-level `{% set %}`
     /// (rather than a loop, macro, or block frame).
     top_level_frame: bool,
@@ -139,6 +141,7 @@ impl CtxStack {
             loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
             isolated_write_frames: Vec::new(),
+            template_context_vars: std::collections::HashSet::new(),
             top_level_frame: false,
             revision: 0,
             import_local_depth: 0,
@@ -158,6 +161,7 @@ impl CtxStack {
             loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
             isolated_write_frames: self.isolated_write_frames.clone(),
+            template_context_vars: self.template_context_vars.clone(),
             top_level_frame: self.top_level_frame,
             revision: self.revision,
             import_local_depth: self.import_local_depth,
@@ -538,7 +542,8 @@ impl CtxStack {
                         // A nested frame (such as a loop) can still update a binding that
                         // already exists outside the block, matching Nunjucks resolve-up.
                         Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
-                    } else if self.root_contains(name) && !self.active_loop_frame() {
+                    } else if self.root_contains(name)
+                        && (!self.active_loop_frame() || self.template_context_vars.contains(name)) {
                         self.set_root(name, binding.as_value().clone());
                     } else {
                         // New names belong to the innermost active frame, so a loop-local
@@ -583,7 +588,7 @@ impl CtxStack {
         if self.root_contains(name) {
             // Loop assignments to plain context variables are local to the loop.
             // Template-owned assignments are stored in frames and were resolved above.
-            if self.active_loop_frame() {
+            if self.active_loop_frame() && !self.template_context_vars.contains(name) {
                 if let Some(inner) = self.frames.last_mut() {
                     Arc::make_mut(inner).insert(name.to_string(), binding);
                     self.bump_revision();
@@ -1686,7 +1691,16 @@ fn render_node_into(
             let name_val = eval_to_value(env, state, template, stack)?;
             // Nunjucks 'getTemplate': only strings are template names (checked before loading,
             // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
-            let Value::String(name) = &name_val else {
+            let decoded_name;
+            let name: &String = if let Value::String(name) = &name_val {
+                name
+            } else if !crate::value::is_marked_safe(&name_val)
+                && (crate::value::encoded_output_of(&name_val).is_some()
+                    || crate::value::surrogate_unit_of(&name_val).is_some())
+            {
+                decoded_name = crate::value::decoded_surrogate_string(&name_val).unwrap_or_default();
+                &decoded_name
+            } else {
                 return Err(RunjucksError::new(format!(
                     "template names must be a string: {}",
                     crate::value::value_to_string(&name_val)
@@ -1745,7 +1759,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -1775,7 +1789,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -2178,7 +2192,7 @@ fn render_switch_into(
                     }
                 }
             };
-            if crate::render_common::js_strict_eq(case_val.as_ref(), disc.as_ref()) {
+            if crate::render_common::switch_strict_eq(case_val.as_ref(), disc.as_ref()) {
                 start = Some(i);
                 break;
             }
@@ -2452,6 +2466,10 @@ fn render_for_into(
         }
     }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
+    let shared = match state.module_namespace(shared.as_ref()) {
+        Some(ns) => std::sync::Arc::new(Value::Object(ns.exports.clone())),
+        None => shared,
+    };
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = crate::render_common::iterable_from_value_for(v, matches!(vars, ForVars::Multi(_)));
@@ -2528,7 +2546,8 @@ fn render_for_into(
         Err(arc_v)
             if matches!(arc_v.as_ref(), Value::String(_))
                 || crate::value::is_marked_safe(arc_v.as_ref())
-                || crate::value::encoded_output_of(arc_v.as_ref()).is_some() =>
+                || crate::value::encoded_output_of(arc_v.as_ref()).is_some()
+                || crate::value::surrogate_unit_of(arc_v.as_ref()).is_some() =>
         {
             let it = crate::render_common::iterable_from_value_for(
                 arc_v.as_ref().clone(),
@@ -4262,12 +4281,36 @@ fn eval_to_value(
                 }
             }
             // JavaScript (and Nunjucks) evaluate the callee before the arguments.
-            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
-                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
-                    if attr == "test"
-                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
-            {
+            let mut pre_evaluated_method_base: Option<Value> = None;
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_)) {
                 None
+            } else if let Expr::GetAttr { base, attr } = callee.as_ref() {
+                if attr == "test"
+                    || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty())
+                {
+                    let receiver = eval_to_value(env, state, base, stack)?;
+                    let special = crate::globals::parse_cycler_id(&receiver).is_some()
+                        || crate::value::is_regexp_value(&receiver)
+                        || crate::globals::parse_joiner_id(&receiver).is_some();
+                    let resolved = if special {
+                        None
+                    } else if matches!(base.as_ref(), Expr::Variable(name)
+                        if state.macro_namespaces.contains_key(name)
+                            || state.macro_namespace_values.contains_key(name))
+                    {
+                        Some(eval_to_value(env, state, callee, stack)?)
+                    } else {
+                        let resolved_callee = Expr::GetAttr {
+                            base: Box::new(Expr::Literal(receiver.clone())),
+                            attr: attr.clone(),
+                        };
+                        Some(eval_to_value(env, state, &resolved_callee, stack)?)
+                    };
+                    pre_evaluated_method_base = Some(receiver);
+                    resolved
+                } else {
+                    Some(eval_to_value(env, state, callee, stack)?)
+                }
             } else {
                 Some(eval_to_value(env, state, callee, stack)?)
             };
@@ -4281,7 +4324,10 @@ fn eval_to_value(
                 .collect::<Result<_>>()?;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value(env, state, base, stack)?;
+                    let base_v = match pre_evaluated_method_base.clone() {
+                        Some(receiver) => receiver,
+                        None => eval_to_value(env, state, base, stack)?,
+                    };
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -4298,7 +4344,10 @@ fn eval_to_value(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = eval_to_value(env, state, base, stack)?;
+                    let b = match pre_evaluated_method_base.clone() {
+                        Some(receiver) => receiver,
+                        None => eval_to_value(env, state, base, stack)?,
+                    };
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -5111,6 +5160,7 @@ pub(crate) fn publish_context_binding(
         }
     }
     stack.set_root_binding(name, value.clone());
+    stack.template_context_vars.insert(name.to_string());
     // An imported macro runs on a temporary copy of its module context, so also store the
     // publication in the module itself for later calls into the same module.
     if let Some(owner) = stack.module_owner {
@@ -5145,12 +5195,14 @@ pub(crate) fn publish_context_binding(
     for saved in &mut state.caller_saved {
         if saved.stack.module_owner == owner {
             saved.stack.set_root_binding(name, value.clone());
+            saved.stack.template_context_vars.insert(name.to_string());
         }
     }
     for caller in &mut state.caller_stack {
         if let Some(saved) = caller.scope.as_mut() {
             if saved.stack.module_owner == owner {
                 saved.stack.set_root_binding(name, value.clone());
+                saved.stack.template_context_vars.insert(name.to_string());
             }
         }
     }
@@ -5170,6 +5222,7 @@ pub(crate) fn replay_context_publications(
         // module's imports are not copied into an enclosing template macro's context.
         if *owner == stack.module_owner {
             stack.set_root_binding(name, value.clone());
+            stack.template_context_vars.insert(name.clone());
         }
     }
 }

@@ -1263,12 +1263,36 @@ async fn eval_to_value_inner(
                 }
             }
             // JavaScript (and Nunjucks) evaluate the callee before the arguments.
-            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
-                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
-                    if attr == "test"
-                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
-            {
+            let mut pre_evaluated_method_base: Option<Value> = None;
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_)) {
                 None
+            } else if let Expr::GetAttr { base, attr } = callee.as_ref() {
+                if attr == "test"
+                    || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty())
+                {
+                    let receiver = eval_to_value_async(env, state, base, stack).await?;
+                    let special = crate::globals::parse_cycler_id(&receiver).is_some()
+                        || crate::value::is_regexp_value(&receiver)
+                        || crate::globals::parse_joiner_id(&receiver).is_some();
+                    let resolved = if special {
+                        None
+                    } else if matches!(base.as_ref(), Expr::Variable(name)
+                        if state.macro_namespaces.contains_key(name)
+                            || state.macro_namespace_values.contains_key(name))
+                    {
+                        Some(eval_to_value_async(env, state, callee, stack).await?)
+                    } else {
+                        let resolved_callee = Expr::GetAttr {
+                            base: Box::new(Expr::Literal(receiver.clone())),
+                            attr: attr.clone(),
+                        };
+                        Some(eval_to_value_async(env, state, &resolved_callee, stack).await?)
+                    };
+                    pre_evaluated_method_base = Some(receiver);
+                    resolved
+                } else {
+                    Some(eval_to_value_async(env, state, callee, stack).await?)
+                }
             } else {
                 Some(eval_to_value_async(env, state, callee, stack).await?)
             };
@@ -1282,7 +1306,10 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value_async(env, state, base, stack).await?;
+                    let base_v = match pre_evaluated_method_base.clone() {
+                        Some(receiver) => receiver,
+                        None => eval_to_value_async(env, state, base, stack).await?,
+                    };
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -1299,7 +1326,10 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = eval_to_value_async(env, state, base, stack).await?;
+                    let b = match pre_evaluated_method_base.clone() {
+                        Some(receiver) => receiver,
+                        None => eval_to_value_async(env, state, base, stack).await?,
+                    };
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -1397,9 +1427,13 @@ async fn eval_to_value_inner(
                 // Check async globals first, then sync
                 #[cfg(feature = "async")]
                 if let Some(f) = env.async_custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals).await;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
             }
@@ -1982,7 +2016,7 @@ async fn eval_for_output_into_inner(
                 if let Some(v) = stack.get_ref(name) {
                     if let Some(mref) = state.macro_ref(v) {
                         let rendered = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
-                        crate::value::push_value_for_output(out, &crate::value::mark_safe(rendered), env.autoescape);
+                        crate::value::push_value_for_output(out, &crate::value::mark_safe_rendered(rendered), env.autoescape);
                         return Ok(());
                     }
                 }
