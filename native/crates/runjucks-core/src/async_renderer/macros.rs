@@ -199,7 +199,11 @@ pub(super) async fn render_extends_async(
     let prev_owners = state.block_chain_owners.take();
     state.block_chains = Some(chains);
     state.block_chain_owners = Some(owners);
+    // References outside blocks in the root ancestor resolve against that ancestor.
+    let root_owner = state.block_root_owner();
+    let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
     let out = super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await;
+    state.defining_template = prev_defining;
     state.macro_scopes.truncate(macro_base);
     let out = out?;
     state.block_chains = prev_chains;

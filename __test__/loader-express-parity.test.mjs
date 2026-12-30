@@ -380,3 +380,32 @@ test('package entry keeps named ESM exports', async () => {
   assert.equal(typeof mod.configure, 'function')
   assert.equal(mod.default.configure, mod.configure)
 })
+
+test('relative includes inside templates included from blocks, and in root ancestors', async () => {
+  const dir = makeViews({
+    'partials/leaf.njk': 'LEAF-PARTIALS',
+    'leaf.njk': 'LEAF-ROOT',
+    'partials/p.njk': '[{% include "./leaf.njk" %}]',
+    'base.njk': 'BASE[{% block c %}base{% endblock %}]',
+    'page.njk': '{% extends "base.njk" %}{% block c %}[{% include "partials/p.njk" %}]{% endblock %}',
+    'a/part.njk': 'PART-A',
+    'part.njk': 'PART-ROOT',
+    'base2.njk': 'BASE2[{% include "./part.njk" %}][{% block c %}b{% endblock %}]',
+    'a/parent2.njk': '{% extends "../base2.njk" %}{% block c %}P{% endblock %}',
+    'page2.njk': '{% extends "a/parent2.njk" %}{% block c %}C{% endblock %}',
+  })
+  try {
+    const nj = nunjucks.configure(dir)
+    const env = runjucks.configure(dir)
+    for (const name of ['page.njk', 'page2.njk']) {
+      const expected = nj.render(name)
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, `${name} async`)
+    }
+    assert.equal(env.renderTemplate('page.njk', {}), 'BASE[[[LEAF-PARTIALS]]]')
+    assert.equal(env.renderTemplate('page2.njk', {}), 'BASE2[PART-ROOT][C]')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})

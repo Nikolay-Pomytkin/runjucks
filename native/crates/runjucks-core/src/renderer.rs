@@ -1033,7 +1033,11 @@ fn render_extends(
     let prev_owners = state.block_chain_owners.take();
     state.block_chains = Some(chains);
     state.block_chain_owners = Some(owners);
+    // References outside blocks in the root ancestor resolve against that ancestor.
+    let root_owner = state.block_root_owner();
+    let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
     let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack);
+    state.defining_template = prev_defining;
     state.macro_scopes.truncate(macro_base);
     let out = out?;
     state.block_chains = prev_chains;
@@ -1359,6 +1363,9 @@ fn render_node_into(
                 Err(e) => return Err(e),
             };
             state.push_template(&name)?;
+            // The included/imported template executes its own source: drop any inherited-block
+            // defining-template override until it returns.
+            let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
@@ -1369,6 +1376,7 @@ fn render_node_into(
             };
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
+            state.defining_template = saved_defining;
             state.pop_template();
             out.push_str(&rendered);
             Ok(())
@@ -1385,10 +1393,14 @@ fn render_node_into(
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.push_template(&name)?;
+            // The included/imported template executes its own source: drop any inherited-block
+            // defining-template override until it returns.
+            let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let defs = collect_top_level_macros_cached(state, imported.as_ref());
             let exported_sets =
                 eval_exported_top_level_sets(env, state, imported.as_ref(), stack, *with_context)?;
+            state.defining_template = saved_defining;
             state.pop_template();
             state.macro_namespaces.insert(alias.clone(), defs);
             state
@@ -1408,10 +1420,14 @@ fn render_node_into(
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.push_template(&name)?;
+            // The included/imported template executes its own source: drop any inherited-block
+            // defining-template override until it returns.
+            let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let defs = collect_top_level_macros_cached(state, imported.as_ref());
             let exported_sets =
                 eval_exported_top_level_sets(env, state, imported.as_ref(), stack, *with_context)?;
+            state.defining_template = saved_defining;
             state.pop_template();
             let mut scope = HashMap::new();
             for (export_name, alias_opt) in names {
