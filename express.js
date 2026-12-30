@@ -133,17 +133,154 @@ function createMultiRootLoader(roots) {
   }
 }
 
-/** Express merges `res.locals` into `viewOpts` and may attach helper functions — only JSON data reaches the Rust renderer. */
+/** Convert contexts containing cycles or BigInts while preserving unrelated locals. */
+function convertNonJsonContext(root) {
+  const ancestors = new WeakSet()
+  const OMIT = Symbol('omit')
+
+  function convert(value, key) {
+    if (
+      (value !== null && typeof value === 'object') ||
+      typeof value === 'bigint'
+    ) {
+      if (typeof value.toJSON === 'function') value = value.toJSON(key)
+    }
+    if (typeof value === 'bigint') {
+      const number = Number(value)
+      return Number.isSafeInteger(number) ? number : value.toString()
+    }
+    if (value == null) return value
+    if (typeof value === 'function' || typeof value === 'symbol') return OMIT
+    if (typeof value !== 'object') return value
+
+    if (value instanceof Number) return Number(value)
+    if (value instanceof String) return String(value)
+    if (value instanceof Boolean) return value.valueOf()
+
+    if (ancestors.has(value)) return null
+    ancestors.add(value)
+    try {
+      if (Array.isArray(value)) {
+        const out = []
+        for (let i = 0; i < value.length; i++) {
+          const item = convert(value[i], String(i))
+          out.push(item === OMIT ? null : item)
+        }
+        return out
+      }
+      const out = {}
+      for (const k of Object.keys(value)) {
+        const item = convert(value[k], k)
+        if (item !== OMIT) {
+          Object.defineProperty(out, k, {
+            value: item,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          })
+        }
+      }
+      return out
+    } finally {
+      ancestors.delete(value)
+    }
+  }
+
+  return JSON.parse(JSON.stringify(convert(root, '')))
+}
+
+/** Express merges res.locals into viewOpts and may attach helper functions — only JSON data reaches the Rust renderer. */
 function templateContextFromViewOpts(viewOpts) {
-  // Express already builds `viewOpts` as `{ ...app.locals, ...res.locals, ...renderOptions }`,
-  // so render options win over `res.locals`, which win over `app.locals` (same as Nunjucks).
-  // Re-applying `_locals` here would let `res.locals` override explicit render options.
-  const merged = { ...viewOpts }
+  // Express already builds viewOpts as { ...app.locals, ...res.locals, ...renderOptions },
+  // so render options win over res.locals, which win over app.locals (same as Nunjucks).
+  // Direct engine callers may pass unmerged _locals; those have lower priority.
+  const suppliedLocals =
+    viewOpts && typeof viewOpts._locals === 'object' && viewOpts._locals !== null
+      ? viewOpts._locals
+      : null
+  const merged = suppliedLocals
+    ? { ...suppliedLocals, ...viewOpts }
+    : { ...viewOpts }
   delete merged._locals
   try {
     return JSON.parse(JSON.stringify(merged))
-  } catch {
-    return {}
+  } catch (err) {
+    if (err instanceof TypeError && /circular|BigInt/i.test(err.message)) {
+      return convertNonJsonContext(merged)
+    }
+    throw err
+  }
+}
+
+const loaderTracking = new WeakMap()
+const fallbackViews = new WeakMap()
+
+function setEnvironmentRoots(env, roots) {
+  if (roots.length > 1) env.setLoaderCallback(createMultiRootLoader(roots))
+  else env.setLoaderRoot(roots[0])
+}
+
+function sameRoots(a, b) {
+  return a.length === b.length && a.every((root, i) => root === b[i])
+}
+
+/**
+ * Keep an implicit loader in sync with Express's views setting.
+ * Explicitly replacing the environment's loader stops this synchronization.
+ */
+function followAppViews(env, app, initialRoots) {
+  let tracking = loaderTracking.get(env)
+  if (!tracking) {
+    tracking = { active: null, internal: false }
+    for (const method of ['setLoaderRoot', 'setTemplateMap', 'setLoaderCallback']) {
+      const original = env[method]
+      if (typeof original !== 'function') continue
+      const state = tracking
+      Object.defineProperty(env, method, {
+        configurable: true,
+        writable: true,
+        value: function (...args) {
+          const result = original.apply(this, args)
+          if (this === env && !state.internal) state.active = null
+          return result
+        },
+      })
+    }
+    loaderTracking.set(env, tracking)
+  }
+  const state = tracking
+  const controller = {
+    roots: [...initialRoots],
+    previous: new Set(),
+  }
+  state.active = controller
+
+  return {
+    active() {
+      return state.active === controller
+    },
+    sync() {
+      if (state.active !== controller) return false
+      const current = app.get('views')
+      if (!current) return true
+      const next = listViewsRoots(current)
+      if (!sameRoots(controller.roots, next)) {
+        state.internal = true
+        try {
+          setEnvironmentRoots(env, next)
+          env.invalidateCache()
+        } finally {
+          state.internal = false
+        }
+        for (const root of controller.roots) controller.previous.add(root)
+        for (const root of next) controller.previous.delete(root)
+        controller.roots = next
+      }
+      return true
+    },
+    mappingRoots() {
+      return [...controller.roots, ...controller.previous]
+    },
   }
 }
 
@@ -159,11 +296,11 @@ function templateContextFromViewOpts(viewOpts) {
  * @returns {import('./index.js').Environment}
  */
 function expressEngine(app, opts = {}) {
+  opts = opts || {}
   const fromApp =
     typeof app.get === 'function' && app.get('views') ? app.get('views') : null
   const rawViews = opts.views ?? fromApp
   const roots = listViewsRoots(rawViews)
-  const viewsRoot = roots[0]
   const exts = (Array.isArray(opts.ext) ? opts.ext : [opts.ext ?? 'njk']).map((e) =>
     String(e).replace(/^\./, ''),
   )
@@ -172,17 +309,18 @@ function expressEngine(app, opts = {}) {
   if (opts.configure) {
     env.configure(opts.configure)
   }
-  if (roots.length > 1) {
-    env.setLoaderCallback(createMultiRootLoader(roots))
-  } else {
-    env.setLoaderRoot(viewsRoot)
-  }
+  setEnvironmentRoots(env, roots)
+  const dynamicViews =
+    opts.views == null && typeof app.get === 'function'
+      ? followAppViews(env, app, roots)
+      : null
   const engine = (filePath, viewOpts, cb) => {
+    let html
     try {
       if (
         invalidateOnViewCacheOff &&
-        typeof app.get === 'function' &&
-        app.get('view cache') === false
+        ((typeof app.get === 'function' && app.get('view cache') === false) ||
+          (viewOpts != null && viewOpts.cache === false))
       ) {
         env.invalidateCache()
       }
@@ -192,14 +330,20 @@ function expressEngine(app, opts = {}) {
           : rawViews
       const relRoots = listViewsRoots(viewsRaw)
       // Honor explicit engine roots before interpreting the filename through app settings.
-      const mappingRoots = opts.views != null ? [...roots, ...relRoots] : relRoots
+      let mappingRoots = opts.views != null ? [...roots, ...relRoots] : relRoots
+      if (dynamicViews && dynamicViews.sync()) {
+        // Express can retain a previously resolved view in its own view cache.
+        mappingRoots = dynamicViews.mappingRoots()
+      }
       const rel = templateNameRelativeToViewsRoots(filePath, mappingRoots)
       const ctx = templateContextFromViewOpts(viewOpts)
-      const html = env.renderTemplate(rel, ctx)
-      cb(null, html)
+      html = env.renderTemplate(rel, ctx)
     } catch (err) {
       cb(err)
+      return
     }
+    // An exception in the consumer callback must not call that callback twice.
+    cb(null, html)
   }
   for (const ext of exts) app.engine(ext, engine)
   return env
@@ -218,15 +362,25 @@ function expressEngine(app, opts = {}) {
  * @param {import('express').Express} app
  */
 function attachExpressView(env, app) {
+  let dynamicViews = null
   if (!env.__runjucksHasLoader) {
     const fromApp =
       typeof app.get === 'function' && app.get('views') ? app.get('views') : 'views'
     const roots = listViewsRoots(fromApp)
     try {
-      if (roots.length > 1) env.setLoaderCallback(createMultiRootLoader(roots))
-      else env.setLoaderRoot(roots[0])
+      setEnvironmentRoots(env, roots)
+      if (typeof app.get === 'function') {
+        dynamicViews = followAppViews(env, app, roots)
+        fallbackViews.set(env, { app, controller: dynamicViews })
+      }
     } catch {
       // Leave the loader unset; rendering reports "no template loader configured".
+    }
+  } else {
+    const existing = fallbackViews.get(env)
+    if (existing && existing.controller.active()) {
+      // The fallback loader remains tied to the app that originally supplied it.
+      dynamicViews = existing.controller
     }
   }
   function RunjucksView(name, viewOpts) {
@@ -245,6 +399,7 @@ function attachExpressView(env, app) {
   RunjucksView.prototype.render = function render(viewOpts, cb) {
     let html
     try {
+      if (dynamicViews) dynamicViews.sync()
       html = env.renderTemplate(this.name, templateContextFromViewOpts(viewOpts))
     } catch (err) {
       cb(err)

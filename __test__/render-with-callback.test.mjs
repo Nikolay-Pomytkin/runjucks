@@ -9,6 +9,7 @@ import {
 test('renderWithCallback success and error paths', () => {
   const env = new Environment()
   env.setTemplateMap({ ok: 'x{{ n }}', bad: '{{ nope }}' })
+  env.configure({ throwOnUndefined: true })
 
   renderWithCallback(env, 'ok', { n: 1 }, (err, html) => {
     assert.equal(err, null)
