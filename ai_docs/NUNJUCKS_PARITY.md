@@ -392,6 +392,20 @@ Do **not** batch these into a single parity sprint; each needs its own design no
 
 ---
 
+
+## Upstream runtime feature pass
+
+Compared against `nunjucks@3.2.4` and aligned:
+
+- Comment whitespace control (`{#-`, `-#}`), deferred `{% raw -%}` trimming, and `lstripBlocks` not stripping indentation before comments.
+- `range` coercion, `cycler.current` / `cycler.reset()`, and falsy `joiner` separators.
+- `{% set %}` scoping: loop assignments to context-only names stay in the loop frame; `{% block %}` assignments do not leak.
+- Runtime macro binding: definition order, nested and conditional macros, aliases (`{% set f = m %}`), macros passed as arguments, and user macros named `super` / `caller`.
+- `{% import %}` / `{% from %}` execute the imported module so chained imports work, and imported macros use the module context captured at import time (caller context only with `with context`).
+- `for` iterates strings.
+
+Known remaining differences: printing a function value shows Nunjucks function source, while Runjucks prints `""` or `"[object Object]"`; object `for` order is sorted keys rather than insertion order; `{% set loop = ... %}` inside a loop does not throw on the next iteration.
+
 ## Out of scope / non-goals (current)
 
 - **Nunjucks callback-only async in core**, **true parallel `asyncAll`**, **browser precompile** as a supported path — see [`P3_ROADMAP.md`](P3_ROADMAP.md) (Promise-based async templates are shipped; optional [`render-with-callback.js`](../render-with-callback.js) for `(err, html)` ergonomics).

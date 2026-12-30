@@ -1,6 +1,5 @@
 #![deny(clippy::all)]
 
-use napi::bindgen_prelude::ToNapiValue;
 use napi::bindgen_prelude::{FromNapiValue, JsValue, Object, Uint8Array, Unknown};
 use napi::{check_pending_exception, check_status, sys, Env, Error, Result, Status, ValueType};
 use napi_derive::napi;
@@ -18,6 +17,7 @@ use std::pin::Pin;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod callback_utf16;
 mod env_mutex;
 
 thread_local! {
@@ -70,6 +70,18 @@ impl JsFnRef {
     }
 
     fn call(&self, args: &[serde_json::Value]) -> Result<serde_json::Value> {
+        self.call_impl(args, false)
+    }
+
+    fn call_utf16(&self, args: &[serde_json::Value]) -> Result<serde_json::Value> {
+        self.call_impl(args, true)
+    }
+
+    fn call_impl(
+        &self,
+        args: &[serde_json::Value],
+        preserve_utf16: bool,
+    ) -> Result<serde_json::Value> {
         unsafe {
             let mut func = ptr::null_mut();
             check_status!(
@@ -83,7 +95,7 @@ impl JsFnRef {
             )?;
             let mut raw_args: Vec<sys::napi_value> = Vec::with_capacity(args.len());
             for a in args {
-                raw_args.push(serde_json::Value::to_napi_value(self.env, a.clone())?);
+                raw_args.push(callback_utf16::to_js(self.env, a)?);
             }
             let mut ret = ptr::null_mut();
             check_pending_exception!(
@@ -111,8 +123,11 @@ impl JsFnRef {
                      refers to the async rendering mode, not the callback itself.",
                 ));
             }
-            if let Some(v) = Self::convert_special_return(self.env, ret)? {
+            if let Some(v) = Self::convert_special_return(self.env, ret, preserve_utf16)? {
                 return Ok(v);
+            }
+            if preserve_utf16 {
+                return callback_utf16::from_js(self.env, ret);
             }
             serde_json::Value::from_napi_value(self.env, ret)
         }
@@ -123,6 +138,7 @@ impl JsFnRef {
     unsafe fn convert_special_return(
         env: sys::napi_env,
         ret: sys::napi_value,
+        preserve_utf16: bool,
     ) -> Result<Option<serde_json::Value>> {
         let mut vtype = 0i32;
         if sys::napi_typeof(env, ret, &mut vtype) != sys::Status::napi_ok {
@@ -139,7 +155,17 @@ impl JsFnRef {
         let Some(val) = Self::get_named(env, ret, "val") else {
             return Ok(None);
         };
-        let s = serde_json::Value::from_napi_value(env, val)?;
+        let s = if preserve_utf16 {
+            callback_utf16::string_from_js(env, val)?
+        } else {
+            serde_json::Value::from_napi_value(env, val)?
+        };
+        if preserve_utf16 && runjucks_core::value::has_unpaired_surrogates(&s) {
+            return Ok(Some(runjucks_core::value::filter_value_from_utf16(
+                &runjucks_core::value::filter_utf16(&s),
+                true,
+            )));
+        }
         Ok(Some(match s {
             serde_json::Value::String(s) => runjucks_core::value::mark_safe(s),
             other => other,
@@ -452,7 +478,7 @@ fn napi_custom_test(js: Arc<JsFnRef>) -> CustomTest {
         call_args.push(value.clone());
         call_args.extend_from_slice(args);
         let out = js
-            .call(&call_args)
+            .call_utf16(&call_args)
             .map_err(|e: Error| RunjucksError::new(e.to_string()))?;
         Ok(json_value_is_truthy(&out))
     })
@@ -504,7 +530,7 @@ fn napi_custom_global(js: Arc<JsFnRef>) -> CustomGlobalFn {
             let m: serde_json::Map<String, serde_json::Value> = kwargs.iter().cloned().collect();
             call_args.push(serde_json::Value::Object(m));
         }
-        js.call(&call_args)
+        js.call_utf16(&call_args)
             .map_err(|e: Error| RunjucksError::new(e.to_string()))
     })
 }
@@ -522,7 +548,7 @@ fn napi_custom_filter(js: Arc<JsFnRef>) -> CustomFilter {
         let mut call_args: Vec<serde_json::Value> = Vec::with_capacity(1 + args.len());
         call_args.push(input.clone());
         call_args.extend_from_slice(args);
-        js.call(&call_args)
+        js.call_utf16(&call_args)
             .map_err(|e: Error| RunjucksError::new(e.to_string()))
     })
 }
@@ -551,7 +577,7 @@ fn napi_async_custom_filter_from_sync(js: Arc<JsFnRef>) -> AsyncCustomFilter {
                 let mut call_args: Vec<serde_json::Value> = Vec::with_capacity(1 + args.len());
                 call_args.push(input);
                 call_args.extend(args);
-                js.call(&call_args)
+                js.call_utf16(&call_args)
                     .map_err(|e: Error| RunjucksError::new(e.to_string()))
             })
                 as Pin<
@@ -589,7 +615,7 @@ fn napi_async_custom_global_from_sync(js: Arc<JsFnRef>) -> AsyncCustomGlobalFn {
                         kwargs.into_iter().collect();
                     call_args.push(serde_json::Value::Object(m));
                 }
-                js.call(&call_args)
+                js.call_utf16(&call_args)
                     .map_err(|e: Error| RunjucksError::new(e.to_string()))
             })
                 as Pin<
@@ -1732,6 +1758,12 @@ fn apply_configure_opts(env: &mut Environment, opts: &ConfigureOptions) -> Resul
 /// Module-level default environment for Nunjucks-style [`configure`] / [`render`].
 static GLOBAL_ENV: OnceLock<Mutex<Option<Arc<env_mutex::EnvMutex>>>> = OnceLock::new();
 
+fn utf16_environment() -> Environment {
+    let mut env = Environment::default();
+    env.enable_utf16_callbacks();
+    env
+}
+
 fn global_env_mutex() -> &'static Mutex<Option<Arc<env_mutex::EnvMutex>>> {
     GLOBAL_ENV.get_or_init(|| Mutex::new(None))
 }
@@ -1739,7 +1771,7 @@ fn global_env_mutex() -> &'static Mutex<Option<Arc<env_mutex::EnvMutex>>> {
 fn global_env() -> Arc<env_mutex::EnvMutex> {
     let mut g = global_env_mutex().lock().unwrap();
     if g.is_none() {
-        *g = Some(Arc::new(env_mutex::EnvMutex::new(Environment::default())));
+        *g = Some(Arc::new(env_mutex::EnvMutex::new(utf16_environment())));
     }
     g.as_ref().unwrap().clone()
 }
@@ -1826,7 +1858,7 @@ impl JsTemplate {
         let env_arc = if let Some(e) = env {
             e.inner.clone()
         } else {
-            let mut fallback = Environment::default();
+            let mut fallback = utf16_environment();
             fallback.loader =
                 runjucks_core::loader::deferred_file_system_loader(Path::new("views"));
             Arc::new(env_mutex::EnvMutex::new(fallback))
@@ -1953,7 +1985,7 @@ impl JsEnvironment {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(env_mutex::EnvMutex::new(Environment::default())),
+            inner: Arc::new(env_mutex::EnvMutex::new(utf16_environment())),
         }
     }
 
@@ -2448,7 +2480,7 @@ impl JsEnvironment {
 /// Nunjucks-style module `configure(opts?)` — sets the default environment used by [`render`].
 #[napi(js_name = "configure")]
 pub fn configure_default(opts: Option<ConfigureOptions>) -> Result<JsEnvironment> {
-    let env = Arc::new(env_mutex::EnvMutex::new(Environment::default()));
+    let env = Arc::new(env_mutex::EnvMutex::new(utf16_environment()));
     if let Some(o) = opts {
         let mut inner = env.lock_mut().map_err(|e| Error::from_reason(e.to_string()))?;
         apply_configure_opts(&mut inner, &o)?;

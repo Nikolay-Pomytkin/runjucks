@@ -18,7 +18,9 @@ pub async fn render_async(env: &Environment, root: &Node, context: Value) -> Res
     let mut stack = CtxStack::from_root(ctx_map);
     let loader_ref = env.loader.as_ref().map(|l| l.as_ref());
     let mut state = RenderState::new(loader_ref, env.random_seed);
-    render_entry_async(env, &mut state, root, &mut stack).await
+    render_entry_async(env, &mut state, root, &mut stack)
+        .await
+        .map(crate::value::decode_surrogate_markers)
 }
 
 /// Entry: handle `{% extends %}` child templates, otherwise normal render.

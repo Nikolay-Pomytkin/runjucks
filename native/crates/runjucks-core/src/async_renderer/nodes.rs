@@ -91,7 +91,7 @@ async fn render_node_into_inner(
             Ok(())
         }
         Node::Text(s) => {
-            out.push_str(s);
+            crate::value::push_genuine_output(out, s);
             Ok(())
         }
         Node::Output(exprs) => render_output_into_async(env, state, exprs, stack, out).await,
@@ -185,7 +185,7 @@ async fn render_node_into_inner(
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
                 let binding =
-                    crate::renderer::Binding::Owned(std::sync::Arc::new(Value::String(captured)));
+                    crate::renderer::Binding::Owned(std::sync::Arc::new(crate::value::captured_output_value(captured)));
                 for t in targets {
                     stack.set_binding(t, binding.clone());
                 }
@@ -203,7 +203,17 @@ async fn render_node_into_inner(
             let name_val = eval_to_value_async(env, state, template, stack).await?;
             // Nunjucks 'getTemplate': only strings are template names (checked before loading,
             // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
-            let Value::String(name) = &name_val else {
+            // Captured strings carrying output encoding are still strings in Nunjucks.
+            let decoded_name;
+            let name: &String = if let Value::String(name) = &name_val {
+                name
+            } else if !crate::value::is_marked_safe(&name_val)
+                && (crate::value::encoded_output_of(&name_val).is_some()
+                    || crate::value::surrogate_unit_of(&name_val).is_some())
+            {
+                decoded_name = crate::value::decoded_surrogate_string(&name_val).unwrap_or_default();
+                &decoded_name
+            } else {
                 return Err(RunjucksError::new(format!(
                     "template names must be a string: {}",
                     crate::value::value_to_string(&name_val)
@@ -373,7 +383,7 @@ async fn render_node_into_inner(
                     let parent_val =
                         super::eval::eval_to_value_async(env, state, parent, stack).await?;
                     let parent_name =
-                        crate::renderer::require_template_name_string(&parent_val)?.to_owned();
+                        crate::renderer::require_template_name_string(&parent_val)?.into_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())
@@ -455,6 +465,7 @@ async fn render_node_into_inner(
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into_async(env, state, body, stack, &mut captured).await?;
+            let captured = crate::value::filter_block_capture_value(captured);
             let mut arg_vals: Vec<Value> = {
                 let mut v = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
                 for a in args {
@@ -471,29 +482,28 @@ async fn render_node_into_inner(
             }
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
-                let v = af(&Value::String(captured), &arg_vals).await?;
-                let rendered = crate::value::value_to_string(&v);
-                return if env.autoescape && !crate::value::is_marked_safe(&v) {
-                    out.push_str(&crate::filters::escape_html(&rendered));
-                    Ok(())
-                } else {
-                    out.push_str(&rendered);
-                    Ok(())
-                };
+                let input = env.callback_value(captured);
+                let arg_vals: Vec<Value> = arg_vals
+                    .into_iter()
+                    .map(|v| env.callback_value(v))
+                    .collect();
+                let v = af(&input, &arg_vals).await?;
+                crate::value::push_value_for_output(out, &v, env.autoescape);
+                return Ok(());
             }
-            let v = crate::filters::apply_builtin(
-                env,
-                state.rng(),
-                name,
-                &Value::String(captured),
-                &arg_vals,
-            )?;
-            let rendered = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                out.push_str(&crate::filters::escape_html(&rendered));
-            } else {
-                out.push_str(&rendered);
-            }
+            let regex_result =
+                crate::js_regex::try_stateful_replace(env, state, name, &captured, &arg_vals);
+            let v = match regex_result {
+                Some(result) => result?,
+                None => crate::filters::apply_builtin(
+                    env,
+                    state.rng(),
+                    name,
+                    &captured,
+                    &arg_vals,
+                )?,
+            };
+            crate::value::push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
         Node::CallBlock {
@@ -629,12 +639,12 @@ async fn render_node_into_inner(
             let handler = env.custom_extensions.get(extension_name).ok_or_else(|| {
                 RunjucksError::new(format!("unknown extension `{extension_name}`"))
             })?;
-            let ctx_for_handler = Value::Object(stack.flatten());
+            let ctx_for_handler = env.callback_extension_context(stack.flatten());
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
-                Some(captured)
+                Some(crate::value::decode_surrogate_markers(captured))
             } else {
                 None
             };
@@ -643,9 +653,9 @@ async fn render_node_into_inner(
             let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
             let output_marked_safe = crate::extension::take_last_extension_output_safe();
             if !output_marked_safe && env.should_escape_extension_output(extension_name) {
-                out.push_str(&crate::filters::escape_html(&rendered));
+                crate::filters::push_escaped_html(out, &rendered);
             } else {
-                out.push_str(&rendered);
+                crate::value::push_genuine_output(out, &rendered);
             }
             Ok(())
         }
@@ -756,7 +766,7 @@ pub(super) async fn render_children_into_async(
         // every node on every render.
         match child {
             Node::Text(t) => {
-                out.push_str(t);
+                crate::value::push_genuine_output(out, t);
                 continue;
             }
             Node::Output(exprs) => {

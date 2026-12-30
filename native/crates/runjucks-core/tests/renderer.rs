@@ -59,3 +59,24 @@ fn render_variable_no_escape_when_autoescape_off() {
     let out = render(&env, None, &root, &mut stack).unwrap();
     assert_eq!(out, "<b>");
 }
+
+#[test]
+fn public_render_returns_decoded_output() {
+    use runjucks_core::lexer::tokenize;
+    use runjucks_core::parser::parse;
+
+    let env = Environment::default();
+    let cases = [
+        (Node::Text("\u{E000}".into()), "\u{E000}"),
+        (Node::Text("A\u{1}\u{2}\u{E000}B".into()), "A\u{1}\u{2}\u{E000}B"),
+        (
+            parse(&tokenize("{% for c in '😀' %}{{ c }}{% endfor %}").unwrap()).unwrap(),
+            "😀",
+        ),
+    ];
+    for (ast, expected) in cases {
+        let mut stack = CtxStack::from_root(json!({}).as_object().unwrap().clone());
+        assert_eq!(render(&env, None, &ast, &mut stack).unwrap(), expected);
+        assert_eq!(env.render_parsed(&ast, json!({})).unwrap(), expected);
+    }
+}

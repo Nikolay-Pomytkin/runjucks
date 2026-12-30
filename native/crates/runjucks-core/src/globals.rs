@@ -211,6 +211,7 @@ impl CyclerState {
     pub fn reset(&mut self) {
         self.pos = -1;
     }
+
 }
 
 /// State for one `joiner(sep?)` instance.

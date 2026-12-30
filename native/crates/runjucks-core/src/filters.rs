@@ -11,6 +11,10 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+thread_local! {
+    static SKIP_SURROGATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 use std::borrow::Cow;
 
 /// JS `null` / `undefined` (Nunjucks throws when a filter reads a property of these).
@@ -102,6 +106,12 @@ pub(crate) fn str_utf16_len(s: &str) -> usize {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if crate::value::surrogate_unit_of(input).is_some() {
+        return Some(1);
+    }
+    if let Some(e) = crate::value::encoded_output_of(input) {
+        return Some(crate::value::decode_surrogate_markers(e.to_string()).encode_utf16().count());
+    }
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
@@ -128,6 +138,12 @@ fn copy_safeness(input: &Value, s: String) -> Value {
 
 /// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
 pub(crate) fn value_length(input: &Value) -> usize {
+    if crate::value::surrogate_unit_of(input).is_some() {
+        return 1;
+    }
+    if let Some(e) = crate::value::encoded_output_of(input) {
+        return crate::value::decode_surrogate_markers(e.to_string()).encode_utf16().count();
+    }
     if is_undefined_value(input) {
         return 0;
     }
@@ -211,6 +227,15 @@ fn escape_filter_body(s: &str) -> String {
 /// copying in one slice when no HTML-special bytes are present.
 #[inline]
 pub fn push_escaped_html(out: &mut String, s: &str) {
+    if s.chars().any(|c| c == '\u{0001}' || ('\u{E000}'..='\u{E7FF}').contains(&c)) {
+        let mut encoded = String::with_capacity(s.len());
+        crate::value::push_genuine_output(&mut encoded, s);
+        return push_escaped_html_raw(out, &encoded);
+    }
+    push_escaped_html_raw(out, s)
+}
+
+fn push_escaped_html_raw(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
     if find_escape_byte(bytes, 0, false).is_none() {
         out.push_str(s);
@@ -240,7 +265,7 @@ pub fn push_escaped_html(out: &mut String, s: &str) {
 /// Escapes a string for safe insertion into HTML text.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    push_escaped_html(&mut out, s);
+    push_escaped_html_raw(&mut out, s);
     out
 }
 
@@ -817,6 +842,11 @@ fn filter_truncate(input: &Value, args: &[Value]) -> Result<Value> {
     let keep = utf16_prefix(&s, keep_len);
     let mut out = String::with_capacity(keep.len() + end.len());
     out.push_str(&keep);
+    if args.get(2).is_some_and(crate::value::has_unpaired_surrogates) {
+        let mut units: Vec<u16> = out.encode_utf16().collect();
+        units.extend(crate::value::filter_utf16(&args[2]));
+        return Ok(crate::value::filter_value_from_utf16(&units, is_marked_safe(input)));
+    }
     out.push_str(end);
     Ok(copy_safeness(input, out))
 }
@@ -1179,12 +1209,46 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     Ok(Value::Array(order.into_iter().map(|i| arr[i].clone()).collect()))
 }
 
+fn lowercase_sort_key(v: &Value) -> Value {
+    if crate::value::has_unpaired_surrogates(v) {
+        let mut out = Vec::new();
+        let mut segment = String::new();
+        for chunk in char::decode_utf16(crate::value::filter_utf16(v)) {
+            match chunk {
+                Ok(c) => segment.push(c),
+                Err(e) => {
+                    out.extend(segment.to_lowercase().encode_utf16());
+                    segment.clear();
+                    out.push(e.unpaired_surrogate());
+                }
+            }
+        }
+        out.extend(segment.to_lowercase().encode_utf16());
+        return crate::value::filter_value_from_utf16(&out, false);
+    }
+    if crate::value::encoded_output_of(v).is_some() {
+        return Value::String(
+            crate::value::decoded_surrogate_string(v)
+                .unwrap_or_default()
+                .to_lowercase(),
+        );
+    }
+    Value::String(crate::value::js_to_string(v).to_lowercase())
+}
+
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
     use crate::ast::CompareOp;
     let (sa, sb);
-    let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
-        sa = Value::String(crate::value::js_to_string(a).to_lowercase());
-        sb = Value::String(crate::value::js_to_string(b).to_lowercase());
+    // SafeString keys are objects in Nunjucks and are not case-folded.
+    let is_string = |v: &Value| {
+        !is_marked_safe(v)
+            && (matches!(v, Value::String(_))
+                || crate::value::encoded_output_of(v).is_some()
+                || crate::value::surrogate_unit_of(v).is_some())
+    };
+    let (x, y) = if !case_sensitive && is_string(a) && is_string(b) {
+        sa = lowercase_sort_key(a);
+        sb = lowercase_sort_key(b);
         (&sa, &sb)
     } else {
         (a, b)
@@ -1356,6 +1420,20 @@ fn dump_write_deep(v: &Value, indent: &str, depth: usize, out: &mut String) {
             }
         }
     };
+    if crate::value::has_unpaired_surrogates(v) && crate::value::encoded_output_of(v).is_some() {
+        out.push('"');
+        for chunk in char::decode_utf16(crate::value::filter_utf16(v)) {
+            match chunk {
+                Ok(c) => {
+                    let escaped = serde_json::to_string(&c.to_string()).unwrap_or_default();
+                    out.push_str(&escaped[1..escaped.len() - 1]);
+                }
+                Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
+            }
+        }
+        out.push('"');
+        return;
+    }
     match v {
         Value::Array(a) if !a.is_empty() => {
             out.push('[');
@@ -1422,6 +1500,29 @@ fn dump_normalize_deep(v: &Value) -> Value {
         Value::Object(o) => {
             if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
                 return Value::Null;
+            }
+            if crate::value::encoded_output_of(v).is_some()
+                || crate::value::surrogate_unit_of(v).is_some()
+            {
+                if crate::value::has_unpaired_surrogates(v) {
+                    let units = crate::value::filter_utf16(v);
+                    let preserved = crate::value::filter_value_from_utf16(&units, false);
+                    if is_marked_safe(v) {
+                        let mut m = serde_json::Map::new();
+                        m.insert("val".to_string(), preserved);
+                        m.insert("length".to_string(), json!(units.len()));
+                        return Value::Object(m);
+                    }
+                    return preserved;
+                }
+                let decoded = crate::value::decoded_surrogate_string(v).unwrap_or_default();
+                if is_marked_safe(v) {
+                    let mut m = serde_json::Map::new();
+                    m.insert("val".to_string(), Value::String(decoded.clone()));
+                    m.insert("length".to_string(), json!(decoded.encode_utf16().count()));
+                    return Value::Object(m);
+                }
+                return Value::String(decoded);
             }
             if is_marked_safe(v) {
                 let inner = value_to_string_raw(v);
@@ -1672,6 +1773,45 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
             &owned_units
         }
     };
+    // Rust object keys cannot contain unpaired UTF-16 units. Assign distinct keys
+    // so these values never merge with ordinary replacement-character keys.
+    let mut surrogate_keys: Vec<(Vec<u16>, String)> = Vec::new();
+    for item in arr {
+        let key_v = match attr {
+            Some(ref a) => get_attr_value_ref(item, a),
+            None => Some(item),
+        };
+        if let Some(key_v) = key_v.filter(|v| crate::value::carries_surrogates(v)) {
+            let units = crate::js_regex::regex_utf16(key_v);
+            if String::from_utf16(&units).is_err()
+                && !surrogate_keys.iter().any(|(u, _)| *u == units)
+            {
+                surrogate_keys.push((units, String::new()));
+            }
+        }
+    }
+    if !surrogate_keys.is_empty() {
+        let mut existing = Map::new();
+        for item in arr {
+            let key_v = match attr {
+                Some(ref a) => get_attr_value_ref(item, a).filter(|v| !is_undefined_value(v)),
+                None => Some(item),
+            };
+            let undef = crate::value::undefined_value();
+            let key_v = key_v.unwrap_or(&undef);
+            let key = crate::value::decoded_surrogate_string(key_v)
+                .unwrap_or_else(|| crate::value::js_to_string(key_v));
+            existing.insert(key, Value::Null);
+        }
+        let names = crate::value::distinct_surrogate_keys(
+            &surrogate_keys.iter().map(|(u, _)| u.as_slice()).collect::<Vec<_>>(),
+            &existing,
+        );
+        for ((_, name), distinct) in surrogate_keys.iter_mut().zip(names) {
+            *name = distinct;
+        }
+    }
+
     let undef = crate::value::undefined_value();
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
@@ -1685,7 +1825,21 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
                 "groupby: attribute \"{label}\" resolved to undefined"
             )));
         }
-        let key = crate::value::js_to_string(resolved.unwrap_or(&undef));
+        // Decode only the grouping key; retain the original item and its encoded attributes.
+        let key_v = resolved.unwrap_or(&undef);
+        let surrogate_key = if !surrogate_keys.is_empty() && crate::value::carries_surrogates(key_v) {
+            let units = crate::js_regex::regex_utf16(key_v);
+            surrogate_keys
+                .iter()
+                .find(|(u, _)| *u == units)
+                .map(|(_, k)| k.clone())
+        } else {
+            None
+        };
+        let key = surrogate_key.unwrap_or_else(|| {
+            crate::value::decoded_surrogate_string(key_v)
+                .unwrap_or_else(|| crate::value::js_to_string(key_v))
+        });
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -1768,6 +1922,27 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::String(out))
 }
 
+fn replacement_limit(args: &[Value]) -> usize {
+    let max_rep: usize = match args.get(2) {
+        None => usize::MAX,
+        Some(v) if is_undefined_value(v) => usize::MAX,
+        Some(v) => {
+            let mc = crate::render_common::js_to_number(v);
+            if mc == -1.0 {
+                usize::MAX
+            } else if mc.is_nan() || mc <= 0.0 {
+                0
+            } else if mc >= usize::MAX as f64 {
+                usize::MAX
+            } else {
+                mc.ceil() as usize
+            }
+        }
+    };
+
+    max_rep
+}
+
 /// Nunjucks `replace` (literal substring, optional max count, empty-needle split behavior).
 fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     let Some(from_v) = args.first() else {
@@ -1788,22 +1963,7 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
         Some(v) => Cow::Owned(crate::value::js_to_string(v)),
         None => Cow::Borrowed("undefined"),
     };
-    let max_rep: usize = match args.get(2) {
-        None => usize::MAX,
-        Some(v) if is_undefined_value(v) => usize::MAX,
-        Some(v) => {
-            let mc = crate::render_common::js_to_number(v);
-            if mc == -1.0 {
-                usize::MAX
-            } else if mc.is_nan() || mc <= 0.0 {
-                0
-            } else if mc >= usize::MAX as f64 {
-                usize::MAX
-            } else {
-                mc.ceil() as usize
-            }
-        }
-    };
+    let max_rep: usize = replacement_limit(args);
 
     let hay: Cow<str> = match input {
         Value::String(s) => Cow::Borrowed(s.as_str()),
@@ -1854,9 +2014,569 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(copy_safeness(input, out))
 }
 
+/// One builtin filter step on a value that carries surrogate units (no custom filters involved).
+pub(crate) fn apply_surrogate_chain_step(name: &str, input: &Value) -> Result<Value> {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(0);
+    let env = Environment::default();
+    apply_surrogate_filter(&env, &mut rng, name, input, &[])
+}
+
+/// Applies builtin filter to an input that carries surrogate units, forwarding args.
+fn apply_surrogate_filter(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if let Value::Array(items) = input {
+        // Decode surrogate-carrying elements so the builtin sees ordinary values (no redispatch).
+        match name {
+            // Structural filters retain original elements, including encoded and safe values.
+            "first" | "last" | "reverse" | "sort" | "list" | "slice" | "batch" | "select"
+            | "reject" | "random" | "selectattr" | "rejectattr"
+            | "groupby" => return apply_builtin_plain(env, rng, name, input, args),
+            "default" | "d" => return Ok(filter_default(input, args)),
+            "dump" => return Ok(filter_dump(input, args)),
+            "join" => {
+                let sep = args
+                    .first()
+                    .filter(|v| crate::render_common::is_truthy(v))
+                    .map(value_to_string)
+                    .unwrap_or_default();
+                let attr = args
+                    .get(1)
+                    .filter(|v| crate::render_common::is_truthy(v))
+                    .map(value_to_string);
+                let mut acc: Option<Value> = None;
+                for it in items {
+                    let piece = match &attr {
+                        Some(a) => get_attr_value_ref(it, a).cloned().unwrap_or(Value::Null),
+                        None => it.clone(),
+                    };
+                    let piece = if is_undefined_value(&piece) || piece.is_null() {
+                        Value::String(String::new())
+                    } else {
+                        piece
+                    };
+                    acc = Some(match acc {
+                        None => piece,
+                        Some(prev) => crate::value::concat_values(
+                            &crate::value::concat_values(&prev, &Value::String(sep.clone())),
+                            &piece,
+                        ),
+                    });
+                }
+                // Join always produces a plain string: preserve encoded units, but never
+                // inherit the safeness or non-string representation of a singleton element.
+                let joined = match acc {
+                    Some(v) if items.len() == 1 => {
+                        crate::value::concat_values(&Value::String(String::new()), &v)
+                    }
+                    Some(v) => v,
+                    None => Value::String(String::new()),
+                };
+                return Ok(joined);
+            }
+            _ => {}
+        }
+        if matches!(
+            name,
+            "string"
+                | "escape"
+                | "e"
+                | "forceescape"
+                | "safe"
+                | "center"
+                | "truncate"
+                | "replace"
+                | "sum"
+        ) {
+            if let Some(result) = apply_array_filter_preserving_surrogates(env, rng, name, input, args)
+            {
+                return result;
+            }
+        }
+        // Decode encoded strings wherever they sit, keeping nested arrays and objects
+        // intact so builtins see the same structure Nunjucks does.
+        let decoded: Vec<Value> = items
+            .iter()
+            .map(|el| {
+                // URL encoding destructures array elements directly. A SafeString
+                // is an object, so preserve its type rather than indexing its text.
+                let decoded = crate::value::decode_custom_filter_value(el.clone());
+                if name == "urlencode" && is_marked_safe(el) {
+                    if let Value::String(text) = decoded {
+                        return crate::value::mark_safe(text);
+                    }
+                }
+                decoded
+            })
+            .collect();
+        return apply_builtin(env, rng, name, &Value::Array(decoded), args);
+    }
+    if crate::value::surrogate_unit_of(input).is_some() {
+        match name {
+            "urlencode" => {
+                return Err(RunjucksError::new("URI malformed"));
+            }
+            "length" => return Ok(Value::from(1)),
+            "upper" | "lower" | "capitalize" | "title" | "trim" | "string" | "first" | "last" => {
+                return Ok(input.clone())
+            }
+            // Escaping filters leave a lone surrogate unit unchanged but mark the result safe.
+            "escape" | "e" | "forceescape" | "safe" => {
+                let mut enc = String::new();
+                crate::value::push_surrogate_unit_encoded(&mut enc, crate::value::surrogate_unit_of(input).unwrap_or(0));
+                return Ok(crate::value::mark_safe_rendered(enc));
+            }
+            "dump" => return Ok(crate::value::dump_surrogate_unit(input)),
+            _ => {}
+        }
+        // Run the builtin on UTF-16 units (masked placeholders) so array results and genuine
+        // U+FFFD arguments keep the original surrogate unit instead of a replacement character.
+        if let Some(result) = apply_filter_preserving_surrogates(env, rng, name, input, args) {
+            return result;
+        }
+        let decoded_text = crate::value::decoded_surrogate_string(input).unwrap_or_default();
+        let result = apply_builtin(env, rng, name, &Value::String(decoded_text.clone()), args)?;
+        // If the filter left the unit unchanged, keep the surrogate representation.
+        if matches!(&result, Value::String(r) if *r == decoded_text) {
+            return Ok(input.clone());
+        }
+        return Ok(result);
+    }
+    if crate::value::encoded_output_of(input).is_some()
+        && crate::value::has_unpaired_surrogates(input)
+    {
+        if name == "length" {
+            return Ok(json!(crate::value::filter_utf16(input).len()));
+        }
+        if name == "dump" {
+            return Ok(filter_dump(input, args));
+        }
+        if name == "urlencode" {
+            return Err(RunjucksError::new("URI malformed"));
+        }
+        if let Some(result) = apply_filter_preserving_surrogates(env, rng, name, input, args) {
+            return result;
+        }
+    }
+    if let Some(decoded) = crate::value::encoded_output_of(input)
+        .map(|e| crate::value::decode_surrogate_markers(e.to_string()))
+    {
+        let decoded = if is_marked_safe(input) {
+            crate::value::mark_safe(decoded)
+        } else {
+            Value::String(decoded)
+        };
+        return apply_builtin(env, rng, name, &decoded, args);
+    }
+    apply_builtin(env, rng, name, input, args)
+}
+
+// Preserve UTF-16 units when a builtin coerces an array to a string.
+fn apply_array_filter_preserving_surrogates(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Option<Result<Value>> {
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Default)]
+    struct Mask {
+        used: HashSet<char>,
+        forward: HashMap<u16, char>,
+        available: Vec<char>,
+    }
+
+    fn collect(v: &Value, used: &mut HashSet<char>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| collect(x, used)),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    used.extend(k.chars());
+                    collect(x, used);
+                }
+            }
+            Value::String(s) => used.extend(s.chars()),
+            _ => {}
+        }
+    }
+
+    fn mask(v: &Value, m: &mut Mask) -> Option<Value> {
+        if is_internal_filter_string(v) {
+            let mut out = String::new();
+            for chunk in char::decode_utf16(crate::value::filter_utf16(v)) {
+                match chunk {
+                    Ok(c) => out.push(c),
+                    Err(e) => {
+                        let u = e.unpaired_surrogate();
+                        let c = match m.forward.get(&u) {
+                            Some(c) => *c,
+                            None => {
+                                let c;
+                                loop {
+                                    let candidate = m.available.pop()?;
+                                    if !m.used.contains(&candidate) {
+                                        c = candidate;
+                                        break;
+                                    }
+                                }
+                                m.forward.insert(u, c);
+                                c
+                            }
+                        };
+                        out.push(c);
+                    }
+                }
+            }
+            return Some(Value::String(out));
+        }
+        Some(match v {
+            Value::Array(a) => {
+                let mut out = Vec::with_capacity(a.len());
+                for x in a {
+                    out.push(mask(x, m)?);
+                }
+                Value::Array(out)
+            }
+            Value::Object(o) => {
+                let mut out = Map::new();
+                for (k, x) in o {
+                    out.insert(k.clone(), mask(x, m)?);
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        })
+    }
+
+    fn restore(v: Value, backward: &HashMap<char, u16>) -> Value {
+        let safe = is_marked_safe(&v);
+        if v.is_string() || safe || is_internal_filter_string(&v) {
+            let units = crate::value::filter_utf16(&v);
+            if !char::decode_utf16(units.iter().copied())
+                .any(|c| matches!(c, Ok(c) if backward.contains_key(&c)))
+            {
+                return v;
+            }
+            let mut out = Vec::with_capacity(units.len());
+            for chunk in char::decode_utf16(units) {
+                match chunk {
+                    Ok(c) => match backward.get(&c) {
+                        Some(u) => out.push(*u),
+                        None => {
+                            let mut buf = [0u16; 2];
+                            out.extend_from_slice(c.encode_utf16(&mut buf));
+                        }
+                    },
+                    Err(e) => out.push(e.unpaired_surrogate()),
+                }
+            }
+            return crate::value::filter_value_from_utf16(&out, safe);
+        }
+        match v {
+            Value::Array(a) => Value::Array(a.into_iter().map(|x| restore(x, backward)).collect()),
+            Value::Object(o) => Value::Object(
+                o.into_iter()
+                    .map(|(k, x)| (k, restore(x, backward)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    fn has_unpaired(v: &Value) -> bool {
+        match v {
+            Value::Array(a) => a.iter().any(has_unpaired),
+            Value::Object(o) if !is_internal_filter_string(v) => o.values().any(has_unpaired),
+            _ => crate::value::has_unpaired_surrogates(v),
+        }
+    }
+
+    if !has_unpaired(input) {
+        return None;
+    }
+    let mut m = Mask {
+        // Use BMP private-use characters first so each placeholder has the same UTF-16 length.
+        available: (0xE800u32..=0xF8FF)
+            .rev()
+            .filter_map(char::from_u32)
+            .collect(),
+        ..Default::default()
+    };
+    collect(input, &mut m.used);
+    for arg in args {
+        collect(arg, &mut m.used);
+    }
+    let masked = mask(input, &mut m)?;
+    let masked_args: Option<Vec<Value>> = if name == "sum" || name == "replace" {
+        args.iter()
+            .map(|a| {
+                if has_unpaired(a) && is_internal_filter_string(a) {
+                    mask(a, &mut m)
+                } else {
+                    Some(a.clone())
+                }
+            })
+            .collect()
+    } else {
+        Some(args.to_vec())
+    };
+    let masked_args = masked_args?;
+    let backward: HashMap<char, u16> = m.forward.iter().map(|(u, c)| (*c, *u)).collect();
+    Some(
+        apply_builtin(env, rng, name, &masked, &masked_args)
+            .map(|v| restore(v, &backward)),
+    )
+}
+
+// Use temporary BMP characters for unpaired UTF-16 units while applying a string filter.
+fn apply_filter_preserving_surrogates(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Option<Result<Value>> {
+    use std::collections::{HashMap, HashSet};
+    if name == "replace" {
+        if let Some(result) = crate::js_regex::replace_value(None, input, args) {
+            return Some(result);
+        }
+    }
+    let units = crate::value::filter_utf16(input);
+    let mut used: HashSet<char> = HashSet::new();
+    used.extend(char::decode_utf16(units.iter().copied()).filter_map(|c| c.ok()));
+
+    fn collect(v: &Value, used: &mut std::collections::HashSet<char>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| collect(x, used)),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    used.extend(k.chars());
+                    collect(x, used);
+                }
+                used.extend(
+                    char::decode_utf16(crate::value::filter_utf16(v)).filter_map(|c| c.ok()),
+                );
+            }
+            other => used.extend(crate::value::js_to_string(other).chars()),
+        }
+    }
+    for arg in args {
+        collect(arg, &mut used);
+    }
+
+    let mut available = (0xE800u32..=0xF8FF)
+        .filter_map(char::from_u32)
+        .filter(|c| !used.contains(c));
+    let mut forward: HashMap<u16, char> = HashMap::new();
+    let mut backward: HashMap<char, u16> = HashMap::new();
+    let mut masked = String::new();
+    for chunk in char::decode_utf16(units.iter().copied()) {
+        match chunk {
+            Ok(c) => masked.push(c),
+            Err(e) => {
+                let u = e.unpaired_surrogate();
+                let c = match forward.get(&u) {
+                    Some(c) => *c,
+                    None => {
+                        let c = available.next()?;
+                        forward.insert(u, c);
+                        backward.insert(c, u);
+                        c
+                    }
+                };
+                masked.push(c);
+            }
+        }
+    }
+
+    fn restore(v: Value, backward: &std::collections::HashMap<char, u16>) -> Value {
+        let safe = is_marked_safe(&v);
+        let encoded = crate::value::encoded_output_of(&v).is_some()
+            || crate::value::surrogate_unit_of(&v).is_some();
+        if v.is_string() || safe || encoded {
+            let units = crate::value::filter_utf16(&v);
+            let mut out = Vec::with_capacity(units.len());
+            let mut changed = false;
+            for chunk in char::decode_utf16(units) {
+                match chunk {
+                    Ok(c) => {
+                        if let Some(u) = backward.get(&c) {
+                            out.push(*u);
+                            changed = true;
+                        } else {
+                            let mut buf = [0u16; 2];
+                            out.extend_from_slice(c.encode_utf16(&mut buf));
+                        }
+                    }
+                    Err(e) => out.push(e.unpaired_surrogate()),
+                }
+            }
+            if changed {
+                crate::value::filter_value_from_utf16(&out, safe)
+            } else {
+                v
+            }
+        } else {
+            match v {
+                Value::Array(items) => {
+                    Value::Array(items.into_iter().map(|x| restore(x, backward)).collect())
+                }
+                Value::Object(items) => Value::Object(
+                    items
+                        .into_iter()
+                        .map(|(k, x)| (k, restore(x, backward)))
+                        .collect(),
+                ),
+                other => other,
+            }
+        }
+    }
+
+    let masked = if is_marked_safe(input) {
+        crate::value::mark_safe(masked)
+    } else {
+        Value::String(masked)
+    };
+    Some(apply_builtin(env, rng, name, &masked, args).map(|v| restore(v, &backward)))
+}
+
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).
 ///
 /// Resolves user filters from [`Environment`] first; built-ins are used when no custom filter matches.
+fn apply_builtin_plain(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    SKIP_SURROGATE.with(|f| f.set(true));
+    let r = apply_builtin(env, rng, name, input, args);
+    SKIP_SURROGATE.with(|f| f.set(false));
+    r
+}
+
+fn is_internal_filter_string(v: &Value) -> bool {
+    crate::value::encoded_output_of(v).is_some() || crate::value::surrogate_unit_of(v).is_some()
+}
+
+fn has_filter_string_arg(v: &Value) -> bool {
+    is_internal_filter_string(v)
+        || matches!(v, Value::Object(o)
+            if o.get("__keywords") == Some(&Value::Bool(true))
+                && o.values().any(is_internal_filter_string))
+}
+
+fn decode_filter_string_arg(v: &Value) -> Value {
+    if is_internal_filter_string(v) {
+        return Value::String(crate::value::decoded_surrogate_string(v).unwrap_or_default());
+    }
+    if let Value::Object(o) = v {
+        if o.get("__keywords") == Some(&Value::Bool(true)) {
+            return Value::Object(
+                o.iter()
+                    .map(|(k, v)| (k.clone(), decode_filter_string_arg(v)))
+                    .collect(),
+            );
+        }
+    }
+    v.clone()
+}
+
+/// Replacement on UTF-16 units when a replacement argument contains lone surrogates.
+fn replace_with_surrogate_args(input: &Value, args: &[Value]) -> Result<Value> {
+    let hay = crate::value::filter_utf16(input);
+    let from = args.first().map(crate::value::filter_utf16).unwrap_or_default();
+    if args.is_empty() {
+        return Err(crate::errors::RunjucksError::new(
+            "replace filter needs from string",
+        ));
+    }
+    let needle = &args[0];
+    if is_marked_safe(needle) {
+        return Ok(input.clone());
+    }
+    if !matches!(needle, Value::String(_) | Value::Number(_))
+        && !is_internal_filter_string(needle)
+    {
+        let decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
+        return filter_replace_nunjucks(input, &decoded);
+    }
+    let to = args
+        .get(1)
+        .map(crate::js_regex::regex_utf16)
+        .unwrap_or_else(|| "undefined".encode_utf16().collect());
+    let limit = if let Some(v) = args.get(2) {
+        replacement_limit(&[Value::Null, Value::Null, decode_filter_string_arg(v)])
+    } else {
+        usize::MAX
+    };
+    let mut out = Vec::with_capacity(hay.len());
+    if from.is_empty() {
+        // Match the ordinary replacement behavior, which inserts between Unicode scalars.
+        out.extend_from_slice(&to);
+        for chunk in char::decode_utf16(hay.iter().copied()) {
+            match chunk {
+                Ok(c) => out.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+                Err(e) => out.push(e.unpaired_surrogate()),
+            }
+            out.extend_from_slice(&to);
+        }
+    } else {
+        let mut pos = 0;
+        let mut count = 0;
+        while pos < hay.len() {
+            if count < limit && hay[pos..].starts_with(&from) {
+                out.extend_from_slice(&to);
+                pos += from.len();
+                count += 1;
+            } else {
+                out.push(hay[pos]);
+                pos += 1;
+            }
+        }
+    }
+    Ok(crate::value::filter_value_from_utf16(&out, is_marked_safe(input)))
+}
+
+/// Normalize nested encoded builtin arguments while retaining the structure of containers.
+fn normalize_builtin_arg(v: &Value) -> Value {
+    if is_internal_filter_string(v) {
+        if crate::value::has_unpaired_surrogates(v) {
+            return v.clone();
+        }
+        let text = crate::value::decoded_surrogate_string(v).unwrap_or_default();
+        return if is_marked_safe(v) { mark_safe(text) } else { Value::String(text) };
+    }
+    match v {
+        Value::Array(a) if crate::value::contains_internal_encoding(v) => {
+            Value::Array(a.iter().map(normalize_builtin_arg).collect())
+        }
+        Value::Object(o) if crate::value::contains_internal_encoding(v) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), normalize_builtin_arg(v)))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
+fn coerced_builtin_arg(v: &Value) -> Value {
+    if matches!(v, Value::Array(_)) && crate::value::carries_surrogates(v) {
+        crate::value::filter_value_from_utf16(&crate::js_regex::regex_utf16(v), false)
+    } else {
+        normalize_builtin_arg(v)
+    }
+}
+
 pub fn apply_builtin(
     env: &Environment,
     rng: &mut impl Rng,
@@ -1864,6 +2584,334 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    if env.preserve_callback_utf16 {
+        if let Some(f) = env.custom_filters.get(name) {
+            if crate::value::contains_internal_encoding(input)
+                || args.iter().any(crate::value::contains_internal_encoding)
+            {
+                let input = env.callback_value(input.clone());
+                let args: Vec<Value> = args.iter().cloned().map(|v| env.callback_value(v)).collect();
+                return f(&input, &args);
+            }
+        }
+    }
+    if !args.is_empty()
+        && !matches!(name, "default" | "d")
+        && args.iter().any(|a| {
+            !is_internal_filter_string(a)
+                && matches!(a, Value::Array(_) | Value::Object(_))
+                && crate::value::contains_internal_encoding(a)
+        })
+        && !env.custom_filters.contains_key(name)
+    {
+        let normalized: Vec<Value> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if is_internal_filter_string(a) {
+                    return a.clone();
+                }
+                match (name, i) {
+                    // Fill values are stored unchanged.
+                    ("batch" | "slice", 1) | ("int" | "float", 0) => a.clone(),
+                    ("join", 0) | ("join", 1) | ("replace", 1) | ("truncate", 2) => {
+                        coerced_builtin_arg(a)
+                    }
+                    _ => normalize_builtin_arg(a),
+                }
+            })
+            .collect();
+        return apply_builtin_with_args(env, rng, name, input, &normalized);
+    }
+    apply_builtin_with_args(env, rng, name, input, args)
+}
+
+fn apply_builtin_with_args(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if !args.is_empty() {
+        if let Some(f) = env.custom_filters.get(name) {
+            if args.iter().any(crate::value::contains_internal_encoding) {
+                let input = if crate::value::contains_internal_encoding(input) {
+                    crate::value::decode_callback_preserving_safe(input.clone())
+                } else {
+                    input.clone()
+                };
+                let args: Vec<Value> = args
+                    .iter()
+                    .cloned()
+                    .map(crate::value::decode_callback_preserving_safe)
+                    .collect();
+                return f(&input, &args);
+            }
+        }
+    }
+    if !args.is_empty() && args.iter().any(has_filter_string_arg) {
+        let custom = env.custom_filters.contains_key(name);
+        // These filters return some of their arguments unchanged, including encoded values.
+        if !custom && matches!(name, "default" | "d") {
+            return apply_builtin_dispatch(env, rng, name, input, args);
+        }
+        // Selection tests inspect types and UTF-16 identity themselves.
+        if !custom && matches!(name, "select" | "reject") {
+            let mut preserved = args.to_vec();
+            if let Some(test) = preserved.first_mut() {
+                *test = decode_filter_string_arg(test);
+            }
+            return apply_builtin_dispatch(env, rng, name, input, &preserved);
+        }
+
+        if !custom && args.iter().any(crate::value::has_unpaired_surrogates) {
+            if name == "join" {
+                if let Value::Array(items) = input {
+                    let sep = args
+                        .first()
+                        .filter(|v| crate::render_common::is_truthy(v))
+                        .cloned()
+                        .unwrap_or(Value::String(String::new()));
+                    let attr = args
+                        .get(1)
+                        .filter(|v| crate::render_common::is_truthy(v))
+                        .map(|v| value_to_string(&decode_filter_string_arg(v)));
+                    let mut acc: Option<Value> = None;
+                    for it in items {
+                        let piece = match &attr {
+                            Some(a) => get_attr_value_ref(it, a).cloned().unwrap_or(Value::Null),
+                            None => it.clone(),
+                        };
+                        let piece = if is_undefined_value(&piece) || piece.is_null() {
+                            Value::String(String::new())
+                        } else {
+                            piece
+                        };
+                        acc = Some(match acc {
+                            None => crate::value::concat_values(&Value::String(String::new()), &piece),
+                            Some(prev) => crate::value::concat_values(
+                                &crate::value::concat_values(&prev, &sep),
+                                &piece,
+                            ),
+                        });
+                    }
+                    return Ok(acc.unwrap_or_else(|| Value::String(String::new())));
+                }
+            }
+            if name == "replace" {
+                let string_input = matches!(input, Value::String(_) | Value::Number(_))
+                    || is_marked_safe(input)
+                    || crate::value::encoded_output_of(input).is_some()
+                    || crate::value::surrogate_unit_of(input).is_some();
+                if string_input && !args.first().is_some_and(|v| crate::value::regexp_pattern_flags(v).is_some()) {
+                    return replace_with_surrogate_args(input, args);
+                }
+            }
+            if name == "truncate"
+                && args.len() > 2
+                && crate::value::has_unpaired_surrogates(&args[2])
+            {
+                let mut decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
+                decoded[2] = args[2].clone();
+                if crate::value::has_unpaired_surrogates(input) {
+                    if let Some(result) =
+                        apply_filter_preserving_surrogates(env, rng, name, input, &decoded)
+                    {
+                        return result;
+                    }
+                }
+                let input_v = if is_internal_filter_string(input) {
+                    let text = crate::value::decoded_surrogate_string(input).unwrap_or_default();
+                    if is_marked_safe(input) { mark_safe(text) } else { Value::String(text) }
+                } else {
+                    input.clone()
+                };
+                return filter_truncate(&input_v, &decoded);
+            }
+        }
+        let mut decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
+        // Literal replacement ignores non-string needles, including SafeString objects.
+        if !custom && name == "replace" && is_marked_safe(&args[0]) {
+            decoded[0] = args[0].clone();
+        }
+        // Numeric conversion returns its fallback value unchanged.
+        if !custom && matches!(name, "int" | "float") {
+            decoded[0] = args[0].clone();
+            if name == "int" {
+                for (i, arg) in args.iter().enumerate() {
+                    if let Value::Object(kw) = arg {
+                        if kw.get("__keywords") == Some(&Value::Bool(true)) {
+                            if let (Some(original), Value::Object(target)) =
+                                (kw.get("default"), &mut decoded[i])
+                            {
+                                target.insert("default".to_string(), original.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // JSON.stringify ignores object-valued indentation arguments.
+        if !custom && name == "dump" {
+            for (original, target) in args.iter().zip(decoded.iter_mut()) {
+                if is_marked_safe(original) {
+                    *target = normalize_builtin_arg(original);
+                } else if let (Value::Object(kw), Value::Object(values)) = (original, target) {
+                    if kw.get("__keywords") == Some(&Value::Bool(true)) {
+                        for (key, value) in kw {
+                            if is_marked_safe(value) {
+                                values.insert(key.clone(), normalize_builtin_arg(value));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Batch and slice store their fill values unchanged.
+        if !custom && matches!(name, "batch" | "slice") && args.len() > 1 {
+            decoded[1] = args[1].clone();
+        }
+        return apply_builtin_dispatch(env, rng, name, input, &decoded);
+    }
+    apply_builtin_dispatch(env, rng, name, input, args)
+}
+
+fn validate_urlencode_value(v: &Value) -> Result<()> {
+    if crate::value::carries_surrogates(v) {
+        let units = crate::js_regex::regex_utf16(v);
+        if String::from_utf16(&units).is_err() {
+            return Err(RunjucksError::new("URI malformed"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_urlencode_input(input: &Value) -> Result<()> {
+    match input {
+        Value::Array(pairs) => {
+            for pair in pairs {
+                match pair {
+                    Value::Array(kv) => {
+                        for v in kv.iter().take(2) {
+                            validate_urlencode_value(v)?;
+                        }
+                    }
+                    // A SafeString is an object without indexed elements.
+                    _ if is_marked_safe(pair) => {}
+                    _ if is_internal_filter_string(pair) || matches!(pair, Value::String(_)) =>
+                    {
+                        if crate::js_regex::regex_utf16(pair)
+                            .iter()
+                            .take(2)
+                            .any(|u| (0xD800..=0xDFFF).contains(u))
+                        {
+                            return Err(RunjucksError::new("URI malformed"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ if crate::value::carries_surrogates(input) => {
+            // Nunjucks encodes a SafeString as an object, but its contents
+            // must still be valid UTF-16.
+            validate_urlencode_value(input)?;
+        }
+        Value::Object(o) if !is_marked_safe(input) => {
+            if o.contains_key(crate::value::RJ_UNDEFINED) {
+                return Ok(());
+            }
+            for v in o.values() {
+                validate_urlencode_value(v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_builtin_dispatch(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if name == "urlencode"
+        && env.custom_filters.get(name).is_none()
+        && (matches!(input, Value::Array(_)) || crate::value::contains_internal_encoding(input))
+    {
+        validate_urlencode_input(input)?;
+    }
+    // join(sep, attribute) reads values stored inside object elements.
+    let joined_attribute_is_encoded = name == "join"
+        && args.len() > 1
+        && !SKIP_SURROGATE.with(|f| f.get())
+        && match input {
+            Value::Array(items) => {
+                let attr = value_to_string(&args[1]);
+                items
+                    .iter()
+                    .any(|item| crate::value::carries_surrogates(&get_attr_value_ref(item, &attr).cloned().unwrap_or(Value::Null)))
+            }
+            _ => false,
+        };
+    if !SKIP_SURROGATE.with(|f| f.get())
+        && (crate::value::carries_surrogates(input) || joined_attribute_is_encoded)
+        && env.custom_filters.get(name).is_none()
+    {
+        return apply_surrogate_filter(env, rng, name, input, args);
+    }
+    // Arrays may hold encoded captures nested inside ordinary objects, which
+    // `carries_surrogates` does not descend into; detect those recursively so custom
+    // filters always receive decoded strings.
+    if matches!(input, Value::Array(_)) && crate::value::contains_internal_encoding(input) {
+        if let Some(f) = env.custom_filters.get(name) {
+            let decoded = crate::value::decode_callback_preserving_safe(input.clone());
+            return f(&decoded, args);
+        }
+    }
+    // Builtin `urlencode` on a query dictionary reads each value; decode captured
+    // strings stored in it so they are URL-encoded instead of stringified as objects.
+    if name == "urlencode" && env.custom_filters.get(name).is_none() {
+        if let Value::Object(obj) = input {
+            if crate::value::encoded_output_of(input).is_none()
+                && crate::value::surrogate_unit_of(input).is_none()
+                && !is_marked_safe(input)
+                && obj.values().any(crate::value::contains_internal_encoding)
+            {
+                let decoded = crate::value::decode_custom_filter_value(input.clone());
+                return apply_builtin(env, rng, name, &decoded, args);
+            }
+        }
+    }
+    if let Value::Object(obj) = input {
+        if crate::value::encoded_output_of(input).is_none()
+            && crate::value::surrogate_unit_of(input).is_none()
+        {
+            if let Some(f) = env.custom_filters.get(name) {
+                if obj.values().any(crate::value::contains_internal_encoding) {
+                    let decoded = crate::value::decode_callback_preserving_safe(input.clone());
+                    return f(&decoded, args);
+                }
+            }
+        }
+    }
+    if is_marked_safe(input)
+        && is_internal_filter_string(input)
+        && env.custom_filters.contains_key(name)
+    {
+        let f = &env.custom_filters[name];
+        return f(&env.callback_value(input.clone()), args);
+    }
+    if let Some(decoded) = crate::value::decoded_surrogate_string(input).filter(|_| {
+        !(SKIP_SURROGATE.with(|f| f.get()) && matches!(input, Value::Array(_)))
+    }) {
+        // Custom filters receive the decoded text.
+        let decoded = Value::String(decoded);
+        return apply_builtin(env, rng, name, &decoded, args);
+    }
     if let Some(f) = env.custom_filters.get(name) {
         return f(input, args);
     }

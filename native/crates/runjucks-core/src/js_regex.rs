@@ -214,11 +214,19 @@ impl JsRegex {
     }
 
     fn replace(&self, hay: &str, replacement: &str, last_index: &mut usize) -> String {
-        let text = utf16(hay);
+        let out = self.replace_utf16(utf16(hay), utf16(replacement), last_index);
+        String::from_utf16_lossy(&out)
+    }
+
+    fn replace_utf16(
+        &self,
+        text: Vec<u16>,
+        replacement: Vec<u16>,
+        last_index: &mut usize,
+    ) -> Vec<u16> {
         if self.global {
             *last_index = 0;
         }
-        let replacement = utf16(replacement);
         let mut out: Vec<u16> = Vec::with_capacity(text.len());
         let mut end = 0usize;
         let mut matched = false;
@@ -235,10 +243,10 @@ impl JsRegex {
             }
         }
         if !matched {
-            return hay.to_string();
+            return text;
         }
         out.extend_from_slice(&text[end..]);
-        String::from_utf16_lossy(&out)
+        out
     }
 }
 
@@ -335,16 +343,34 @@ fn store_index(state: &mut RenderState<'_>, v: &Value, index: usize) {
     }
 }
 
+pub(crate) fn regex_utf16(v: &Value) -> Vec<u16> {
+    if let Value::Array(items) = v {
+        let mut out = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(b',' as u16);
+            }
+            if !item.is_null() && !crate::value::is_undefined_value(item) {
+                out.extend(regex_utf16(item));
+            }
+        }
+        out
+    } else {
+        crate::value::filter_utf16(v)
+    }
+}
+
 pub(crate) fn test_value(state: &mut RenderState<'_>, v: &Value, args: &[Value]) -> Result<Value> {
     let (pattern, flags) = crate::value::regexp_pattern_flags(v)
         .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
     let re = compiled(&pattern, &flags)?;
-    let s = args
-        .first()
-        .map(crate::value::js_to_string)
-        .unwrap_or_else(|| "undefined".to_string());
+    let text = match args.first() {
+        Some(v) if crate::value::carries_surrogates(v) => regex_utf16(v),
+        Some(v) => utf16(&crate::value::js_to_string(v)),
+        None => utf16("undefined"),
+    };
     let mut index = take_index(state, v);
-    let matched = re.exec(&utf16(&s), &mut index).is_some();
+    let matched = re.exec(&text, &mut index).is_some();
     store_index(state, v, index);
     Ok(Value::Bool(matched))
 }
@@ -377,10 +403,15 @@ pub(crate) fn replace_value(
     let (pattern, flags) = crate::value::regexp_pattern_flags(from)?;
     Some((|| {
         let re = compiled(&pattern, &flags)?;
-        let hay = match input {
-            Value::String(s) => s.clone(),
+        let hay: Vec<u16> = match input {
+            Value::String(s) => utf16(s),
+            _ if crate::value::encoded_output_of(input).is_some()
+                || crate::value::surrogate_unit_of(input).is_some() =>
+            {
+                crate::value::filter_utf16(input)
+            }
             _ if crate::value::is_marked_safe(input) => {
-                crate::value::value_to_string_raw(input).into_owned()
+                utf16(&crate::value::value_to_string_raw(input))
             }
             _ => {
                 return Err(RunjucksError::new(
@@ -390,14 +421,20 @@ pub(crate) fn replace_value(
         };
         let replacement = args
             .get(1)
-            .map(crate::value::js_to_string)
-            .unwrap_or_else(|| "undefined".to_string());
+            .map(|v| {
+                if crate::value::carries_surrogates(v) {
+                    regex_utf16(v)
+                } else {
+                    utf16(&crate::value::js_to_string(v))
+                }
+            })
+            .unwrap_or_else(|| utf16("undefined"));
         let mut index = state.as_deref().map(|s| take_index(s, from)).unwrap_or(0);
-        let out = re.replace(&hay, &replacement, &mut index);
+        let out = re.replace_utf16(hay, replacement, &mut index);
         if let Some(state) = state {
             store_index(state, from, index);
         }
-        Ok(Value::String(out))
+        Ok(crate::value::filter_value_from_utf16(&out, false))
     })())
 }
 

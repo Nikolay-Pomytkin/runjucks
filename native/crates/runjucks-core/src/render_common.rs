@@ -41,8 +41,154 @@ pub fn is_truthy(v: &Value) -> bool {
     }
 }
 
+fn comparison_string_like(v: &Value) -> bool {
+    v.is_string()
+        || crate::value::surrogate_unit_of(v).is_some()
+        || crate::value::encoded_output_of(v).is_some()
+        || crate::value::is_marked_safe(v)
+}
+
+fn comparison_container(v: &Value) -> bool {
+    is_object_like(v) && !comparison_string_like(v)
+}
+
+fn comparison_utf16(v: &Value) -> Vec<u16> {
+    if let Value::Array(items) = v {
+        let mut out = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(b',' as u16);
+            }
+            if !item.is_null() && !is_undefined_value(item) {
+                out.extend(comparison_utf16(item));
+            }
+        }
+        out
+    } else {
+        crate::value::filter_utf16(v)
+    }
+}
+
+fn surrogate_strict_eq(left: &Value, right: &Value) -> bool {
+    let primitive = |v: &Value| {
+        !crate::value::is_marked_safe(v)
+            && (v.is_string()
+                || crate::value::surrogate_unit_of(v).is_some()
+                || crate::value::encoded_output_of(v).is_some())
+    };
+    if primitive(left) || primitive(right) {
+        return primitive(left)
+            && primitive(right)
+            && comparison_utf16(left) == comparison_utf16(right);
+    }
+    match (left, right) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| surrogate_strict_eq(x, y))
+        }
+        (Value::Object(a), Value::Object(b))
+            if comparison_container(left) && comparison_container(right) =>
+        {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, x)| b.get(k).is_some_and(|y| surrogate_strict_eq(x, y)))
+        }
+        _ => js_strict_eq(left, right),
+    }
+}
+
+fn surrogate_loose_eq(left: &Value, right: &Value) -> bool {
+    if is_undef_or_null(left) || is_undef_or_null(right) {
+        return is_undef_or_null(left) && is_undef_or_null(right);
+    }
+    let lc = comparison_container(left);
+    let rc = comparison_container(right);
+    if lc && rc {
+        return surrogate_strict_eq(left, right);
+    }
+    let textual = |v: &Value| comparison_string_like(v) || comparison_container(v);
+    if textual(left) && textual(right) {
+        return comparison_utf16(left) == comparison_utf16(right);
+    }
+    false
+}
+
+fn contains_utf16(haystack: &[u16], needle: &[u16]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Comparison operators with JavaScript semantics (Nunjucks compiles them to JS operators).
 pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
+    // Unpaired UTF-16 units must be compared directly: mapping them to private-use
+    // characters would make them indistinguishable from genuine private-use text.
+    if crate::value::has_unpaired_surrogates(left) || crate::value::has_unpaired_surrogates(right)
+    {
+        let relational = || {
+            let textual = |v: &Value| comparison_string_like(v) || comparison_container(v);
+            if textual(left) && textual(right) {
+                Some(comparison_utf16(left).cmp(&comparison_utf16(right)))
+            } else {
+                // A string containing an unpaired surrogate cannot be converted to a number.
+                None
+            }
+        };
+        return match op {
+            CompareOp::Eq => surrogate_loose_eq(left, right),
+            CompareOp::StrictEq => surrogate_strict_eq(left, right),
+            CompareOp::Ne => !surrogate_loose_eq(left, right),
+            CompareOp::StrictNe => !surrogate_strict_eq(left, right),
+            CompareOp::Lt => relational() == Some(Ordering::Less),
+            CompareOp::Gt => relational() == Some(Ordering::Greater),
+            CompareOp::Le => matches!(relational(), Some(Ordering::Less | Ordering::Equal)),
+            CompareOp::Ge => matches!(relational(), Some(Ordering::Greater | Ordering::Equal)),
+        };
+    }
+    let encoded_array = |v: &Value| v.is_array() && crate::value::carries_surrogates(v);
+    if (left.is_array() || right.is_array())
+        && !matches!(op, CompareOp::StrictEq | CompareOp::StrictNe)
+        && (encoded_array(left) || encoded_array(right))
+    {
+        // Loose equality between two containers retains structural equality. Otherwise,
+        // arrays are coerced to strings, which must represent any captured strings inside.
+        let structural = matches!(op, CompareOp::Eq | CompareOp::Ne)
+            && comparison_container(left)
+            && comparison_container(right);
+        let nullish = matches!(op, CompareOp::Eq | CompareOp::Ne)
+            && (is_undef_or_null(left) || is_undef_or_null(right));
+        if !structural && !nullish {
+            let coerce = |v: &Value| -> Option<Value> {
+                encoded_array(v)
+                    .then(|| crate::value::filter_value_from_utf16(&comparison_utf16(v), false))
+            };
+            let l = coerce(left);
+            let r = coerce(right);
+            return compare_values(l.as_ref().unwrap_or(left), op, r.as_ref().unwrap_or(right));
+        }
+    }
+    if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
+        let strict = matches!(op, CompareOp::StrictEq | CompareOp::StrictNe);
+        // A safe (SafeString) wrapper is an object: strict equality never equates it with a
+        // primitive string, even when its contents are output-encoded.
+        let strict_safe = |v: &Value| strict && crate::value::is_marked_safe(v);
+        let l = if strict_safe(left) {
+            None
+        } else {
+            crate::value::normalize_surrogate_compare(left)
+        };
+        let r = if strict_safe(right) {
+            None
+        } else {
+            crate::value::normalize_surrogate_compare(right)
+        };
+        if l.is_some() || r.is_some() {
+            let l = l.as_ref().unwrap_or(left);
+            let r = r.as_ref().unwrap_or(right);
+            return compare_values(l, op, r);
+        }
+        if strict && (crate::value::is_marked_safe(left) || crate::value::is_marked_safe(right)) {
+            let eq = js_strict_eq(left, right);
+            return if matches!(op, CompareOp::StrictEq) { eq } else { !eq };
+        }
+    }
     match op {
         CompareOp::Eq => js_loose_eq(left, right),
         CompareOp::StrictEq => js_strict_eq(left, right),
@@ -122,7 +268,19 @@ pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
         (Value::String(a), Value::String(b)) => a == b,
-        _ => false,
+        _ => {
+            let encoded = |v: &Value| {
+                crate::value::surrogate_unit_of(v).is_some()
+                    || (crate::value::encoded_output_of(v).is_some()
+                        && !crate::value::is_marked_safe(v))
+            };
+            if encoded(elem) || encoded(key) {
+                let string = |v: &Value| matches!(v, Value::String(_)) || encoded(v);
+                string(elem) && string(key) && comparison_utf16(elem) == comparison_utf16(key)
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -130,13 +288,51 @@ pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
 /// substring (needle coerced with ToString), object key (coerced with ToString, plus
 /// `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if let Value::Array(items) = container {
+        return Ok(items.iter().any(|item| js_in_array_eq(item, key)));
+    }
+    if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
+        if crate::value::has_unpaired_surrogates(key)
+            || crate::value::has_unpaired_surrogates(container)
+            || matches!(key, Value::Array(a) if a.iter().any(crate::value::has_unpaired_surrogates))
+        {
+            if comparison_string_like(container) {
+                return Ok(contains_utf16(
+                    &comparison_utf16(container),
+                    &comparison_utf16(key),
+                ));
+            }
+            if container.is_object() && !is_undefined_value(container) {
+                // Ordinary object keys are valid Unicode and cannot contain unpaired surrogates.
+                return Ok(false);
+            }
+        }
+    }
+    if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
+        // String and object membership coerce the key to a string, including arrays.
+        let k = if key.is_array() {
+            if crate::value::carries_surrogates(key) {
+                Some(crate::value::filter_value_from_utf16(
+                    &comparison_utf16(key),
+                    false,
+                ))
+            } else {
+                None
+            }
+        } else {
+            crate::value::normalize_surrogate_compare(key)
+        };
+        let c = crate::value::normalize_surrogate_compare(container);
+        if k.is_some() || c.is_some() {
+            return eval_in(k.as_ref().unwrap_or(key), c.as_ref().unwrap_or(container));
+        }
+    }
     if is_undefined_value(container) || crate::value::nonfinite_kind(container).is_some() {
         return Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
         ));
     }
     match container {
-        Value::Array(a) => Ok(a.iter().any(|v| js_in_array_eq(v, key))),
         Value::String(s) => {
             let frag = crate::value::js_to_string(key);
             Ok(s.contains(&frag))
@@ -297,6 +493,43 @@ pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Ve
 }
 
 /// Converts a `Value` to an `Iterable`.
+/// UTF-16 code units of a string (or marked-safe string), as Nunjucks iterates strings.
+fn string_units_for_loop(v: &Value) -> Option<Vec<Value>> {
+    if let Some(units) = crate::value::encoded_units(v) {
+        return Some(units);
+    }
+    // A lone surrogate unit yielded by string iteration is itself a one-unit string.
+    if crate::value::surrogate_unit_of(v).is_some() {
+        return Some(vec![v.clone()]);
+    }
+    let s: String = match v {
+        Value::String(s) => s.clone(),
+        Value::Object(_) if crate::value::is_marked_safe(v) => crate::value::js_to_string(v),
+        _ => return None,
+    };
+    let units: Vec<u16> = s.encode_utf16().collect();
+    Some(units.into_iter().map(crate::value::utf16_unit_value).collect())
+}
+
+/// Like iterable_from_value, but also iterates strings the way Nunjucks for loops do:
+/// a single loop variable receives each UTF-16 code unit; multiple variables receive
+/// (index, unit) pairs (for-in over a string yields index keys).
+pub fn iterable_from_value_for(v: Value, multi: bool) -> Iterable {
+    if let Some(units) = string_units_for_loop(&v) {
+        if multi {
+            return Iterable::Pairs(
+                units
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, u)| (i.to_string(), u))
+                    .collect(),
+            );
+        }
+        return Iterable::Rows(units);
+    }
+    iterable_from_value(v)
+}
+
 pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
@@ -645,6 +878,10 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     rev_names: &[&str],
 ) -> Result<Value> {
     for n in rev_names {
+        if crate::value::carries_surrogates(current.as_ref()) {
+            current = Cow::Owned(crate::filters::apply_surrogate_chain_step(n, current.as_ref())?);
+            continue;
+        }
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
             "upper" => {
@@ -771,6 +1008,14 @@ pub fn push_builtin_filter_chain_output(
         return Ok(());
     }
 
+    if crate::value::carries_surrogates(input) {
+        let mut current = input.clone();
+        for n in rev_names {
+            current = crate::filters::apply_surrogate_chain_step(n, &current)?;
+        }
+        crate::value::push_value_for_output(out, &current, autoescape);
+        return Ok(());
+    }
     let mut result_safe = crate::value::is_marked_safe(input);
     let mut cur: Cow<'_, str> = match (rev_names[0], input) {
         // Nunjucks normalizes false to '' for upper/lower/capitalize/title.
@@ -827,7 +1072,7 @@ pub fn push_builtin_filter_chain_output(
     if autoescape && !result_safe {
         crate::filters::push_escaped_html(out, cur.as_ref());
     } else {
-        out.push_str(cur.as_ref());
+        crate::value::push_genuine_output(out, cur.as_ref());
     }
     Ok(())
 }
@@ -1054,6 +1299,18 @@ pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
     false
 }
 
+/// Strict equality for `{% switch %}` case matching, treating output-encoded captures as
+/// the primitive strings they represent while keeping SafeString wrappers as objects.
+pub fn switch_strict_eq(left: &Value, right: &Value) -> bool {
+    if crate::value::is_marked_safe(left) || crate::value::is_marked_safe(right) {
+        return js_strict_eq(left, right);
+    }
+    if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
+        return surrogate_strict_eq(left, right);
+    }
+    js_strict_eq(left, right)
+}
+
 /// JavaScript strict equality for JSON-shaped values (objects/arrays structural).
 pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
     if is_undefined_value(left) || is_undefined_value(right) {
@@ -1085,6 +1342,9 @@ pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript +: string concatenation when either primitive is a string, otherwise numeric addition.
 pub fn js_add(a: &Value, b: &Value) -> Value {
+    if let Some(v) = crate::value::add_surrogate_values(a, b) {
+        return v;
+    }
     let pa = to_primitive(a);
     let pb = to_primitive(b);
     if matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {
@@ -1206,6 +1466,12 @@ fn canonical_index(k: &str) -> Option<usize> {
 /// (so `arr[-1]`, `arr[1.5]` are `undefined`) plus `length`; objects look up the string key
 /// (so `o[-1]` reads `o["-1"]`).
 pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
+    if crate::value::carries_surrogates(key) {
+        let Some(decoded) = crate::value::encoded_property_key(key) else {
+            return crate::value::undefined_value();
+        };
+        return js_member_lookup(base, &Value::String(decoded));
+    }
     use crate::value::undefined_value;
     if is_undefined_value(base) || base.is_null() {
         return undefined_value();
@@ -1237,6 +1503,25 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
                 .unwrap_or_else(undefined_value)
         }
         Value::Object(o) => {
+            if crate::value::encoded_output_of(base).is_some()
+                || crate::value::surrogate_unit_of(base).is_some()
+            {
+                let k = crate::value::js_to_string(key);
+                if k == "length" {
+                    return json!(crate::value::filter_utf16(base).len());
+                }
+                let Some(i) = canonical_index(&k) else {
+                    return undefined_value();
+                };
+                if let Some(u) = crate::value::surrogate_unit_of(base) {
+                    return if i == 0 {
+                        crate::value::utf16_unit_value(u)
+                    } else {
+                        undefined_value()
+                    };
+                }
+                return crate::value::encoded_index(base, i).unwrap_or_else(undefined_value);
+            }
             if let Some(safe_s) = o.get(crate::value::RJ_SAFE).and_then(|x| x.as_str()) {
                 return js_member_lookup(&Value::String(safe_s.to_string()), key);
             }
@@ -1254,6 +1539,12 @@ pub fn js_member_lookup_in_state(
     base: &Value,
     key: &Value,
 ) -> Value {
+    if crate::value::carries_surrogates(key) {
+        let Some(decoded) = crate::value::encoded_property_key(key) else {
+            return crate::value::undefined_value();
+        };
+        return js_member_lookup_in_state(state, base, &Value::String(decoded));
+    }
     if crate::value::module_ns_index(base).is_some() {
         let k = crate::value::js_to_string(key);
         return crate::renderer::namespace_member(state, base, &k)

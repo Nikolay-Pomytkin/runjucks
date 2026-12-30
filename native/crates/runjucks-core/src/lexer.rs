@@ -775,12 +775,14 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
     }
 
     /// A raw/verbatim opening '-' strip only affects text directly after the raw end tag.
-    fn cancel_nonadjacent_raw_strip(&mut self) {
-        if self.strip_only_adjacent_text {
-            self.strip_only_adjacent_text = false;
-            self.strip_leading_next_text = false;
-        }
+    /// A `-` strip only affects text directly after the tag that requested it; any intervening
+    /// tag, variable, or comment cancels it (Nunjucks applies it to the next token only when
+    /// that token is data).
+    fn cancel_nonadjacent_strip(&mut self) {
+        self.strip_only_adjacent_text = false;
+        self.strip_leading_next_text = false;
     }
+
 
     /// Apply only the `trimBlocks` newline removal (not `-%}` leading-whitespace stripping).
     fn apply_trim_blocks_newline(&mut self, text: &mut String) {
@@ -875,12 +877,12 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     return Ok(Some(Token::Text(text)));
                 }
                 Some((0, OpenKind::Comment { .. })) => {
-                    self.cancel_nonadjacent_raw_strip();
+                    self.cancel_nonadjacent_strip();
                     self.skip_comment()?;
                     continue;
                 }
                 Some((0, OpenKind::Tag { .. })) => {
-                    self.cancel_nonadjacent_raw_strip();
+                    self.cancel_nonadjacent_strip();
                     let tag_start = self.position;
                     let (body, own_trim_close) = self.consume_tag_at_position()?;
                     self.record_start(tag_start);
@@ -902,7 +904,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     return Ok(Some(Token::Tag(body)));
                 }
                 Some((0, OpenKind::Var { trim_open })) => {
-                    self.cancel_nonadjacent_raw_strip();
+                    self.cancel_nonadjacent_strip();
                     let start = self.position;
                     let t = self.consume_variable(trim_open)?;
                     self.record_start(start);

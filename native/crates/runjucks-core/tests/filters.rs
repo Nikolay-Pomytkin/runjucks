@@ -418,3 +418,11 @@ fn float_filter_applies_default_to_nan_and_preserves_infinity() {
         "7|[]|Infinity|-Infinity"
     );
 }
+
+#[test]
+fn escape_html_returns_plain_text_for_private_use_and_control_characters() {
+    assert_eq!(
+        escape_html("\u{E000}<\u{1}\u{2}&"),
+        "\u{E000}&lt;\u{1}\u{2}&amp;"
+    );
+}

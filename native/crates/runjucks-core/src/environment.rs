@@ -173,6 +173,7 @@ pub struct Environment {
     /// Custom delimiter strings (Nunjucks `tags` key in `configure`). `None` uses default delimiters.
     pub tags: Option<Tags>,
     pub(crate) custom_filters: HashMap<String, CustomFilter>,
+    pub(crate) preserve_callback_utf16: bool,
     pub(crate) custom_tests: HashMap<String, CustomTest>,
     /// Nunjucks `addGlobal` with a callable (Node: JS function; tests: [`Environment::add_global_callable`]).
     pub(crate) custom_globals: HashMap<String, CustomGlobalFn>,
@@ -332,6 +333,7 @@ impl Default for Environment {
             lstrip_blocks: false,
             tags: None,
             custom_filters: HashMap::new(),
+            preserve_callback_utf16: false,
             custom_tests: HashMap::new(),
             custom_globals: HashMap::new(),
             extension_tags: HashMap::new(),
@@ -349,6 +351,69 @@ impl Default for Environment {
 }
 
 impl Environment {
+    /// Retain unpaired UTF-16 units for host bindings that support JavaScript strings.
+    #[doc(hidden)]
+    pub fn enable_utf16_callbacks(&mut self) {
+        self.preserve_callback_utf16 = true;
+    }
+
+    pub(crate) fn callback_value(&self, v: Value) -> Value {
+        if self.preserve_callback_utf16 {
+            crate::value::preserve_custom_filter_value(v)
+        } else {
+            crate::value::decode_callback_preserving_safe(v)
+        }
+    }
+
+    pub(crate) fn callback_extension_context(&self, ctx: Map<String, Value>) -> Value {
+        if !self.preserve_callback_utf16 {
+            return crate::value::decode_extension_context(ctx);
+        }
+        fn retain(original: &Value, decoded: &mut Value) {
+            if crate::value::has_unpaired_surrogates(original) {
+                *decoded = original.clone();
+                return;
+            }
+            match (original, decoded) {
+                (Value::Array(a), Value::Array(b)) => {
+                    for (x, y) in a.iter().zip(b.iter_mut()) {
+                        retain(x, y);
+                    }
+                }
+                (Value::Object(a), Value::Object(b)) => {
+                    for (k, x) in a {
+                        if let Some(y) = b.get_mut(k) {
+                            retain(x, y);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let affected = ctx.values().any(crate::value::contains_internal_encoding);
+        if !affected {
+            return crate::value::decode_extension_context(ctx);
+        }
+        let original = Value::Object(ctx.clone());
+        let mut decoded = crate::value::decode_extension_context(ctx);
+        retain(&original, &mut decoded);
+        decoded
+    }
+
+    pub(crate) fn callback_global_args(
+        &self,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+    ) -> (Vec<Value>, Vec<(String, Value)>) {
+        (
+            args.into_iter().map(|v| self.callback_value(v)).collect(),
+            kwargs
+                .into_iter()
+                .map(|(k, v)| (k, self.callback_value(v)))
+                .collect(),
+        )
+    }
+
     fn current_parse_signature(&self) -> ParseSignature {
         let mut bindings: Vec<_> = self
             .extension_tags
@@ -581,7 +646,7 @@ impl Environment {
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
             .map_err(|e| with_render_template_name(&state.stack, path, e));
         state.clear_root_template();
-        out
+        out.map(crate::value::decode_surrogate_markers)
     }
 
     /// Asynchronously renders a parsed template, optionally anchored to an explicit path.
@@ -613,6 +678,7 @@ impl Environment {
         }
         .await
         .map_err(|e| with_render_template_name(&state.stack, path, e))
+        .map(crate::value::decode_surrogate_markers)
     }
 
     /// Registers or replaces a global value (Nunjucks `addGlobal`). Names still lose to template context keys with the same name.
@@ -776,6 +842,130 @@ impl Environment {
         test_name: &str,
         value: &Value,
         arg_vals: &[Value],
+    ) -> Result<bool> {
+        use serde_json::Value;
+        fn internal(v: &Value) -> bool {
+            crate::value::encoded_output_of(v).is_some()
+                || crate::value::surrogate_unit_of(v).is_some()
+        }
+        fn normalize(v: &Value) -> Value {
+            if internal(v) {
+                let decoded = crate::value::decoded_surrogate_string(v).unwrap_or_default();
+                if is_marked_safe(v) {
+                    crate::value::mark_safe(decoded)
+                } else {
+                    Value::String(decoded)
+                }
+            } else {
+                v.clone()
+            }
+        }
+        let is_primitive = |v: &Value| {
+            v.is_string()
+                || crate::value::surrogate_unit_of(v).is_some()
+                || (crate::value::encoded_output_of(v).is_some() && !is_marked_safe(v))
+        };
+        if self.custom_tests.contains_key(test_name)
+            && !matches!(
+                test_name,
+                "null" | "none" | "undefined" | "escaped" | "falsy" | "truthy" | "number"
+                    | "string" | "lower" | "upper" | "callable" | "defined" | "odd" | "even"
+                    | "divisibleby" | "greaterthan" | "gt" | "lessthan" | "lt" | "ge" | "le"
+                    | "iterable" | "mapping"
+            )
+            && (crate::value::contains_internal_encoding(value)
+                || arg_vals
+                    .iter()
+                    .any(crate::value::contains_internal_encoding))
+        {
+            let decoded = self.callback_value(value.clone());
+            let args: Vec<Value> = arg_vals
+                .iter()
+                .cloned()
+                .map(|v| self.callback_value(v))
+                .collect();
+            return self.eval_user_is_test(test_name, &decoded, &args);
+        }
+        let affected = internal(value) || arg_vals.iter().any(internal);
+        if !affected {
+            return self.apply_is_test_normalized(test_name, value, arg_vals);
+        }
+        match test_name {
+            "equalto" | "eq" | "sameas" => {
+                return Ok(match arg_vals.first() {
+                    Some(a) if is_primitive(value) || (is_primitive(a) && internal(a)) => {
+                        is_primitive(value)
+                            && is_primitive(a)
+                            && crate::value::filter_utf16(value) == crate::value::filter_utf16(a)
+                    }
+                    Some(a) => equalto_sameas_pair(&normalize(value), &normalize(a), false),
+                    None => false,
+                });
+            }
+            "ne" => {
+                return Ok(match arg_vals.first() {
+                    Some(a)
+                        if crate::value::has_unpaired_surrogates(value)
+                            || crate::value::has_unpaired_surrogates(a) =>
+                    {
+                        !(is_primitive(value)
+                            && is_primitive(a)
+                            && crate::value::filter_utf16(value) == crate::value::filter_utf16(a))
+                    }
+                    Some(a) => !crate::render_common::js_strict_eq(&normalize(value), &normalize(a)),
+                    None => !is_undefined_value(value),
+                });
+            }
+            _ => {}
+        }
+        if self.custom_tests.contains_key(test_name)
+            && !matches!(
+                test_name,
+                "null" | "none" | "undefined" | "escaped" | "falsy" | "truthy" | "number"
+                    | "string" | "lower" | "upper" | "callable" | "defined" | "odd" | "even"
+                    | "divisibleby" | "greaterthan" | "gt" | "lessthan" | "lt" | "ge" | "le"
+                    | "iterable" | "mapping"
+            )
+        {
+            let decoded = self.callback_value(value.clone());
+            let args: Vec<Value> = arg_vals
+                .iter()
+                .cloned()
+                .map(|v| self.callback_value(v))
+                .collect();
+            return self.eval_user_is_test(test_name, &decoded, &args);
+        }
+        if matches!(
+            test_name,
+            "greaterthan" | "gt" | "lessthan" | "lt" | "ge" | "le"
+        ) && (crate::value::has_unpaired_surrogates(value)
+            || arg_vals
+                .iter()
+                .any(|a| crate::value::has_unpaired_surrogates(a)
+                    || (a.is_array() && crate::value::contains_internal_encoding(a))))
+        {
+            let preserve = |v: &Value| {
+                if crate::value::has_unpaired_surrogates(v)
+                    || (v.is_array() && crate::value::contains_internal_encoding(v))
+                {
+                    v.clone()
+                } else {
+                    normalize(v)
+                }
+            };
+            let args: Vec<Value> = arg_vals.iter().map(preserve).collect();
+            return self.apply_is_test_normalized(test_name, &preserve(value), &args);
+        }
+        let value = normalize(value);
+        let args: Vec<Value> = arg_vals.iter().map(normalize).collect();
+        self.apply_is_test_normalized(test_name, &value, &args)
+    }
+
+    fn apply_is_test_normalized(
+        &self,
+        test_name: &str,
+        value: &serde_json::Value,
+        arg_vals: &[serde_json::Value],
     ) -> Result<bool> {
         match test_name {
             "equalto" | "eq" | "sameas" => Ok(match arg_vals.first() {
@@ -947,7 +1137,7 @@ impl Environment {
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
             .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.clear_root_template();
-        out
+        out.map(crate::value::decode_surrogate_markers)
     }
 
     pub fn render_template(&self, name: &str, context: Value) -> Result<String> {
@@ -1020,7 +1210,7 @@ impl Environment {
         .await
         .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.pop_template();
-        out
+        out.map(crate::value::decode_surrogate_markers)
     }
 }
 

@@ -124,9 +124,11 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
 
 fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
-        Node::Text(_) | Node::MacroDef(_) => false,
+        Node::Text(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
-        Node::Set { .. }
+        // Macro definitions write bindings, so the enclosing macro needs its own scope.
+        Node::MacroDef(_)
+        | Node::Set { .. }
         | Node::Include { .. }
         | Node::Import { .. }
         | Node::FromImport { .. }
@@ -712,15 +714,7 @@ async fn render_caller_invocation_scoped_async(
     state.super_visible.push(frame.super_visible.unwrap_or(1));
     stack.enter_caller_import_scope();
     if frame.params.is_empty() {
-        if !positional.is_empty() || !kwargs.is_empty() {
-            state.super_visible.pop();
-            state.pop_lex_macros();
-            state.lex_macros = saved_lex_macros;
-            stack.end_caller_sync();
-            stack.pop_frame();
-            stack.leave_caller_import_scope();
-            return Err(RunjucksError::new("`caller()` takes no arguments"));
-        }
+        // Nunjucks ignores extra arguments to caller() without parameters.
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
         let res = render_children_async(env, state, &frame.body, stack).await;

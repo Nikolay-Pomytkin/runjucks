@@ -369,9 +369,8 @@ fn eval_pure_sync_deep(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(&eval_pure_sync(
-                        env, state, left, stack,
-                    )?));
+                    let first = eval_pure_sync(env, state, left, stack)?;
+                    let mut acc = crate::value::concat_values(&first, &Value::String(String::new()));
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e)
@@ -389,9 +388,7 @@ fn eval_pure_sync_deep(
                 }
                 let a = eval_pure_sync(env, state, left, stack)?;
                 let b = eval_pure_sync(env, state, right, stack)?;
-                let mut s = crate::value::js_to_string(&a);
-                s.push_str(&crate::value::js_to_string(&b));
-                Ok(Value::String(s))
+                Ok(crate::value::concat_values(&a, &b))
             }
             BinOp::Sub => sync_binary_pair(env, state, stack, left, right, |a, b| {
                 Ok(json_num(js_to_number(a) - js_to_number(b)))
@@ -808,9 +805,8 @@ async fn eval_to_value_inner(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(
-                        &eval_to_value_async(env, state, left, stack).await?,
-                    ));
+                    let first = eval_to_value_async(env, state, left, stack).await?;
+                    let mut acc = crate::value::concat_values(&first, &Value::String(String::new()));
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -831,9 +827,7 @@ async fn eval_to_value_inner(
                 } else {
                     let a = eval_to_value_async(env, state, left, stack).await?;
                     let b = eval_to_value_async(env, state, right, stack).await?;
-                    let mut s = crate::value::js_to_string(&a);
-                    s.push_str(&crate::value::js_to_string(&b));
-                    Ok(Value::String(s))
+                    Ok(crate::value::concat_values(&a, &b))
                 }
             }
             BinOp::Sub => {
@@ -1100,6 +1094,18 @@ async fn eval_to_value_inner(
                     }
                 }
             }
+            let mut preevaluated_base: Option<Value> = None;
+            if attr == "current" {
+                let b = eval_to_value_async(env, state, base, stack).await?;
+                if let Some(id) = parse_cycler_id(&b) {
+                    return Ok(state
+                        .cyclers
+                        .get(id)
+                        .map(|c| c.current())
+                        .unwrap_or(Value::Null));
+                }
+                preevaluated_base = Some(b);
+            }
             if let Expr::Variable(ns) = base.as_ref() {
                 if state.macro_namespaces.contains_key(ns)
                     || state.macro_namespace_values.contains_key(ns)
@@ -1143,7 +1149,10 @@ async fn eval_to_value_inner(
                     return Ok(cur.into_owned());
                 }
             }
-            let b = eval_to_value_async(env, state, base, stack).await?;
+            let b = match preevaluated_base {
+                Some(b) => b,
+                None => eval_to_value_async(env, state, base, stack).await?,
+            };
             if let Some(member) = crate::renderer::namespace_member(state, &b, attr) {
                 return Ok(member);
             }
@@ -1225,7 +1234,7 @@ async fn eval_to_value_inner(
                 if let Some(mref) = crate::renderer::bound_macro_ref(env, state, stack, name) {
                     {
                         let s = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
             }
@@ -1245,7 +1254,7 @@ async fn eval_to_value_inner(
                             None,
                         )
                         .await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
                 if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -1261,18 +1270,42 @@ async fn eval_to_value_inner(
                                 mc.as_ref(),
                             )
                             .await?;
-                            return Ok(mark_safe(s));
+                            return Ok(crate::value::mark_safe_rendered(s));
                         }
                     }
                 }
             }
             // JavaScript (and Nunjucks) evaluate the callee before the arguments.
-            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
-                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
-                    if attr == "test"
-                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
-            {
+            let mut pre_evaluated_method_base: Option<Value> = None;
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_)) {
                 None
+            } else if let Expr::GetAttr { base, attr } = callee.as_ref() {
+                if attr == "test"
+                    || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty())
+                {
+                    let receiver = eval_to_value_async(env, state, base, stack).await?;
+                    let special = crate::globals::parse_cycler_id(&receiver).is_some()
+                        || crate::value::is_regexp_value(&receiver)
+                        || crate::globals::parse_joiner_id(&receiver).is_some();
+                    let resolved = if special {
+                        None
+                    } else if matches!(base.as_ref(), Expr::Variable(name)
+                        if state.macro_namespaces.contains_key(name)
+                            || state.macro_namespace_values.contains_key(name))
+                    {
+                        Some(eval_to_value_async(env, state, callee, stack).await?)
+                    } else {
+                        let resolved_callee = Expr::GetAttr {
+                            base: Box::new(Expr::Literal(receiver.clone())),
+                            attr: attr.clone(),
+                        };
+                        Some(eval_to_value_async(env, state, &resolved_callee, stack).await?)
+                    };
+                    pre_evaluated_method_base = Some(receiver);
+                    resolved
+                } else {
+                    Some(eval_to_value_async(env, state, callee, stack).await?)
+                }
             } else {
                 Some(eval_to_value_async(env, state, callee, stack).await?)
             };
@@ -1286,7 +1319,10 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value_async(env, state, base, stack).await?;
+                    let base_v = match pre_evaluated_method_base.clone() {
+                        Some(receiver) => receiver,
+                        None => eval_to_value_async(env, state, base, stack).await?,
+                    };
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -1303,7 +1339,10 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = eval_to_value_async(env, state, base, stack).await?;
+                    let b = match pre_evaluated_method_base.clone() {
+                        Some(receiver) => receiver,
+                        None => eval_to_value_async(env, state, base, stack).await?,
+                    };
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -1333,7 +1372,7 @@ async fn eval_to_value_inner(
                         ));
                     }
                     if let Some(lifted) = crate::renderer::lifted_super_output(state) {
-                        return Ok(mark_safe(lifted));
+                        return Ok(crate::value::mark_safe_rendered(lifted));
                     }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
@@ -1376,7 +1415,7 @@ async fn eval_to_value_inner(
                     state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if name == "caller" {
                     let frame = state.caller_stack.last().cloned().ok_or_else(|| {
@@ -1388,7 +1427,7 @@ async fn eval_to_value_inner(
                         env, state, &frame, &arg_vals, &kw_vals, stack,
                     )
                     .await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if let Some(mdef) = state.lookup_macro(name).cloned() {
                     let s = render_macro_body_async(
@@ -1401,7 +1440,7 @@ async fn eval_to_value_inner(
                         None,
                     )
                     .await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if !state.joiners.is_empty() {
                     let v = env.resolve_variable_ref(stack, name)?;
@@ -1417,9 +1456,13 @@ async fn eval_to_value_inner(
                 // Check async globals first, then sync
                 #[cfg(feature = "async")]
                 if let Some(f) = env.async_custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        env.callback_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals).await;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        env.callback_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
             }
@@ -1437,7 +1480,7 @@ async fn eval_to_value_inner(
                             mc.as_ref(),
                         )
                         .await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
             }
@@ -1468,7 +1511,7 @@ async fn eval_to_value_inner(
                 if let Some(mref) = state.macro_ref(&callee_val) {
                     // Arguments were already evaluated above; do not evaluate them again.
                     let s = call_macro_ref_values_async(env, state, mref, &arg_vals, &kw_vals, stack).await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
             }
             Err(RunjucksError::new(
@@ -1494,6 +1537,9 @@ async fn eval_to_value_inner(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if crate::value::carries_surrogates(input_v.as_ref()) {
+                        return crate::filters::apply_builtin(env, state.rng(), name, input_v.as_ref(), &[]);
+                    }
                     match name.as_str() {
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
@@ -1575,6 +1621,12 @@ async fn eval_to_value_inner(
                     }
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
+                // Custom callbacks receive decoded strings, never the internal output encoding.
+                let input_v = env.callback_value(input_v);
+                let arg_vals: Vec<_> = arg_vals
+                    .into_iter()
+                    .map(|v| env.callback_value(v))
+                    .collect();
                 return af(&input_v, &arg_vals).await;
             }
             let input_v = eval_to_value_async(env, state, input, stack).await?;
@@ -1843,7 +1895,7 @@ async fn eval_for_output_into_inner(
                                         if env.autoescape {
                                             crate::filters::push_escaped_html(out, &s);
                                         } else {
-                                            out.push_str(&s);
+                                            crate::value::push_genuine_output(out, &s);
                                         }
                                         return Ok(());
                                     }
@@ -1853,7 +1905,7 @@ async fn eval_for_output_into_inner(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &current);
                             } else {
-                                out.push_str(&current);
+                                crate::value::push_genuine_output(out, &current);
                             }
                             return Ok(());
                         }
@@ -1879,7 +1931,7 @@ async fn eval_for_output_into_inner(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &s);
                             } else {
-                                out.push_str(&s);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
@@ -1889,7 +1941,7 @@ async fn eval_for_output_into_inner(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &s);
                             } else {
-                                out.push_str(&s);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
@@ -1924,7 +1976,7 @@ async fn eval_for_output_into_inner(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::value::push_genuine_output(out, &r);
                             }
                             return Ok(());
                         }
@@ -1933,7 +1985,7 @@ async fn eval_for_output_into_inner(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::value::push_genuine_output(out, &r);
                             }
                             return Ok(());
                         }
@@ -1947,7 +1999,7 @@ async fn eval_for_output_into_inner(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::value::push_genuine_output(out, &r);
                             }
                             return Ok(());
                         }
@@ -1993,7 +2045,7 @@ async fn eval_for_output_into_inner(
                 if let Some(mref) = crate::renderer::bound_macro_ref(env, state, stack, name) {
                     {
                         let rendered = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
-                        crate::value::push_value_for_output(out, &crate::value::mark_safe(rendered), env.autoescape);
+                        crate::value::push_value_for_output(out, &crate::value::mark_safe_rendered(rendered), env.autoescape);
                         return Ok(());
                     }
                 }
