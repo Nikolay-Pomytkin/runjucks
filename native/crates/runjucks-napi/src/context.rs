@@ -671,14 +671,32 @@ impl Converter {
             unsafe { clear_exception(env) };
             return Ok(converted);
         }
-        if unsafe { typeof_(env, tj) }.ok() != Some(7) {
-            return Ok(converted);
-        }
         if !self.skip_tojson_root.is_null() && unsafe { strict_eq(env, obj, self.skip_tojson_root) } {
             return Ok(converted);
         }
+        let boxed = self.lazy_boxed_coercion(obj, &converted);
+        if boxed.is_none() && unsafe { typeof_(env, tj) }.ok() != Some(7) {
+            return Ok(converted);
+        }
         let id = remember_tojson_object(env, obj);
+        if id != 0 {
+            if let Some(t) = boxed {
+                BOXED_JSON_REFS.with(|refs| refs.borrow_mut().insert(id, t));
+            }
+        }
         Ok(attach_tojson_ref(converted, id))
+    }
+
+    /// Subclasses and foreign-realm wrappers defer JSON coercion until dump.
+    fn lazy_boxed_coercion(&mut self, obj: sys::napi_value, converted: &Value) -> Option<i32> {
+        let t = boxed_json_type(converted)?;
+        let base = if t == 4 { self.string_proto() } else { self.number_proto() };
+        let proto = unsafe { proto_of(self.env, obj) };
+        if unsafe { strict_eq(self.env, proto, base) } {
+            None
+        } else {
+            Some(t)
+        }
     }
 
     /// Handles SafeString, Date, RegExp, and boxed primitives. Returns Ok(None) for ordinary objects.
@@ -824,6 +842,8 @@ impl Converter {
         };
         let env = self.env;
         let is_safe = m.contains_key(runjucks_core::value::RJ_SAFE);
+        let is_date = m.contains_key(RJ_DATE);
+        let mut inherited: Vec<Value> = Vec::new();
         let boxed_string = matches!(m.get(RJ_BOXED), Some(Value::String(_)));
         let mut names = ptr::null_mut();
         if unsafe { sys::napi_get_property_names(env, obj, &mut names) } != sys::Status::napi_ok {
@@ -867,7 +887,20 @@ impl Converter {
                 continue;
             }
             let converted = unsafe { self.convert(val, false) }?;
+            if is_date {
+                let mut own = true;
+                if unsafe { sys::napi_has_own_property(env, obj, k, &mut own) } != sys::Status::napi_ok {
+                    unsafe { clear_exception(env) };
+                    own = true;
+                }
+                if !own {
+                    inherited.push(Value::String(key.clone()));
+                }
+            }
             m.insert(key, converted);
+        }
+        if !inherited.is_empty() {
+            m.insert(RJ_INHERITED.to_string(), Value::Array(inherited));
         }
         Ok(Value::Object(m))
     }
@@ -946,6 +979,37 @@ thread_local! {
     static TOJSON_REFS: RefCell<Vec<(u64, sys::napi_ref)>> = const { RefCell::new(Vec::new()) };
     static TOJSON_NEXT: RefCell<u64> = const { RefCell::new(1) };
     static TOJSON_ENV: RefCell<sys::napi_env> = const { RefCell::new(ptr::null_mut()) };
+    /// Serialization references whose boxed Number/String coercion is deferred to dump.
+    static BOXED_JSON_REFS: RefCell<std::collections::HashMap<u64, i32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn boxed_json_type(v: &Value) -> Option<i32> {
+    match v.as_object()?.get(RJ_BOXED)? {
+        Value::String(_) => Some(4),
+        Value::Number(_) => Some(3),
+        inner if runjucks_core::value::nonfinite_kind(inner).is_some() => Some(3),
+        _ => None,
+    }
+}
+
+/// JSON.stringify applies ToNumber to Number objects and ToString to String objects.
+unsafe fn coerce_boxed_for_json(
+    env: sys::napi_env,
+    obj: sys::napi_value,
+    primitive_type: i32,
+) -> std::result::Result<Value, String> {
+    let mut result = ptr::null_mut();
+    let status = if primitive_type == 3 {
+        unsafe { sys::napi_coerce_to_number(env, obj, &mut result) }
+    } else {
+        unsafe { sys::napi_coerce_to_string(env, obj, &mut result) }
+    };
+    if status != sys::Status::napi_ok {
+        return Err(unsafe { take_exception_message(env) });
+    }
+    unsafe { boxed_from_napi(env, result, primitive_type) }
+        .ok_or_else(|| "Failed to coerce boxed primitive for JSON serialization".to_string())
 }
 
 fn remember_tojson_object(env: sys::napi_env, obj: sys::napi_value) -> u64 {
@@ -987,6 +1051,7 @@ fn attach_tojson_ref(converted: Value, id: u64) -> Value {
 
 /// Drop references retained for dump from the previous render.
 pub(crate) fn clear_tojson_refs(env: sys::napi_env) {
+    BOXED_JSON_REFS.with(|refs| refs.borrow_mut().clear());
     TOJSON_REFS.with(|refs| {
         for (_, reference) in refs.borrow_mut().drain(..) {
             unsafe { sys::napi_delete_reference(env, reference) };
@@ -1033,6 +1098,11 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
         return Err("Failed to create toJSON key".into());
     }
     let mut replaced = obj;
+    if unsafe { typeof_(env, tojson) }.ok() != Some(7) {
+        if let Some(t) = BOXED_JSON_REFS.with(|refs| refs.borrow().get(&id).copied()) {
+            return unsafe { coerce_boxed_for_json(env, obj, t) }.map(Some);
+        }
+    }
     if unsafe { typeof_(env, tojson) }.ok() == Some(7) {
         let status = unsafe { sys::napi_call_function(env, obj, tojson, 1, &key_value, &mut replaced) };
         if status != sys::Status::napi_ok {
@@ -1056,6 +1126,9 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
         object_to_string: ptr::null_mut(),
     };
     let converted = unsafe { c.convert(replaced, false) }.map_err(|e| e.to_string())?;
+    if let Some(t) = c.lazy_boxed_coercion(replaced, &converted) {
+        return unsafe { coerce_boxed_for_json(env, replaced, t) }.map(Some);
+    }
     if runjucks_core::value::is_undefined_value(&converted) {
         return Ok(None);
     }

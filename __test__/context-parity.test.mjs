@@ -1540,3 +1540,138 @@ test('selectattr/rejectattr look up literal attribute names and dump honors disa
     assert.equal(await actual.renderStringAsync(t, ctx()), want, t + ' (async)')
   }
 })
+
+test('dump resolves child serialization hooks on Dates with disabled toJSON', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const run = async (e, t, make, asyncMode) => {
+    const calls = []
+    const x = make(calls)
+    let value
+    try {
+      value = asyncMode ? await e.renderStringAsync(t, { x }) : e.renderString(t, { x })
+    } catch (err) {
+      value = 'ERR ' + String(err && err.message)
+    }
+    return { value, calls }
+  }
+  const disabled = (extra = {}, toJSON = null) => (calls) => Object.assign(new Date(0), {
+    toJSON,
+    child: { toJSON(k) { calls.push(k); return 7 } },
+    ...extra,
+  })
+  const cases = [
+    ['{{ x | dump }}', disabled()],
+    ['{{ [x] | dump }}', disabled()],
+    ['{{ x | dump(2) }}', (calls) => ({ outer: disabled()(calls) })],
+    ['{{ x | default("d") | dump }}', disabled()],
+    ['{{ x | dump }}', (calls) => disabled({}, undefined)(calls)],
+    ['{{ x | dump }}', (calls) => disabled({
+      list: [{ toJSON(k) { calls.push('list' + k); return 'item' } }],
+      omitted: { toJSON() { return undefined } },
+    })(calls)],
+    ['{{ x | dump }}', (calls) => Object.assign(new Date(0), {
+      child: { toJSON() { calls.push('normal'); throw new Error('must not run') } },
+    })],
+    ['{{ x | dump }}', (calls) => {
+      const child = Object.create({ inherited: { toJSON() { calls.push('inherited'); return 1 } } })
+      child.own = { toJSON() { calls.push('own'); return 2 } }
+      const d = new Date(0)
+      Object.setPrototypeOf(d, Object.assign(Object.create(Date.prototype), {
+        toJSON: null,
+        inherited: { toJSON() { calls.push('date inherited'); return 3 } },
+      }))
+      d.child = child
+      return d
+    }],
+  ]
+  for (const [t, make] of cases) {
+    const want = await run(expected, t, make, false)
+    assert.deepEqual(await run(actual, t, make, false), want, t)
+    assert.deepEqual(await run(actual, t, make, true), want, t + ' (async)')
+  }
+  for (const e of [actual, expected]) {
+    e.addFilter('callbackKeys', (d) => Object.keys(d).sort().join(','))
+  }
+  const makeInherited = () => {
+    const d = new Date(0)
+    Object.setPrototypeOf(d, Object.assign(Object.create(Date.prototype), { toJSON: null, inherited: 3 }))
+    d.own = 2
+    return d
+  }
+  for (const t of ['{{ x | callbackKeys }}', '{{ x.inherited }}', '{{ x.own }}']) {
+    const want = expected.renderString(t, { x: makeInherited() })
+    assert.equal(actual.renderString(t, { x: makeInherited() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: makeInherited() }), want, t + ' (async)')
+  }
+})
+
+test('dump applies JSON coercion to Number and String subclasses', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  class Num extends Number { valueOf() { return 7 } }
+  class Str extends String { toString() { return 'override' } }
+  class NumString extends Number { valueOf() { return '9' } }
+  class NumPrimitive extends Number { [Symbol.toPrimitive](hint) { return hint === 'number' ? 11 : -1 } }
+  class StrPrimitive extends String { [Symbol.toPrimitive](hint) { return hint } }
+  class NumNaN extends Number { valueOf() { return NaN } }
+  class Bool extends Boolean { valueOf() { return false } }
+  class PlainNum extends Number {}
+  class PlainStr extends String {}
+  class JsonNum extends Num { toJSON(k) { return 'json:' + k } }
+  const foreign = require('node:vm')
+  const cases = [
+    () => new Num(5),
+    () => new Str('ab'),
+    () => new NumString(5),
+    () => new NumPrimitive(5),
+    () => new StrPrimitive('ab'),
+    () => new NumNaN(5),
+    () => new Bool(true),
+    () => new PlainNum(5),
+    () => new PlainStr('ab'),
+    () => new JsonNum(5),
+    () => ({ toJSON() { return new Num(5) } }),
+    () => ({ toJSON() { return Object.assign(new Date(0), { toJSON: null, n: new Num(5) }) } }),
+    () => [new Num(5), new Str('abc')],
+    () => foreign.runInNewContext('class N extends Number { valueOf() { return 12 } }; new N(5)'),
+    () => Object.assign(Object.create(Number.prototype), { foo: 1 }),
+  ]
+  for (const make of cases) {
+    for (const t of ['{{ x | dump }}', '{{ x | default("d") | dump }}']) {
+      const want = expected.renderString(t, { x: make() })
+      assert.equal(actual.renderString(t, { x: make() }), want, t + ' ' + make.toString())
+      assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+    }
+  }
+
+  const result = async (e, t, make, asyncMode) => {
+    let calls = 0
+    class Lazy extends Number { valueOf() { calls++; return 40 + calls } }
+    class ThrowStr extends String { toString() { calls++; throw new Error('coercion failed') } }
+    const x = make(Lazy, ThrowStr)
+    let value
+    try {
+      value = asyncMode ? await e.renderStringAsync(t, { x }) : e.renderString(t, { x })
+      value = { ok: true, value }
+    } catch (_) {
+      value = { ok: false }
+    }
+    return { value, calls }
+  }
+  const lazyCases = [
+    ['constant', (Lazy) => new Lazy(5)],
+    ['{{ x | dump }}|{{ x | dump }}', (Lazy) => new Lazy(5)],
+    ['{{ missing }}', (_, ThrowStr) => new ThrowStr('ab')],
+    ['constant', (_, ThrowStr) => new ThrowStr('ab')],
+    ['{{ x | dump }}', (_, ThrowStr) => new ThrowStr('ab')],
+  ]
+  for (const [t, make] of lazyCases) {
+    const want = await result(expected, t, make, false)
+    assert.deepEqual(await result(actual, t, make, false), want, t)
+    assert.deepEqual(await result(actual, t, make, true), want, t + ' (async)')
+  }
+  // Preserve the underlying characters and length of subclassed strings.
+  assert.equal(actual.renderString('{{ x.length }}:{{ x[0] }}', { x: new Str('ab') }),
+    expected.renderString('{{ x.length }}:{{ x[0] }}', { x: new Str('ab') }))
+})

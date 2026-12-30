@@ -1607,10 +1607,12 @@ fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, Strin
                 return Ok(Value::Array(out));
             }
             if crate::value::boxed_primitive(v).is_some()
-                || crate::value::date_display(v).is_some()
+                || (crate::value::date_display(v).is_some() && TOJSON_RESOLVER.get().is_none())
             {
-                // JSON.stringify of a boxed primitive or Date ignores extra properties,
+                // JSON.stringify of a boxed primitive ignores extra properties,
                 // so their serialization hooks must not run.
+                // Dates with callable toJSON were resolved above. Remaining Dates with
+                // disabled toJSON serialize as objects and must resolve their properties.
                 return Ok(v.clone());
             }
             let mut m = serde_json::Map::new();

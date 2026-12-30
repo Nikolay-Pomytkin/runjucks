@@ -65,7 +65,7 @@ const FACTORY: &str = r#"
     }
     if (has(v, '__runjucks_date') && typeof v.__runjucks_date === 'string') {
       const d = new Date(typeof v.__runjucks_date_iso === 'string' ? v.__runjucks_date_iso : NaN);
-      return copy(d, v, ['__runjucks_date', '__runjucks_date_iso']);
+      return copy(d, v, ['__runjucks_date', '__runjucks_date_iso', ...(Array.isArray(v.__runjucks_inherited) ? v.__runjucks_inherited : [])]);
     }
     if (has(v, '__runjucks_boxed')) {
       const inner = restore(v.__runjucks_boxed);
