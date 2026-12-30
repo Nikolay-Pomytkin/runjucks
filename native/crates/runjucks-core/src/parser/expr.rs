@@ -647,8 +647,12 @@ fn parse_atom(input: &str) -> IResult<&str, Expr> {
     if let Ok((rest, v)) = parse_number(input) {
         return Ok((rest, Expr::Literal(v)));
     }
-    if let Ok((rest, rx)) = parse_regex_literal(input) {
-        return Ok((rest, rx));
+    match parse_regex_literal(input) {
+        Ok((rest, rx)) => return Ok((rest, rx)),
+        Err(nom::Err::Failure(e)) if e.code == nom::error::ErrorKind::Verify => {
+            return Err(nom::Err::Failure(e));
+        }
+        Err(_) => {}
     }
     let (rest, name) = parse_identifier(input)?;
     Ok((rest, Expr::Variable(name)))
@@ -686,6 +690,9 @@ fn parse_regex_literal(input: &str) -> IResult<&str, Expr> {
             break;
         }
     }
+    crate::js_regex::compiled(&body, &flags).map_err(|_| {
+        nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::Verify))
+    })?;
     let rest = &after_slash[flags.len()..];
     Ok((
         rest,
