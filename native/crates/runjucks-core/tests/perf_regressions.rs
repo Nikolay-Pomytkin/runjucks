@@ -1379,3 +1379,45 @@ fn filter_snapshot_of_root_sees_reassignment_between_uses() {
         "A|B|{\"title\":\"C\"}"
     );
 }
+
+#[test]
+fn static_template_fast_path_works_for_inline_and_named() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("empty.njk".to_string(), String::new());
+    map.insert("plain.njk".to_string(), "static ok".to_string());
+    let mut env = Environment::default();
+    env.loader = Some(runjucks_core::loader::map_loader(map));
+
+    assert_eq!(env.render_string(String::new(), json!({})).unwrap(), "");
+    assert_eq!(env.render_string("plain text".into(), json!({})).unwrap(), "plain text");
+    assert_eq!(env.render_template("empty.njk", json!({})).unwrap(), "");
+    assert_eq!(env.render_template("plain.njk", json!({})).unwrap(), "static ok");
+}
+
+#[test]
+fn lazy_rng_respects_random_seed_when_random_filter_is_used() {
+    let mut env = Environment::default();
+    env.random_seed = Some(42);
+    let a = env
+        .render_string("{{ items | random }}".into(), json!({ "items": ["a", "b", "c", "d"] }))
+        .unwrap();
+    let b = env
+        .render_string("{{ items | random }}".into(), json!({ "items": ["a", "b", "c", "d"] }))
+        .unwrap();
+    assert_eq!(a, b);
+    assert!(["a", "b", "c", "d"].contains(&a.as_str()));
+}
+
+#[test]
+fn named_template_root_template_detects_circular_include() {
+    let mut map = std::collections::HashMap::new();
+    map.insert("a.njk".to_string(), "{% include 'b.njk' %}".to_string());
+    map.insert("b.njk".to_string(), "{% include 'a.njk' %}".to_string());
+    let mut env = Environment::default();
+    env.loader = Some(runjucks_core::loader::map_loader(map));
+    let err = env.render_template("a.njk", json!({})).unwrap_err();
+    assert!(
+        err.to_string().contains("circular template reference"),
+        "unexpected error: {err}"
+    );
+}

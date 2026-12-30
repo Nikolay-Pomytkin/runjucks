@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+
+import { Environment } from '../index.js'
 import { makeNunjucksEnv, makeRunjucksEnv } from '../perf/harness-env.mjs'
 
 async function check(leaf, middle, expectedCalls) {
@@ -47,4 +49,26 @@ test('3-level extends evaluates leaf and intermediate output in inheritance orde
     ['leaf-before', 'leaf-after', 'leaf-conditional', 'middle-before', 'middle-after', 'middle-loop', 'root', 'root-block'],
   )
   assert.equal(result.output, 'root:root:root block root-block')
+})
+
+test('relative includes in overridden blocks resolve from the defining template', async () => {
+  const env = new Environment()
+  env.setTemplateMap({
+    'sub/page.njk': "{% extends 'layouts/base.njk' %}{% block b %}{% include './part.njk' %}{% endblock %}",
+    'sub/multi.njk': "{% extends 'middle/m.njk' %}{% block b %}{% include './part.njk' %}{% endblock %}",
+    'middle/m.njk': "{% extends 'layouts/base.njk' %}{% block c %}{% include './part.njk' %}{% endblock %}",
+    'layouts/base.njk': '{% block b %}{% endblock %}{% block c %}{% endblock %}',
+    'outer.njk': "{% include 'sub/page.njk' %}",
+    'sub/part.njk': 'sub',
+    'middle/part.njk': 'middle',
+    'part.njk': 'root',
+  })
+  for (const [name, expected] of [
+    ['sub/page.njk', 'sub'],
+    ['sub/multi.njk', 'submiddle'],
+    ['outer.njk', 'sub'],
+  ]) {
+    assert.equal(env.renderTemplate(name, {}), expected, name + ' sync')
+    assert.equal(await env.renderTemplateAsync(name, {}), expected, name + ' async')
+  }
 })
