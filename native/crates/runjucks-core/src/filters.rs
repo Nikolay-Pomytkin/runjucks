@@ -132,32 +132,90 @@ pub(crate) fn value_length(input: &Value) -> usize {
     }
 }
 
+/// Bytes that HTML escaping rewrites (`& < > " '`), optionally including `\`.
+#[inline]
+fn is_escape_byte(b: u8, backslash: bool) -> bool {
+    matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') || (backslash && b == b'\\')
+}
+
+#[inline]
+fn escape_replacement(b: u8) -> &'static str {
+    match b {
+        b'&' => "&amp;",
+        b'<' => "&lt;",
+        b'>' => "&gt;",
+        b'"' => "&quot;",
+        b'\'' => "&#39;",
+        _ => "&#92;",
+    }
+}
+
+const SWAR_ONES: u64 = 0x0101_0101_0101_0101;
+const SWAR_HIGHS: u64 = 0x8080_8080_8080_8080;
+
+/// Non-zero in the high bit of each byte of `w` equal to `b`.
+#[inline]
+fn swar_byte_eq(w: u64, b: u8) -> u64 {
+    let x = w ^ (SWAR_ONES * b as u64);
+    x.wrapping_sub(SWAR_ONES) & !x & SWAR_HIGHS
+}
+
+/// Index of the first byte at or after `from` that escaping rewrites, scanning 8 bytes at a time.
+#[inline]
+fn find_escape_byte(bytes: &[u8], from: usize, backslash: bool) -> Option<usize> {
+    let mut i = from;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let mut m = swar_byte_eq(w, b'&')
+            | swar_byte_eq(w, b'<')
+            | swar_byte_eq(w, b'>')
+            | swar_byte_eq(w, b'"')
+            | swar_byte_eq(w, b'\'');
+        if backslash {
+            m |= swar_byte_eq(w, b'\\');
+        }
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize) / 8);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if is_escape_byte(bytes[i], backslash) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Appends `s` to `out`, rewriting escapable bytes; clean spans are copied in bulk.
+#[inline]
+fn push_escaped_impl(out: &mut String, s: &str, backslash: bool) {
+    let bytes = s.as_bytes();
+    let Some(mut i) = find_escape_byte(bytes, 0, backslash) else {
+        out.push_str(s);
+        return;
+    };
+    // Each escape grows the text by at most 5 bytes.
+    out.reserve(s.len() + 8);
+    let mut last = 0;
+    loop {
+        out.push_str(&s[last..i]);
+        out.push_str(escape_replacement(bytes[i]));
+        last = i + 1;
+        match find_escape_byte(bytes, last, backslash) {
+            Some(next) => i = next,
+            None => break,
+        }
+    }
+    out.push_str(&s[last..]);
+}
+
 /// Appends HTML-escaped `s` directly into `out`, avoiding intermediate allocation and
 /// copying in one slice when no HTML-special bytes are present.
 #[inline]
 pub fn push_escaped_html(out: &mut String, s: &str) {
-    let bytes = s.as_bytes();
-    let mut last = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            _ => continue,
-        };
-        if last < i {
-            out.push_str(&s[last..i]);
-        }
-        out.push_str(esc);
-        last = i + 1;
-    }
-    if last == 0 {
-        out.push_str(s);
-    } else if last < bytes.len() {
-        out.push_str(&s[last..]);
-    }
+    push_escaped_impl(out, s, false);
 }
 
 /// Escapes a string for safe insertion into HTML text.
@@ -170,17 +228,7 @@ pub fn escape_html(s: &str) -> String {
 /// Same encoding as Nunjucks `| escape` filter (entities + backslash).
 fn escape_filter_body(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '\\' => out.push_str("&#92;"),
-            _ => out.push(c),
-        }
-    }
+    push_escaped_impl(&mut out, s, true);
     out
 }
 
@@ -213,29 +261,67 @@ fn word_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\w+").unwrap())
 }
 
-fn encode_uri_component(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        let mut buf = [0u8; 4];
-        for byte in c.encode_utf8(&mut buf).as_bytes() {
-            match *byte {
-                b'A'..=b'Z'
-                | b'a'..=b'z'
-                | b'0'..=b'9'
-                | b'-'
-                | b'_'
-                | b'.'
-                | b'!'
-                | b'~'
-                | b'*'
-                | b'\''
-                | b'('
-                | b')' => out.push(char::from(*byte)),
-                _ => out.push_str(&format!("%{:02x}", byte)),
-            }
+#[inline]
+fn is_uri_component_unescaped(b: u8) -> bool {
+    matches!(b,
+        b'A'..=b'Z'
+        | b'a'..=b'z'
+        | b'0'..=b'9'
+        | b'-'
+        | b'_'
+        | b'.'
+        | b'!'
+        | b'~'
+        | b'*'
+        | b'\''
+        | b'('
+        | b')')
+}
+
+/// Appends JS `encodeURIComponent(s)` to `out` (unescaped spans copied in bulk, no per-byte allocation).
+fn push_uri_component(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if is_uri_component_unescaped(b) {
+            continue;
         }
+        // `last` may sit inside a multi-byte char after escaping its lead byte; only slice non-empty spans.
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        out.push('%');
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+        last = i + 1;
     }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_uri_component(&mut out, s);
     out
+}
+
+/// Like [`get_attr_value`] without cloning; missing attributes yield `None` (treated as `null`).
+fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
+    if attr.is_empty() {
+        return Some(v);
+    }
+    let mut cur = v;
+    for part in attr.split('.') {
+        cur = match cur {
+            Value::Object(o) => o.get(part)?,
+            Value::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i))?,
+
+            _ => return None,
+        };
+    }
+    Some(cur)
 }
 
 fn get_attr_value(v: &Value, attr: &str) -> Value {
@@ -315,8 +401,8 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
         .cloned()
         .filter(|v| !v.is_null() && !is_undefined_value(v));
 
-    let mut res: Vec<Value> = Vec::new();
-    let mut tmp: Vec<Value> = Vec::new();
+    let mut res: Vec<Value> = Vec::with_capacity(arr.len().div_ceil(linecount));
+    let mut tmp: Vec<Value> = Vec::with_capacity(linecount);
 
     for (i, item) in arr.iter().enumerate() {
         if i % linecount == 0 && !tmp.is_empty() {
@@ -414,8 +500,20 @@ pub(crate) fn capitalize_string_slice(s: &str) -> String {
     for u in c.to_uppercase() {
         out.push(u);
     }
-    out.push_str(&it.as_str().to_lowercase());
+    push_lowercase(&mut out, it.as_str());
     out
+}
+
+/// Appends `s.to_lowercase()`, avoiding the temporary `String` for ASCII input.
+#[inline]
+fn push_lowercase(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        let start = out.len();
+        out.push_str(s);
+        out[start..].make_ascii_lowercase();
+    } else {
+        out.push_str(&s.to_lowercase());
+    }
 }
 
 /// Built-in `capitalize` for fused chains (same as `apply_builtin` `capitalize`).
@@ -537,19 +635,17 @@ fn filter_indent(input: &Value, args: &[Value]) -> Result<Value> {
         .map(|v| v.as_bool().unwrap_or(!value_to_string(v).is_empty()))
         .unwrap_or(false);
 
-    let sp = " ".repeat(width);
-    let lines: Vec<&str> = s.split('\n').collect();
-    let mut res = String::new();
-    for (i, line) in lines.iter().enumerate() {
+    let newlines = s.as_bytes().iter().filter(|&&b| b == b'\n').count();
+    let indented_lines = if indent_first { newlines + 1 } else { newlines };
+    let mut res = String::with_capacity(s.len() + indented_lines.saturating_mul(width));
+    for (i, line) in s.split('\n').enumerate() {
         if i > 0 {
             res.push('\n');
         }
-        if i == 0 && !indent_first {
-            res.push_str(line);
-        } else {
-            res.push_str(&sp);
-            res.push_str(line);
+        if i > 0 || indent_first {
+            res.extend(std::iter::repeat_n(' ', width));
         }
+        res.push_str(line);
     }
     Ok(copy_safeness(input, res))
 }
@@ -565,7 +661,7 @@ pub(crate) fn title_string_slice(s: &str) -> String {
             for u in c.to_uppercase() {
                 out.push(u);
             }
-            out.push_str(&it.as_str().to_lowercase());
+            push_lowercase(&mut out, it.as_str());
         }
     }
     out
@@ -589,28 +685,38 @@ fn filter_truncate(input: &Value, args: &[Value]) -> Result<Value> {
         .first()
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(255) as usize;
-    if s.chars().count() <= length {
-        return Ok(copy_safeness(input, s.into_owned()));
+    // Byte offset just past the `n`th char, or `None` when `s` has at most `n` chars.
+    fn end_of_chars(s: &str, n: usize) -> Option<usize> {
+        s.char_indices().nth(n).map(|(i, _)| i)
     }
+    let Some(cut) = end_of_chars(&s, length) else {
+        // At most `length` chars.
+        return Ok(copy_safeness(input, s.into_owned()));
+    };
     let killwords = args
         .get(1)
         .map(|v| v.as_bool().unwrap_or(false))
         .unwrap_or(false);
-    let end = args
-        .get(2)
-        .map(value_to_string)
-        .unwrap_or_else(|| "...".to_string());
+    let end = args.get(2).map(value_to_string);
+    let end = end.as_deref().unwrap_or("...");
 
-    let out: String = if killwords {
-        s.chars().take(length).collect()
+    let keep: &str = if killwords {
+        &s[..cut]
     } else {
-        let prefix: String = s.chars().take(length + 1).collect();
+        // Old behavior: look for the last space within the first `length + 1` chars.
+        let prefix_end = length.checked_add(1).and_then(|n| end_of_chars(&s, n)).unwrap_or(s.len());
+        let prefix = &s[..prefix_end];
         match prefix.rfind(' ') {
-            Some(i) if i > 0 => prefix.chars().take(i).collect(),
-            _ => s.chars().take(length).collect(),
+            // `rfind` yields a byte offset, and the previous implementation then took that many
+            // `char`s; keep that behavior exactly.
+            Some(i) if i > 0 => &prefix[..prefix.char_indices().nth(i).map_or(prefix.len(), |(b, _)| b)],
+            _ => &s[..cut],
         }
     };
-Ok(    copy_safeness(input, format!("{out}{end}")))
+    let mut out = String::with_capacity(keep.len() + end.len());
+    out.push_str(keep);
+    out.push_str(end);
+    Ok(copy_safeness(input, out))
 }
 
 /// Matches Nunjucks `filters.js` `striptags` (including `preserveLinebreaks`).
@@ -619,7 +725,12 @@ fn filter_striptags(input: &Value, args: &[Value]) -> Result<Value> {
     let input = normalized_string_input(input);
     let input = input.as_ref();
     let s = value_to_string_raw(input);
-    let stripped = striptags_re().replace_all(&s, "");
+    // Every alternative of the tag regex starts with `<`.
+    let stripped = if s.contains('<') {
+        striptags_re().replace_all(&s, "")
+    } else {
+        Cow::Borrowed(&*s)
+    };
     let trimmed_input = stripped.trim();
     let preserve = args
         .first()
@@ -652,55 +763,81 @@ fn striptags_preserve_linebreaks_nunjucks(s: &str) -> String {
     re_nl.replace_all(&res, "\n\n").into_owned()
 }
 
+/// Appends `encodeURIComponent(js_to_string(v))`, skipping the intermediate string for plain strings.
+fn push_encoded_value(out: &mut String, v: &Value) {
+    match v {
+        Value::String(s) => push_uri_component(out, s),
+        _ => push_uri_component(out, &crate::value::js_to_string(v)),
+    }
+}
+
+/// Appends `encodeURIComponent` of one UTF-16 code unit (`undefined` when absent).
+fn push_encoded_unit(out: &mut String, unit: Option<u16>) {
+    match unit {
+        Some(u) => push_uri_component(out, &String::from_utf16_lossy(&[u])),
+        None => push_uri_component(out, "undefined"),
+    }
+}
+
 fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
-    let enc = |v: &Value| encode_uri_component(&crate::value::js_to_string(v));
     let undef = crate::value::undefined_value();
     Ok(match input {
         Value::String(s) => Value::String(encode_uri_component(s)),
         Value::Array(pairs) => {
             // Nunjucks destructures each element (`[_ref2[0], _ref2[1]]`).
-            let mut parts = Vec::new();
-            for p in pairs {
-                let (k, v) = match p {
-                    Value::Array(kv) => (
-                        kv.first().cloned().unwrap_or_else(|| undef.clone()),
-                        kv.get(1).cloned().unwrap_or_else(|| undef.clone()),
-                    ),
+            let mut out = String::new();
+            for (i, p) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push('&');
+                }
+                match p {
+                    Value::Array(kv) => {
+                        push_encoded_value(&mut out, kv.first().unwrap_or(&undef));
+                        out.push('=');
+                        push_encoded_value(&mut out, kv.get(1).unwrap_or(&undef));
+                    }
                     Value::String(st) => {
-                        let units = utf16_units(st);
-                        (
-                            units.first().cloned().unwrap_or_else(|| undef.clone()),
-                            units.get(1).cloned().unwrap_or_else(|| undef.clone()),
-                        )
+                        let mut units = st.encode_utf16();
+                        push_encoded_unit(&mut out, units.next());
+                        out.push('=');
+                        push_encoded_unit(&mut out, units.next());
                     }
                     _ if is_nullish(p) => return Err(type_error("urlencode")),
-                    _ => (undef.clone(), undef.clone()),
-                };
-                parts.push(format!("{}={}", enc(&k), enc(&v)));
+                    _ => {
+                        push_encoded_value(&mut out, &undef);
+                        out.push('=');
+                        push_encoded_value(&mut out, &undef);
+                    }
+                }
             }
-            Value::String(parts.join("&"))
+            Value::String(out)
         }
         _ if is_undefined_value(input) => Value::String(String::new()),
         Value::Object(o) if is_marked_safe(input) => {
-            let val = o.get(crate::value::RJ_SAFE).cloned().unwrap_or(Value::Null);
-            let len = crate::value::js_to_string(&val).encode_utf16().count();
-            Value::String(format!(
-                "val={}&length={len}",
-                enc(&val)
-            ))
+            let null = Value::Null;
+            let val = o.get(crate::value::RJ_SAFE).unwrap_or(&null);
+            let len = crate::value::js_to_string(val).encode_utf16().count();
+            let mut out = String::from("val=");
+            push_encoded_value(&mut out, val);
+            out.push_str(&format!("&length={len}"));
+            Value::String(out)
         }
         Value::Object(o) => {
-            let parts: Vec<String> = if !crate::render_common::object_has_js_array_index_key(o) {
-                o.iter()
-                    .map(|(k, v)| format!("{}={}", encode_uri_component(k), enc(v)))
-                    .collect()
+            let keys: Vec<&str> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.keys().map(String::as_str).collect()
             } else {
                 crate::render_common::js_ordered_object_keys(o)
-                    .into_iter()
-                    .map(|k| format!("{}={}", encode_uri_component(k), enc(&o[k])))
-                    .collect()
             };
-            Value::String(parts.join("&"))
+            let mut out = String::new();
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push('&');
+                }
+                push_uri_component(&mut out, k);
+                out.push('=');
+                push_encoded_value(&mut out, o.get(k).unwrap_or(&Value::Null));
+            }
+            Value::String(out)
         }
         _ => Value::String(String::new()),
     })
@@ -889,31 +1026,50 @@ fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
         .unwrap_or(false);
     let attr = args.get(2).map(value_to_string).unwrap_or_default();
 
-    let mut keys: Vec<Vec<Value>> = arr
+    // Sort indices so items and attribute keys are only borrowed until the final copy.
+    let keys: Vec<Option<&Value>> = arr
         .iter()
         .map(|item| {
-            let key = if attr.is_empty() {
-                item.clone()
+            if attr.is_empty() {
+                Some(item)
             } else {
-                get_attr_value(item, &attr)
-            };
-            vec![key, item.clone()]
+                get_attr_value_ref(item, &attr)
+            }
         })
         .collect();
+    // Case-insensitive string keys are lowercased once, not on every comparison.
+    let lowered: Vec<Option<String>> = if case_sensitive {
+        Vec::new()
+    } else {
+        keys.iter()
+            .map(|k| match k {
+                Some(Value::String(k)) => Some(k.to_lowercase()),
+                _ => None,
+            })
+            .collect()
+    };
 
-    keys.sort_by(|a, b| {
-        let x = &a[0];
-        let y = &b[0];
-        let mut ord = compare_sort_keys(x, y, case_sensitive);
+    let mut order: Vec<usize> = (0..arr.len()).collect();
+    order.sort_by(|&i, &j| {
+        let ord = match (lowered.get(i), lowered.get(j)) {
+            (Some(Some(x)), Some(Some(y))) => {
+                // JS relational comparison of strings is by UTF-16 code units.
+                x.encode_utf16().cmp(y.encode_utf16())
+            }
+            _ => compare_sort_keys(
+                keys[i].unwrap_or(&Value::Null),
+                keys[j].unwrap_or(&Value::Null),
+                case_sensitive,
+            ),
+        };
         if reversed {
-            ord = ord.reverse();
+            ord.reverse()
+        } else {
+            ord
         }
-        ord
     });
 
-    Ok(Value::Array(
-        keys.into_iter().map(|p| p[1].clone()).collect(),
-    ))
+    Ok(Value::Array(order.into_iter().map(|i| arr[i].clone()).collect()))
 }
 
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
@@ -960,24 +1116,24 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
         .map(|v| value_to_string(v) == "value")
         .unwrap_or(false);
 
-    let mut pairs: Vec<(String, Value)> = o.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut pairs: Vec<(&String, &Value)> = o.iter().collect();
 
-    pairs.sort_by(|(k1, v1), (k2, v2)| {
-        if by_value {
-            compare_sort_keys(v1, v2, case_sensitive)
-        } else {
-            let (mut a, mut b) = (k1.clone(), k2.clone());
-            if !case_sensitive {
-                a = a.to_lowercase();
-                b = b.to_lowercase();
-            }
-            a.cmp(&b)
-        }
-    });
+    if by_value {
+        pairs.sort_by(|(_, v1), (_, v2)| compare_sort_keys(v1, v2, case_sensitive));
+    } else if case_sensitive {
+        pairs.sort_by_key(|(k, _)| *k);
+    } else {
+        let mut keyed: Vec<(String, &String, &Value)> = pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_lowercase(), k, v))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs = keyed.into_iter().map(|(_, k, v)| (k, v)).collect();
+    }
 
     let out: Vec<Value> = pairs
         .into_iter()
-        .map(|(k, v)| Value::Array(vec![Value::String(k), v]))
+        .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
         .collect();
     Ok(Value::Array(out))
 }
@@ -1226,7 +1382,7 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let out: Vec<Value> = arr
         .iter()
-        .filter(|item| is_truthy_filter(&get_attr_value(item, &attr)))
+        .filter(|item| is_truthy_filter(get_attr_value_ref(item, &attr).unwrap_or(&Value::Null)))
         .cloned()
         .collect();
     Ok(Value::Array(out))
@@ -1239,7 +1395,7 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let out: Vec<Value> = arr
         .iter()
-        .filter(|item| !is_truthy_filter(&get_attr_value(item, &attr)))
+        .filter(|item| !is_truthy_filter(get_attr_value_ref(item, &attr).unwrap_or(&Value::Null)))
         .cloned()
         .collect();
     Ok(Value::Array(out))
@@ -1322,8 +1478,7 @@ fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
-        let key_v = get_attr_value(item, &attr);
-        let key = value_to_string(&key_v);
+        let key = value_to_string(get_attr_value_ref(item, &attr).unwrap_or(&Value::Null));
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -1365,10 +1520,11 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
     let www_re = WWW_RE.get_or_init(|| Regex::new(r"^www\.").unwrap());
     let tld_re = TLD_RE.get_or_init(|| Regex::new(r"\.(?:org|net|com)(?:\:|\/|$)").unwrap());
     let tok_re = TOK_RE.get_or_init(|| Regex::new(r"\S+|\s+").unwrap());
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     for m in tok_re.find_iter(&s) {
         let word = m.as_str();
-        if word.chars().all(|c| c.is_whitespace()) {
+        if word.chars().next().is_some_and(char::is_whitespace) {
+            // `\S+|\s+` tokens are either all whitespace or all non-whitespace.
             out.push_str(word);
             continue;
         }
@@ -1378,7 +1534,10 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
             .and_then(|c| c.get(1))
             .map(|m| m.as_str())
             .unwrap_or(word);
-        let short: String = possible.chars().take(len).collect();
+        let short: &str = match possible.char_indices().nth(len) {
+            Some((i, _)) => &possible[..i],
+            None => possible,
+        };
 
         let linked = if http_re.is_match(possible) {
             format!(r#"<a href="{possible}"{nf}>{short}</a>"#)
@@ -1389,7 +1548,8 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
         } else if tld_re.is_match(possible) {
             format!(r#"<a href="http://{possible}"{nf}>{short}</a>"#)
         } else {
-            word.to_string()
+            out.push_str(word);
+            continue;
         };
         out.push_str(&linked);
     }
@@ -1401,15 +1561,12 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     let from_v = args
         .first()
         .ok_or_else(|| RunjucksError::new("replace filter needs from string"))?;
-    enum ReplaceNeedle {
-        Literal(String),
-    }
     if let Some(result) = crate::js_regex::replace_value(None, input, args) {
         return result;
     }
     let needle = match from_v {
-        Value::String(s) => ReplaceNeedle::Literal(s.clone()),
-        Value::Number(_) => ReplaceNeedle::Literal(value_to_string(from_v)),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Number(_) => Cow::Owned(value_to_string(from_v)),
         _ => {
             return Ok(input.clone());
         }
@@ -1429,54 +1586,53 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
         max_count as usize
     };
 
-    let hay = match input {
-        Value::String(s) => s.clone(),
-        Value::Number(_) => value_to_string(input),
-        _ if is_marked_safe(input) => value_to_string_raw(input).into_owned(),
+    let hay: Cow<str> = match input {
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Number(_) => Cow::Owned(value_to_string(input)),
+        _ if is_marked_safe(input) => value_to_string_raw(input),
         _ => {
             return Ok(input.clone());
         }
     };
 
-    match needle {
-        ReplaceNeedle::Literal(from) => {
-            if from.is_empty() {
-                // Nunjucks / Python: `new + chars.join(new) + new` (no separator before the first char).
-                let chs: Vec<char> = hay.chars().collect();
-                let mut res = to.clone();
-                for (i, ch) in chs.iter().enumerate() {
-                    res.push(*ch);
-                    if i + 1 < chs.len() {
-                        res.push_str(&to);
-                    }
-                }
+    let from: &str = &needle;
+    let hay: &str = &hay;
+    if from.is_empty() {
+        // Nunjucks / Python: `new + chars.join(new) + new` (no separator before the first char).
+        let n_chars = hay.chars().count();
+        let mut res = String::with_capacity(hay.len() + to.len() * (n_chars + 1));
+        res.push_str(&to);
+        for (i, ch) in hay.chars().enumerate() {
+            res.push(ch);
+            if i + 1 < n_chars {
                 res.push_str(&to);
-                return Ok(copy_safeness(input, res));
             }
-
-            let mut pos = 0usize;
-            let mut count = 0usize;
-            let mut next = hay.find(&from);
-            if max_rep == 0 || next.is_none() {
-                return Ok(copy_safeness(input, hay));
-            }
-            let mut out = String::new();
-            while let Some(idx) = next {
-                if count >= max_rep {
-                    break;
-                }
-                out.push_str(&hay[pos..idx]);
-                out.push_str(&to);
-                pos = idx + from.len();
-                count += 1;
-                next = hay[pos..].find(&from).map(|i| i + pos);
-            }
-            if pos < hay.len() {
-                out.push_str(&hay[pos..]);
-            }
-            Ok(copy_safeness(input, out))
         }
+        res.push_str(&to);
+        return Ok(copy_safeness(input, res));
     }
+
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    let mut next = hay.find(from);
+    if max_rep == 0 || next.is_none() {
+        return Ok(copy_safeness(input, hay.to_owned()));
+    }
+    let mut out = String::with_capacity(hay.len());
+    while let Some(idx) = next {
+        if count >= max_rep {
+            break;
+        }
+        out.push_str(&hay[pos..idx]);
+        out.push_str(&to);
+        pos = idx + from.len();
+        count += 1;
+        next = hay[pos..].find(from).map(|i| i + pos);
+    }
+    if pos < hay.len() {
+        out.push_str(&hay[pos..]);
+    }
+    Ok(copy_safeness(input, out))
 }
 
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).
@@ -1513,17 +1669,20 @@ pub fn apply_builtin(
             let Value::Array(items) = input else {
                 return Err(type_error("join"));
             };
-            let mut s = String::new();
+            let mut s = String::with_capacity(items.len().saturating_mul(sep.len() + 4));
             for (i, it) in items.iter().enumerate() {
                 if i > 0 {
                     s.push_str(&sep);
                 }
-                let piece = if let Some(ref a) = attr {
-                    get_attr_value(it, a)
-                } else {
-                    it.clone()
+                let piece = match attr {
+                    Some(ref a) => get_attr_value_ref(it, a),
+                    None => Some(it),
                 };
-                s.push_str(&value_to_string(&piece));
+                match piece {
+                    Some(Value::String(p)) => s.push_str(p),
+                    Some(p) => s.push_str(&value_to_string(p)),
+                    None => s.push_str(&value_to_string(&Value::Null)),
+                }
             }
             Ok(Value::String(s))
         }
