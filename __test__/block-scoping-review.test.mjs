@@ -130,6 +130,31 @@ const cases = [
     t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% set x='S' %}{{ x }}{% endcall %}|{{ x }}{% endfor %}",
     m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
   },
+  {
+    name: "import inside block inherits parent exports",
+    t: "{% block b %}{% from 'child' import m %}{{ m() }}{% endblock %}",
+    m: {"base": "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]", "child": "{% extends 'base' %}", "nested": "{% extends 'child2' %}", "child2": "{% extends 'base' %}"},
+  },
+  {
+    name: "namespace import inside block inherits parent namespace",
+    t: "{% block b %}{% import 'child' as c %}{{ c.m() }}{% endblock %}",
+    m: {"base": "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]", "child": "{% extends 'base' %}", "nested": "{% extends 'child2' %}", "child2": "{% extends 'base' %}"},
+  },
+  {
+    name: "contextual import inside block inherits parent exports",
+    t: "{% block b %}{% from 'child' import m with context %}{{ m() }}{% endblock %}",
+    m: {"base": "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]", "child": "{% extends 'base' %}", "nested": "{% extends 'child2' %}", "child2": "{% extends 'base' %}"},
+  },
+  {
+    name: "multilevel imported inheritance inside block",
+    t: "{% block b %}{% from 'nested' import m %}{{ m() }}{% endblock %}",
+    m: {"base": "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]", "child": "{% extends 'base' %}", "nested": "{% extends 'child2' %}", "child2": "{% extends 'base' %}"},
+  },
+  {
+    name: "outer inheritance survives importing inherited template",
+    t: "{% extends 'outer' %}{% block b %}{% from 'child' import m %}{{ super() }}{{ m() }}{% endblock %}",
+    m: {"outer": "Q[{% block b %}OUTER{% endblock %}]", "base": "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]", "child": "{% extends 'base' %}", "nested": "{% extends 'child2' %}", "child2": "{% extends 'base' %}"},
+  },
 ];
 
 describe('block scoping review regressions', () => {

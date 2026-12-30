@@ -278,3 +278,25 @@ fn caller_body_macros_and_imports_shadow_captured_locals() {
         assert_eq!(render(&env, tpl), expected, "{tpl}");
     }
 }
+
+#[test]
+fn imported_modules_isolate_inheritance_state() {
+    let env = env_with(&[
+        ("outer", "Q[{% block b %}OUTER{% endblock %}]"),
+        ("base", "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]"),
+        ("child", "{% extends 'base' %}"),
+        ("nested", "{% extends 'child2' %}"),
+        ("child2", "{% extends 'base' %}"),
+    ]);
+    // Expected values verified against Nunjucks 3.2.4.
+    let cases = [
+        ("{% block b %}{% from 'child' import m %}{{ m() }}{% endblock %}", "BASE"),
+        ("{% block b %}{% import 'child' as c %}{{ c.m() }}{% endblock %}", "BASE"),
+        ("{% block b %}{% from 'child' import m with context %}{{ m() }}{% endblock %}", "BASE"),
+        ("{% block b %}{% from 'nested' import m %}{{ m() }}{% endblock %}", "BASE"),
+        ("{% extends 'outer' %}{% block b %}{% from 'child' import m %}{{ super() }}{{ m() }}{% endblock %}", "Q[OUTERBASE]"),
+    ];
+    for (tpl, expected) in cases {
+        assert_eq!(render(&env, tpl), expected, "{tpl}");
+    }
+}

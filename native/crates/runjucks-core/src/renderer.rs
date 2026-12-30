@@ -6094,6 +6094,10 @@ pub(crate) fn bind_macro_definition(
 
 /// State saved while an imported template executes as a module.
 pub(crate) struct SavedModuleExec {
+    block_function_depth: usize,
+    dynamic_parent: Option<String>,
+    inheritance_setup: bool,
+    block_chain_nested: Option<HashMap<String, Vec<bool>>>,
     scopes: Vec<Arc<MacroScopeMap>>,
     namespaces: HashMap<String, Arc<MacroScopeMap>>,
     namespace_values: HashMap<String, HashMap<String, Value>>,
@@ -6118,6 +6122,12 @@ pub(crate) fn begin_module_execution(
     with_context: Option<bool>,
 ) -> (SavedModuleExec, CtxStack) {
     let saved = SavedModuleExec {
+        // An imported module is its own compiled template. The importer's blocks and
+        // selected parent must not suppress the module's extends or blocks.
+        block_function_depth: std::mem::replace(&mut state.block_function_depth, 0),
+        dynamic_parent: state.dynamic_parent.take(),
+        inheritance_setup: std::mem::replace(&mut state.inheritance_setup, false),
+        block_chain_nested: state.block_chain_nested.take(),
         scopes: std::mem::take(&mut state.macro_scopes),
         namespaces: std::mem::take(&mut state.macro_namespaces),
         namespace_values: std::mem::take(&mut state.macro_namespace_values),
@@ -6184,6 +6194,10 @@ pub(crate) fn finish_module_execution(
     state.macro_namespaces = saved.namespaces;
     state.macro_namespace_values = saved.namespace_values;
     state.block_depth = saved.block_depth;
+    state.block_function_depth = saved.block_function_depth;
+    state.dynamic_parent = saved.dynamic_parent;
+    state.inheritance_setup = saved.inheritance_setup;
+    state.block_chain_nested = saved.block_chain_nested;
     state.block_chains = saved.block_chains;
     state.block_chain_owners = saved.block_chain_owners;
     state.lex_macros = saved.lex_macros;

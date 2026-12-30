@@ -1006,3 +1006,36 @@ mod caller_macro_shadowing {
         }
     }
 }
+
+#[cfg(feature = "async")]
+mod imported_module_inheritance {
+    use runjucks_core::loader::map_loader;
+    use runjucks_core::Environment;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn imported_modules_isolate_inheritance_state() {
+        let m = HashMap::from([
+            ("outer".to_string(), "Q[{% block b %}OUTER{% endblock %}]".to_string()),
+            ("base".to_string(), "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]".to_string()),
+            ("child".to_string(), "{% extends 'base' %}".to_string()),
+            ("nested".to_string(), "{% extends 'child2' %}".to_string()),
+            ("child2".to_string(), "{% extends 'base' %}".to_string()),
+        ]);
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(m));
+        // Expected values verified against Nunjucks 3.2.4.
+        let cases = [
+            ("{% block b %}{% from 'child' import m %}{{ m() }}{% endblock %}", "BASE"),
+            ("{% block b %}{% import 'child' as c %}{{ c.m() }}{% endblock %}", "BASE"),
+            ("{% block b %}{% from 'child' import m with context %}{{ m() }}{% endblock %}", "BASE"),
+            ("{% block b %}{% from 'nested' import m %}{{ m() }}{% endblock %}", "BASE"),
+            ("{% extends 'outer' %}{% block b %}{% from 'child' import m %}{{ super() }}{{ m() }}{% endblock %}", "Q[OUTERBASE]"),
+        ];
+        for (tpl, expected) in cases {
+            assert_eq!(env.render_string(tpl.into(), json!({})).unwrap(), expected, "{tpl}");
+            assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), expected, "{tpl}");
+        }
+    }
+}
