@@ -1104,4 +1104,73 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('custom filters receive recursively decoded argument containers', async () => {
+    const renv = new runjucks.Environment()
+    const nenv = new nunjucks.Environment(null, { dev: true })
+    const fn = (_input, arg, extra) => {
+      const values = Array.isArray(arg)
+        ? arg
+        : arg && typeof arg === 'object'
+          ? Object.values(arg)
+          : [arg]
+      return values.map((v) => (typeof v === 'string' ? 's:' + v : typeof v)).join(',') +
+        (extra === undefined ? '' : '|' + (typeof extra === 'string'))
+    }
+    renv.addFilter('argstrings', fn)
+    nenv.addFilter('argstrings', fn)
+    for (const expr of [
+      "''|argstrings([x])",
+      "x|argstrings({'a': x}, x)",
+      "[x]|argstrings([x, 1])",
+      "''|argstrings(['plain'])",
+    ]) {
+      const template = '{% set x %}{{ icon }}{% endset %}{{ ' + expr + ' }}'
+      const expected = nenv.renderString(template, { icon: '\uE000' })
+      assert.equal(renv.renderString(template, { icon: '\uE000' }), expected, template)
+      assert.equal(await renv.renderStringAsync(template, { icon: '\uE000' }), expected, template)
+    }
+    renv.addFilter('deepstrings', (_input, arg) => {
+      return typeof arg[0][0] === 'string' ? arg[0][0] : 'encoded'
+    })
+    const template = '{% set x %}{{ icon }}{% endset %}{{ x|deepstrings([[x]]) }}'
+    assert.equal(renv.renderString(template, { icon: '\uE000' }), '\uE000')
+    assert.equal(await renv.renderStringAsync(template, { icon: '\uE000' }), '\uE000')
+
+    renv.addFilter('kwargsstrings', (_input, ...args) => {
+      return JSON.stringify(args).includes('__runjucks_') ? 'encoded' : 'decoded'
+    })
+    const kw = '{% set x %}{{ icon }}{% endset %}{{ ""|kwargsstrings(arg=[x]) }}'
+    assert.equal(renv.renderString(kw, { icon: '\uE000' }), 'decoded')
+    assert.equal(await renv.renderStringAsync(kw, { icon: '\uE000' }), 'decoded')
+  })
+
+  test('regular expression replacement preserves UTF-16 surrogate units', async () => {
+    for (const expr of [
+      "c|replace(r/a/, 'z')",
+      "c|replace(r/[\\s\\S]/, '$&')",
+      "c|replace(r/([\\s\\S])/, '$1')",
+      "c|replace(r/a/g, 'z')",
+      "'a'|replace(r/a/, c)",
+    ]) {
+      await assertSame("{% for c in '😀' %}{{ " + expr + " }}{% endfor %}")
+    }
+    for (const regex of ['r/a/', 'r/a/g', 'r/(a)/g']) {
+      await assertSame(
+        "{% for c in '😀' %}{% set x %}{{ c }}a{% endset %}{{ x|replace(" +
+          regex +
+          ", '') }}{% endfor %}",
+      )
+      await assertSame(
+        "{% for c in '😀' %}{% set x %}a{% endset %}{{ x|replace(" + regex + ", c) }}{% endfor %}",
+      )
+    }
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}{{ c }}{% endset %}{{ x|replace(r/z/, '') }}{% endfor %}",
+    )
+    await assertSame(
+      "{% set x %}{{ icon }}a{% endset %}{{ x|replace(r/(a)/g, '[$1]-$$') }}",
+      { icon: '\uE000' },
+    )
+  })
+
 })

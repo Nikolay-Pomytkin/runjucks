@@ -214,11 +214,19 @@ impl JsRegex {
     }
 
     fn replace(&self, hay: &str, replacement: &str, last_index: &mut usize) -> String {
-        let text = utf16(hay);
+        let out = self.replace_utf16(utf16(hay), utf16(replacement), last_index);
+        String::from_utf16_lossy(&out)
+    }
+
+    fn replace_utf16(
+        &self,
+        text: Vec<u16>,
+        replacement: Vec<u16>,
+        last_index: &mut usize,
+    ) -> Vec<u16> {
         if self.global {
             *last_index = 0;
         }
-        let replacement = utf16(replacement);
         let mut out: Vec<u16> = Vec::with_capacity(text.len());
         let mut end = 0usize;
         let mut matched = false;
@@ -235,10 +243,10 @@ impl JsRegex {
             }
         }
         if !matched {
-            return hay.to_string();
+            return text;
         }
         out.extend_from_slice(&text[end..]);
-        String::from_utf16_lossy(&out)
+        out
     }
 }
 
@@ -395,15 +403,15 @@ pub(crate) fn replace_value(
     let (pattern, flags) = crate::value::regexp_pattern_flags(from)?;
     Some((|| {
         let re = compiled(&pattern, &flags)?;
-        let hay = match input {
-            Value::String(s) => s.clone(),
+        let hay: Vec<u16> = match input {
+            Value::String(s) => utf16(s),
             _ if crate::value::encoded_output_of(input).is_some()
                 || crate::value::surrogate_unit_of(input).is_some() =>
             {
-                crate::value::decoded_surrogate_string(input).unwrap_or_default()
+                crate::value::filter_utf16(input)
             }
             _ if crate::value::is_marked_safe(input) => {
-                crate::value::value_to_string_raw(input).into_owned()
+                utf16(&crate::value::value_to_string_raw(input))
             }
             _ => {
                 return Err(RunjucksError::new(
@@ -417,18 +425,18 @@ pub(crate) fn replace_value(
                 if crate::value::encoded_output_of(v).is_some()
                     || crate::value::surrogate_unit_of(v).is_some()
                 {
-                    crate::value::decoded_surrogate_string(v).unwrap_or_default()
+                    crate::value::filter_utf16(v)
                 } else {
-                    crate::value::js_to_string(v)
+                    utf16(&crate::value::js_to_string(v))
                 }
             })
-            .unwrap_or_else(|| "undefined".to_string());
+            .unwrap_or_else(|| utf16("undefined"));
         let mut index = state.as_deref().map(|s| take_index(s, from)).unwrap_or(0);
-        let out = re.replace(&hay, &replacement, &mut index);
+        let out = re.replace_utf16(hay, replacement, &mut index);
         if let Some(state) = state {
             store_index(state, from, index);
         }
-        Ok(Value::String(out))
+        Ok(crate::value::filter_value_from_utf16(&out, false))
     })())
 }
 

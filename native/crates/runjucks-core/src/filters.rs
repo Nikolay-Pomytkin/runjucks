@@ -1897,6 +1897,23 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    if !args.is_empty() {
+        if let Some(f) = env.custom_filters.get(name) {
+            if args.iter().any(crate::value::contains_internal_encoding) {
+                let input = if crate::value::contains_internal_encoding(input) {
+                    crate::value::decode_custom_filter_value(input.clone())
+                } else {
+                    input.clone()
+                };
+                let args: Vec<Value> = args
+                    .iter()
+                    .cloned()
+                    .map(crate::value::decode_custom_filter_value)
+                    .collect();
+                return f(&input, &args);
+            }
+        }
+    }
     if !args.is_empty() && args.iter().any(has_filter_string_arg) {
         let custom = env.custom_filters.contains_key(name);
         // These filters return some of their arguments unchanged, including encoded values.
