@@ -842,7 +842,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     let tag_start = self.position;
                     let (body, own_trim_close) = self.consume_tag_at_position()?;
                     self.record_start(tag_start);
-                    if body == "raw" || body.starts_with("raw ") {
+                    if body == "raw" {
                         self.block_open_start = tag_start;
                         self.mode = LexerMode::Raw;
                         // Only this opener's own close marker counts; a '-' inherited from a
@@ -850,7 +850,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                         self.raw_open_trim_close = own_trim_close;
                         self.strip_leading_next_text = false;
                         self.strip_only_adjacent_text = false;
-                    } else if body == "verbatim" || body.starts_with("verbatim ") {
+                    } else if body == "verbatim" {
                         self.mode = LexerMode::Verbatim;
                         self.block_open_start = tag_start;
                         self.raw_open_trim_close = own_trim_close;
