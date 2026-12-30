@@ -84,41 +84,187 @@ pub fn map_loader(map: HashMap<String, String>) -> Arc<dyn TemplateLoader + Send
     Arc::new(map)
 }
 
-/// Loads template files from a directory. Names are **relative** paths under `root` (POSIX-style
-/// separators work on all platforms). `..` segments are normalized and rejected only when they
-/// escape `root`; absolute paths are accepted only when they resolve inside `root`. Resolved paths
-/// are canonicalized so symbolic links cannot escape `root`.
-#[derive(Debug)]
-pub struct FileSystemLoader {
-    root: PathBuf,
+/// A source returned by a custom loader, matching Nunjucks `getSource` metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TemplateSource {
+    pub src: String,
+    /// Logical or filesystem path used to resolve relative references. `None` uses the requested name.
+    pub path: Option<String>,
+    /// Disable caching of this source's parsed template in the environment.
+    pub no_cache: bool,
 }
 
-impl FileSystemLoader {
-    /// Creates a loader rooted at `root` (must exist; canonicalized for containment checks).
-    pub fn new(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref().canonicalize().map_err(|e| {
-            RunjucksError::new(format!(
-                "filesystem loader: cannot access root {}: {e}",
-                root.as_ref().display()
-            ))
-        })?;
-        Ok(Self { root })
+#[derive(Default)]
+struct SourceMetadata {
+    path: Option<String>,
+    cacheable: bool,
+}
+
+/// Custom loader returning source metadata. `Ok(None)` means the template is missing;
+/// errors are propagated to the caller.
+pub struct SourceLoader<F> {
+    source: F,
+    metadata: std::sync::Mutex<HashMap<String, SourceMetadata>>,
+}
+
+impl<F> SourceLoader<F>
+where
+    F: Fn(&str) -> Result<Option<TemplateSource>> + Send + Sync,
+{
+    pub fn new(source: F) -> Self {
+        Self {
+            source,
+            metadata: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<F> TemplateLoader for SourceLoader<F>
+where
+    F: Fn(&str) -> Result<Option<TemplateSource>> + Send + Sync,
+{
+    fn load(&self, name: &str) -> Result<String> {
+        let result = (self.source)(name);
+        let mut metadata = self.metadata.lock().unwrap();
+        match result {
+            Ok(Some(source)) => {
+                metadata.insert(
+                    name.to_string(),
+                    SourceMetadata {
+                        path: source.path.filter(|p| !p.is_empty()),
+                        cacheable: !source.no_cache,
+                    },
+                );
+                Ok(source.src)
+            }
+            Ok(None) => {
+                metadata.remove(name);
+                Err(RunjucksError::new(format!("template not found: {name}")))
+            }
+            Err(e) => {
+                metadata.remove(name);
+                Err(e)
+            }
+        }
     }
 
-    fn resolve_safe(&self, name: &str) -> Result<PathBuf> {
+    fn cache_key(&self, name: &str) -> Option<String> {
+        self.metadata
+            .lock()
+            .unwrap()
+            .get(name)
+            .filter(|m| m.cacheable)
+            .map(|_| name.to_string())
+    }
+
+    fn resolved_path(&self, name: &str) -> Option<String> {
+        self.metadata
+            .lock()
+            .unwrap()
+            .get(name)
+            .and_then(|m| m.path.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SearchRoot {
+    path: PathBuf,
+    aliases: Vec<PathBuf>,
+    /// A missing search path in a multi-root loader is retried when it appears.
+    deferred: bool,
+}
+
+fn default_root(root: &Path) -> &Path {
+    if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    }
+}
+
+fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut out = PathBuf::new();
+    for c in absolute.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+        }
+    }
+    Some(out)
+}
+
+fn root_error(root: &Path, e: std::io::Error) -> RunjucksError {
+    RunjucksError::new(format!(
+        "filesystem loader: cannot access root {}: {e}",
+        root.display()
+    ))
+}
+
+impl SearchRoot {
+    fn new(root: &Path, allow_missing: bool) -> Result<Self> {
+        let normalized = default_root(root);
+        let mut aliases = Vec::new();
+        let (path, deferred) = match normalized.canonicalize() {
+            Ok(path) => (path, false),
+            Err(e)
+                if allow_missing
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                let path = std::path::absolute(normalized).map_err(|e| root_error(root, e))?;
+                (path, true)
+            }
+            Err(e) => return Err(root_error(root, e)),
+        };
+        if let Some(alias) = lexical_absolute(normalized) {
+            if alias != path || deferred {
+                aliases.push(alias);
+            }
+        }
+        Ok(Self {
+            path,
+            aliases,
+            deferred,
+        })
+    }
+
+    fn current(&self) -> Option<Cow<'_, SearchRoot>> {
+        if !self.deferred {
+            return Some(Cow::Borrowed(self));
+        }
+        let canonical = self.path.canonicalize().ok()?;
+        Some(Cow::Owned(SearchRoot {
+            path: canonical,
+            aliases: self.aliases.clone(),
+            deferred: false,
+        }))
+    }
+
+    fn resolve(&self, name: &str) -> Result<(PathBuf, PathBuf)> {
         let path = Path::new(name);
+        if name.contains('\0') {
+            return Err(RunjucksError::new(format!("template not found: {name}")));
+        }
         // Absolute names are accepted only when they point inside this root (Nunjucks resolves
         // relative references to absolute paths before asking the loader).
         let absolute = path.is_absolute();
         let mut out = if absolute {
             PathBuf::new()
         } else {
-            self.root.clone()
+            self.path.clone()
         };
         let floor = if absolute {
             0
         } else {
-            self.root.components().count()
+            self.path.components().count()
         };
         for c in path.components() {
             match c {
@@ -137,35 +283,191 @@ impl FileSystemLoader {
                 }
             }
         }
-        if absolute && !out.starts_with(&self.root) {
-            return Err(RunjucksError::new(format!(
-                "template path escapes loader root: {name}"
-            )));
+        if absolute && !out.starts_with(&self.path) {
+            let mapped = self
+                .aliases
+                .iter()
+                .find_map(|alias| out.strip_prefix(alias).ok())
+                .map(|rest| join_rest(&self.path, rest));
+            match mapped {
+                Some(mapped) => out = mapped,
+                None => {
+                    return Err(RunjucksError::new(format!(
+                        "template path escapes loader root: {name}"
+                    )))
+                }
+            }
         }
         let canon = out
             .canonicalize()
             .map_err(|_| RunjucksError::new(format!("template not found: {name}")))?;
-        if !canon.starts_with(&self.root) {
+        if !canon.starts_with(&self.path) {
             return Err(RunjucksError::new(format!(
                 "template path escapes loader root: {name}"
             )));
         }
-        Ok(canon)
+        Ok((out, canon))
     }
+}
+
+fn join_rest(root: &Path, rest: &Path) -> PathBuf {
+    if rest.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rest)
+    }
+}
+
+/// Loads template files from one or more directories. Names are **relative** paths under a root
+/// (POSIX-style separators work on all platforms). `..` segments are normalized and rejected when
+/// they escape the root; absolute paths are accepted only when they resolve inside a root. Resolved
+/// paths are canonicalized so symbolic links cannot escape the root.
+#[derive(Debug)]
+pub struct FileSystemLoader {
+    roots: Vec<SearchRoot>,
+    multi: bool,
+    no_cache: bool,
+    resolved: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl FileSystemLoader {
+    /// Creates a loader rooted at `root` (must exist; canonicalized for containment checks).
+    /// An empty root refers to the current working directory, as in Nunjucks.
+    pub fn new(root: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::from_roots(
+            vec![SearchRoot::new(root.as_ref(), false)?],
+            false,
+        ))
+    }
+
+    /// Creates a loader that searches directories in order. Missing search directories are
+    /// skipped and become available if they are created later. Duplicate roots are searched once.
+    pub fn with_roots<I, P>(roots: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut result: Vec<SearchRoot> = Vec::new();
+        for root in roots {
+            let next = SearchRoot::new(root.as_ref(), true)?;
+            if let Some(existing) = result
+                .iter_mut()
+                .find(|r| r.path == next.path && r.deferred == next.deferred)
+            {
+                for alias in next.aliases {
+                    if !existing.aliases.contains(&alias) {
+                        existing.aliases.push(alias);
+                    }
+                }
+            } else {
+                result.push(next);
+            }
+        }
+        Ok(Self::from_roots(result, true))
+    }
+
+    fn from_roots(roots: Vec<SearchRoot>, multi: bool) -> Self {
+        Self {
+            roots,
+            multi,
+            no_cache: false,
+            resolved: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Disables environment caching of parsed templates loaded by this filesystem loader.
+    /// Files are re-read on every load regardless of this setting.
+    pub fn with_no_cache(mut self, no_cache: bool) -> Self {
+        self.no_cache = no_cache;
+        self
+    }
+
+    fn resolve_safe(&self, name: &str) -> Result<(PathBuf, PathBuf)> {
+        let mut escape = None;
+        let mut attempted = false;
+        let mut all_escaped = true;
+        for root in &self.roots {
+            let current = root.current();
+            let Some(current) = current else {
+                all_escaped = false;
+                continue;
+            };
+            attempted = true;
+            match current.resolve(name) {
+                Ok(found) => {
+                    if self.multi && found.1.is_dir() {
+                        all_escaped = false;
+                        continue;
+                    }
+                    return Ok(found);
+                }
+                Err(e) => {
+                    if !self.multi {
+                        return Err(e);
+                    }
+                    if e.to_string().contains("escapes loader root") {
+                        if escape.is_none() {
+                            escape = Some(e);
+                        }
+                    } else {
+                        all_escaped = false;
+                    }
+                }
+            }
+        }
+        if attempted && all_escaped {
+            if let Some(e) = escape {
+                return Err(e);
+            }
+        }
+        Err(RunjucksError::new(format!("template not found: {name}")))
+    }
+}
+
+fn read_contained(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| RunjucksError::new(format!("failed to read template {}: {e}", path.display())))
 }
 
 impl TemplateLoader for FileSystemLoader {
     fn load(&self, name: &str) -> Result<String> {
-        let path = self.resolve_safe(name)?;
-        std::fs::read_to_string(&path).map_err(|e| {
-            RunjucksError::new(format!("failed to read template {}: {e}", path.display()))
-        })
+        let found = self.resolve_safe(name);
+        let (logical, path) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                if self.multi {
+                    self.resolved.lock().unwrap().remove(name);
+                }
+                return Err(e);
+            }
+        };
+        let src = read_contained(&path);
+        if self.multi {
+            let mut resolved = self.resolved.lock().unwrap();
+            if src.is_ok() {
+                resolved.insert(name.to_string(), logical.to_string_lossy().into_owned());
+            } else {
+                resolved.remove(name);
+            }
+        }
+        src
     }
 
     fn cache_key(&self, name: &str) -> Option<String> {
+        if self.no_cache {
+            return None;
+        }
         self.resolve_safe(name)
             .ok()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|(_, p)| p.to_string_lossy().into_owned())
+    }
+
+    fn resolved_path(&self, name: &str) -> Option<String> {
+        if self.multi {
+            self.resolved.lock().unwrap().get(name).cloned()
+        } else {
+            None
+        }
     }
 }
 
@@ -184,30 +486,106 @@ pub fn is_relative_template_ref(name: &str) -> bool {
 /// `/`-separated logical template names. References that climb above a relative parent stay
 /// prefixed with `..`, so the loader rejects them (or reports them as not found).
 pub fn resolve_relative_template_name(parent: &str, name: &str) -> String {
+    resolve_relative_impl(parent, name, cfg!(windows))
+}
+
+fn resolve_relative_impl(parent: &str, name: &str, windows: bool) -> String {
     let parent = parent.replace('\\', "/");
     let name = name.replace('\\', "/");
-    let absolute_parent = parent.starts_with('/');
-    let mut parts: Vec<&str> = match parent.rfind('/') {
-        Some(i) => parent[..i].split('/').filter(|p| !p.is_empty()).collect(),
-        None => Vec::new(),
-    };
-    for seg in name.split('/') {
+    let mut absolute_parent = parent.starts_with('/');
+    let mut protected = 0;
+    let mut double_slash = false;
+    if windows {
+        let segments: Vec<&str> = parent.split('/').collect();
+        if parent.starts_with("//?/UNC/") {
+            protected = 4;
+            double_slash = true;
+        } else if parent.starts_with("//?/") {
+            protected = 2;
+            double_slash = true;
+        } else if parent.starts_with("//")
+            && segments.get(2).is_some_and(|s| !s.is_empty())
+            && segments.get(3).is_some_and(|s| !s.is_empty())
+        {
+            protected = 2;
+            double_slash = true;
+        } else {
+            let bytes = parent.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/'
+            {
+                protected = 1;
+                absolute_parent = true;
+            }
+        }
+    }
+
+    fn push_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str, absolute: bool, protected: usize) {
         match seg {
             "" | "." => {}
             ".." => {
-                if parts.last().is_some_and(|p| *p != "..") {
+                if parts.len() > protected && parts.last().is_some_and(|p| *p != "..") {
                     parts.pop();
-                } else if !absolute_parent {
+                } else if !absolute {
                     parts.push("..");
                 }
             }
             other => parts.push(other),
         }
     }
+
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(i) = parent.rfind('/') {
+        for seg in parent[..i].split('/') {
+            push_segment(&mut parts, seg, absolute_parent, protected);
+        }
+    }
+    for seg in name.split('/') {
+        push_segment(&mut parts, seg, absolute_parent, protected);
+    }
     let joined = parts.join("/");
-    if absolute_parent {
+    if double_slash {
+        format!("//{joined}")
+    } else if absolute_parent && !windows_drive_absolute(&parent, windows) {
         format!("/{joined}")
     } else {
         joined
+    }
+}
+
+fn windows_drive_absolute(parent: &str, windows: bool) -> bool {
+    windows && !parent.starts_with('/')
+}
+
+#[cfg(test)]
+mod windows_resolution_tests {
+    use super::resolve_relative_impl;
+
+    #[test]
+    fn preserves_windows_drive_and_unc_roots() {
+        for (parent, name, expected) in [
+            (r"C:\views\sub\page.njk", "./x.njk", "C:/views/sub/x.njk"),
+            (r"C:\page.njk", "../../../x.njk", "C:/x.njk"),
+            (r"\\?\C:\views\page.njk", "./x.njk", "//?/C:/views/x.njk"),
+            (r"\\?\C:\page.njk", "../x.njk", "//?/C:/x.njk"),
+            (
+                r"\\server\share\page.njk",
+                "../x.njk",
+                "//server/share/x.njk",
+            ),
+            (
+                r"\\?\UNC\server\share\dir\page.njk",
+                "../../x.njk",
+                "//?/UNC/server/share/x.njk",
+            ),
+        ] {
+            assert_eq!(
+                resolve_relative_impl(parent, name, true),
+                expected,
+                "{parent}"
+            );
+        }
     }
 }

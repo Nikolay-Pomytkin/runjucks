@@ -58,6 +58,18 @@ struct CachedParse {
     loader_id: Option<usize>,
     /// Full source at parse time (validates hash collisions for inline cache; detects loader changes for named cache).
     source: Option<String>,
+    /// Prevents address reuse from making a replaced loader appear identical to a cached one.
+    loader_owner: Option<std::sync::Weak<dyn TemplateLoader + Send + Sync>>,
+}
+
+impl CachedParse {
+    fn loader_matches(&self, id: usize) -> bool {
+        self.loader_id == Some(id)
+            && self
+                .loader_owner
+                .as_ref()
+                .is_none_or(|owner| owner.strong_count() > 0)
+    }
 }
 
 fn loader_identity(loader: &(dyn TemplateLoader + Send + Sync)) -> usize {
@@ -394,6 +406,7 @@ impl Environment {
                 ast: Arc::clone(&arc),
                 loader_id: None,
                 source: Some(src.to_string()),
+                loader_owner: None,
             },
         );
         Ok(arc)
@@ -428,7 +441,7 @@ impl Environment {
             if let Some(key) = loader.cache_key_cow(name) {
                 let cache = self.named_parse_cache.lock().unwrap();
                 if let Some(c) = cache.get(key.as_ref()) {
-                    if c.loader_id == Some(loader_id) && c.sig.matches_env(self) {
+                    if c.loader_matches(loader_id) && c.sig.matches_env(self) {
                         return Ok(Arc::clone(&c.ast));
                     }
                 }
@@ -472,7 +485,7 @@ impl Environment {
                 let cache = self.named_parse_cache.lock().unwrap();
                 if let Some(c) = cache.get(key.as_str()) {
                     if c.sig == sig
-                        && c.loader_id == Some(loader_id)
+                        && c.loader_matches(loader_id)
                         && c.source.as_deref() == Some(src)
                     {
                         return Ok(Arc::clone(&c.ast));
@@ -489,6 +502,11 @@ impl Environment {
                     ast: Arc::clone(&arc),
                     loader_id: Some(loader_id),
                     source: Some(src.to_string()),
+                    loader_owner: self
+                        .loader
+                        .as_ref()
+                        .filter(|l| loader_identity(l.as_ref()) == loader_id)
+                        .map(Arc::downgrade),
                 },
             );
             return Ok(arc);
