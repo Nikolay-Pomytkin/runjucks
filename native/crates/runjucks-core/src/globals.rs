@@ -397,3 +397,34 @@ pub(crate) fn dynamic_path(
     }
     owned
 }
+
+thread_local! {
+    // Each Node.js worker owns an independent JavaScript isolate and installation count.
+    static JINJA_COMPAT_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Enable or disable Nunjucks-compatible Jinja constants as fallback variable values.
+pub fn set_jinja_compat(enabled: bool) {
+    JINJA_COMPAT_ENABLED.with(|flag| flag.set(enabled));
+}
+
+/// Resolve True, False, and None when Jinja compatibility is enabled.
+pub(crate) fn jinja_compat_value(name: &str) -> Option<&'static serde_json::Value> {
+    if !JINJA_COMPAT_ENABLED.with(|flag| flag.get()) {
+        return None;
+    }
+    static VALUES: std::sync::OnceLock<[serde_json::Value; 3]> = std::sync::OnceLock::new();
+    let values = VALUES.get_or_init(|| {
+        [
+            serde_json::Value::Bool(true),
+            serde_json::Value::Bool(false),
+            serde_json::Value::Null,
+        ]
+    });
+    match name {
+        "True" => Some(&values[0]),
+        "False" => Some(&values[1]),
+        "None" => Some(&values[2]),
+        _ => None,
+    }
+}
