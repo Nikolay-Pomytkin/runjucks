@@ -755,16 +755,28 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         if !self.opts.lstrip_blocks || !matches!(kind, OpenKind::Tag { .. }) {
             return;
         }
+        // `colno` is the number of UTF-16 units between the last `\n` and the opener. Only the
+        // last `tok.length` units of the line can matter (`colno <= tok.length`), so scan backward
+        // from the opener for at most that many units instead of rescanning the whole line.
+        let limit: usize = text.chars().map(char::len_utf16).sum();
+        if limit == 0 {
+            return;
+        }
         let before = &self.input[..opener_pos];
-        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let colno = before[line_start..].encode_utf16().count();
-        if colno == 0 {
+        let mut colno = 0usize;
+        for c in before.chars().rev() {
+            if c == '\n' {
+                break;
+            }
+            colno += c.len_utf16();
+            if colno > limit {
+                break;
+            }
+        }
+        if colno == 0 || colno > limit {
             return;
         }
         let units: Vec<u16> = text.encode_utf16().collect();
-        if colno > units.len() {
-            return;
-        }
         let tail = &units[units.len() - colno..];
         if tail
             .iter()
