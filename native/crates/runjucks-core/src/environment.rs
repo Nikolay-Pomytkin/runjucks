@@ -290,6 +290,7 @@ fn is_test_iterable(v: &Value) -> bool {
     }
     match v {
         Value::String(_) | Value::Array(_) => true,
+        Value::Object(_) if crate::value::json_array_items(v).is_some() => true,
         Value::Object(_) if is_marked_safe(v) => true,
         _ => false,
     }
@@ -299,7 +300,7 @@ fn is_test_mapping(v: &Value) -> bool {
     if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
         return false;
     }
-    matches!(v, Value::Object(_))
+    matches!(v, Value::Object(_)) && crate::value::json_array_items(v).is_none()
 }
 
 /// Nunjucks `equalto` / `sameas` (`===`): same template variable binding is always true; two object

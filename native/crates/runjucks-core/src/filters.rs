@@ -128,7 +128,7 @@ pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
     match input {
         Value::String(s) => Some(s.encode_utf16().count()),
         Value::Array(a) => Some(a.len()),
-        Value::Object(o) => Some(o.len()),
+        Value::Object(o) => Some(o.keys().filter(|k| !k.starts_with("__runjucks_")).count()),
         _ => None,
     }
 }
@@ -157,7 +157,7 @@ pub(crate) fn value_length(input: &Value) -> usize {
     match input {
         Value::String(s) => s.encode_utf16().count(),
         Value::Array(a) => a.len(),
-        Value::Object(o) => o.len(),
+        Value::Object(o) => o.keys().filter(|k| !k.starts_with("__runjucks_")).count(),
         _ => 0,
     }
 }
@@ -1137,7 +1137,7 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
         .map(|v| value_to_string(v) == "value")
         .unwrap_or(false);
 
-    let mut pairs: Vec<(String, Value)> = o.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut pairs: Vec<(String, Value)> = o.iter().filter(|(k, _)| !k.starts_with("__runjucks_")).map(|(k, v)| (k.clone(), v.clone())).collect();
 
     pairs.sort_by(|(k1, v1), (k2, v2)| {
         if by_value {
@@ -1458,6 +1458,7 @@ fn filter_list(input: &Value) -> Result<Value> {
         Value::Object(o) => {
             let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.iter()
+                    .filter(|(k, _)| !k.starts_with("__runjucks_"))
                     .map(|(k, v)| {
                         json!({
                             "key": k,
@@ -1468,6 +1469,7 @@ fn filter_list(input: &Value) -> Result<Value> {
             } else {
                 crate::render_common::js_ordered_object_keys(o)
                     .into_iter()
+                    .filter(|k| !k.starts_with("__runjucks_"))
                     .map(|k| {
                         json!({
                             "key": k,

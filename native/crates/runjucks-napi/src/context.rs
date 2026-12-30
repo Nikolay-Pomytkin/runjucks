@@ -969,7 +969,14 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
         }
     }
     let mut ret = ptr::null_mut();
-    let status = unsafe { sys::napi_call_function(env, json_obj, stringify, 1, &replaced, &mut ret) };
+    let helper = stringify_replacement_helper(env);
+    let status = if helper.is_null() {
+        unsafe { sys::napi_call_function(env, json_obj, stringify, 1, &replaced, &mut ret) }
+    } else {
+        let mut undef = ptr::null_mut();
+        unsafe { sys::napi_get_undefined(env, &mut undef) };
+        unsafe { sys::napi_call_function(env, undef, helper, 1, &replaced, &mut ret) }
+    };
     if status != sys::Status::napi_ok {
         return Err(unsafe { take_exception_message(env) });
     }
@@ -989,4 +996,33 @@ pub(crate) fn install_tojson_hook() {
 
 fn render_is_active() -> bool {
     crate::render_scope_active()
+}
+
+thread_local! {
+    static STRINGIFY_REPLACEMENT: RefCell<sys::napi_ref> = const { RefCell::new(ptr::null_mut()) };
+}
+
+fn stringify_replacement_helper(env: sys::napi_env) -> sys::napi_value {
+    let existing = STRINGIFY_REPLACEMENT.with(|slot| *slot.borrow());
+    if !existing.is_null() {
+        let mut value = ptr::null_mut();
+        if unsafe { sys::napi_get_reference_value(env, existing, &mut value) } == sys::Status::napi_ok {
+            return value;
+        }
+    }
+    let source = c"(function(value){ if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return JSON.stringify(value); var had = Object.prototype.hasOwnProperty.call(value, 'toJSON'); var desc = had ? Object.getOwnPropertyDescriptor(value, 'toJSON') : null; try { Object.defineProperty(value, 'toJSON', { value: undefined, configurable: true, writable: true }); return JSON.stringify(value); } finally { if (had && desc) Object.defineProperty(value, 'toJSON', desc); else delete value.toJSON; } })";
+    let mut script = ptr::null_mut();
+    if unsafe { sys::napi_create_string_utf8(env, source.as_ptr(), source.to_bytes().len() as isize, &mut script) } != sys::Status::napi_ok {
+        return ptr::null_mut();
+    }
+    let mut helper = ptr::null_mut();
+    if unsafe { sys::napi_run_script(env, script, &mut helper) } != sys::Status::napi_ok {
+        unsafe { clear_exception(env) };
+        return ptr::null_mut();
+    }
+    let mut reference = ptr::null_mut();
+    if unsafe { sys::napi_create_reference(env, helper, 1, &mut reference) } == sys::Status::napi_ok {
+        STRINGIFY_REPLACEMENT.with(|slot| *slot.borrow_mut() = reference);
+    }
+    helper
 }

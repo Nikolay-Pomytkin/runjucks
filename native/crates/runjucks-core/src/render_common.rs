@@ -332,7 +332,11 @@ pub fn iterable_from_value(v: Value) -> Iterable {
         }
         Value::Object(o) => {
             if !object_has_js_array_index_key(&o) {
-                Iterable::Pairs(o.into_iter().collect())
+                Iterable::Pairs(
+                    o.into_iter()
+                        .filter(|(k, _)| !k.starts_with("__runjucks_"))
+                        .collect(),
+                )
             } else {
                 let mut int_pairs: Vec<(u32, String, Value)> = Vec::new();
                 let mut str_pairs: Vec<(String, Value)> = Vec::with_capacity(o.len());

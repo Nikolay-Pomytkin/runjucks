@@ -2359,14 +2359,17 @@ fn render_for_into(
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
+                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !k.starts_with("__runjucks_")).enumerate() {
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());
                             render_children_into(env, state, body, stack, out)?;
                         }
                     } else {
-                        let keys = crate::render_common::js_ordered_object_keys(obj);
+                        let keys: Vec<&str> = crate::render_common::js_ordered_object_keys(obj)
+                            .into_iter()
+                            .filter(|k| !k.starts_with("__runjucks_"))
+                            .collect();
                         for (i, k) in keys.into_iter().enumerate() {
                             stack.set_loop_index(i);
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);

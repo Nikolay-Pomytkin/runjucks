@@ -1201,3 +1201,27 @@ test('dump passes the containing key to nested toJSON and array wrappers support
     assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
   }
 })
+
+test('toJSON metadata stays hidden and replacement serialization is not repeated', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  class C { constructor() { this.a = 1 } toJSON() { return { a: this.a } } }
+  for (const t of [
+    '{% for k,v in x %}[{{ k }}:{{ v }}]{% endfor %}',
+    '{{ x | length }}',
+    '{{ x | list | dump }}',
+    '{{ x | dictsort | dump }}',
+    '{{ x | dump }}',
+  ]) {
+    const want = expected.renderString(t, { x: new C() })
+    assert.equal(actual.renderString(t, { x: new C() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: new C() }), want, t + ' (async)')
+  }
+  const self = () => ({ a: 1, toJSON() { this.a++; return this } })
+  assert.equal(actual.renderString('{{ x | dump }}', { x: self() }), expected.renderString('{{ x | dump }}', { x: self() }))
+  assert.equal(await actual.renderStringAsync('{{ x | dump }}', { x: self() }), expected.renderString('{{ x | dump }}', { x: self() }))
+  const arr = () => Object.assign([1, 2], { toJSON() { return this.slice() } })
+  const types = '{{ x is iterable }}|{{ x is mapping }}'
+  assert.equal(actual.renderString(types, { x: arr() }), 'true|false')
+  assert.equal(await actual.renderStringAsync(types, { x: arr() }), 'true|false')
+})
