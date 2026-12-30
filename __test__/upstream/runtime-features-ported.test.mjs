@@ -138,4 +138,49 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     await assertSame("{% for c in '😀' %}{{ c }}{% endfor %}")
     await assertSame("{% for c in '😀' %}x{% endfor %}")
   })
+
+  test('genuine private-use and escape characters survive rendering', async () => {
+    const pua = String.fromCharCode(0xe000)
+    const pua2 = String.fromCharCode(0xe400)
+    await assertSame('{{ icon }}', { icon: pua })
+    await assertSame('{{ icon }}', { icon: pua + pua2 })
+    await assertSame('{{ icon }}', { icon: '\u0001\u0002\u0003' })
+    await assertSame("{% for c in '😀' %}{{ c }}{% endfor %}|{{ icon }}", { icon: pua })
+    await assertSame("{% for c in icon %}{{ c }}{% endfor %}", { icon: pua })
+    await assertSame("{% set s %}{% for c in '😀' %}{{ c }}{% endfor %}{% endset %}{{ s }}|{{ s|length }}|{{ s|upper }}")
+    await assertSame("{% for c in '😀' %}{{ c|upper }}{% endfor %}|{% for c in '😀' %}{{ c ~ '' }}{% endfor %}|{% for c in '😀' %}{{ '' + c }}{% endfor %}|{% for c in '😀' %}[{{ c|length }}]{% endfor %}")
+    await assertSame("{% filter upper %}{% for c in '😀' %}{{ c }}{% endfor %}{% endfilter %}")
+  })
+
+  test('caller parameters and non-cycler current attributes', async () => {
+    const map = {
+      'lib.njk': "{% macro wrap() %}[{{ caller('ARG') }}]{% endmacro %}{% macro wrap2(x) %}[{{ caller(x, k='K') }}]{% endmacro %}",
+      'a.njk': "{% import 'lib.njk' as l %}{% call (p) l.wrap() %}{{ p }}{% endcall %}",
+      'b.njk': "{% from 'lib.njk' import wrap %}{% call (p) wrap() %}{{ p }}{% endcall %}",
+      'c.njk': "{% import 'lib.njk' as l %}{% call (p, k) l.wrap2('X') %}{{ p }}{{ k }}{% endcall %}",
+      'e.njk': "{% import 'lib.njk' as l %}{% set x='L' %}{% call (p) l.wrap() %}{{ p }}{{ x }}{% endcall %}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: false }
+      },
+    })
+    const nenv = new nunjucks.Environment(new L(), { dev: true })
+    const renv = new runjucks.Environment()
+    renv.setDev(true)
+    renv.setTemplateMap(map)
+    for (const name of ['a.njk', 'b.njk', 'c.njk', 'e.njk']) {
+      const nj = nenv.getTemplate(name).render({})
+      const rj = renv.renderTemplate(name, {})
+      assert.equal(rj, nj, name)
+      const ra = await renv.renderTemplateAsync(name, {})
+      assert.equal(ra, nj, 'async ' + name)
+    }
+    await assertSame("{% macro wrap() %}[{{ caller('ARG') }}]{% endmacro %}{% call (p) wrap() %}{{ p }}{% endcall %}")
+    await assertSame("{% set c=cycler({'current':'a'},{'current':'b'},{'current':'c'}) %}{{ c.next().current }}")
+    await assertSame("{% set c=cycler({'current':'a'},{'current':'b'},{'current':'c'}) %}{% set x = c.next().current %}{{ x }}")
+    await assertSame("{% set c=cycler('a','b','c') %}{{ c.next().current }}|{{ c.current }}")
+    await assertSame("{% set o={'current':'z'} %}{{ o.current }}")
+  })
 })

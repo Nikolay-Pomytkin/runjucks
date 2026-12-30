@@ -72,6 +72,13 @@ impl<'a> RenderState<'a> {
         module: Option<usize>,
     ) -> Value {
         let id = self.macro_instances.len();
+        // Remember the template that defined this macro so relative includes inside its body
+        // resolve against that template (first registration wins; re-binding to a module keeps it).
+        if let Some(owner) = self.current_template_name() {
+            self.macro_owners
+                .entry(Arc::as_ptr(&def) as usize)
+                .or_insert_with(|| (Arc::clone(&def), owner));
+        }
         self.macro_instances.push(MacroInstance { def, module });
         macro_handle_value(id)
     }
@@ -1416,7 +1423,7 @@ fn eval_exported_top_level_sets(
             }
             TopLevelSetExport::FromBlock { target, body } => {
                 let s = render_children(env, state, &body, &mut import_stack)?;
-                let val = Value::String(s);
+                let val = crate::value::captured_output_value(s);
                 import_stack.set(&target, val.clone());
                 out.insert(target, val);
             }
@@ -1513,7 +1520,7 @@ fn render_node_into(
             Ok(())
         }
         Node::Text(s) => {
-            out.push_str(s);
+            crate::value::push_genuine_output(out, s);
             Ok(())
         }
         Node::Output(exprs) => render_output_into(env, state, exprs, stack, out),
@@ -1558,7 +1565,7 @@ fn render_node_into(
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
                 if let Some(t) = targets.first() {
-                    stack.set(t, Value::String(captured));
+                    stack.set(t, crate::value::captured_output_value(captured));
                     if top_level {
                         state.note_export(t);
                     }
@@ -1701,6 +1708,7 @@ fn render_node_into(
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into(env, state, body, stack, &mut captured)?;
+            let captured = crate::value::decode_surrogate_markers(captured);
             let mut arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -1843,7 +1851,7 @@ fn render_node_into(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
-                Some(captured)
+                Some(crate::value::decode_surrogate_markers(captured))
             } else {
                 None
             };
@@ -2670,6 +2678,7 @@ fn eval_for_output_into(
             Ok(())
         }
         Expr::GetAttr { base, attr } => {
+            let mut preevaluated_base: Option<Value> = None;
             if attr == "current" {
                 let b = eval_to_value(env, state, base, stack)?;
                 if let Some(id) = parse_cycler_id(&b) {
@@ -2681,6 +2690,7 @@ fn eval_for_output_into(
                     push_value_for_output(out, &cur, env.autoescape);
                     return Ok(());
                 }
+                preevaluated_base = Some(b);
             }
             if !stack.loop_stack.is_empty() {
               if let Expr::Variable(root) = base.as_ref() {
@@ -2713,7 +2723,19 @@ fn eval_for_output_into(
                 push_value_for_output(out, v.as_ref(), env.autoescape);
                 return Ok(());
             }
-            let v = eval_to_value(env, state, e, stack)?;
+            let v = match preevaluated_base {
+                Some(b) => {
+                    if is_undefined_value(&b) || b.is_null() {
+                        undefined_value()
+                    } else {
+                        match b {
+                            Value::Object(o) => o.get(attr).cloned().unwrap_or_else(undefined_value),
+                            _ => undefined_value(),
+                        }
+                    }
+                }
+                None => eval_to_value(env, state, e, stack)?,
+            };
             push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
@@ -2855,7 +2877,7 @@ fn eval_for_output_into(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
-                    let res = render_children_into(env, state, &body_to_render, stack);
+                    let res = render_children_into(env, state, &body_to_render, stack, out);
                     stack.pop_frame();
                     state.defining_template = prev_defining;
                     state.super_context = prev;
@@ -3436,6 +3458,7 @@ fn render_caller_invocation_shared_into(
         state.defining_template = prev_defining;
         return res;
     }
+    let swapped = swap_to_caller_stack(state, stack);
     stack.push_frame_with_capacity(frame.params.len());
     for (i, p) in frame.params.iter().enumerate() {
         let val = if let Some(v) = positional.get(i) {
@@ -3451,14 +3474,13 @@ fn render_caller_invocation_shared_into(
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     state.push_macro_scope(true);
-    let swapped = swap_to_caller_stack(state, stack);
     let res = render_children_into(env, state, &frame.body, stack, out);
-    if swapped {
-        swap_to_caller_stack(state, stack);
-    }
     state.pop_macro_scope();
     state.defining_template = prev_defining;
     stack.pop_frame();
+    if swapped {
+        swap_to_caller_stack(state, stack);
+    }
     res
 }
 
@@ -3666,9 +3688,7 @@ fn eval_to_value(
                 eval_binary_pair(env, state, stack, left, right, |a, b| Ok(add_like_js(a, b)))
             }
             BinOp::Concat => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let mut s = crate::value::js_to_string(a);
-                s.push_str(&crate::value::js_to_string(b));
-                Ok(Value::String(s))
+                Ok(crate::value::concat_values(a, b))
             }),
             BinOp::Sub => eval_binary_pair(env, state, stack, left, right, |a, b| {
                 let x = js_to_number(a);
@@ -3827,6 +3847,7 @@ fn eval_to_value(
             }
         }
         Expr::GetAttr { base, attr } => {
+            let mut preevaluated_base: Option<Value> = None;
             if attr == "current" {
                 let b = eval_to_value(env, state, base, stack)?;
                 if let Some(id) = parse_cycler_id(&b) {
@@ -3836,6 +3857,7 @@ fn eval_to_value(
                         .map(|c| c.current())
                         .unwrap_or(Value::Null));
                 }
+                preevaluated_base = Some(b);
             }
             if let Expr::Variable(ns) = base.as_ref() {
                 if state.macro_namespaces.contains_key(ns)
@@ -3859,7 +3881,10 @@ fn eval_to_value(
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
                 return Ok(v.into_owned());
             }
-            let b = eval_to_value(env, state, base, stack)?;
+            let b = match preevaluated_base {
+                Some(b) => b,
+                None => eval_to_value(env, state, base, stack)?,
+            };
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
@@ -4148,6 +4173,9 @@ fn eval_to_value(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if crate::value::carries_surrogates(input_v.as_ref()) {
+                        return crate::filters::apply_builtin(env, &mut state.rng, name, input_v.as_ref(), &[]);
+                    }
                     match name.as_str() {
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;

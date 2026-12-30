@@ -64,7 +64,7 @@ async fn render_node_into_inner(
             Ok(())
         }
         Node::Text(s) => {
-            out.push_str(s);
+            crate::value::push_genuine_output(out, s);
             Ok(())
         }
         Node::Output(exprs) => render_output_into_async(env, state, exprs, stack, out).await,
@@ -137,7 +137,7 @@ async fn render_node_into_inner(
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
                 if let Some(t) = targets.first() {
-                    stack.set(t, Value::String(captured));
+                    stack.set(t, crate::value::captured_output_value(captured));
                     if top_level {
                         state.note_export(t);
                     }
@@ -279,6 +279,7 @@ async fn render_node_into_inner(
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into_async(env, state, body, stack, &mut captured).await?;
+            let captured = crate::value::decode_surrogate_markers(captured);
             let mut arg_vals: Vec<Value> = {
                 let mut v = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
                 for a in args {
@@ -412,7 +413,7 @@ async fn render_node_into_inner(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
-                Some(captured)
+                Some(crate::value::decode_surrogate_markers(captured))
             } else {
                 None
             };
@@ -593,7 +594,7 @@ async fn eval_exported_top_level_sets_async(
                 captured.reserve(body.len().saturating_mul(32));
                 render_children_into_async(env, state, &body, &mut import_stack, &mut captured)
                     .await?;
-                let val = Value::String(captured);
+                let val = crate::value::captured_output_value(captured);
                 import_stack.set(&target, val.clone());
                 out.insert(target, val);
             }

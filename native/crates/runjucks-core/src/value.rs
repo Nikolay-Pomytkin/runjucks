@@ -9,16 +9,23 @@ use std::borrow::Cow;
 
 const SURROGATE_MARK_BASE: u32 = 0xE000;
 
-pub fn utf16_unit_string(unit: u16) -> String {
-    if (0xD800..=0xDFFF).contains(&unit) {
-        let marker = char::from_u32(SURROGATE_MARK_BASE + (unit as u32 - 0xD800)).unwrap();
-        marker.to_string()
-    } else {
-        char::from_u32(unit as u32).unwrap().to_string()
-    }
+/// Escape introducer used only inside rendered output buffers.
+const OUT_ESC: char = '\u{0001}';
+/// Marks an escaped genuine character (the escape char itself or a private-use marker-range char).
+const OUT_GENUINE: char = '\u{0002}';
+/// Marks a surrogate code unit produced by iterating a string.
+const OUT_SURROGATE: char = '\u{0003}';
+
+/// Internal value key holding the UTF-16 code unit of a lone surrogate from string iteration.
+pub const RJ_U16: &str = "__runjucks_u16";
+/// Internal value key holding already output-encoded text (captured output that contains escapes).
+pub const RJ_ENC: &str = "__runjucks_enc";
+
+fn marker_for_unit(unit: u16) -> char {
+    char::from_u32(SURROGATE_MARK_BASE + (unit as u32 - 0xD800)).unwrap()
 }
 
-fn surrogate_from_marker(c: char) -> Option<u16> {
+fn unit_from_marker(c: char) -> Option<u16> {
     let n = c as u32;
     if (SURROGATE_MARK_BASE..SURROGATE_MARK_BASE + 0x800).contains(&n) {
         Some(0xD800 + (n - SURROGATE_MARK_BASE) as u16)
@@ -27,33 +34,209 @@ fn surrogate_from_marker(c: char) -> Option<u16> {
     }
 }
 
+fn needs_genuine_escape(c: char) -> bool {
+    c == OUT_ESC || unit_from_marker(c).is_some()
+}
+
+/// Loop item for one UTF-16 code unit of a string. Lone surrogates become tagged values so they
+/// stay distinguishable from genuine private-use characters.
+pub fn utf16_unit_value(unit: u16) -> Value {
+    if (0xD800..=0xDFFF).contains(&unit) {
+        let mut m = Map::new();
+        m.insert(RJ_U16.to_string(), Value::from(unit));
+        Value::Object(m)
+    } else {
+        Value::String(char::from_u32(unit as u32).unwrap().to_string())
+    }
+}
+
+pub fn surrogate_unit_of(v: &Value) -> Option<u16> {
+    match v {
+        Value::Object(o) if o.len() == 1 => o.get(RJ_U16).and_then(|x| x.as_u64()).map(|x| x as u16),
+        _ => None,
+    }
+}
+
+pub fn encoded_output_of(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(o) => o.get(RJ_ENC).and_then(|x| x.as_str()),
+        _ => None,
+    }
+}
+
+fn encoded_value(s: String) -> Value {
+    let mut m = Map::new();
+    m.insert(RJ_ENC.to_string(), Value::String(s));
+    Value::Object(m)
+}
+
+/// Appends genuine text (template text or ordinary values) to an output buffer, escaping
+/// characters that the output encoding uses.
+pub fn push_genuine_output(out: &mut String, s: &str) {
+    if !s.chars().any(needs_genuine_escape) {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        if needs_genuine_escape(c) {
+            out.push(OUT_ESC);
+            out.push(OUT_GENUINE);
+        }
+        out.push(c);
+    }
+}
+
+fn push_surrogate_output(out: &mut String, unit: u16) {
+    out.push(OUT_ESC);
+    out.push(OUT_SURROGATE);
+    out.push(marker_for_unit(unit));
+}
+
+fn encode_genuine(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_genuine_output(&mut out, s);
+    out
+}
+
+pub fn carries_surrogates(v: &Value) -> bool {
+    surrogate_unit_of(v).is_some()
+        || encoded_output_of(v).is_some()
+        || matches!(v, Value::Array(a) if a.iter().any(carries_surrogates))
+}
+
+/// Output-encoded form of a value's string conversion, or None if the value carries no
+/// surrogate units and no encoded output (ordinary conversion applies).
+fn encoded_form(v: &Value) -> Option<String> {
+    if let Some(u) = surrogate_unit_of(v) {
+        let mut s = String::new();
+        push_surrogate_output(&mut s, u);
+        return Some(s);
+    }
+    if let Some(e) = encoded_output_of(v) {
+        return Some(e.to_string());
+    }
+    match v {
+        Value::Array(a) if a.iter().any(carries_surrogates) => {
+            let mut s = String::new();
+            for (i, el) in a.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                if is_undefined_value(el) || el.is_null() {
+                    continue;
+                }
+                match encoded_form(el) {
+                    Some(e) => s.push_str(&e),
+                    None => push_genuine_output(&mut s, &js_to_string(el)),
+                }
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+/// Output-encoded text for a surrogate unit, encoded capture, or array containing them.
+fn decoded_or_encoded_output(v: &Value) -> Option<String> {
+    encoded_form(v)
+}
+
+/// Converts a captured output buffer into the value stored by set blocks.
+pub fn captured_output_value(captured: String) -> Value {
+    if captured.contains(OUT_ESC) {
+        encoded_value(captured)
+    } else {
+        Value::String(captured)
+    }
+}
+
+/// String concatenation that preserves surrogate units.
+pub fn concat_values(a: &Value, b: &Value) -> Value {
+    if !carries_surrogates(a) && !carries_surrogates(b) {
+        let mut s = js_to_string(a);
+        s.push_str(&js_to_string(b));
+        return Value::String(s);
+    }
+    let mut s = encoded_form(a).unwrap_or_else(|| encode_genuine(&js_to_string(a)));
+    match encoded_form(b) {
+        Some(e) => s.push_str(&e),
+        None => push_genuine_output(&mut s, &js_to_string(b)),
+    }
+    encoded_value(s)
+}
+
+/// Addition when either operand carries surrogate units; None when ordinary addition applies.
+pub fn add_surrogate_values(a: &Value, b: &Value) -> Option<Value> {
+    if carries_surrogates(a) || carries_surrogates(b) {
+        Some(concat_values(a, b))
+    } else {
+        None
+    }
+}
+
+/// Decodes an output buffer: restores escaped genuine characters and recombines surrogate pairs.
 pub fn decode_surrogate_markers(s: String) -> String {
-    if !s.chars().any(|c| surrogate_from_marker(c).is_some()) {
+    if !s.contains(OUT_ESC) {
         return s;
     }
     let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
+    let mut units: Vec<Result<char, u16>> = Vec::with_capacity(chars.len());
     let mut i = 0;
     while i < chars.len() {
-        if let Some(unit) = surrogate_from_marker(chars[i]) {
-            if (0xD800..=0xDBFF).contains(&unit) {
-                if let Some(next) = chars.get(i + 1).copied().and_then(surrogate_from_marker) {
-                    if (0xDC00..=0xDFFF).contains(&next) {
-                        let cp = 0x10000 + (((unit as u32 - 0xD800) << 10) | (next as u32 - 0xDC00));
-                        out.push(char::from_u32(cp).unwrap());
-                        i += 2;
+        if chars[i] == OUT_ESC && i + 1 < chars.len() {
+            match chars[i + 1] {
+                OUT_GENUINE if i + 2 < chars.len() => {
+                    units.push(Ok(chars[i + 2]));
+                    i += 3;
+                    continue;
+                }
+                OUT_SURROGATE if i + 2 < chars.len() => {
+                    if let Some(u) = unit_from_marker(chars[i + 2]) {
+                        units.push(Err(u));
+                        i += 3;
                         continue;
                     }
                 }
+                _ => {}
             }
-            out.push('\u{FFFD}');
-            i += 1;
-            continue;
         }
-        out.push(chars[i]);
+        units.push(Ok(chars[i]));
         i += 1;
     }
+    let mut out = String::with_capacity(s.len());
+    let mut j = 0;
+    while j < units.len() {
+        match units[j] {
+            Ok(c) => out.push(c),
+            Err(unit) => {
+                if (0xD800..=0xDBFF).contains(&unit) {
+                    if let Some(Err(next)) = units.get(j + 1) {
+                        if (0xDC00..=0xDFFF).contains(next) {
+                            let cp =
+                                0x10000 + (((unit as u32 - 0xD800) << 10) | (*next as u32 - 0xDC00));
+                            out.push(char::from_u32(cp).unwrap());
+                            j += 2;
+                            continue;
+                        }
+                    }
+                }
+                out.push('\u{FFFD}');
+            }
+        }
+        j += 1;
+    }
     out
+}
+
+/// Nunjucks dump of a lone surrogate unit: JSON string with a \uXXXX escape, marked safe.
+pub fn dump_surrogate_unit(v: &Value) -> Value {
+    let unit = surrogate_unit_of(v).unwrap_or(0);
+    Value::String(format!("\"\\u{:04x}\"", unit))
+}
+
+/// Decoded text of a value that carries surrogate units (for filters and string conversion).
+pub fn decoded_surrogate_string(v: &Value) -> Option<String> {
+    encoded_form(v).map(decode_surrogate_markers)
 }
 
 /// Object key for HTML-safe output: not re-escaped when [`crate::Environment::autoescape`] is on.
@@ -155,19 +338,24 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
             if autoescape {
                 crate::filters::push_escaped_html(out, s);
             } else {
-                out.push_str(s);
+                push_genuine_output(out, s);
             }
         }
         Value::Array(_) | Value::Object(_) => {
             if is_undefined_value(v) {
                 return;
             }
+            if let Some(enc) = decoded_or_encoded_output(v) {
+                out.push_str(&enc);
+                return;
+            }
             if let Some(safe_s) = safe_payload(v) {
-                out.push_str(safe_s);
+                push_genuine_output(out, safe_s);
                 return;
             }
             if !autoescape {
-                push_js_to_string(out, v);
+                let s = js_to_string(v);
+                push_genuine_output(out, &s);
                 return;
             }
             let s = js_to_string(v);

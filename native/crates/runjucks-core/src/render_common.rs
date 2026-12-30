@@ -222,14 +222,14 @@ pub enum Iterable {
 
 /// Converts a `Value` to an `Iterable`.
 /// UTF-16 code units of a string (or marked-safe string), as Nunjucks iterates strings.
-fn string_units_for_loop(v: &Value) -> Option<Vec<String>> {
+fn string_units_for_loop(v: &Value) -> Option<Vec<Value>> {
     let s: String = match v {
         Value::String(s) => s.clone(),
         Value::Object(_) if crate::value::is_marked_safe(v) => crate::value::js_to_string(v),
         _ => return None,
     };
     let units: Vec<u16> = s.encode_utf16().collect();
-    Some(units.into_iter().map(crate::value::utf16_unit_string).collect())
+    Some(units.into_iter().map(crate::value::utf16_unit_value).collect())
 }
 
 /// Like iterable_from_value, but also iterates strings the way Nunjucks for loops do:
@@ -242,11 +242,11 @@ pub fn iterable_from_value_for(v: Value, multi: bool) -> Iterable {
                 units
                     .into_iter()
                     .enumerate()
-                    .map(|(i, u)| (i.to_string(), Value::String(u)))
+                    .map(|(i, u)| (i.to_string(), u))
                     .collect(),
             );
         }
-        return Iterable::Rows(units.into_iter().map(Value::String).collect());
+        return Iterable::Rows(units);
     }
     iterable_from_value(v)
 }
@@ -560,6 +560,10 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     rev_names: &[&str],
 ) -> Result<Value> {
     for n in rev_names {
+        if crate::value::carries_surrogates(current.as_ref()) {
+            current = Cow::Owned(crate::filters::apply_surrogate_chain_step(n, current.as_ref())?);
+            continue;
+        }
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
             "upper" => {
@@ -686,6 +690,14 @@ pub fn push_builtin_filter_chain_output(
         return Ok(());
     }
 
+    if crate::value::carries_surrogates(input) {
+        let mut current = input.clone();
+        for n in rev_names {
+            current = crate::filters::apply_surrogate_chain_step(n, &current)?;
+        }
+        crate::value::push_value_for_output(out, &current, autoescape);
+        return Ok(());
+    }
     let mut result_safe = crate::value::is_marked_safe(input);
     let mut cur: Cow<'_, str> = match (rev_names[0], input) {
         // Nunjucks normalizes false to '' for upper/lower/capitalize/title.
@@ -742,7 +754,7 @@ pub fn push_builtin_filter_chain_output(
     if autoescape && !result_safe {
         crate::filters::push_escaped_html(out, cur.as_ref());
     } else {
-        out.push_str(cur.as_ref());
+        crate::value::push_genuine_output(out, cur.as_ref());
     }
     Ok(())
 }
@@ -1000,6 +1012,9 @@ pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript +: string concatenation when either primitive is a string, otherwise numeric addition.
 pub fn js_add(a: &Value, b: &Value) -> Value {
+    if let Some(v) = crate::value::add_surrogate_values(a, b) {
+        return v;
+    }
     let pa = to_primitive(a);
     let pb = to_primitive(b);
     if matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {

@@ -93,6 +93,12 @@ pub(crate) fn case_filter_input(input: &Value) -> String {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if crate::value::surrogate_unit_of(input).is_some() {
+        return Some(1);
+    }
+    if let Some(e) = crate::value::encoded_output_of(input) {
+        return Some(crate::value::decode_surrogate_markers(e.to_string()).encode_utf16().count());
+    }
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
@@ -119,6 +125,12 @@ fn copy_safeness(input: &Value, s: String) -> Value {
 
 /// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
 pub(crate) fn value_length(input: &Value) -> usize {
+    if crate::value::surrogate_unit_of(input).is_some() {
+        return 1;
+    }
+    if let Some(e) = crate::value::encoded_output_of(input) {
+        return crate::value::decode_surrogate_markers(e.to_string()).encode_utf16().count();
+    }
     if is_undefined_value(input) {
         return 0;
     }
@@ -137,6 +149,15 @@ pub(crate) fn value_length(input: &Value) -> usize {
 /// copying in one slice when no HTML-special bytes are present.
 #[inline]
 pub fn push_escaped_html(out: &mut String, s: &str) {
+    if s.chars().any(|c| c == '\u{0001}' || ('\u{E000}'..='\u{E7FF}').contains(&c)) {
+        let mut encoded = String::with_capacity(s.len());
+        crate::value::push_genuine_output(&mut encoded, s);
+        return push_escaped_html_raw(out, &encoded);
+    }
+    push_escaped_html_raw(out, s)
+}
+
+fn push_escaped_html_raw(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
     let mut last = 0;
     for (i, &b) in bytes.iter().enumerate() {
@@ -1501,6 +1522,34 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     }
 }
 
+/// One builtin filter step on a value that carries surrogate units (no custom filters involved).
+pub(crate) fn apply_surrogate_chain_step(name: &str, input: &Value) -> Result<Value> {
+    if crate::value::surrogate_unit_of(input).is_some() {
+        match name {
+            "length" => return Ok(Value::from(1)),
+            "upper" | "lower" | "capitalize" | "title" | "trim" | "escape" | "e" | "forceescape"
+            | "safe" | "string" | "first" | "last" => return Ok(input.clone()),
+            "dump" => return Ok(crate::value::dump_surrogate_unit(input)),
+            _ => {}
+        }
+        let decoded = Value::String(crate::value::decoded_surrogate_string(input).unwrap_or_default());
+        return apply_surrogate_chain_step_plain(name, &decoded);
+    }
+    if let Some(decoded) = crate::value::encoded_output_of(input)
+        .map(|e| crate::value::decode_surrogate_markers(e.to_string()))
+    {
+        return apply_surrogate_chain_step_plain(name, &Value::String(decoded));
+    }
+    apply_surrogate_chain_step_plain(name, input)
+}
+
+fn apply_surrogate_chain_step_plain(name: &str, input: &Value) -> Result<Value> {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(0);
+    let env = Environment::default();
+    apply_builtin(&env, &mut rng, name, input, &[])
+}
+
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).
 ///
 /// Resolves user filters from [`Environment`] first; built-ins are used when no custom filter matches.
@@ -1511,6 +1560,14 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    if crate::value::carries_surrogates(input) && env.custom_filters.get(name).is_none() {
+        return apply_surrogate_chain_step(name, input);
+    }
+    if let Some(decoded) = crate::value::decoded_surrogate_string(input) {
+        // Custom filters receive the decoded text.
+        let decoded = Value::String(decoded);
+        return apply_builtin(env, rng, name, &decoded, args);
+    }
     if let Some(f) = env.custom_filters.get(name) {
         return f(input, args);
     }

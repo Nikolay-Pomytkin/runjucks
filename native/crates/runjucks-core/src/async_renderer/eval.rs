@@ -283,9 +283,7 @@ async fn eval_to_value_inner(
             BinOp::Concat => {
                 let a = eval_to_value_async(env, state, left, stack).await?;
                 let b = eval_to_value_async(env, state, right, stack).await?;
-                let mut s = crate::value::js_to_string(&a);
-                s.push_str(&crate::value::js_to_string(&b));
-                Ok(Value::String(s))
+                Ok(crate::value::concat_values(&a, &b))
             }
             BinOp::Sub => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
@@ -467,6 +465,7 @@ async fn eval_to_value_inner(
             }
         }
         Expr::GetAttr { base, attr } => {
+            let mut preevaluated_base: Option<Value> = None;
             if attr == "current" {
                 let b = eval_to_value_async(env, state, base, stack).await?;
                 if let Some(id) = parse_cycler_id(&b) {
@@ -476,6 +475,7 @@ async fn eval_to_value_inner(
                         .map(|c| c.current())
                         .unwrap_or(Value::Null));
                 }
+                preevaluated_base = Some(b);
             }
             if let Expr::Variable(ns) = base.as_ref() {
                 if state.macro_namespaces.contains_key(ns)
@@ -512,7 +512,10 @@ async fn eval_to_value_inner(
                     return Ok(cur.into_owned());
                 }
             }
-            let b = eval_to_value_async(env, state, base, stack).await?;
+            let b = match preevaluated_base {
+                Some(b) => b,
+                None => eval_to_value_async(env, state, base, stack).await?,
+            };
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
@@ -866,6 +869,9 @@ async fn eval_to_value_inner(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if crate::value::carries_surrogates(input_v.as_ref()) {
+                        return crate::filters::apply_builtin(env, &mut state.rng, name, input_v.as_ref(), &[]);
+                    }
                     match name.as_str() {
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
@@ -1060,7 +1066,7 @@ pub(super) async fn eval_for_output_into_async(
                                         if env.autoescape {
                                             crate::filters::push_escaped_html(out, &s);
                                         } else {
-                                            out.push_str(&s);
+                                            crate::value::push_genuine_output(out, &s);
                                         }
                                         return Ok(());
                                     }
@@ -1070,7 +1076,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &current);
                             } else {
-                                out.push_str(&current);
+                                crate::value::push_genuine_output(out, &current);
                             }
                             return Ok(());
                         }
@@ -1096,7 +1102,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &s);
                             } else {
-                                out.push_str(&s);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
@@ -1106,7 +1112,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &s);
                             } else {
-                                out.push_str(&s);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
@@ -1140,7 +1146,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
@@ -1149,7 +1155,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
@@ -1163,7 +1169,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::value::push_genuine_output(out, &s);
                             }
                             return Ok(());
                         }
