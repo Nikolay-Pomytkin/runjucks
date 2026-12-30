@@ -201,6 +201,7 @@ const api = Object.assign({}, native, { configure, Environment })
 // Track whether a loader was configured so `env.express(app)` only falls back to the
 // Express `views` directory when the environment has no loader yet.
 const loaderConfigured = new WeakSet()
+const nativeLoaders = new WeakMap()
 const apiHelpers = {}
 require('./env-api.js').install(NativeEnvironment.prototype, apiHelpers)
 function markUnmanaged(env) {
@@ -213,6 +214,7 @@ if (NativeEnvironment && NativeEnvironment.prototype) {
     NativeEnvironment.prototype[method] = function (...args) {
       const result = orig.apply(this, args)
       loaderConfigured.add(this)
+      nativeLoaders.set(this, { method, args })
       return result
     }
   }
@@ -283,14 +285,14 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     else if (src && typeof src === 'object' && src.type === 'string' && typeof src.obj === 'string') text = src.obj
     else throw new Error('src must be a string or an object describing the source')
     const tmpl = api.compile(text, env, info.path)
-    templateSources.set(tmpl, { src: text, env })
+    templateSources.set(tmpl, { src: text, env, path: info.path })
     if (eagerCompile) tmpl.compile()
     return tmpl
   }
 
   function emptyTemplate(env, eagerCompile) {
     const tmpl = api.compile('', env, '')
-    templateSources.set(tmpl, { src: '', env })
+    templateSources.set(tmpl, { src: '', env, path: '' })
     if (eagerCompile) tmpl.compile()
     return tmpl
   }
@@ -474,8 +476,8 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
 
   function setupFor(env) {
     const r = apiRegs.regs.get(env)
-    const setup = { opts: env.opts, filters: [], globals: [], tests: [] }
-    const fns = { filters: new Map(), globals: new Map(), tests: new Map() }
+    const setup = { opts: env.opts, filters: [], globals: [], tests: [], extensions: [] }
+    const fns = { filters: new Map(), globals: new Map(), tests: new Map(), extensions: new Map() }
     if (r) {
       let id = 0
       for (const [name, fn] of Object.entries(r.filters)) {
@@ -483,6 +485,19 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
         const fid = id++
         setup.filters.push({ name, id: fid, async: Boolean(r.asyncFilters && r.asyncFilters[name]) })
         fns.filters.set(fid, { fn, async: Boolean(r.asyncFilters && r.asyncFilters[name]) })
+      }
+      id = 0
+      for (const [name, ext] of Object.entries(r.declarativeExtensions || {})) {
+        if (!ext || typeof ext.process !== 'function') continue
+        const eid = id++
+        setup.extensions.push({ name, id: eid, tags: ext.tags, blocks: ext.blocks || null, options: ext.options && typeof ext.options === 'object' ? { autoescape: ext.options.autoescape } : ext.options })
+        fns.extensions.set(eid, ext.process)
+      }
+      for (const [name, ext] of Object.entries(r.extensions || {})) {
+        if (!ext || typeof ext.process !== 'function' || !Array.isArray(ext.tags)) continue
+        const eid = id++
+        setup.extensions.push({ name, id: eid, tags: ext.tags, blocks: ext.blocks || null, options: ext.autoescape === false ? { autoescape: false } : undefined })
+        fns.extensions.set(eid, ext.process.bind(ext))
       }
       id = 0
       for (const [name, fn] of Object.entries(r.tests)) {
@@ -504,6 +519,50 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       }
     }
     return { setup, fns }
+  }
+
+
+  function resolveNativeRelative(name, parent) {
+    if (!parent || !(name.startsWith('./') || name.startsWith('../'))) return name
+    const parts = String(parent).replace(/\\/g, '/').split('/')
+    parts.pop()
+    for (const part of name.split('/')) {
+      if (part === '.' || part === '') continue
+      if (part === '..') parts.pop()
+      else parts.push(part)
+    }
+    return parts.join('/') || '.'
+  }
+
+  function loadNativeSnapshot(env, name, parent) {
+    const snap = nativeLoaders.get(env)
+    if (!snap) return null
+    const resolved = resolveNativeRelative(String(name), parent)
+    if (snap.method === 'setTemplateMap') {
+      const map = snap.args[0] || {}
+      if (!Object.prototype.hasOwnProperty.call(map, resolved)) return null
+      return { src: String(map[resolved]), path: resolved }
+    }
+    if (snap.method === 'setLoaderCallback') {
+      const fn = snap.args[0]
+      const got = fn(resolved)
+      if (got == null) return null
+      if (typeof got === 'string') return { src: got, path: resolved }
+      return { src: String(got.src), path: got.path == null ? resolved : got.path }
+    }
+    if (snap.method === 'setLoaderRoot') {
+      const fs = require('node:fs')
+      const path = require('node:path')
+      const roots = Array.isArray(snap.args[0]) ? snap.args[0] : [snap.args[0]]
+      for (const root of roots) {
+        const full = path.resolve(String(root), resolved)
+        try {
+          if (fs.statSync(full).isFile()) return { src: fs.readFileSync(full, 'utf8'), path: full }
+        } catch {}
+      }
+      return null
+    }
+    return null
   }
 
   function runInWorker(env, kind, source, context, cb, path) {
@@ -532,6 +591,16 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
 
     function handleRequest(msg) {
       if (msg.type === 'load') {
+        if (!state) {
+          try {
+            const loaded = loadNativeSnapshot(env, msg.name, msg.parent || undefined)
+            if (!loaded) return respond({ missing: true })
+            respond(loaded)
+          } catch (e) {
+            respond({ error: e.message || String(e) })
+          }
+          return
+        }
         L.lookupAsync(state, msg.name, msg.parent || undefined, (err, info) => {
           if (err) {
             loaderErrors.set(loaderErrorSeq, err)
@@ -545,6 +614,18 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
             respond({ error: e.message })
           }
         })
+        return
+      }
+      if (msg.type === 'extension') {
+        const fn = fns.extensions.get(msg.id)
+        const args = decodeArgs(msg.args)
+        if (typeof fn !== 'function') return respond({ error: 'callback not found' })
+        try {
+          const value = fn.apply(null, args)
+          respond({ value: encodeReturn(value) })
+        } catch (e) {
+          respond({ error: e.message })
+        }
         return
       }
       if (msg.type === 'filter' || msg.type === 'global' || msg.type === 'test') {
@@ -630,7 +711,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     waitForSignal()
   }
 
-  api.__runInWorkerForTemplate = (env, src, ctx, cb) => runInWorker(env, 'string', src, ctx, cb)
+  api.__runInWorkerForTemplate = (env, src, ctx, cb, path) => runInWorker(env, 'string', src, ctx, cb, path)
 
   const prevRender = P.render
   P.render = function render(name, ctx, cb) {
@@ -642,7 +723,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       if (name instanceof api.Template) {
         const stored = templateSources.get(name)
         if (stored) {
-          runInWorker(this, 'string', stored.src, ctx, cb)
+          runInWorker(this, 'string', stored.src, ctx, cb, stored.path)
           return null
         }
       } else {
@@ -688,7 +769,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       const asyncFilter = regs && regs.asyncFilters && Object.keys(regs.asyncFilters).length
       if (cb && (asyncLoader || asyncFilter) && stored && typeof api.__runInWorkerForTemplate === 'function') {
         const ctx = typeof context === 'function' ? {} : context
-        api.__runInWorkerForTemplate(env, stored.src, ctx == null ? {} : ctx, cb)
+        api.__runInWorkerForTemplate(env, stored.src, ctx == null ? {} : ctx, cb, stored.path)
         return null
       }
       return prev.apply(this, arguments)
@@ -726,6 +807,29 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
         throw err
       }
     }
+  }
+}
+
+
+{
+  const origCompile = api.compile
+  if (typeof origCompile === 'function') {
+    api.compile = function compile(src, env, path, eager) {
+      const tmpl = origCompile.apply(this, arguments)
+      if (tmpl && env) templateSources.set(tmpl, { src: typeof src === 'string' ? src : String(src), env, path })
+      return tmpl
+    }
+  }
+  const OrigTemplate = api.Template
+  if (typeof OrigTemplate === 'function') {
+    api.Template = new Proxy(OrigTemplate, {
+      construct(target, args, newTarget) {
+        const tmpl = Reflect.construct(target, args, newTarget === api.Template ? target : newTarget)
+        const env = args[1]
+        if (env) templateSources.set(tmpl, { src: typeof args[0] === 'string' ? args[0] : String(args[0]), env, path: args[2] })
+        return tmpl
+      },
+    })
   }
 }
 

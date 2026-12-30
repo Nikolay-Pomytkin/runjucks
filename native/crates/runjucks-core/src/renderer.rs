@@ -641,6 +641,10 @@ pub struct RenderState<'a> {
     cycle_ids: Vec<String>,
     /// Identity of the root template, when the loader reports one.
     root_identity: Option<String>,
+    /// Loader path captured for each pushed frame, so nested loads of the same
+    /// unresolved name do not overwrite an outer template's path.
+    frame_paths: Vec<Option<String>>,
+    root_path: Option<String>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
     pub super_context: Option<(String, usize)>,
     /// Innermost `{% call %}` frame for `caller()` / `caller(args…)` inside macro execution.
@@ -684,6 +688,8 @@ impl<'a> RenderState<'a> {
             resolved_paths: HashMap::new(),
             cycle_ids: Vec::new(),
             root_identity: None,
+            frame_paths: Vec::new(),
+            root_path: None,
             super_context: None,
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
@@ -756,14 +762,17 @@ impl<'a> RenderState<'a> {
             )));
         }
         let id = self.cycle_identity(name);
+        let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
         self.cycle_ids.push(id);
+        self.frame_paths.push(frame_path);
         Ok(())
     }
 
     pub fn pop_template(&mut self) {
         self.stack.pop();
         self.cycle_ids.pop();
+        self.frame_paths.pop();
     }
 
     /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
@@ -773,8 +782,10 @@ impl<'a> RenderState<'a> {
             return false;
         }
         let id = self.cycle_identity(name);
+        let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
         self.cycle_ids.push(id);
+        self.frame_paths.push(frame_path);
         true
     }
 
@@ -788,6 +799,9 @@ impl<'a> RenderState<'a> {
                 if let Some(id) = loader.loaded_identity(name) {
                     self.root_identity = Some(id);
                 }
+            }
+            if self.root_template == Some(name) && self.root_path.is_none() {
+                self.root_path = loader.resolved_path(name);
             }
         }
     }
@@ -852,6 +866,19 @@ impl<'a> RenderState<'a> {
                 .as_deref()
                 .or_else(|| self.current_template());
             let parent_path = parent.and_then(|parent| {
+                if let Some(defining) = self.defining_template.as_deref() {
+                    if let Some(idx) = self.stack.iter().rposition(|s| s == defining) {
+                        if let Some(Some(p)) = self.frame_paths.get(idx) {
+                            return Some(p.clone());
+                        }
+                    }
+                } else if !self.stack.is_empty() {
+                    if let Some(Some(p)) = self.frame_paths.last() {
+                        return Some(p.clone());
+                    }
+                } else if let Some(p) = self.root_path.as_ref() {
+                    return Some(p.clone());
+                }
                 if let Some(p) = self.resolved_paths.get(parent) {
                     Some(p.clone())
                 } else if self.inline_root

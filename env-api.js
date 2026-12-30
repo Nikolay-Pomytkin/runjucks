@@ -29,6 +29,7 @@ function reg(env) {
       globals: Object.create(null),
       tests: Object.create(null),
       extensions: Object.create(null),
+      declarativeExtensions: Object.create(null),
       builtinFilters: Object.create(null),
       builtinTests: Object.create(null),
       builtinGlobals: Object.create(null),
@@ -256,6 +257,7 @@ function install(P, helpers) {
       return this
     }
     origAddExtension.call(this, name, ext, blocks, process, options)
+    reg(this).declarativeExtensions[name] = { tags: ext, blocks, process, options }
     delete reg(this).extensions[name]
     return this
   }

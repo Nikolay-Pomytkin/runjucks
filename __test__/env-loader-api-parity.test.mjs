@@ -395,3 +395,34 @@ test('async loaders preserve tests, renderString paths, and deferred async filte
     await cbOutcome((cb) => immediate(nunjucks).renderString('{{ "a"|later }}', {}, cb)),
   )
 })
+
+test('nested relative includes keep each frame path', () => {
+  const files = { main: 'A{% include "./sub/main" %}Z', '/v/sub/main': 'B{% include "./sub/main" %}{% include "./other" %}', '/v/sub/sub/main': 'C', '/v/sub/other': 'OUTER', '/v/sub/sub/other': 'INNER' }
+  const mk = (lib) => Object.assign(new lib.Loader(), { getSource(name) { return name in files ? { src: files[name], path: name.startsWith('/') ? name : '/v/' + name } : null } })
+  assert.equal(new runjucks.Environment(mk(runjucks)).render('main'), 'ABCOUTERZ')
+  assert.equal(new nunjucks.Environment(mk(nunjucks)).render('main'), 'ABCOUTERZ')
+})
+
+test('callback rendering keeps template paths, compiled templates, extensions, and native loaders', async () => {
+  const files = { '/v/main': 'M{% include "./child" %}', '/v/child': 'CHILD' }
+  const mk = (lib) => Object.assign(new lib.Loader(), { async: true, getSource(name, cb) { setTimeout(() => cb(null, name in files ? { src: files[name], path: name } : null), 3) } })
+  const tmplCb = (lib) => new Promise((resolve) => {
+    new lib.Environment(mk(lib)).getTemplate('/v/main', (err, tmpl) => {
+      if (err) return resolve({ error: err.message })
+      tmpl.render({}, (e, html) => resolve(e ? { error: e.message } : { value: html }))
+    })
+  })
+  assert.deepEqual(await tmplCb(runjucks), await tmplCb(nunjucks))
+  const compiled = (lib) => cbOutcome((cb) => lib.compile('{% include "./child" %}', new lib.Environment(mk(lib)), '/v/main').render({}, cb))
+  assert.deepEqual(await compiled(runjucks), await compiled(nunjucks))
+
+  const env = new runjucks.Environment(mk(runjucks))
+  env.addExtension('ext', ['foo'], null, () => 'FOO')
+  assert.equal(env.renderString('{% foo %}'), 'FOO')
+  assert.deepEqual(await cbOutcome((cb) => env.renderString('{% foo %}', {}, cb)), { value: 'FOO' })
+
+  const mapped = new runjucks.Environment()
+  mapped.setTemplateMap({ main: '{{ "a" | later }}' })
+  mapped.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 5), true)
+  assert.deepEqual(await cbOutcome((cb) => mapped.render('main', {}, cb)), { value: 'a!' })
+})

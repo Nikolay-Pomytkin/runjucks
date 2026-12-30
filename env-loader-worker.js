@@ -62,6 +62,13 @@ function buildEnv(setup) {
       return decodeValue(res.value)
     })
   }
+  for (const ext of setup.extensions || []) {
+    env.addExtension(ext.name, ext.tags, ext.blocks, function (...args) {
+      const res = rpc({ type: 'extension', id: ext.id, args: encodeArgs(args) })
+      if (res.error) throw new Error(res.error)
+      return decodeValue(res.value)
+    }, ext.options)
+  }
   for (const t of setup.tests || []) {
     env.addTest(t.name, function (...args) {
       const res = rpc({ type: 'test', id: t.id, args: encodeArgs(args) })
