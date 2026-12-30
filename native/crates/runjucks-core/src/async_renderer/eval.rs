@@ -1357,6 +1357,7 @@ async fn eval_to_value_inner(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let prev_defining_path = state.defining_path.take();
                     // The parent block is its own block function: `frame.push(true)`.
                     stack.enter_block_owner();
                     stack.push_isolated_frame();
@@ -1369,6 +1370,7 @@ async fn eval_to_value_inner(
                     stack.pop_frame();
                     stack.leave_block_owner();
                     state.defining_template = prev_defining;
+                    state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
                     return Ok(crate::utf16::from_encoded(s, true));
@@ -2086,6 +2088,7 @@ async fn render_parent_block_async(
     let prev = state.super_context.replace((block_name.to_string(), next));
     let owner = state.block_owner(block_name, next);
     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+    let prev_defining_path = state.defining_path.take();
     stack.enter_block_owner();
     stack.push_isolated_frame();
     stack.isolated_write_frames.push(stack.frames.len() - 1);
@@ -2117,6 +2120,7 @@ async fn render_parent_block_async(
     stack.pop_frame();
     stack.leave_block_owner();
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.super_context = prev;
     res
 }
