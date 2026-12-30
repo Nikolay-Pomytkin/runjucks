@@ -381,7 +381,7 @@ fn dispatch(
     match name {
         "hasOwnProperty" => Ok(Value::Bool(has_own_property(recv, kind, args.first()))),
         "toString" => to_string_method(recv, kind, args),
-        "toLocaleString" => to_locale_string(recv, kind, args),
+        "toLocaleString" => to_locale_string(state, recv, kind, args),
         "valueOf" => Ok(match kind {
             Kind::Safe => Value::String(value_to_string_raw(recv).into_owned()),
             _ => recv.clone(),
@@ -527,7 +527,12 @@ fn to_string_method(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
     Ok(Value::String(js_str(recv)))
 }
 
-fn to_locale_string(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
+fn to_locale_string(
+    state: &mut RenderState<'_>,
+    recv: &Value,
+    kind: Kind,
+    args: &[Value],
+) -> Result<Value> {
     match kind {
         Kind::Num => {
             let x = crate::render_common::js_to_number(recv);
@@ -541,12 +546,15 @@ fn to_locale_string(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
                     out.push(b',' as u16);
                 }
                 if !el.is_null() && !is_undefined_value(el) {
-                    let k = kind_of(el);
-                    push_js_utf16(&mut out, &to_locale_string(el, k, args)?);
+                    // Use normal dispatch so own properties that shadow the method are respected.
+                    let value = dispatch(state, el, "toLocaleString", args)?;
+                    push_js_utf16(&mut out, &value);
                 }
             }
             Ok(from_units(&out))
         }
+        // Object.prototype.toLocaleString invokes the object's toString method.
+        Kind::Obj if own_property_shadows(recv, kind, "toString") => Err(not_callable("toString")),
         _ => Ok(crate::value::utf16_units_value(recv)
             .map(|u| from_units(&u))
             .unwrap_or_else(|| Value::String(js_str(recv)))),

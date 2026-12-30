@@ -323,6 +323,8 @@ pub(crate) fn literal_value(
         state.regex_last_indices.push(0);
         v["rid"] = json!(id);
     }
+    // Every evaluation creates a distinct regex object; aliases retain this identity.
+    crate::value::tag_new_ref(&mut v);
     Ok(v)
 }
 
