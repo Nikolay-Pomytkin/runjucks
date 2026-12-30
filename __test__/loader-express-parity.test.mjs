@@ -521,3 +521,35 @@ test('macros declared in an inheritance chain resolve relative includes against 
     runjucks.reset()
   }
 })
+
+test('sequential includes keep each local macro anchored to its own template', async () => {
+  const dir = makeViews({
+    'page.njk': '{% include "a/mac.njk" %}{% include "b/mac.njk" %}{% include "c/mac.njk" %}',
+    'a/mac.njk': '{% macro m() %}A{% include "./part.njk" %}{% endmacro %}{{ m() }}',
+    'a/part.njk': 'PART-A',
+    'b/mac.njk': '{% macro m() %}B{% include "./part.njk" %}{% endmacro %}{{ m() }}',
+    'b/part.njk': 'PART-B',
+    'c/mac.njk': '{% macro m() %}C{% include "./part.njk" %}{% endmacro %}{{ m() }}',
+    'c/part.njk': 'PART-C',
+  })
+  try {
+    const expected = nunjucks.configure(dir).render('page.njk')
+    assert.equal(expected, 'APART-ABPART-BCPART-C')
+    const fsEnv = runjucks.configure(dir)
+    assert.equal(fsEnv.renderTemplate('page.njk', {}), expected)
+    assert.equal(await fsEnv.renderTemplateAsync('page.njk', {}), expected)
+    const cbEnv = new Environment()
+    cbEnv.setLoaderCallback((name) => {
+      try {
+        return fs.readFileSync(path.join(dir, name), 'utf8')
+      } catch {
+        return null
+      }
+    })
+    assert.equal(cbEnv.renderTemplate('page.njk', {}), expected)
+    assert.equal(await cbEnv.renderTemplateAsync('page.njk', {}), expected)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})

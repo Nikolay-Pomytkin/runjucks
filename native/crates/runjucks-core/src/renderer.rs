@@ -577,7 +577,9 @@ pub struct RenderState<'a> {
     /// stack top (block bodies inherited from child templates).
     pub defining_template: Option<String>,
     /// Template each collected macro was defined in, keyed by the `Arc<MacroDef>` pointer.
-    pub macro_owners: HashMap<usize, String>,
+    /// The stored `Arc` keeps the definition alive for the whole render, so a later allocation
+    /// cannot reuse the address and inherit a stale owner.
+    pub macro_owners: HashMap<usize, (Arc<MacroDef>, String)>,
     /// Absolute filesystem path each loaded template name resolved to, when the loader reports
     /// it. Relative references resolve against this path so they stay in the search root that
     /// supplied the referring template.
@@ -681,13 +683,15 @@ impl<'a> RenderState<'a> {
         for def in defs.values() {
             self.macro_owners
                 .entry(Arc::as_ptr(def) as usize)
-                .or_insert_with(|| owner.clone());
+                .or_insert_with(|| (Arc::clone(def), owner.clone()));
         }
     }
 
     /// Template that defined `mdef`, if recorded.
     pub fn macro_owner(&self, mdef: &MacroDef) -> Option<String> {
-        self.macro_owners.get(&(mdef as *const MacroDef as usize)).cloned()
+        self.macro_owners
+            .get(&(mdef as *const MacroDef as usize))
+            .map(|(_, owner)| owner.clone())
     }
 
     /// Template that defined block `name` at inheritance `layer`, if tracked.
