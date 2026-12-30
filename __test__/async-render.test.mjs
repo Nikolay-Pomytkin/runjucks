@@ -396,3 +396,25 @@ describe('async tag parity with Nunjucks async rendering', () => {
     await assert.rejects(() => env.renderStringAsync('{{ gboom() }}', {}), /global-kaboom/);
   });
 });
+
+describe('renderStringAsync nested output', () => {
+  it('counts UTF-16 units in chained length filters', async () => {
+    const env = new Environment();
+    const x = String.fromCodePoint(0x1f600);
+    for (const filter of ['upper', 'lower', 'trim', 'capitalize', 'title']) {
+      const expression = '{{ x | ' + filter + ' | length }}';
+      assert.equal(await env.renderStringAsync(expression, { x }), '2');
+      assert.equal(
+        await env.renderStringAsync('{% if true %}' + expression + '{% endif %}', { x }),
+        '2',
+      );
+      assert.equal(
+        await env.renderStringAsync(
+          '{% for x in items %}' + expression + '{% endfor %}',
+          { items: [x] },
+        ),
+        '2',
+      );
+    }
+  });
+});

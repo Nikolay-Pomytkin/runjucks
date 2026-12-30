@@ -597,6 +597,25 @@ pub(super) async fn render_children_into_async(
     out: &mut String,
 ) -> Result<()> {
     for child in nodes {
+        // Plain text and outputs whose expressions resolve synchronously are
+        // rendered inline, skipping the boxed node future (and, for outputs,
+        // the boxed expression future) that would otherwise be allocated for
+        // every node on every render.
+        match child {
+            Node::Text(t) => {
+                out.push_str(t);
+                continue;
+            }
+            Node::Output(exprs) => {
+                if !super::eval::try_render_output_sync(env, state, exprs, stack, out)? {
+                    for e in exprs {
+                        super::eval::eval_for_output_into_async(env, state, e, stack, out).await?;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
         render_node_into_async(env, state, child, stack, out).await?;
     }
     Ok(())
