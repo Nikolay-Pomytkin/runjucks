@@ -1403,6 +1403,18 @@ test('JavaScript value methods match Nunjucks 3.2.4 (sync and async)', async () 
   for (const [template, context, autoescape] of cases) {
     const njEnv = new nunjucks.Environment(null, { autoescape })
     const expected = attempt(() => njEnv.renderString(template, structuredClone(context)))
+    // Current ECMA-402 uses decimal precision for currency in scientific and
+    // engineering notation. Older runtimes (including Node 22) retain the
+    // currency's fraction digits, so verify this case against the current spec.
+    const currencyNotation = "notation: 'scientific', style: 'currency', currency: 'USD'"
+    let reference = expected
+    if (template.includes(currencyNotation)) {
+      const specTemplate = template.replaceAll(
+        currencyNotation,
+        currencyNotation + ', minimumFractionDigits: 0, maximumFractionDigits: 3',
+      )
+      reference = attempt(() => njEnv.renderString(specTemplate, structuredClone(context)))
+    }
     const rjEnv = new runjucks.Environment(null, { autoescape })
     rjEnv.setAutoescape(autoescape)
     const sync = attempt(() => rjEnv.renderString(template, structuredClone(context)))
@@ -1410,8 +1422,8 @@ test('JavaScript value methods match Nunjucks 3.2.4 (sync and async)', async () 
       rjEnv.renderStringAsync(template, structuredClone(context)),
     )
     const label = `${template} ${JSON.stringify(context)} autoescape=${autoescape}`
-    assert.deepEqual(sync, expected, `sync: ${label}`)
-    assert.deepEqual(asyncResult, expected, `async: ${label}`)
+    assert.deepEqual(sync, reference, `sync: ${label}`)
+    assert.deepEqual(asyncResult, reference, `async: ${label}`)
   }
 })
 
