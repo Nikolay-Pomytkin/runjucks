@@ -90,7 +90,7 @@ fn try_apply_peeled_builtin_filter_chain_value(
                                 o => crate::value::value_to_string(&o),
                             };
                         }
-                        "length" => return Some(Ok(json!(current.chars().count()))),
+                        "length" => return Some(Ok(json!(crate::filters::str_utf16_len(&current)))),
                         _ => unreachable!(),
                     }
                 }
@@ -1605,7 +1605,7 @@ async fn eval_to_value_inner(
                     match name.as_str() {
                         "upper" => return Ok(Value::String(s.to_uppercase())),
                         "lower" => return Ok(Value::String(s.to_lowercase())),
-                        "length" => return Ok(json!(s.chars().count())),
+                        "length" => return Ok(json!(crate::filters::str_utf16_len(s))),
                         "capitalize" => {
                             return Ok(Value::String(crate::filters::capitalize_string_slice(s)));
                         }
@@ -1912,7 +1912,7 @@ async fn eval_for_output_into_inner(
                                         };
                                     }
                                     "length" => {
-                                        let s = current.chars().count().to_string();
+                                        let s = crate::filters::str_utf16_len(&current).to_string();
                                         if env.autoescape {
                                             crate::filters::push_escaped_html(out, &s);
                                         } else {
@@ -2012,7 +2012,7 @@ async fn eval_for_output_into_inner(
                         }
                         "length" => {
                             use std::fmt::Write;
-                            let _ = write!(out, "{}", s.chars().count());
+                            let _ = write!(out, "{}", crate::filters::str_utf16_len(s));
                             return Ok(());
                         }
                         "capitalize" => {

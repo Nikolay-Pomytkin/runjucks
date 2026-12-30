@@ -90,13 +90,23 @@ pub(crate) fn case_filter_input(input: &Value) -> String {
     }
 }
 
+/// JS `String.prototype.length` (UTF-16 code units), with an O(1) fast path for ASCII strings.
+#[inline]
+pub(crate) fn str_utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
     if is_marked_safe(input) {
-        return Some(value_to_string_raw(input).encode_utf16().count());
+        return Some(str_utf16_len(&value_to_string_raw(input)));
     }
     if let Some(items) = crate::value::match_items(input) {
         return Some(items.len());
@@ -105,7 +115,7 @@ pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
         return Some(units.len());
     }
     match input {
-        Value::String(s) => Some(s.encode_utf16().count()),
+        Value::String(s) => Some(str_utf16_len(s)),
         Value::Array(a) => Some(crate::value::array_elems(a).len()),
         Value::Object(o) => Some(crate::value::visible_key_count(o)),
         _ => None,
@@ -128,10 +138,10 @@ pub(crate) fn value_length(input: &Value) -> usize {
         return 0;
     }
     if is_marked_safe(input) {
-        return value_to_string_raw(input).encode_utf16().count();
+        return str_utf16_len(&value_to_string_raw(input));
     }
     match input {
-        Value::String(s) => s.encode_utf16().count(),
+        Value::String(s) => str_utf16_len(s),
         Value::Array(a) => crate::value::array_elems(a).len(),
         Value::Object(o) => crate::value::visible_key_count(o),
         _ => 0,
@@ -255,19 +265,12 @@ fn js_style_round(x: f64, precision: i64) -> f64 {
     }
 }
 
-fn as_f64_arg(v: &Value) -> Option<f64> {
-    v.as_f64().or_else(|| value_to_string(v).parse().ok())
-}
 
 fn striptags_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)<\/?([a-z][a-z0-9]*)\b[^>]*>|<!--[\s\S]*?-->").unwrap())
 }
 
-fn word_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\w+").unwrap())
-}
 
 #[inline]
 fn is_uri_component_unescaped(b: u8) -> bool {
@@ -288,7 +291,7 @@ fn is_uri_component_unescaped(b: u8) -> bool {
 
 /// Appends JS `encodeURIComponent(s)` to `out` (unescaped spans copied in bulk, no per-byte allocation).
 fn push_uri_component(out: &mut String, s: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = s.as_bytes();
     let mut last = 0;
     for (i, &b) in bytes.iter().enumerate() {
@@ -335,40 +338,18 @@ fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn get_attr_value(v: &Value, attr: &str) -> Value {
-    if attr.is_empty() {
-        return v.clone();
-    }
-    let mut cur = v;
-    for part in attr.split('.') {
-        match cur {
-            Value::Object(o) => {
-                cur = o.get(part).unwrap_or(&Value::Null);
-            }
-            Value::Array(a) => {
-                cur = part
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| crate::value::array_elems(a).get(i))
-                    .unwrap_or(&Value::Null);
-            }
-            _ => return Value::Null,
-        }
-    }
-    cur.clone()
-}
 
 fn filter_default(input: &Value, args: &[Value]) -> Value {
-    let def = args.first().cloned().unwrap_or(Value::Null);
-    let use_or = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+    let def = args
+        .first()
+        .cloned()
+        .unwrap_or_else(crate::value::undefined_value);
+    let use_or = args
+        .get(1)
+        .is_some_and(crate::render_common::is_truthy);
 
     if use_or {
-        if is_undefined_value(input)
-            || input.is_null()
-            || matches!(input, Value::Bool(false))
-            || (matches!(input, Value::String(s) if s.is_empty()))
-            || input.as_f64().is_some_and(|x| x == 0.0 && !x.is_nan())
-        {
+        if !crate::render_common::is_truthy(input) {
             def
         } else {
             input.clone()
@@ -396,41 +377,64 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
         _ => &[],
     };
     let arr = &arr;
-    let linecount = args
+    let lc_f = args
         .first()
-        .and_then(|a| {
-            a.as_u64()
-                .or_else(|| value_to_string(a).parse().ok().map(|n: u64| n))
-        })
-        .ok_or_else(|| RunjucksError::new("`batch` filter needs a positive chunk size"))?;
-    if linecount == 0 {
-        return Err(RunjucksError::new("`batch` chunk size must be positive"));
-    }
-    let linecount = linecount as usize;
+        .map(crate::render_common::js_to_number)
+        .unwrap_or(f64::NAN);
     let fill_with = args
         .get(1)
-        .cloned()
-        .filter(|v| !v.is_null() && !is_undefined_value(v));
+        .filter(|v| crate::render_common::is_truthy(v))
+        .cloned();
 
-    let mut res: Vec<Value> = Vec::with_capacity(arr.len().div_ceil(linecount).min(arr.len()));
-    let mut tmp: Vec<Value> = Vec::with_capacity(linecount.min(arr.len()));
+    // Fast path for positive integer chunk sizes (the common case), preserving bounded preallocation.
+    if lc_f.is_finite() && lc_f >= 1.0 && lc_f.fract() == 0.0 && lc_f <= usize::MAX as f64 {
+        let linecount = lc_f as usize;
+        let mut res: Vec<Value> = Vec::with_capacity(arr.len().div_ceil(linecount).min(arr.len()));
+        let mut tmp: Vec<Value> = Vec::with_capacity(linecount.min(arr.len()));
 
+        for (i, item) in arr.iter().enumerate() {
+            if i % linecount == 0 && !tmp.is_empty() {
+                res.push(Value::Array(std::mem::take(&mut tmp)));
+            }
+            tmp.push(item.clone());
+        }
+
+        if !tmp.is_empty() {
+            if let Some(fill) = fill_with {
+                for _ in tmp.len()..linecount {
+                    tmp.push(fill.clone());
+                }
+            }
+            res.push(Value::Array(tmp));
+        }
+
+        return Ok(Value::Array(res));
+    }
+
+    // General JS `i % linecount === 0` semantics (handles omitted/0/negative/float/NaN/kwargs).
+    let mut res: Vec<Value> = Vec::new();
+    let mut tmp: Vec<Value> = Vec::new();
     for (i, item) in arr.iter().enumerate() {
-        if i % linecount == 0 && !tmp.is_empty() {
+        if ((i as f64) % lc_f) == 0.0 && !tmp.is_empty() {
             res.push(Value::Array(std::mem::take(&mut tmp)));
         }
         tmp.push(item.clone());
     }
-
     if !tmp.is_empty() {
         if let Some(fill) = fill_with {
-            for _ in tmp.len()..linecount {
+            if lc_f.is_infinite() && lc_f.is_sign_positive() {
+                return Err(RunjucksError::new(
+                    "`batch` chunk size must be finite when padding",
+                ));
+            }
+            let mut j = tmp.len() as f64;
+            while j < lc_f {
                 tmp.push(fill.clone());
+                j += 1.0;
             }
         }
         res.push(Value::Array(tmp));
     }
-
     Ok(Value::Array(res))
 }
 
@@ -489,8 +493,9 @@ fn filter_last(input: &Value) -> Result<Value> {
 
 fn filter_reverse(input: &Value) -> Value {
     if is_marked_safe(input) {
-        // SafeString is an object without `length`: `lib.map` yields [].
-        return Value::Array(vec![]);
+        // SafeString has numeric `length` but no indexed properties: `lib.map` yields `length` undefineds.
+        let len = str_utf16_len(&value_to_string_raw(input));
+        return Value::Array(vec![crate::value::undefined_value(); len]);
     }
     match input {
         Value::String(s) => {
@@ -557,51 +562,79 @@ fn filter_sum(input: &Value, args: &[Value]) -> Result<Value> {
     let Value::Array(arr) = input else {
         return Err(type_error("sum"));
     };
-    let arr = crate::value::array_elems(arr);
-    let (attr_opt, start): (Option<String>, f64) = match args.len() {
-        0 => (None, 0.0),
-        1 => {
-            if let Some(f) = as_f64_arg(&args[0]) {
-                (None, f)
+    // Nunjucks: sum(arr, attr, start = 0)
+    let attr_opt: Option<String> = args
+        .first()
+        .filter(|v| crate::render_common::is_truthy(v))
+        .map(crate::value::js_to_string);
+    let start_val = match args.get(1) {
+        Some(v) if !is_undefined_value(v) => v.clone(),
+        _ => json!(0),
+    };
+
+    // Fast path: numeric start and all elements (or attributes) are finite numbers.
+    if let Some(start_num) = start_val.as_f64() {
+        let mut total = 0.0_f64;
+        let mut all_numeric = true;
+        let arr = crate::value::array_elems(arr);
+        for item in arr {
+            let elem = match attr_opt {
+                Some(ref key) => match get_attr_value_ref(item, key) {
+                    Some(v) => v,
+                    None => {
+                        all_numeric = false;
+                        break;
+                    }
+                },
+                None => item,
+            };
+            if let Some(n) = elem.as_f64() {
+                total += n;
             } else {
-                (Some(value_to_string(&args[0])), 0.0)
+                all_numeric = false;
+                break;
             }
         }
-        _ => (
-            Some(value_to_string(&args[0])),
-            as_f64_arg(&args[1]).unwrap_or(0.0),
-        ),
-    };
+        if all_numeric {
+            return Ok(crate::render_common::json_num(start_num + total));
+        }
+    }
 
-    let mapped: Vec<Value> = if let Some(ref key) = attr_opt {
-        arr.iter().map(|v| get_attr_value(v, key)).collect()
-    } else {
-        arr.to_vec()
-    };
-
-    let sum: f64 = mapped.iter().filter_map(as_f64_arg).sum();
-    let total = start + sum;
-    Ok(
-        if total.fract() == 0.0 && total >= i64::MIN as f64 && total <= i64::MAX as f64 {
-            json!(total as i64)
-        } else {
-            json!(total)
-        },
-    )
+    // General JS `start + arr.reduce((a, b) => a + b, 0)`.
+    let undef = crate::value::undefined_value();
+    let mut acc = json!(0);
+    for item in crate::value::array_elems(arr) {
+        let elem = match attr_opt {
+            Some(ref key) => get_attr_value_ref(item, key).unwrap_or(&undef),
+            None => item,
+        };
+        acc = crate::render_common::add_like_js(&acc, elem);
+    }
+    Ok(crate::render_common::add_like_js(&start_val, &acc))
 }
 
 fn filter_wordcount(input: &Value) -> Result<Value> {
+    // Nunjucks: str = normalize(str, ''); var words = str ? str.match(/\w+/g) : null;
+    if !crate::render_common::is_truthy(input) {
+        return Ok(Value::Null);
+    }
     check_string_method("wordcount", input)?;
-    if is_nullish(input) || input == &Value::Bool(false) {
-        return Ok(Value::Null);
-    }
     let s = value_to_string_raw(input);
-    if s.is_empty() {
-        // Nunjucks returns `null` when there is no string to match.
-        return Ok(Value::Null);
+    // JS `\w` is ASCII [A-Za-z0-9_]; scan bytes directly without regex overhead.
+    let mut count = 0usize;
+    let mut in_word = false;
+    for &b in s.as_bytes() {
+        let is_w = b.is_ascii_alphanumeric() || b == b'_';
+        if is_w && !in_word {
+            count += 1;
+        }
+        in_word = is_w;
     }
-    let n = word_re().find_iter(&s).count();
-    Ok(json!(n))
+    if count == 0 {
+        Ok(Value::Null)
+    } else {
+        Ok(json!(count))
+    }
 }
 
 fn filter_nl2br(input: &Value) -> Result<Value> {
@@ -644,14 +677,21 @@ fn filter_indent(input: &Value, args: &[Value]) -> Result<Value> {
     if s.is_empty() {
         return Ok(copy_safeness(input, String::new()));
     }
-    let width = args
-        .first()
-        .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
-        .unwrap_or(4) as usize;
+    // Nunjucks: width = width || 4; lib.repeat(' ', width)
+    let width: usize = match args.first() {
+        Some(a) if crate::render_common::is_truthy(a) => {
+            let w = crate::render_common::js_to_number(a);
+            if w.is_finite() && w > 0.0 {
+                (w.ceil() as usize).min(1_000_000)
+            } else {
+                0
+            }
+        }
+        _ => 4,
+    };
     let indent_first = args
         .get(1)
-        .map(|v| v.as_bool().unwrap_or(!value_to_string(v).is_empty()))
-        .unwrap_or(false);
+        .is_some_and(crate::render_common::is_truthy);
 
     let newlines = s.as_bytes().iter().filter(|&&b| b == b'\n').count();
     let indented_lines = if indent_first { newlines + 1 } else { newlines };
@@ -699,40 +739,100 @@ fn filter_truncate(input: &Value, args: &[Value]) -> Result<Value> {
     let input = normalized_string_input(input);
     let input = input.as_ref();
     let s = value_to_string_raw(input);
-    let length = args
-        .first()
-        .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
-        .unwrap_or(255) as usize;
-    // Byte offset just past the `n`th char, or `None` when `s` has at most `n` chars.
-    fn end_of_chars(s: &str, n: usize) -> Option<usize> {
-        s.char_indices().nth(n).map(|(i, _)| i)
-    }
-    let Some(cut) = end_of_chars(&s, length) else {
-        // At most `length` chars.
-        return Ok(copy_safeness(input, s.into_owned()));
+    // Nunjucks: length = length || 255;
+    let len_f: f64 = match args.first() {
+        Some(a) if crate::render_common::is_truthy(a) => crate::render_common::js_to_number(a),
+        _ => 255.0,
     };
+    let s_utf16_len = str_utf16_len(&s);
+    if (s_utf16_len as f64) <= len_f {
+        return Ok(copy_safeness(input, s.into_owned()));
+    }
     let killwords = args
         .get(1)
-        .map(|v| v.as_bool().unwrap_or(false))
-        .unwrap_or(false);
-    let end = args.get(2).map(value_to_string);
-    let end = end.as_deref().unwrap_or("...");
+        .is_some_and(crate::render_common::is_truthy);
+    let end_owned: Option<String> = match args.get(2) {
+        Some(v) if !v.is_null() && !is_undefined_value(v) => Some(crate::value::js_to_string(v)),
+        _ => None,
+    };
+    let end = end_owned.as_deref().unwrap_or("...");
 
-    let keep: &str = if killwords {
-        &s[..cut]
-    } else {
-        // Old behavior: look for the last space within the first `length + 1` chars.
-        let prefix_end = length.checked_add(1).and_then(|n| end_of_chars(&s, n)).unwrap_or(s.len());
-        let prefix = &s[..prefix_end];
-        match prefix.rfind(' ') {
-            // `rfind` yields a byte offset, and the previous implementation then took that many
-            // `char`s; keep that behavior exactly.
-            Some(i) if i > 0 => &prefix[..prefix.char_indices().nth(i).map_or(prefix.len(), |(b, _)| b)],
-            _ => &s[..cut],
+    // Helper: slice UTF-16 prefix [0..n] (ASCII fast path is O(1) byte slice).
+    fn utf16_prefix(s: &str, n: usize) -> Cow<'_, str> {
+        if n == 0 {
+            return Cow::Borrowed("");
+        }
+        if s.is_ascii() {
+            return Cow::Borrowed(&s[..n.min(s.len())]);
+        }
+        let mut units = 0usize;
+        for (byte_idx, ch) in s.char_indices() {
+            let w = ch.len_utf16();
+            if units == n {
+                return Cow::Borrowed(&s[..byte_idx]);
+            }
+            if units + w > n {
+                // Split inside a surrogate pair: match JS UTF-16 code-unit truncation as lossy UTF-8.
+                let mut u16s: Vec<u16> = Vec::with_capacity(n);
+                for u in s.encode_utf16().take(n) {
+                    u16s.push(u);
+                }
+                return Cow::Owned(String::from_utf16_lossy(&u16s));
+            }
+            units += w;
+        }
+        Cow::Borrowed(s)
+    }
+
+    // JS substring(0, idx): NaN or <= 0 => 0.
+    let js_sub_len = |x: f64| -> usize {
+        if x.is_nan() || x <= 0.0 {
+            0
+        } else if x >= s_utf16_len as f64 {
+            s_utf16_len
+        } else {
+            x.trunc() as usize
         }
     };
+
+    let keep_len: usize = if killwords {
+        js_sub_len(len_f)
+    } else {
+        // JS input.lastIndexOf(' ', length):
+        // NaN => search from end of string; < 0 => search at 0.
+        let search_pos: usize = if len_f.is_nan() || len_f >= s_utf16_len as f64 {
+            s_utf16_len
+        } else if len_f < 0.0 {
+            0
+        } else {
+            len_f.trunc() as usize
+        };
+        let last_space: Option<usize> = if s.is_ascii() {
+            let end_b = (search_pos + 1).min(s.len());
+            s.as_bytes()[..end_b].iter().rposition(|&b| b == b' ')
+        } else {
+            let mut found = None;
+            let mut u = 0usize;
+            for ch in s.chars() {
+                if u > search_pos {
+                    break;
+                }
+                if ch == ' ' {
+                    found = Some(u);
+                }
+                u += ch.len_utf16();
+            }
+            found
+        };
+        match last_space {
+            Some(idx) => idx,
+            None => js_sub_len(len_f),
+        }
+    };
+
+    let keep = utf16_prefix(&s, keep_len);
     let mut out = String::with_capacity(keep.len() + end.len());
-    out.push_str(keep);
+    out.push_str(&keep);
     out.push_str(end);
     Ok(copy_safeness(input, out))
 }
@@ -752,8 +852,7 @@ fn filter_striptags(input: &Value, args: &[Value]) -> Result<Value> {
     let trimmed_input = stripped.trim();
     let preserve = args
         .first()
-        .map(|v| v.as_bool().unwrap_or(false))
-        .unwrap_or(false);
+        .is_some_and(crate::render_common::is_truthy);
     let res = if preserve {
         striptags_preserve_linebreaks_nunjucks(trimmed_input)
     } else {
@@ -1030,7 +1129,7 @@ fn filter_int(input: &Value, args: &[Value]) -> Value {
     }
 }
 
-fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
+fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value> {
     if is_marked_safe(input) {
         return Ok(Value::Array(vec![]));
     }
@@ -1049,23 +1148,33 @@ fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
     let attr = args.get(2).map(value_to_string).unwrap_or_default();
 
     // Sort indices so items and attribute keys are only borrowed until the final copy.
-    let keys: Vec<Option<&Value>> = arr
+    let undef = crate::value::undefined_value();
+    let keys: Vec<&Value> = arr
         .iter()
         .map(|item| {
             if attr.is_empty() {
-                Some(item)
+                item
             } else {
-                get_attr_value_ref(item, &attr)
+                get_attr_value_ref(item, &attr).unwrap_or(&undef)
             }
         })
         .collect();
+    if env.throw_on_undefined
+        && !attr.is_empty()
+        && arr.len() >= 2
+        && keys.iter().any(|k| is_undefined_value(k))
+    {
+        return Err(RunjucksError::new(format!(
+            "sort: attribute \"{attr}\" resolved to undefined"
+        )));
+    }
     // Case-insensitive string keys are lowercased once, not on every comparison.
     let lowered: Vec<Option<String>> = if case_sensitive {
         Vec::new()
     } else {
         keys.iter()
             .map(|k| match k {
-                Some(Value::String(k)) => Some(k.to_lowercase()),
+                Value::String(k) => Some(k.to_lowercase()),
                 _ => None,
             })
             .collect()
@@ -1078,11 +1187,7 @@ fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
                 // JS relational comparison of strings is by UTF-16 code units.
                 x.encode_utf16().cmp(y.encode_utf16())
             }
-            _ => compare_sort_keys(
-                keys[i].unwrap_or(&Value::Null),
-                keys[j].unwrap_or(&Value::Null),
-                case_sensitive,
-            ),
+            _ => compare_sort_keys(keys[i], keys[j], case_sensitive),
         };
         if reversed {
             ord.reverse()
@@ -1131,12 +1236,18 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let case_sensitive = args
         .first()
-        .map(|v| v.as_bool().unwrap_or(false))
-        .unwrap_or(false);
-    let by_value = args
-        .get(1)
-        .map(|v| value_to_string(v) == "value")
-        .unwrap_or(false);
+        .is_some_and(crate::render_common::is_truthy);
+    let by_value = match args.get(1) {
+        None => false,
+        Some(v) if is_undefined_value(v) => false,
+        Some(Value::String(s)) if s == "key" => false,
+        Some(Value::String(s)) if s == "value" => true,
+        Some(_) => {
+            return Err(RunjucksError::new(
+                "dictsort filter: You can only sort by either key or value",
+            ));
+        }
+    };
 
     let mut pairs: Vec<(&String, &Value)> = o
         .iter()
@@ -1175,31 +1286,74 @@ fn filter_center(input: &Value, args: &[Value]) -> Value {
     } else {
         value_to_string_raw(input)
     };
-    let width = args
-        .first()
-        .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
-        .unwrap_or(80) as usize;
+    // Nunjucks: width = width || 80;
+    let width_f: f64 = match args.first() {
+        Some(a) if crate::render_common::is_truthy(a) => crate::render_common::js_to_number(a),
+        _ => 80.0,
+    };
     // JS `length`: arrays count elements, strings count UTF-16 units.
     let len = match input {
         Value::Array(a) => crate::value::array_elems(a).len(),
-        _ => s.encode_utf16().count(),
+        _ => str_utf16_len(&s),
     };
-    if len >= width {
+    if width_f.is_nan() || (len as f64) >= width_f {
         return copy_safeness(input, s.into_owned());
     }
-    let spaces = width - len;
-    let pre = spaces / 2;
-    let post = spaces - pre;
-    let sp_pre = " ".repeat(pre);
-    let sp_post = " ".repeat(post);
-    copy_safeness(input, format!("{sp_pre}{s}{sp_post}"))
+    let spaces = width_f - (len as f64);
+    let pre_f = spaces / 2.0 - (spaces % 2.0);
+    let post_f = spaces / 2.0;
+    let pre = if pre_f > 0.0 && pre_f.is_finite() {
+        (pre_f.ceil() as usize).min(1_000_000)
+    } else {
+        0
+    };
+    let post = if post_f > 0.0 && post_f.is_finite() {
+        (post_f.ceil() as usize).min(1_000_000)
+    } else {
+        0
+    };
+    let mut out = String::with_capacity(pre + s.len() + post);
+    out.extend(std::iter::repeat_n(' ', pre));
+    out.push_str(&s);
+    out.extend(std::iter::repeat_n(' ', post));
+    copy_safeness(input, out)
 }
 
 fn filter_dump(input: &Value, args: &[Value]) -> Value {
-    let spaces = args
-        .first()
-        .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
-        .unwrap_or(0) as usize;
+    // ES JSON.stringify(obj, null, space): number clamped to 0..=10 spaces; string truncated to 10 UTF-16 units.
+    let indent: Cow<'_, str> = match args.first() {
+        Some(Value::Number(n)) => {
+            let f = n.as_f64().unwrap_or(0.0);
+            let k = if f.is_finite() && f >= 1.0 {
+                (f.floor() as usize).min(10)
+            } else {
+                0
+            };
+            if k == 0 {
+                Cow::Borrowed("")
+            } else {
+                Cow::Borrowed(&"          "[..k])
+            }
+        }
+        Some(Value::String(s)) => {
+            if s.is_ascii() {
+                Cow::Borrowed(&s[..s.len().min(10)])
+            } else {
+                let mut units = 0usize;
+                let mut end = s.len();
+                for (i, ch) in s.char_indices() {
+                    let w = ch.len_utf16();
+                    if units + w > 10 {
+                        end = i;
+                        break;
+                    }
+                    units += w;
+                }
+                Cow::Borrowed(&s[..end])
+            }
+        }
+        _ => Cow::Borrowed(""),
+    };
     if is_undefined_value(input) {
         // JSON.stringify(undefined) is `undefined` (not a string); keep it undefined so
         // `throwOnUndefined` rejects it on output and it renders as empty otherwise.
@@ -1207,17 +1361,17 @@ fn filter_dump(input: &Value, args: &[Value]) -> Value {
     }
     let cleaned = dump_normalize(input);
     let mut s = String::new();
-    dump_write(&cleaned, spaces, 0, &mut s);
+    dump_write(&cleaned, &indent, 0, &mut s);
     Value::String(s)
 }
 
 /// Serialize like `JSON.stringify`, keeping SafeString key order (`val`, `length`).
-fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
+fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
     let newline_indent = |out: &mut String, depth: usize| {
-        if spaces > 0 {
+        if !indent.is_empty() {
             out.push('\n');
-            for _ in 0..spaces * depth {
-                out.push(' ');
+            for _ in 0..depth {
+                out.push_str(indent);
             }
         }
     };
@@ -1229,7 +1383,7 @@ fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
                     out.push(',');
                 }
                 newline_indent(out, depth + 1);
-                dump_write(el, spaces, depth + 1, out);
+                dump_write(el, indent, depth + 1, out);
             }
             newline_indent(out, depth);
             out.push(']');
@@ -1251,10 +1405,10 @@ fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
                 newline_indent(out, depth + 1);
                 out.push_str(&serde_json::to_string(k).unwrap_or_default());
                 out.push(':');
-                if spaces > 0 {
+                if !indent.is_empty() {
                     out.push(' ');
                 }
-                dump_write(&o[*k], spaces, depth + 1, out);
+                dump_write(&o[*k], indent, depth + 1, out);
             }
             newline_indent(out, depth);
             out.push('}');
@@ -1333,7 +1487,12 @@ fn filter_list(input: &Value) -> Result<Value> {
         Value::Array(_) => Ok(input.clone()),
         _ if crate::value::match_items(input).is_some() => Ok(input.clone()),
         Value::Object(_) if is_marked_safe(input) => {
-            Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
+            let raw = value_to_string_raw(input);
+            let len = str_utf16_len(&raw);
+            Ok(Value::Array(vec![
+                json!({ "key": "val", "value": raw.into_owned() }),
+                json!({ "key": "length", "value": len }),
+            ]))
         }
         Value::Object(o) => {
             let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
@@ -1370,39 +1529,41 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
         return Err(type_error("slice"));
     };
     let arr = &arr;
-    let slices = args
+    let slices_f = args
         .first()
-        .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
-        .ok_or_else(|| RunjucksError::new("`slice` filter needs number of slices"))?;
-    if slices == 0 {
+        .map(crate::render_common::js_to_number)
+        .unwrap_or(f64::NAN);
+    if !slices_f.is_finite() || slices_f <= 0.0 {
         return Ok(Value::Array(vec![]));
     }
-    let slices = slices as usize;
+    let slices_count = (slices_f.ceil() as usize).min(1_000_000);
     let n = arr.len();
-    let slice_length = n / slices;
-    let extra = n % slices;
-    let fill = args.get(1).cloned();
+    let slice_length = (((n as f64) / slices_f).floor().min(n as f64)) as usize;
+    let extra_f = (n as f64) % slices_f;
+    let fill = args.get(1).filter(|f| crate::render_common::is_truthy(f));
 
     let is_string = !matches!(input, Value::Array(_));
-    let mut res: Vec<Value> = Vec::new();
+    let mut res: Vec<Value> = Vec::with_capacity(slices_count.min(n.saturating_add(16)));
     let mut offset = 0_usize;
-    for i in 0..slices {
-        let start = offset + i * slice_length;
-        if i < extra {
-            offset += 1;
+    for i in 0..slices_count {
+        let start = offset.saturating_add(i.saturating_mul(slice_length));
+        let less_than_extra = (i as f64) < extra_f;
+        if less_than_extra {
+            offset = offset.saturating_add(1);
         }
-        let end = offset + (i + 1) * slice_length;
-        let mut cur: Vec<Value> = arr.get(start..end).unwrap_or(&[]).to_vec();
+        let end = offset.saturating_add(i.saturating_add(1).saturating_mul(slice_length));
+        let mut cur: Vec<Value> = arr
+            .get(start.min(n)..end.min(n))
+            .unwrap_or(&[])
+            .to_vec();
         if is_string {
             let joined: String = cur.iter().map(crate::value::js_to_string).collect();
             res.push(Value::String(joined));
             continue;
         }
-        if i >= extra {
-            if let Some(ref f) = fill {
-                if crate::render_common::is_truthy(f) {
-                    cur.push(f.clone());
-                }
+        if !less_than_extra {
+            if let Some(f) = fill {
+                cur.push(f.clone());
             }
         }
         res.push(Value::Array(cur));
@@ -1411,26 +1572,48 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
-    let attr = args.first().map(value_to_string).unwrap_or_default();
+    let attr: Cow<'_, str> = match args.first() {
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) if !is_undefined_value(v) => Cow::Owned(crate::value::js_to_string(v)),
+        _ => Cow::Borrowed("undefined"),
+    };
     let Value::Array(arr) = input else {
         return Err(type_error("selectattr"));
     };
     let out: Vec<Value> = crate::value::array_elems(arr)
         .iter()
-        .filter(|item| is_truthy_filter(get_attr_value_ref(item, &attr).unwrap_or(&Value::Null)))
+        .filter(|item| {
+            let v = match item {
+                Value::Object(o) => o.get(attr.as_ref()),
+                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
+                _ => None,
+            };
+            v.is_some_and(is_truthy_filter)
+        })
         .cloned()
         .collect();
     Ok(Value::Array(out))
 }
 
 fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
-    let attr = args.first().map(value_to_string).unwrap_or_default();
+    let attr: Cow<'_, str> = match args.first() {
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) if !is_undefined_value(v) => Cow::Owned(crate::value::js_to_string(v)),
+        _ => Cow::Borrowed("undefined"),
+    };
     let Value::Array(arr) = input else {
         return Err(type_error("rejectattr"));
     };
     let out: Vec<Value> = crate::value::array_elems(arr)
         .iter()
-        .filter(|item| !is_truthy_filter(get_attr_value_ref(item, &attr).unwrap_or(&Value::Null)))
+        .filter(|item| {
+            let v = match item {
+                Value::Object(o) => o.get(attr.as_ref()),
+                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
+                _ => None,
+            };
+            !v.is_some_and(is_truthy_filter)
+        })
         .cloned()
         .collect();
     Ok(Value::Array(out))
@@ -1444,12 +1627,13 @@ fn is_truthy_filter(v: &Value) -> bool {
 }
 
 fn filter_select(env: &Environment, input: &Value, args: &[Value]) -> Result<Value> {
-    let test_name = args
-        .first()
-        .map(value_to_string)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| RunjucksError::new("`select` filter expects a test name"))?;
-    let test_args = &args[1..];
+    let test_name: Cow<'_, str> = match args.first() {
+        None => Cow::Borrowed("truthy"),
+        Some(v) if is_undefined_value(v) => Cow::Borrowed("truthy"),
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) => Cow::Owned(crate::value::js_to_string(v)),
+    };
+    let test_args = if args.len() > 1 { &args[1..] } else { &[] };
     let owned_units;
     let items: &[Value] = match input {
         Value::Array(a) => crate::value::array_elems(a),
@@ -1470,12 +1654,13 @@ fn filter_select(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
 }
 
 fn filter_reject(env: &Environment, input: &Value, args: &[Value]) -> Result<Value> {
-    let test_name = args
-        .first()
-        .map(value_to_string)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| RunjucksError::new("`reject` filter expects a test name"))?;
-    let test_args = &args[1..];
+    let test_name: Cow<'_, str> = match args.first() {
+        None => Cow::Borrowed("truthy"),
+        Some(v) if is_undefined_value(v) => Cow::Borrowed("truthy"),
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) => Cow::Owned(crate::value::js_to_string(v)),
+    };
+    let test_args = if args.len() > 1 { &args[1..] } else { &[] };
     let owned_units;
     let items: &[Value] = match input {
         Value::Array(a) => crate::value::array_elems(a),
@@ -1495,14 +1680,15 @@ fn filter_reject(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
     Ok(Value::Array(out))
 }
 
-fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
-    let attr = args
-        .first()
-        .map(value_to_string)
-        .ok_or_else(|| RunjucksError::new("`groupby` filter needs an attribute name"))?;
+fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Value> {
     if is_nullish(input) || is_marked_safe(input) {
         return Err(type_error("groupby"));
     }
+    let attr_arg = args.first();
+    let attr: Option<String> = match attr_arg {
+        Some(v) if crate::render_common::is_truthy(v) => Some(crate::value::js_to_string(v)),
+        _ => None,
+    };
     let owned_units;
     let arr: &[Value] = match input {
         Value::Array(a) => crate::value::array_elems(a),
@@ -1511,9 +1697,20 @@ fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
             &owned_units
         }
     };
+    let undef = crate::value::undefined_value();
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
-        let key = value_to_string(get_attr_value_ref(item, &attr).unwrap_or(&Value::Null));
+        let resolved: Option<&Value> = match attr {
+            Some(ref a) => get_attr_value_ref(item, a).filter(|v| !is_undefined_value(v)),
+            None => Some(item),
+        };
+        if resolved.is_none() && env.throw_on_undefined {
+            let label = attr.as_deref().unwrap_or("undefined");
+            return Err(RunjucksError::new(format!(
+                "groupby: attribute \"{label}\" resolved to undefined"
+            )));
+        }
+        let key = crate::value::js_to_string(resolved.unwrap_or(&undef));
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -1530,16 +1727,21 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
         return Err(type_error("urlize"));
     }
     let s = value_to_string_raw(input);
-    let len = args
-        .first()
-        .and_then(|a| {
-            if a.is_null() || is_undefined_value(a) {
-                None
+    let len: usize = match args.first() {
+        None => usize::MAX,
+        Some(a) if is_undefined_value(a) => usize::MAX,
+        Some(a) if crate::value::nonfinite_kind(a) == Some(crate::value::NonFinite::Nan) => usize::MAX,
+        Some(a) => {
+            let n = crate::render_common::js_to_number(a);
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n >= usize::MAX as f64 {
+                usize::MAX
             } else {
-                a.as_u64().or_else(|| value_to_string(a).parse().ok())
+                n.trunc() as usize
             }
-        })
-        .unwrap_or(u64::MAX) as usize;
+        }
+    };
     let nofollow = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
     let nf = if nofollow { r#" rel="nofollow""# } else { "" };
 
@@ -1593,9 +1795,9 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
 
 /// Nunjucks `replace` (literal substring, optional max count, empty-needle split behavior).
 fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
-    let from_v = args
-        .first()
-        .ok_or_else(|| RunjucksError::new("replace filter needs from string"))?;
+    let Some(from_v) = args.first() else {
+        return Ok(input.clone());
+    };
     if let Some(result) = crate::js_regex::replace_value(None, input, args) {
         return result;
     }
@@ -1606,19 +1808,26 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
             return Ok(input.clone());
         }
     };
-    let to = args.get(1).map(value_to_string).unwrap_or_default();
-    let max_count = args
-        .get(2)
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| value_to_string(v).parse().ok())
-                .or_else(|| v.as_f64().map(|x| x as i64))
-        })
-        .unwrap_or(-1_i64);
-    let max_rep = if max_count < 0 {
-        usize::MAX
-    } else {
-        max_count as usize
+    let to: Cow<'_, str> = match args.get(1) {
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(v) => Cow::Owned(crate::value::js_to_string(v)),
+        None => Cow::Borrowed("undefined"),
+    };
+    let max_rep: usize = match args.get(2) {
+        None => usize::MAX,
+        Some(v) if is_undefined_value(v) => usize::MAX,
+        Some(v) => {
+            let mc = crate::render_common::js_to_number(v);
+            if mc == -1.0 {
+                usize::MAX
+            } else if mc.is_nan() || mc <= 0.0 {
+                0
+            } else if mc >= usize::MAX as f64 {
+                usize::MAX
+            } else {
+                mc.ceil() as usize
+            }
+        }
     };
 
     let hay: Cow<str> = match input {
@@ -1727,8 +1936,14 @@ pub fn apply_builtin(
             None => crate::value::undefined_value(),
         }),
         "join" => {
-            let sep = args.first().map(value_to_string).unwrap_or_default();
-            let attr = args.get(1).map(value_to_string);
+            let sep = match args.first() {
+                Some(v) if crate::render_common::is_truthy(v) => crate::value::js_to_string(v),
+                _ => String::new(),
+            };
+            let attr = args
+                .get(1)
+                .filter(|v| crate::render_common::is_truthy(v))
+                .map(crate::value::js_to_string);
             let Value::Array(items) = input else {
                 return Err(type_error("join"));
             };
@@ -1768,16 +1983,28 @@ pub fn apply_builtin(
         }
         "round" => {
             let n = crate::render_common::js_to_number(input);
-            let prec = args
-                .first()
-                .and_then(|a| a.as_i64().or_else(|| value_to_string(a).parse().ok()))
-                .unwrap_or(0_i64);
+            let prec_f: f64 = match args.first() {
+                Some(a) if crate::render_common::is_truthy(a) => crate::render_common::js_to_number(a),
+                _ => 0.0,
+            };
             let method = args.get(1).map(value_to_string).unwrap_or_default();
-            let factor = 10_f64.powi(prec as i32);
-            let r = match method.as_str() {
-                "ceil" => (n * factor).ceil() / factor,
-                "floor" => (n * factor).floor() / factor,
-                _ => js_style_round(n, prec),
+            let r = if prec_f.is_nan() {
+                f64::NAN
+            } else if prec_f.fract() == 0.0 && prec_f >= i32::MIN as f64 && prec_f <= i32::MAX as f64 {
+                let prec = prec_f as i64;
+                let factor = 10_f64.powi(prec as i32);
+                match method.as_str() {
+                    "ceil" => (n * factor).ceil() / factor,
+                    "floor" => (n * factor).floor() / factor,
+                    _ => js_style_round(n, prec),
+                }
+            } else {
+                let factor = 10_f64.powf(prec_f);
+                match method.as_str() {
+                    "ceil" => (n * factor).ceil() / factor,
+                    "floor" => (n * factor).floor() / factor,
+                    _ => (n * factor + 0.5).floor() / factor,
+                }
             };
             Ok(crate::render_common::json_num(r))
         }
@@ -1816,7 +2043,7 @@ pub fn apply_builtin(
         "string" => filter_string(input),
         "float" => Ok(filter_float(input, args)),
         "int" => Ok(filter_int(input, args)),
-        "sort" => filter_sort(input, args),
+        "sort" => filter_sort(env, input, args),
         "dictsort" => filter_dictsort(input, args),
         "center" => Ok(filter_center(input, args)),
         "dump" => Ok(filter_dump(input, args)),
@@ -1827,7 +2054,7 @@ pub fn apply_builtin(
         "rejectattr" => filter_rejectattr(input, args),
         "select" => filter_select(env, input, args),
         "reject" => filter_reject(env, input, args),
-        "groupby" => filter_groupby(input, args),
+        "groupby" => filter_groupby(env, input, args),
         "abs" => {
             let n = crate::render_common::js_to_number(input);
             let a = n.abs();
