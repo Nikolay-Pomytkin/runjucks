@@ -1838,7 +1838,11 @@ fn filter_list(input: &Value) -> Result<Value> {
                 .map(|(_, k, v)| json!({ "key": k, "value": v }))
                 .collect();
             out.push(json!({ "key": "val", "value": s.as_ref() }));
-            out.push(json!({ "key": "length", "value": s.encode_utf16().count() }));
+            let list_len = o
+                .get("length")
+                .cloned()
+                .unwrap_or_else(|| json!(s.encode_utf16().count()));
+            out.push(json!({ "key": "length", "value": list_len }));
             out.extend(
                 extras
                     .into_iter()

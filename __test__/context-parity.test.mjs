@@ -1497,3 +1497,24 @@ test('callback arguments do not expose toJSON reference metadata on exotic value
     }
   }
 })
+
+test('default keeps toJSON wrappers, SafeString keeps its stored length, boxed Boolean dumps its internal slot', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    ['{{ x | default | dump }}', () => Object.assign([1, 2], { toJSON() { return 'serialized' } })],
+    ['{{ x | default("d") | dump }}', () => Object.assign([1, 2], { toJSON() { return 'serialized' } })],
+    ['{{ x | default | dump }}', () => ({ toJSON() { return 'obj' }, a: 1 })],
+    ['{{ x.length }}|{{ x | length }}|{{ x | dump }}', () => Object.assign(new NjSafe('ab'), { length: 0 })],
+    ['{{ x.length }}|{{ x["length"] }}|{{ x | length }}|{{ x | dump }}', () => { const s = new NjSafe('ab'); s.val = 'abcd'; return s }],
+    ['{{ x | list | dump }}', () => Object.assign(new NjSafe('ab'), { length: 5 })],
+    ['{{ x | dump }}', () => Object.assign(new Boolean(false), { valueOf() { return true } })],
+    ['{{ x | dump }}', () => Object.assign(new Boolean(true), { valueOf() { return false } })],
+    ['{{ x }}', () => Object.assign(new Boolean(false), { valueOf() { return true } })],
+  ]
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t + ' ' + make.toString())
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})
