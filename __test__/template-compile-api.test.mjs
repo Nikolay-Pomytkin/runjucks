@@ -575,3 +575,27 @@ describe('Environment and module render overloads', () => {
     assert.equal(custom.render(), 'custom')
   })
 })
+
+test('module JSON context rendering uses the configured default environment', () => {
+  const { r } = pair({ autoescape: false })
+  r.setTemplateMap({ 'part.njk': 'included' })
+  r.addGlobal('greeting', 'hello')
+  r.addFilter('decorate', (value) => '[' + value + ']')
+  const source = '{% include "part.njk" %}:{{ greeting }}:{{ x | decorate }}'
+  const ctx = { x: '<b>' }
+  const json = JSON.stringify(ctx)
+  const expected = 'included:hello:[<b>]'
+  assert.equal(r.renderString(source, ctx), expected)
+  assert.equal(runjucks.renderString(source, ctx), expected)
+  assert.equal(runjucks.renderStringFromJson(source, json), expected)
+  assert.equal(runjucks.renderStringFromJsonBuffer(source, Buffer.from(json)), expected)
+
+  runjucks.configure({ autoescape: true })
+  assert.equal(runjucks.renderStringFromJson('{{ x }}', json), '&lt;b&gt;')
+  assert.equal(runjucks.renderStringFromJsonBuffer('{{ x }}', Buffer.from(json)), '&lt;b&gt;')
+
+  runjucks.configure({ autoescape: false })
+  runjucks.reset()
+  assert.equal(runjucks.renderStringFromJson('{{ x }}', json), '&lt;b&gt;')
+  assert.equal(runjucks.renderStringFromJsonBuffer('{{ x }}', Buffer.from(json)), '&lt;b&gt;')
+})

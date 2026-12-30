@@ -10,7 +10,10 @@
       "types": "./api.d.ts",
       "default": "./api.js"
     },
-    "./express": "./express.js",
+    "./express": {
+      "types": "./express.d.ts",
+      "default": "./express.js"
+    },
     "./serialize-context": {
       "types": "./serialize-context.d.ts",
       "default": "./serialize-context.js"
@@ -26,7 +29,8 @@
     "./render-with-callback": {
       "types": "./render-with-callback.d.ts",
       "default": "./render-with-callback.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "repository": {
     "type": "git",
@@ -47,6 +51,7 @@
     "index.d.ts",
     "browser.js",
     "express.js",
+    "express.d.ts",
     "serialize-context.js",
     "serialize-context.d.ts",
     "fetch-template-map.js",

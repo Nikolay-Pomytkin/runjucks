@@ -858,6 +858,8 @@ impl Environment {
             Ok(Cow::Borrowed(v))
         } else if let Some(v) = self.globals.get(name) {
             Ok(Cow::Borrowed(v))
+        } else if let Some(v) = crate::globals::jinja_compat_value(name) {
+            Ok(Cow::Borrowed(v))
         } else if self.throw_on_undefined {
             Err(RunjucksError::new(format!("undefined variable: `{name}`")))
         } else {

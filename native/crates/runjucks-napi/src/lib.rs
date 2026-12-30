@@ -1300,6 +1300,18 @@ pub fn default_environment() -> JsEnvironment {
     }
 }
 
+fn render_with_default_env(
+    env: &Env,
+    template: String,
+    context: serde_json::Value,
+) -> napi::Result<String> {
+    let default_env = global_env();
+    let inner = default_env
+        .lock()
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    with_render_napi_env(env.raw(), || render_with_env(&inner, template, context))
+}
+
 fn render_with_env(
     env: &Environment,
     template: String,
@@ -1516,9 +1528,13 @@ fn parse_json_context_string(ctx: String) -> napi::Result<serde_json::Value> {
 /// `serde_json::Value` before render (**`simd-json`** by default; use `--no-default-features` for
 /// `serde_json`-only parse).
 #[napi(js_name = "renderStringFromJson")]
-pub fn render_string_from_json(template: String, context_json: String) -> napi::Result<String> {
+pub fn render_string_from_json(
+    template: String,
+    context_json: String,
+    env: Env,
+) -> napi::Result<String> {
     let ctx = parse_json_context_string(context_json)?;
-    render_with_env(&Environment::default(), template, ctx)
+    render_with_default_env(&env, template, ctx)
 }
 
 /// Same as [`render_string_from_json`], but context is **UTF-8 JSON bytes** (e.g. `Buffer` /
@@ -1528,9 +1544,10 @@ pub fn render_string_from_json(template: String, context_json: String) -> napi::
 pub fn render_string_from_json_buffer(
     template: String,
     context_json: Uint8Array,
+    env: Env,
 ) -> napi::Result<String> {
     let ctx = parse_json_context_bytes(context_json.as_ref().to_vec())?;
-    render_with_env(&Environment::default(), template, ctx)
+    render_with_default_env(&env, template, ctx)
 }
 
 #[derive(Debug, Clone)]
@@ -2393,4 +2410,10 @@ pub fn render_named_template(
 #[napi]
 pub fn reset() {
     *global_env_mutex().lock().unwrap() = None;
+}
+
+/// Internal support for the per-thread install-jinja-compat switch.
+#[napi(js_name = "__setJinjaCompat")]
+pub fn set_jinja_compat(enabled: bool) {
+    runjucks_core::globals::set_jinja_compat(enabled);
 }
