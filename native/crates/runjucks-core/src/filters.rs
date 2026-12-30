@@ -1766,7 +1766,14 @@ pub fn apply_builtin(
         }
         "replace" => filter_replace_nunjucks(input, args),
         "random" => {
-            let Some(arr) = array_like_units(input) else {
+            let safe_units;
+            let arr_opt = if is_marked_safe(input) {
+                safe_units = safe_string_index_values(input);
+                Some(safe_units)
+            } else {
+                array_like_units(input)
+            };
+            let Some(arr) = arr_opt else {
                 if is_nullish(input) {
                     return Err(type_error("random"));
                 }

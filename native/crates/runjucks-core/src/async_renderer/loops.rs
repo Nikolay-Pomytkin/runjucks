@@ -58,6 +58,13 @@ pub(super) async fn render_for_async_into(
     }
 
     let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
+    // The shared fast path only iterates arrays. Strings, SafeStrings, boxed strings,
+    // and objects need iterable_from_value, which the owned branch uses.
+    let shared = if matches!(shared.as_ref(), Value::Array(_)) {
+        shared
+    } else {
+        Arc::new((*shared).clone())
+    };
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = iterable_from_value(v);

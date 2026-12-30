@@ -1113,3 +1113,27 @@ test('SafeString extra properties survive callback returns and enumerating filte
     }
   }
 })
+
+test('random reads SafeString index properties rather than characters', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  for (const Safe of [NjSafe, RjSafe]) {
+    for (const make of [
+      () => new Safe('a'),
+      () => new Safe(''),
+      () => Object.assign(new Safe('ab'), { 0: 'ZERO', 1: 'ONE' }),
+      () => Object.assign(new Safe('ab'), { 1: 'ONE' }),
+    ]) {
+      const seen = new Set()
+      const want = new Set()
+      for (let i = 0; i < 40; i++) {
+        const x = make()
+        const y = make()
+        seen.add(actual.renderString('[{{ x | random }}]', { x }))
+        seen.add(await actual.renderStringAsync('[{{ x | random }}]', { x }))
+        want.add(expected.renderString('[{{ x | random }}]', { x: y }))
+      }
+      assert.deepEqual([...seen].sort(), [...want].sort())
+    }
+  }
+})

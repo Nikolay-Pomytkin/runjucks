@@ -531,6 +531,7 @@ fn eval_pure_sync(
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
                                     .or_else(|| o.get(*a).cloned())
+                                    .or_else(|| crate::value::safe_string_attr(cur.as_ref(), a))
                                     .unwrap_or_else(undefined_value);
                                 cur = Cow::Owned(next);
                             }
@@ -548,7 +549,11 @@ fn eval_pure_sync(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => Ok(o
+                    .get(attr)
+                    .cloned()
+                    .or_else(|| crate::value::safe_string_attr(&b, attr))
+                    .unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
         }
