@@ -1104,6 +1104,20 @@ fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
             }
         }
     };
+    if crate::value::has_unpaired_surrogates(v) && crate::value::encoded_output_of(v).is_some() {
+        out.push('"');
+        for chunk in char::decode_utf16(crate::value::filter_utf16(v)) {
+            match chunk {
+                Ok(c) => {
+                    let escaped = serde_json::to_string(&c.to_string()).unwrap_or_default();
+                    out.push_str(&escaped[1..escaped.len() - 1]);
+                }
+                Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
+            }
+        }
+        out.push('"');
+        return;
+    }
     match v {
         Value::Array(a) if !a.is_empty() => {
             out.push('[');
@@ -1167,6 +1181,17 @@ fn dump_normalize(v: &Value) -> Value {
             if crate::value::encoded_output_of(v).is_some()
                 || crate::value::surrogate_unit_of(v).is_some()
             {
+                if crate::value::has_unpaired_surrogates(v) {
+                    let units = crate::value::filter_utf16(v);
+                    let preserved = crate::value::filter_value_from_utf16(&units, false);
+                    if is_marked_safe(v) {
+                        let mut m = serde_json::Map::new();
+                        m.insert("val".to_string(), preserved);
+                        m.insert("length".to_string(), json!(units.len()));
+                        return Value::Object(m);
+                    }
+                    return preserved;
+                }
                 let decoded = crate::value::decoded_surrogate_string(v).unwrap_or_default();
                 if is_marked_safe(v) {
                     let mut m = serde_json::Map::new();
@@ -1627,6 +1652,22 @@ fn apply_surrogate_filter(
         }
         return Ok(result);
     }
+    if crate::value::encoded_output_of(input).is_some()
+        && crate::value::has_unpaired_surrogates(input)
+    {
+        if name == "length" {
+            return Ok(json!(crate::value::filter_utf16(input).len()));
+        }
+        if name == "dump" {
+            return Ok(filter_dump(input, args));
+        }
+        if name == "urlencode" && !is_marked_safe(input) {
+            return Err(RunjucksError::new("URI malformed"));
+        }
+        if let Some(result) = apply_filter_preserving_surrogates(env, rng, name, input, args) {
+            return result;
+        }
+    }
     if let Some(decoded) = crate::value::encoded_output_of(input)
         .map(|e| crate::value::decode_surrogate_markers(e.to_string()))
     {
@@ -1638,6 +1679,114 @@ fn apply_surrogate_filter(
         return apply_builtin(env, rng, name, &decoded, args);
     }
     apply_builtin(env, rng, name, input, args)
+}
+
+// Use temporary BMP characters for unpaired UTF-16 units while applying a string filter.
+fn apply_filter_preserving_surrogates(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Option<Result<Value>> {
+    use std::collections::{HashMap, HashSet};
+    let units = crate::value::filter_utf16(input);
+    let mut used: HashSet<char> = HashSet::new();
+    used.extend(char::decode_utf16(units.iter().copied()).filter_map(|c| c.ok()));
+
+    fn collect(v: &Value, used: &mut std::collections::HashSet<char>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| collect(x, used)),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    used.extend(k.chars());
+                    collect(x, used);
+                }
+                used.extend(
+                    char::decode_utf16(crate::value::filter_utf16(v)).filter_map(|c| c.ok()),
+                );
+            }
+            other => used.extend(crate::value::js_to_string(other).chars()),
+        }
+    }
+    for arg in args {
+        collect(arg, &mut used);
+    }
+
+    let mut available = (0xE800u32..=0xF8FF)
+        .filter_map(char::from_u32)
+        .filter(|c| !used.contains(c));
+    let mut forward: HashMap<u16, char> = HashMap::new();
+    let mut backward: HashMap<char, u16> = HashMap::new();
+    let mut masked = String::new();
+    for chunk in char::decode_utf16(units.iter().copied()) {
+        match chunk {
+            Ok(c) => masked.push(c),
+            Err(e) => {
+                let u = e.unpaired_surrogate();
+                let c = match forward.get(&u) {
+                    Some(c) => *c,
+                    None => {
+                        let c = available.next()?;
+                        forward.insert(u, c);
+                        backward.insert(c, u);
+                        c
+                    }
+                };
+                masked.push(c);
+            }
+        }
+    }
+
+    fn restore(v: Value, backward: &std::collections::HashMap<char, u16>) -> Value {
+        let safe = is_marked_safe(&v);
+        let encoded = crate::value::encoded_output_of(&v).is_some()
+            || crate::value::surrogate_unit_of(&v).is_some();
+        if v.is_string() || safe || encoded {
+            let units = crate::value::filter_utf16(&v);
+            let mut out = Vec::with_capacity(units.len());
+            let mut changed = false;
+            for chunk in char::decode_utf16(units) {
+                match chunk {
+                    Ok(c) => {
+                        if let Some(u) = backward.get(&c) {
+                            out.push(*u);
+                            changed = true;
+                        } else {
+                            let mut buf = [0u16; 2];
+                            out.extend_from_slice(c.encode_utf16(&mut buf));
+                        }
+                    }
+                    Err(e) => out.push(e.unpaired_surrogate()),
+                }
+            }
+            if changed {
+                crate::value::filter_value_from_utf16(&out, safe)
+            } else {
+                v
+            }
+        } else {
+            match v {
+                Value::Array(items) => {
+                    Value::Array(items.into_iter().map(|x| restore(x, backward)).collect())
+                }
+                Value::Object(items) => Value::Object(
+                    items
+                        .into_iter()
+                        .map(|(k, x)| (k, restore(x, backward)))
+                        .collect(),
+                ),
+                other => other,
+            }
+        }
+    }
+
+    let masked = if is_marked_safe(input) {
+        crate::value::mark_safe(masked)
+    } else {
+        Value::String(masked)
+    };
+    Some(apply_builtin(env, rng, name, &masked, args).map(|v| restore(v, &backward)))
 }
 
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).

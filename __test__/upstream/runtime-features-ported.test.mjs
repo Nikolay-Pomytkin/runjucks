@@ -793,4 +793,43 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('filters preserve unpaired UTF-16 units in encoded captures', async () => {
+    for (const expr of [
+      'x|upper',
+      'x|lower',
+      'x|capitalize',
+      'x|title',
+      'x|trim',
+      'x|string',
+      'x|escape',
+      "x|replace('z','y')",
+      'x|length',
+    ]) {
+      await assertSame(
+        "{% for c in '😀' %}{% set x %}{{ c }}{% endset %}{{ " + expr + " }}{% endfor %}",
+        {},
+        { autoescape: false },
+      )
+    }
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}A{{ c }}{% endset %}{{ x|lower|replace('a','') }}{% endfor %}",
+    )
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}{{ c }}A{% endset %}{{ x|reverse|first }}{% endfor %}",
+    )
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}A{{ c }}{% endset %}{{ x|reverse|first }}{% endfor %}",
+    )
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}{{ c }}A\"{% endset %}{{ x|dump }} {{ [x, c]|dump(2) }}{% endfor %}", {}, { autoescape: false },
+    )
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}{{ c }}{% endset %}{{ x|safe|dump }}{% endfor %}", {}, { autoescape: false },
+    )
+    await assertSame(
+      "{% for c in '😀' %}{% set x %}{{ c }}{% endset %}{{ x|replace('z', marker)|replace(marker, '') }}{% endfor %}",
+      { marker: '\uE800' },
+    )
+  })
+
 })
