@@ -277,7 +277,8 @@ async fn render_node_into_inner(
                         None => (body.clone(), state.current_template_name()),
                     }
                 } else {
-                    (body.clone(), None)
+                    // Without inheritance, the block executes where it stands (e.g. an imported macro).
+                    (body.clone(), state.defining_template.clone())
                 };
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));

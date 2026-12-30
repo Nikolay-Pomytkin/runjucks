@@ -594,3 +594,33 @@ test('caller() bodies keep the calling template when invoked through an included
     runjucks.reset()
   }
 })
+
+test('blocks inside imported macros without inheritance resolve against the macro template', async () => {
+  const dir = makeViews({
+    'part.njk': 'ROOT-PART',
+    'sub/part.njk': 'SUB-PART',
+    'lib/part.njk': 'LIB-PART',
+    'lib/nested/part.njk': 'NESTED-PART',
+    'macros.njk': '{% macro m() %}[{% block x %}{% include "./part.njk" %}{% block inner %}{% include "./part.njk" %}{% endblock %}{% endblock %}]{% include "./part.njk" %}{% endmacro %}',
+    'lib/macros.njk': '{% macro m() %}{% block y %}{% include "./part.njk" %}{% include "./nested/p.njk" %}{% include "../part.njk" %}{% endblock %}{% endmacro %}',
+    'lib/nested/p.njk': '{% block z %}{% include "./part.njk" %}{% endblock %}',
+    'sub/page.njk': '{% import "macros.njk" as mm %}{{ mm.m() }}|{% include "./part.njk" %}{% block after %}{% include "./part.njk" %}{% endblock %}',
+    'sub/from.njk': '{% from "lib/macros.njk" import m %}{{ m() }}|{% include "./part.njk" %}',
+  })
+  try {
+    const nj = nunjucks.configure(dir)
+    const env = runjucks.configure(dir)
+    for (const [name, want] of [
+      ['sub/page.njk', '[ROOT-PARTROOT-PART]ROOT-PART|SUB-PARTSUB-PART'],
+      ['sub/from.njk', 'LIB-PARTNESTED-PARTROOT-PART|SUB-PART'],
+    ]) {
+      const expected = nj.render(name)
+      assert.equal(expected, want)
+      assert.equal(env.renderTemplate(name, {}), expected)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})
