@@ -1051,8 +1051,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     return moduleRender.apply(this, arguments)
   }
   api.renderString = function renderString(src, ctx, opts, cb) {
-    if ([ctx, opts, cb].some((a) => typeof a === 'function')) {
-      const env = configuredDefaultEnv
+    // Forward options ({ path }) and callbacks to the Nunjucks-compatible default
+    // environment, even when configure() has not been called yet.
+    if (arguments.length > 2 || [ctx, opts, cb].some((a) => typeof a === 'function')) {
+      const env = configuredDefaultEnv || native.__defaultEnvironment()
       if (env) return env.renderString(src, ctx, opts, cb)
     }
     return moduleRenderString.apply(this, arguments)

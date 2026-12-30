@@ -119,7 +119,8 @@
     "express": "^5.0.0",
     "nunjucks": "3.2.4",
     "supertest": "^7.0.0",
-    "tinybench": "6.0.0"
+    "tinybench": "6.0.0",
+    "typescript": "^5.9.3"
   },
   "optionalDependencies": {
     "@zneep/runjucks-win32-x64-msvc": "0.1.9",
