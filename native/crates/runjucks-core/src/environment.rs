@@ -581,7 +581,7 @@ impl Environment {
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
             .map_err(|e| with_render_template_name(&state.stack, path, e));
         state.clear_root_template();
-        out
+        out.map(crate::value::decode_surrogate_markers)
     }
 
     /// Asynchronously renders a parsed template, optionally anchored to an explicit path.
@@ -613,6 +613,7 @@ impl Environment {
         }
         .await
         .map_err(|e| with_render_template_name(&state.stack, path, e))
+        .map(crate::value::decode_surrogate_markers)
     }
 
     /// Registers or replaces a global value (Nunjucks `addGlobal`). Names still lose to template context keys with the same name.

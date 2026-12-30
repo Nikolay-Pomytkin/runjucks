@@ -446,3 +446,73 @@ test('groupby keeps unpaired surrogate keys separate from other keys', async () 
     }
   }
 })
+
+test('path-anchored inline and compiled templates decode final output', async () => {
+  const runjucks = require('../index.js')
+  for (const autoescape of [false, true]) {
+    const rj = new Environment()
+    rj.setAutoescape(autoescape)
+    const nj = new nunjucks.Environment(null, { autoescape })
+    for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1, 2), '<😀>', 'plain']) {
+      for (const t of [
+        '{{ icon }}',
+        '{% set x %}{{ icon }}{% endset %}{{ x }}',
+        "{% for c in '😀' %}{{ c }}{% endfor %}{{ icon }}",
+        '{% macro m() %}{{ icon }}{% endmacro %}{{ m() }}',
+      ]) {
+        const expected = nj.renderString(t, { icon })
+        assert.equal(rj.renderString(t, { icon }, { path: 'page.njk' }), expected, 'sync: ' + t)
+        const callbackResult = await new Promise((resolve, reject) => {
+          rj.renderString(t, { icon }, { path: 'page.njk' }, (err, result) => err ? reject(err) : resolve(result))
+        })
+        assert.equal(callbackResult, expected, 'callback: ' + t)
+        const compiled = runjucks.compile(t, rj, 'page.njk')
+        assert.equal(compiled.render({ icon }), expected, 'compiled sync: ' + t)
+        assert.equal(await compiled.renderAsync({ icon }), expected, 'compiled async: ' + t)
+      }
+    }
+  }
+})
+
+test('array-coercing builtin filters preserve unpaired UTF-16 units', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  const ctx = {
+    genuine: String.fromCharCode(0xE800),
+    replacement: String.fromCharCode(0xFFFD),
+    icon: String.fromCharCode(0xE000),
+  }
+  for (const f of ['string', 'escape', 'e', 'forceescape', 'safe', 'truncate(20)', 'string|upper']) {
+    for (const input of ['[c]', '[[c]]']) {
+      const t = "{% for c in '😀' %}{{ " + input + '|' + f + " }}{% endfor %}"
+      await both(rj, t, ctx, nj.renderString(t, ctx))
+    }
+  }
+
+  for (const input of ['[c, genuine, replacement]', "[genuine, [c], '<']"]) {
+    for (const f of ['string', 'escape', 'e', 'forceescape', 'safe']) {
+      const t = "{% for c in '😀' %}{{ (" + input + "|" + f + ")|dump }}{% endfor %}"
+      const expected = nj.renderString(t, ctx).replaceAll('&#92;', '\\')
+      await both(rj, t, ctx, expected)
+    }
+  }
+
+  for (const f of ['truncate(20)', 'center(5)']) {
+    const values = []
+    const t = "{% for c in '😀' %}{{ ([c, genuine, replacement]|" + f + ")|dump }}|{% endfor %}"
+    const collect = async () => [rj.renderString(t, ctx), await rj.renderStringAsync(t, ctx)]
+    values.push(...await collect())
+    for (const value of values) {
+      assert.ok(value.includes(String.fromCharCode(92) + 'ud83d'), value)
+      assert.ok(value.includes(String.fromCharCode(92) + 'ude00'), value)
+      assert.ok(value.includes(ctx.genuine), value)
+    }
+  }
+
+  const sum = "{% for c in '😀' %}{{ [c]|sum('', '')|dump }}|{% endfor %}"
+  const slash = String.fromCharCode(92)
+  await both(rj, sum, ctx, "&quot;0" + slash + "ud83d&quot;|&quot;0" + slash + "ude00&quot;|")
+
+  const replace = "{% for c in '😀' %}{{ [c]|replace('missing', 'x')|dump }}|{% endfor %}"
+  await both(rj, replace, ctx, "[&quot;" + String.fromCharCode(92) + "ud83d&quot;]|[&quot;" + String.fromCharCode(92) + "ude00&quot;]|")
+})

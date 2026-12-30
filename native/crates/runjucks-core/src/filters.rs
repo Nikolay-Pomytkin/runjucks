@@ -2071,6 +2071,23 @@ fn apply_surrogate_filter(
             }
             _ => {}
         }
+        if matches!(
+            name,
+            "string"
+                | "escape"
+                | "e"
+                | "forceescape"
+                | "safe"
+                | "center"
+                | "truncate"
+                | "replace"
+                | "sum"
+        ) {
+            if let Some(result) = apply_array_filter_preserving_surrogates(env, rng, name, input, args)
+            {
+                return result;
+            }
+        }
         // Decode encoded strings wherever they sit, keeping nested arrays and objects
         // intact so builtins see the same structure Nunjucks does.
         let decoded: Vec<Value> = items
@@ -2137,6 +2154,165 @@ fn apply_surrogate_filter(
         return apply_builtin(env, rng, name, &decoded, args);
     }
     apply_builtin(env, rng, name, input, args)
+}
+
+// Preserve UTF-16 units when a builtin coerces an array to a string.
+fn apply_array_filter_preserving_surrogates(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Option<Result<Value>> {
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Default)]
+    struct Mask {
+        used: HashSet<char>,
+        forward: HashMap<u16, char>,
+        available: Vec<char>,
+    }
+
+    fn collect(v: &Value, used: &mut HashSet<char>) {
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| collect(x, used)),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    used.extend(k.chars());
+                    collect(x, used);
+                }
+            }
+            Value::String(s) => used.extend(s.chars()),
+            _ => {}
+        }
+    }
+
+    fn mask(v: &Value, m: &mut Mask) -> Option<Value> {
+        if is_internal_filter_string(v) {
+            let mut out = String::new();
+            for chunk in char::decode_utf16(crate::value::filter_utf16(v)) {
+                match chunk {
+                    Ok(c) => out.push(c),
+                    Err(e) => {
+                        let u = e.unpaired_surrogate();
+                        let c = match m.forward.get(&u) {
+                            Some(c) => *c,
+                            None => {
+                                let c;
+                                loop {
+                                    let candidate = m.available.pop()?;
+                                    if !m.used.contains(&candidate) {
+                                        c = candidate;
+                                        break;
+                                    }
+                                }
+                                m.forward.insert(u, c);
+                                c
+                            }
+                        };
+                        out.push(c);
+                    }
+                }
+            }
+            return Some(Value::String(out));
+        }
+        Some(match v {
+            Value::Array(a) => {
+                let mut out = Vec::with_capacity(a.len());
+                for x in a {
+                    out.push(mask(x, m)?);
+                }
+                Value::Array(out)
+            }
+            Value::Object(o) => {
+                let mut out = Map::new();
+                for (k, x) in o {
+                    out.insert(k.clone(), mask(x, m)?);
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        })
+    }
+
+    fn restore(v: Value, backward: &HashMap<char, u16>) -> Value {
+        let safe = is_marked_safe(&v);
+        if v.is_string() || safe || is_internal_filter_string(&v) {
+            let units = crate::value::filter_utf16(&v);
+            if !char::decode_utf16(units.iter().copied())
+                .any(|c| matches!(c, Ok(c) if backward.contains_key(&c)))
+            {
+                return v;
+            }
+            let mut out = Vec::with_capacity(units.len());
+            for chunk in char::decode_utf16(units) {
+                match chunk {
+                    Ok(c) => match backward.get(&c) {
+                        Some(u) => out.push(*u),
+                        None => {
+                            let mut buf = [0u16; 2];
+                            out.extend_from_slice(c.encode_utf16(&mut buf));
+                        }
+                    },
+                    Err(e) => out.push(e.unpaired_surrogate()),
+                }
+            }
+            return crate::value::filter_value_from_utf16(&out, safe);
+        }
+        match v {
+            Value::Array(a) => Value::Array(a.into_iter().map(|x| restore(x, backward)).collect()),
+            Value::Object(o) => Value::Object(
+                o.into_iter()
+                    .map(|(k, x)| (k, restore(x, backward)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
+    fn has_unpaired(v: &Value) -> bool {
+        match v {
+            Value::Array(a) => a.iter().any(has_unpaired),
+            Value::Object(o) if !is_internal_filter_string(v) => o.values().any(has_unpaired),
+            _ => crate::value::has_unpaired_surrogates(v),
+        }
+    }
+
+    if !has_unpaired(input) {
+        return None;
+    }
+    let mut m = Mask {
+        // Use BMP private-use characters first so each placeholder has the same UTF-16 length.
+        available: (0xE800u32..=0xF8FF)
+            .rev()
+            .filter_map(char::from_u32)
+            .collect(),
+        ..Default::default()
+    };
+    collect(input, &mut m.used);
+    for arg in args {
+        collect(arg, &mut m.used);
+    }
+    let masked = mask(input, &mut m)?;
+    let masked_args: Option<Vec<Value>> = if name == "sum" || name == "replace" {
+        args.iter()
+            .map(|a| {
+                if has_unpaired(a) && is_internal_filter_string(a) {
+                    mask(a, &mut m)
+                } else {
+                    Some(a.clone())
+                }
+            })
+            .collect()
+    } else {
+        Some(args.to_vec())
+    };
+    let masked_args = masked_args?;
+    let backward: HashMap<char, u16> = m.forward.iter().map(|(u, c)| (*c, *u)).collect();
+    Some(
+        apply_builtin(env, rng, name, &masked, &masked_args)
+            .map(|v| restore(v, &backward)),
+    )
 }
 
 // Use temporary BMP characters for unpaired UTF-16 units while applying a string filter.
