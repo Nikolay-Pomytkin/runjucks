@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use super::entry::render_entry_into_async;
 use super::eval::{eval_for_output_into_async, eval_to_value_async};
-use super::loops::{render_for_async_into, render_switch_async_into};
+use super::loops::{render_loop_async_into, render_switch_async_into};
 use super::macros::render_macro_body_async;
 
 pub(super) fn render_node_async<'a>(
@@ -117,7 +117,7 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            render_for_async_into(
+            render_loop_async_into(
                 env,
                 state,
                 vars,
@@ -126,6 +126,7 @@ async fn render_node_into_inner(
                 else_body.as_deref(),
                 stack,
                 out,
+                false,
             )
             .await
         }
@@ -539,7 +540,7 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            render_for_async_into(
+            render_loop_async_into(
                 env,
                 state,
                 vars,
@@ -548,6 +549,7 @@ async fn render_node_into_inner(
                 else_body.as_deref(),
                 stack,
                 out,
+                true,
             )
             .await
         }
@@ -557,7 +559,7 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            render_for_async_into(
+            render_loop_async_into(
                 env,
                 state,
                 vars,
@@ -566,6 +568,7 @@ async fn render_node_into_inner(
                 else_body.as_deref(),
                 stack,
                 out,
+                true,
             )
             .await
         }

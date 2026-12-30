@@ -152,19 +152,17 @@ mod tests {
         assert_eq!(out, "visible");
     }
 
-    /// Sync renderer should return error for async-only tags.
+    /// Sync rendering executes asyncEach like Nunjucks `renderString`.
     #[test]
-    fn sync_renderer_rejects_async_tags() {
+    fn sync_renderer_executes_async_tags() {
         let env = Environment::default();
-        let result = env.render_string(
-            "{% asyncEach x in items %}{{ x }}{% endeach %}".to_string(),
-            json!({ "items": [1] }),
-        );
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("async render mode"));
+        let result = env
+            .render_string(
+                "{% asyncEach x in items %}{{ x }}{% endeach %}".to_string(),
+                json!({ "items": [1, 2] }),
+            )
+            .unwrap();
+        assert_eq!(result, "12");
     }
 
     /// Set tag in async mode.
@@ -336,7 +334,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(out, "empty");
+        assert_eq!(out, "");
     }
 
     #[tokio::test]
@@ -345,8 +343,8 @@ mod tests {
         let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}".to_string();
         let sync_out = env.render_string(t.clone(), json!({ "x": "old" })).unwrap();
         let async_out = env.render_string_async(t, json!({ "x": "old" })).await.unwrap();
-        assert_eq!(sync_out, "old|changed");
-        assert_eq!(async_out, "old|changed");
+        assert_eq!(sync_out, "old|old");
+        assert_eq!(async_out, "old|old");
     }
 
     /// Async output streaming matches sync rendering across output expression kinds.

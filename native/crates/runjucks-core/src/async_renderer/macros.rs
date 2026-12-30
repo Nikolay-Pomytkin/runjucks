@@ -351,6 +351,7 @@ pub(super) async fn render_macro_body_bindings_into_async(
 ) -> Result<()> {
     // A macro invoked from another macro's default argument does not see that macro's parameters.
     let hidden_outer = outer.take_default_scope();
+    let saved_loops = outer.enter_macro_loop_scope();
     let res = render_macro_body_bindings_scoped_into_async(
         env,
         state,
@@ -362,6 +363,7 @@ pub(super) async fn render_macro_body_bindings_into_async(
         out,
     )
     .await;
+    outer.leave_macro_loop_scope(saved_loops);
     outer.restore_default_scope(hidden_outer);
     res
 }
@@ -431,6 +433,7 @@ async fn render_macro_body_bindings_scoped_into_async(
     // The isolated copy drops root writes; context publications (imports in macro bodies)
     // still belong to the caller's template context.
     crate::renderer::replay_context_publications(state, outer, publications_mark);
+    outer.absorb_caller_loop_target_writes(&stack);
     res
 }
 
@@ -492,8 +495,19 @@ pub(super) async fn render_caller_invocation_async(
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
     let publications_mark = state.context_publications.len();
+    let saved_aliases = stack.enter_caller_alias_scope();
+    // A `{% call %}` body rendered on the macro stack sees the call site's frames.
+    let site_frames = if frame.scope_applied {
+        None
+    } else {
+        stack.enter_caller_site_frames()
+    };
     let res =
             render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+    let site_installed = site_frames.is_some();
+    stack.record_caller_loop_target_writes(site_installed);
+    stack.leave_caller_site_frames(site_frames);
+    stack.leave_caller_alias_scope(saved_aliases);
     // `{% call %}` bodies may run on a copy of the defining stack; context publications
     // (imports in macro bodies declared there) still reach the template context.
     crate::renderer::replay_context_publications(state, stack, publications_mark);

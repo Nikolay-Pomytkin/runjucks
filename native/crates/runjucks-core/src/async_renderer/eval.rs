@@ -616,6 +616,12 @@ fn eval_pure_sync(
                             cur = Cow::Owned(member);
                             continue;
                         }
+                        if matches!(cur.as_ref(), Value::Array(_)) && attrs.len() == 1 {
+                            if let Some(v) = stack.array_named_prop(root_name, a) {
+                                cur = Cow::Owned(v);
+                                continue;
+                            }
+                        }
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
@@ -693,6 +699,9 @@ async fn eval_to_binding_async(
         Expr::Variable(name) => {
             // The lazy loop object lives on the loop stack, not in explicit bindings.
             if name == "loop" {
+                if let Some(v) = stack.loop_alias() {
+                    return Ok(Binding::Owned(std::sync::Arc::new(v.clone())));
+                }
                 if let Some(v) = stack.materialize_active_loop() {
                     return Ok(Binding::Owned(std::sync::Arc::new(v)));
                 }
@@ -723,6 +732,11 @@ pub(super) async fn eval_to_shared_value_async(
     match e {
         Expr::Variable(name) => {
             // The lazy loop object lives on the loop stack, not in explicit bindings.
+            if name == "loop" {
+                if let Some(v) = stack.loop_alias() {
+                    return Ok(std::sync::Arc::new(v.clone()));
+                }
+            }
             if name == "loop" && !stack.loop_stack.is_empty() {
                 if let Some(v) = stack.materialize_active_loop() {
                     return Ok(std::sync::Arc::new(v));

@@ -865,6 +865,11 @@ impl Environment {
         stack: &'a renderer::CtxStack,
         name: &str,
     ) -> Result<Cow<'a, Value>> {
+        if name == "loop" {
+            if let Some(v) = stack.loop_alias() {
+                return Ok(Cow::Owned(v.clone()));
+            }
+        }
         if !stack.loop_stack.is_empty() && name == "loop" {
             if let Some(v) = stack.materialize_active_loop() {
                 return Ok(Cow::Owned(v));
