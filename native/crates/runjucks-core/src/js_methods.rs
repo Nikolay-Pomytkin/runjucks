@@ -1449,13 +1449,37 @@ fn locale_spec(tag: &str) -> LocaleSpec {
     } else {
         (",", ".", "-")
     };
-    let min_group_digits = if matches!(lang, "es" | "it" | "pl" | "pt") && !lower.contains("mx") {
+    // Regional locales can differ from the default formatting of their language.
+    // In a standard locale tag the region immediately follows the language.
+    let region = lower.split(['-', '_']).nth(1).unwrap_or("");
+    let regional: Option<(&'static str, &'static str, usize)> = match (lang, region) {
+        ("en", "at") | ("en", "be") | ("en", "dd") | ("en", "de") | ("en", "dk") | ("en", "es") | ("en", "id") | ("en", "it") | ("en", "nl") | ("en", "pl") | ("en", "ro") | ("en", "si") => Some((".", ",", 4)),
+        ("en", "ch") => Some(("'", ".", 4)),
+        ("en", "cz") | ("en", "ee") | ("en", "fi") | ("en", "hu") | ("en", "lt") | ("en", "lv") | ("en", "no") | ("en", "pt") | ("en", "se") | ("en", "sk") | ("en", "ua") | ("en", "za") => Some(("\u{a0}", ",", 4)),
+        ("en", "fr") | ("en", "fx") | ("en", "ge") => Some(("\u{202f}", ",", 4)),
+        ("en", "in") => Some((",", ".", 4)),
+        ("de", "at") => Some(("\u{a0}", ",", 4)),
+        ("de", "ch") | ("de", "li") => Some(("'", ".", 4)),
+        ("es", "419") | ("es", "br") | ("es", "bz") | ("es", "cu") | ("es", "do") | ("es", "gt") | ("es", "hn") | ("es", "mx") | ("es", "ni") | ("es", "pa") | ("es", "pe") | ("es", "pr") | ("es", "pz") | ("es", "sv") | ("es", "us") => Some((",", ".", 4)),
+        ("es", "ar") | ("es", "bo") | ("es", "cl") | ("es", "co") | ("es", "ec") | ("es", "py") | ("es", "uy") | ("es", "ve") => Some((".", ",", 4)),
+        ("es", "cr") => Some(("\u{a0}", ",", 4)),
+        ("it", "ch") => Some(("'", ".", 5)),
+        ("pt", "ao") => Some(("\u{a0}", ",", 4)),
+        ("pt", "ch") | ("pt", "cv") | ("pt", "gq") | ("pt", "gw") | ("pt", "lu") | ("pt", "mo") | ("pt", "mz") | ("pt", "pt") | ("pt", "st") | ("pt", "tl") | ("pt", "tp") => Some(("\u{a0}", ",", 5)),
+        ("fr", "ca") => Some(("\u{a0}", ",", 4)),
+        ("fr", "ch") => Some(("'", ",", 4)),
+        ("fr", "lu") | ("fr", "ma") => Some((".", ",", 4)),
+        ("ru", "ua") => Some(("\u{a0}", ",", 5)),
+        _ => None,
+    };
+    // Default Portuguese is Brazilian Portuguese, which groups four-digit numbers.
+    let min_group_digits = if matches!(lang, "es" | "it" | "pl") && !lower.contains("mx") {
         5
     } else {
         4
     };
-    // pt-BR groups four-digit numbers; pt-PT does not.
-    let min_group_digits = if lower.starts_with("pt-br") { 4 } else { min_group_digits };
+    let (group, decimal, min_group_digits) =
+        regional.unwrap_or((group, decimal, min_group_digits));
     LocaleSpec {
         group,
         decimal,
@@ -1827,9 +1851,22 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         out.push_str(&number);
     }
     if percent {
-        let lang = tag.to_ascii_lowercase();
-        let lang = lang.split(['-', '_']).next().unwrap_or("");
-        if matches!(lang, "de" | "fr" | "es" | "ru") {
+        let lower = tag.to_ascii_lowercase();
+        let mut parts = lower.split(['-', '_']);
+        let lang = parts.next().unwrap_or("");
+        let region = parts.next().unwrap_or("");
+        // Some regional variants attach the percent sign directly to the number.
+        let attached = match lang {
+            "de" | "fr" => region == "ch" || (lang == "de" && region == "li"),
+            "es" => matches!(
+                region,
+                "ar" | "bo" | "cl" | "co" | "ec" | "py" | "uy" | "ve"
+                    | "br" | "bz" | "cu" | "do" | "gt" | "hn" | "mx" | "ni" | "pa"
+                    | "pe" | "pr" | "pz" | "sv" | "us" | "cr" | "419"
+            ),
+            _ => false,
+        };
+        if matches!(lang, "de" | "fr" | "es" | "ru") && !attached {
             out.push('\u{00a0}');
         }
         out.push('%');

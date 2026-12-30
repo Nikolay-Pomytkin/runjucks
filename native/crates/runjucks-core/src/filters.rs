@@ -326,7 +326,15 @@ fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
     let mut cur = v;
     for part in attr.split('.') {
         cur = match cur {
-            Value::Object(o) => o.get(part)?,
+            Value::Object(o) => match crate::value::match_items(cur) {
+                // Non-global match results are arrays with additional metadata.
+                Some(items) => part
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| crate::value::array_elems(items).get(i))
+                    .or_else(|| o.get(part))?,
+                None => o.get(part)?,
+            },
             Value::Array(a) => part
                 .parse::<usize>()
                 .ok()
