@@ -1950,6 +1950,12 @@ const cases = [
   ["{% for k in s %}{{k.charCodeAt(0)}},{% else %}empty{% endfor %}", {"s": "a\ud83d\ude00<"}, true],
   ["{% for k,v in s %}{{k}}={{v}};{{loop.length}}/{{loop.index}} {% endfor %}", {"s": "\u00e9<"}, true],
   ["{% for k in s %}{{k}}{% else %}empty{% endfor %}|{% for k,v in '' %}{{k}}{% else %}empty2{% endfor %}", {"s": ""}, false],
+  ["{{ [1, {}] | dump }}|{{ [{}] | length }}", {}, false],
+  ["{{ ctx | dump }}|{{ ctx | length }}|{{ [ctx] | dump }}", {"ctx": [{}, [{}]]}, false],
+  ["{% set a=[{}] %}{{ [a].includes(a) }}|{{ [a[0]].includes(a[0]) }}|{{ a | first | dump }}|{{ a | last | dump }}", {}, false],
+  ["{{ [1, {}, 2].slice(1) | dump }}|{{ [1].concat([{}]) | dump }}|{{ [{}, 1] | reverse | dump }}", {}, false],
+  ["{% for x in [1, {}] %}{{ x | dump }};{% endfor %}{% for i,x in [{}] %}{{ i }}={{ x }};{% endfor %}", {}, false],
+  ["{% set a=[] %}{{ a | batch(2) | dump }}|{{ [{}, {}] | reverse | dump }}|{{ [[1,{}]] | join(';') }}", {}, false],
 ]
 
 function attempt(fn) {

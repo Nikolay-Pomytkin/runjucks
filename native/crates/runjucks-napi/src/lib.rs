@@ -2115,7 +2115,7 @@ impl JsEnvironment {
             .inner
             .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        inner.add_filter(name, napi_custom_filter(js));
+        inner.register_filter(name, napi_custom_filter(js));
         Ok(())
     }
 
@@ -2127,7 +2127,7 @@ impl JsEnvironment {
             .inner
             .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        inner.add_test(name, napi_custom_test(js));
+        inner.register_test(name, napi_custom_test(js));
         Ok(())
     }
 
@@ -2218,7 +2218,7 @@ impl JsEnvironment {
             .map_err(|e| Error::from_reason(e.to_string()))?;
         if value.get_type()? == ValueType::Function {
             let js = Arc::new(JsFnRef::new(&env, &value)?);
-            inner.add_global_callable(name, napi_custom_global(js));
+            inner.register_global_callable(name, napi_custom_global(js));
         } else {
             let v = unsafe { serde_json::Value::from_napi_value(env.raw(), value.value().value)? };
             inner.add_global(name, v);
@@ -2403,7 +2403,7 @@ impl JsEnvironment {
             .inner
             .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        inner.add_async_filter(name, napi_async_custom_filter_from_sync(js));
+        inner.register_async_filter(name, napi_async_custom_filter_from_sync(js));
         Ok(())
     }
 
@@ -2415,7 +2415,7 @@ impl JsEnvironment {
             .inner
             .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        inner.add_async_global_callable(name, napi_async_custom_global_from_sync(js));
+        inner.register_async_global_callable(name, napi_async_custom_global_from_sync(js));
         Ok(())
     }
 

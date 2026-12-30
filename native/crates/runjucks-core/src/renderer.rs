@@ -3207,7 +3207,11 @@ fn render_node_into(
             let rev = stack.revision();
             let ctx_for_handler = match state.extension_context_cache.take() {
                 Some((cached_sid, r, v)) if cached_sid == sid && r == rev => v,
-                _ => Value::Object(stack.flatten()),
+                _ => {
+                    let mut v = Value::Object(stack.flatten());
+                    crate::value::strip_identity_tags(&mut v);
+                    v
+                }
             };
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();

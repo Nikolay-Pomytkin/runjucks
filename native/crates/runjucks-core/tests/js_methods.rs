@@ -1954,6 +1954,12 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% for k in s %}{{k.charCodeAt(0)}},{% else %}empty{% endfor %}", "{\"s\": \"a\\ud83d\\ude00<\"}", true, Some("97,55357,56832,60,")),
     ("{% for k,v in s %}{{k}}={{v}};{{loop.length}}/{{loop.index}} {% endfor %}", "{\"s\": \"\\u00e9<\"}", true, Some("0=é;2/1 1=&lt;;2/2 ")),
     ("{% for k in s %}{{k}}{% else %}empty{% endfor %}|{% for k,v in '' %}{{k}}{% else %}empty2{% endfor %}", "{\"s\": \"\"}", false, Some("empty|empty2")),
+    ("{{ [1, {}] | dump }}|{{ [{}] | length }}", "{}", false, Some("[1,{}]|1")),
+    ("{{ ctx | dump }}|{{ ctx | length }}|{{ [ctx] | dump }}", "{\"ctx\": [{}, [{}]]}", false, Some("[{},[{}]]|2|[[{},[{}]]]")),
+    ("{% set a=[{}] %}{{ [a].includes(a) }}|{{ [a[0]].includes(a[0]) }}|{{ a | first | dump }}|{{ a | last | dump }}", "{}", false, Some("true|true|{}|{}")),
+    ("{{ [1, {}, 2].slice(1) | dump }}|{{ [1].concat([{}]) | dump }}|{{ [{}, 1] | reverse | dump }}", "{}", false, Some("[{},2]|[1,{}]|[1,{}]")),
+    ("{% for x in [1, {}] %}{{ x | dump }};{% endfor %}{% for i,x in [{}] %}{{ i }}={{ x }};{% endfor %}", "{}", false, Some("1;{};=;")),
+    ("{% set a=[] %}{{ a | batch(2) | dump }}|{{ [{}, {}] | reverse | dump }}|{{ [[1,{}]] | join(';') }}", "{}", false, Some("[]|[{},{}]|1,[object Object]")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {
@@ -2147,4 +2153,81 @@ fn reference_identities_are_unique_across_threads_async() {
     })
     .join()
     .unwrap();
+}
+
+fn callback_boundary_environment() -> Environment {
+    use std::sync::Arc;
+    let mut env = Environment::default();
+    env.autoescape = false;
+    env.add_filter(
+        "count",
+        Arc::new(|v: &Value, a: &[Value]| {
+            Ok(Value::String(format!("{}:{}", v.as_array().unwrap().len(), a[0])))
+        }),
+    );
+    env.add_filter(
+        "inspect",
+        Arc::new(|v: &Value, a: &[Value]| Ok(Value::String(serde_json::json!([v, a[0]]).to_string()))),
+    );
+    env.add_filter("identity", Arc::new(|v: &Value, _: &[Value]| Ok(v.clone())));
+    env.add_test(
+        "clean",
+        Arc::new(|v: &Value, _: &[Value]| Ok(v == &serde_json::json!([{"n": 1}, {}]))),
+    );
+    env.add_global_callable(
+        "inspect_global",
+        Arc::new(|a: &[Value], k: &[(String, Value)]| {
+            Ok(Value::String(
+                serde_json::json!([a[0], k.iter().map(|(name, v)| (name.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>()]).to_string(),
+            ))
+        }),
+    );
+    env.register_extension(
+        "ext",
+        vec![("ext".into(), Some("endext".into()))],
+        Arc::new(|ctx: &Value, _: &str, _: Option<String>| {
+            assert_eq!(ctx.get("xs"), Some(&serde_json::json!([{"n": 1}, {}])));
+            Ok("extension-clean".to_string())
+        }),
+    )
+    .unwrap();
+    env
+}
+
+const CALLBACK_TEMPLATE: &str = "{{ xs | count([{}]) }}|{{ xs | inspect({nested: [{}]}) }}|{{ xs is clean }}|{{ inspect_global(xs, option=xs) }}|{% set y=xs | identity %}{{ [y].includes(xs) }}|{% ext %}{% endext %}";
+const CALLBACK_EXPECTED: &str = "2:[{}]|[[{\"n\":1},{}],{\"nested\":[{}]}]|true|[[{\"n\":1},{}],{\"option\":[{\"n\":1},{}]}]|true|extension-clean";
+
+#[test]
+fn rust_callbacks_receive_values_without_identity_tags() {
+    let env = callback_boundary_environment();
+    let actual = env
+        .render_string(CALLBACK_TEMPLATE.into(), serde_json::json!({"xs": [{"n": 1}, {}]}))
+        .unwrap();
+    assert_eq!(actual, CALLBACK_EXPECTED);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_rust_callbacks_receive_values_without_identity_tags() {
+    use std::sync::Arc;
+    let mut env = callback_boundary_environment();
+    env.add_async_filter(
+        "count".into(),
+        Arc::new(|v: &Value, a: &[Value]| {
+            let result = format!("{}:{}", v.as_array().unwrap().len(), a[0]);
+            Box::pin(async move { Ok(Value::String(result)) })
+        }),
+    );
+    env.add_async_global_callable(
+        "inspect_global".into(),
+        Arc::new(|a: &[Value], k: &[(String, Value)]| {
+            let result = serde_json::json!([a[0], k.iter().map(|(name, v)| (name.clone(), v.clone())).collect::<std::collections::BTreeMap<_, _>>()]).to_string();
+            Box::pin(async move { Ok(Value::String(result)) })
+        }),
+    );
+    let actual = env
+        .render_string_async(CALLBACK_TEMPLATE.into(), serde_json::json!({"xs": [{"n": 1}, {}]}))
+        .await
+        .unwrap();
+    assert_eq!(actual, CALLBACK_EXPECTED);
 }

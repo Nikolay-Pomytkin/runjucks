@@ -74,6 +74,8 @@ pub const RJ_MATCH: &str = "__runjucks_match";
 /// Reference-identity tag for objects (including array-like wrappers), preserved by clones so
 /// values copied into containers or re-read from bindings still compare equal by identity.
 pub const RJ_RID: &str = "__runjucks_rid";
+// Separate key: a tagged empty object must remain a real array element.
+pub const RJ_ARRAY_RID: &str = "__runjucks_array_rid";
 
 // Tagged values can move between threads, so identities must be process-wide.
 static NEXT_RID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -81,7 +83,7 @@ static NEXT_RID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// True for the internal identity-tag key, which is not an observable property.
 #[inline]
 pub fn is_rid_key(k: &str) -> bool {
-    k == RJ_RID
+    k == RJ_RID || k == RJ_ARRAY_RID
 }
 
 /// Number of observable own keys of an object (excluding the identity tag).
@@ -95,12 +97,12 @@ pub fn fresh_rid() -> u64 {
 
 fn rid_marker(n: u64) -> Value {
     let mut m = Map::new();
-    m.insert(RJ_RID.to_string(), Value::Number(n.into()));
+    m.insert(RJ_ARRAY_RID.to_string(), Value::Number(n.into()));
     Value::Object(m)
 }
 
 fn is_rid_marker(v: &Value) -> bool {
-    matches!(v, Value::Object(o) if o.len() == 1 && o.contains_key(RJ_RID))
+    matches!(v, Value::Object(o) if o.len() == 1 && o.contains_key(RJ_ARRAY_RID))
 }
 
 /// Identity tag of an array, object, or array-like wrapper, if it has one.
@@ -109,7 +111,7 @@ pub fn ref_id(v: &Value) -> Option<u64> {
         Value::Array(a) => a
             .last()
             .filter(|x| is_rid_marker(x))
-            .and_then(|x| x.get(RJ_RID))
+            .and_then(|x| x.get(RJ_ARRAY_RID))
             .and_then(Value::as_u64),
         Value::Object(o) => o.get(RJ_RID).and_then(Value::as_u64),
         _ => None,
