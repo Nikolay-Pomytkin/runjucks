@@ -153,3 +153,48 @@ describe('filters and attributes on mixed surrogate strings', () => {
     assert.equal(await rj.renderStringAsync(src, ctx), expected);
   });
 });
+
+describe('tests, comparisons, and callbacks for surrogate strings', () => {
+  const nj = new nunjucks.Environment(null, { autoescape: true });
+  const rj = new Environment(null, { autoescape: true });
+  const expressions = [
+    'c is string', 'c is iterable', 'c is mapping', 'c is lower', 'c is upper',
+    '(c|safe) is mapping', '(c|safe) is string',
+    'c == r', 'c != r', 'c == (c ~ "")', 'c is equalto(c ~ "")',
+    'c < r', 'c > r', 'c is lessthan(r)', 'c in [c, r]', 'r in [c]',
+    'c in (c ~ r)', 'r in (c ~ r)', 'c == 0', 'c == none', 'c == [c]'
+  ];
+  for (const expression of expressions) {
+    it(expression, async () => {
+      const src = '{% for c in emoji %}{{ ' + expression + ' }};{% endfor %}';
+      const ctx = { emoji: '😀', r: '\ufffd' };
+      assert.deepEqual(await outcome(() => rj.renderString(src, ctx)),
+        await outcome(() => nj.renderString(src, ctx)), 'sync output');
+      assert.deepEqual(await outcome(() => rj.renderStringAsync(src, ctx)),
+        await outcome(() => njAsync(nj, src, ctx)), 'async output');
+    });
+  }
+
+  it('passes exact strings to sync and async filters, tests, and globals', async () => {
+    const env = new Environment(null, { autoescape: true });
+    const describeValue = (v, nested = {}) => [
+      typeof v,
+      typeof v === 'string' ? v.charCodeAt(0) : '',
+      typeof (nested.list || [])[0]
+    ].join(':');
+    env.addFilter('inspect', (v, list) => describeValue(v.toUpperCase(), { list }));
+    env.addAsyncFilter('inspectAsync', (v, list) => describeValue(v.toUpperCase(), { list }));
+    env.addTest('customString', v => typeof v === 'string');
+    env.addGlobal('inspectGlobal', v => describeValue(v));
+
+    const sync = '{% for c in emoji %}{{ c|inspect([c]) }}|{{ c is customString }}|{{ inspectGlobal(c) }};{% endfor %}';
+    const ctx = { emoji: '😀' };
+    const expectedSync = 'string:55357:string|true|string:55357:undefined;string:56832:string|true|string:56832:undefined;';
+    assert.equal(env.renderString(sync, ctx), expectedSync);
+    assert.equal(await env.renderStringAsync(sync, ctx), expectedSync);
+
+    const asyncSrc = '{% for c in emoji %}{% filter inspectAsync([c]) %}{{ c }}{% endfilter %}|{{ c|inspectAsync([c]) }};{% endfor %}';
+    assert.equal(await env.renderStringAsync(asyncSrc, ctx),
+      'string:55357:string|string:55357:string;string:56832:string|string:56832:string;');
+  });
+});

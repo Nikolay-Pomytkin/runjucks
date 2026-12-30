@@ -83,7 +83,11 @@ impl JsFnRef {
             )?;
             let mut raw_args: Vec<sys::napi_value> = Vec::with_capacity(args.len());
             for a in args {
-                raw_args.push(serde_json::Value::to_napi_value(self.env, a.clone())?);
+                if runjucks_core::utf16::contains(a) {
+                    raw_args.push(callback_utf16_to_napi(self.env, a)?);
+                } else {
+                    raw_args.push(serde_json::Value::to_napi_value(self.env, a.clone())?);
+                }
             }
             let mut ret = ptr::null_mut();
             check_pending_exception!(
@@ -720,6 +724,80 @@ unsafe fn rendered_to_napi(env: sys::napi_env, s: &str, encoded: bool) -> Result
         )?;
     }
     Ok(ptr)
+}
+
+unsafe fn callback_utf16_to_napi(
+    env: sys::napi_env,
+    value: &serde_json::Value,
+) -> Result<sys::napi_value> {
+    use serde_json::Value as J;
+    if !runjucks_core::utf16::contains(value) {
+        return J::to_napi_value(env, value.clone());
+    }
+    unsafe fn define(
+        env: sys::napi_env,
+        object: sys::napi_value,
+        key: &str,
+        value: sys::napi_value,
+    ) -> Result<()> {
+        let name = J::to_napi_value(env, J::String(key.to_string()))?;
+        let desc = sys::napi_property_descriptor {
+            utf8name: ptr::null(),
+            name,
+            method: None,
+            getter: None,
+            setter: None,
+            value,
+            attributes: 7,
+            data: ptr::null_mut(),
+        };
+        check_status!(
+            unsafe { sys::napi_define_properties(env, object, 1, &desc) },
+            "define callback argument property"
+        )?;
+        Ok(())
+    }
+    if let Some((encoded, safe)) = runjucks_core::utf16::payload(value) {
+        let text = unsafe { rendered_to_napi(env, encoded, true)? };
+        if !safe {
+            return Ok(text);
+        }
+        let mut object = ptr::null_mut();
+        check_status!(
+            unsafe { sys::napi_create_object(env, &mut object) },
+            "create callback argument object"
+        )?;
+        unsafe { define(env, object, runjucks_core::value::RJ_SAFE, text)? };
+        return Ok(object);
+    }
+    let mut out = ptr::null_mut();
+    match value {
+        J::Array(items) => {
+            check_status!(
+                unsafe { sys::napi_create_array_with_length(env, items.len(), &mut out) },
+                "create callback argument array"
+            )?;
+            for (i, item) in items.iter().enumerate() {
+                let item = unsafe { callback_utf16_to_napi(env, item)? };
+                check_status!(
+                    unsafe { sys::napi_set_element(env, out, i as u32, item) },
+                    "set callback argument element"
+                )?;
+            }
+        }
+        J::Object(items) => {
+            check_status!(
+                unsafe { sys::napi_create_object(env, &mut out) },
+                "create callback argument object"
+            )?;
+            for (key, item) in items {
+                let item = unsafe { callback_utf16_to_napi(env, item)? };
+                unsafe { define(env, out, key, item)? };
+            }
+        }
+        _ => return J::to_napi_value(env, value.clone()),
+    }
+    Ok(out)
 }
 
 impl ToNapiValue for RenderedOutput {

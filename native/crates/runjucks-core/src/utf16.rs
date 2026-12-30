@@ -111,7 +111,8 @@ fn encode_units(units: &[u16]) -> String {
 }
 
 #[inline]
-pub(crate) fn payload(v: &Value) -> Option<(&str, bool)> {
+#[doc(hidden)]
+pub fn payload(v: &Value) -> Option<(&str, bool)> {
     match v {
         Value::Object(o) if o.len() == 1 || o.len() == 2 => {
             let s = o.get(KEY)?.as_str()?;
@@ -181,7 +182,8 @@ pub(crate) fn iteration_units(v: &Value) -> Option<Vec<Value>> {
 }
 
 /// True if a value displays or contains a generated surrogate unit.
-pub(crate) fn contains(v: &Value) -> bool {
+#[doc(hidden)]
+pub fn contains(v: &Value) -> bool {
     if !CREATED.load(Ordering::Relaxed) {
         return false;
     }
@@ -501,7 +503,8 @@ pub(crate) fn host_value(v: &Value) -> std::borrow::Cow<'_, Value> {
             _ => v.clone(),
         }
     }
-    if contains(v) {
+    // Node converts tagged values into exact UTF-16 strings at the callback boundary.
+    if contains(v) && !TRANSPORT.with(|t| t.get().0) {
         std::borrow::Cow::Owned(convert(v))
     } else {
         std::borrow::Cow::Borrowed(v)
@@ -581,4 +584,30 @@ pub(crate) fn finish(s: String) -> String {
             }
         }
     }
+}
+
+/// UTF-16 units of a string-like value, including arrays converted to strings.
+pub(crate) fn comparison_units(v: &Value) -> Option<Vec<u16>> {
+    match v {
+        Value::String(s) => Some(s.encode_utf16().collect()),
+        Value::Array(_) => Some(decode(&encoded_string(v))),
+        Value::Object(_) => {
+            if let Some((s, _)) = payload(v) {
+                return Some(decode(s));
+            }
+            if crate::value::is_marked_safe(v) {
+                return Some(
+                    crate::value::value_to_string_raw(v)
+                        .encode_utf16()
+                        .collect(),
+                );
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_string(v: &Value) -> bool {
+    v.is_string() || matches!(payload(v), Some((_, false)))
 }

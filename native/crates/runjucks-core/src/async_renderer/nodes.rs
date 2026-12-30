@@ -473,9 +473,22 @@ async fn render_node_into_inner(
             }
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
-                let v = af(&crate::utf16::from_encoded(captured, false), &arg_vals).await?;
+                let input_v = crate::utf16::from_encoded(captured, false);
+                let input_host = crate::utf16::host_value(&input_v);
+                let args_host: std::borrow::Cow<'_, [Value]> =
+                    if arg_vals.iter().any(crate::utf16::contains) {
+                        std::borrow::Cow::Owned(
+                            arg_vals
+                                .iter()
+                                .map(|a| crate::utf16::host_value(a).into_owned())
+                                .collect(),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(&arg_vals)
+                    };
+                let v = af(&input_host, &args_host).await?;
                 crate::value::push_value_for_output(out, &v, env.autoescape);
-                return Ok(());;
+                return Ok(());
             }
             let v = crate::filters::apply_builtin(
                 env,

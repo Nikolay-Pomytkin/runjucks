@@ -1572,6 +1572,14 @@ async fn eval_to_value_inner(
                     }
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
+                if crate::utf16::contains(&input_v) || arg_vals.iter().any(crate::utf16::contains) {
+                    let input_host = crate::utf16::host_value(&input_v);
+                    let args_host: Vec<Value> = arg_vals
+                        .iter()
+                        .map(|a| crate::utf16::host_value(a).into_owned())
+                        .collect();
+                    return af(&input_host, &args_host).await;
+                }
                 return af(&input_v, &arg_vals).await;
             }
             let input_v = eval_to_value_async(env, state, input, stack).await?;

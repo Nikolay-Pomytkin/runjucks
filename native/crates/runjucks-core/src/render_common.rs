@@ -103,6 +103,9 @@ pub fn json_num(x: f64) -> Value {
 /// `RegExp` values never match by structural equality (matching Nunjucks 3.2.4 `[1] in [[1]]`
 /// -> `false`).
 pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
+    if crate::utf16::payload(elem).is_some() || crate::utf16::payload(key).is_some() {
+        return js_strict_eq(elem, key);
+    }
     if std::ptr::eq(elem, key) {
         return crate::value::nonfinite_kind(key) != Some(crate::value::NonFinite::Nan);
     }
@@ -130,6 +133,23 @@ pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
 /// substring (needle coerced with ToString), object key (coerced with ToString, plus
 /// `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if matches!(container, Value::String(_))
+        || crate::value::is_marked_safe(container)
+        || crate::utf16::payload(container).is_some()
+    {
+        if crate::utf16::contains(key) || crate::utf16::payload(container).is_some() {
+            let hay = crate::utf16::comparison_units(container).unwrap_or_default();
+            let needle = if is_undefined_value(key) {
+                "undefined".encode_utf16().collect()
+            } else if key.is_null() {
+                "null".encode_utf16().collect()
+            } else {
+                crate::utf16::comparison_units(key)
+                    .unwrap_or_else(|| crate::value::js_to_string(key).encode_utf16().collect())
+            };
+            return Ok(needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice()));
+        }
+    }
     if is_undefined_value(container) || crate::value::nonfinite_kind(container).is_some() {
         return Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
@@ -1019,6 +1039,14 @@ fn prim_to_number(p: &Prim<'_>) -> f64 {
 
 /// JavaScript abstract relational comparison: ordering, or None when undefined (NaN).
 fn js_relational(left: &Value, right: &Value) -> Option<Ordering> {
+    if crate::utf16::contains(left) || crate::utf16::contains(right) {
+        if let (Some(a), Some(b)) = (
+            crate::utf16::comparison_units(left),
+            crate::utf16::comparison_units(right),
+        ) {
+            return Some(a.cmp(&b));
+        }
+    }
     let a = to_primitive(left);
     let b = to_primitive(right);
     if let (Prim::Str(x), Prim::Str(y)) = (&a, &b) {
@@ -1044,6 +1072,18 @@ fn is_undef_or_null(v: &Value) -> bool {
 /// JavaScript abstract equality. Object/array identity is approximated structurally
 /// (JS object identity is not tracked across the JSON model).
 pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
+    if crate::utf16::payload(left).is_some() || crate::utf16::payload(right).is_some() {
+        if is_undef_or_null(left) || is_undef_or_null(right) {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (
+            crate::utf16::comparison_units(left),
+            crate::utf16::comparison_units(right),
+        ) {
+            return a == b;
+        }
+        return false;
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undef_or_null(left) && is_undef_or_null(right);
     }
@@ -1104,6 +1144,11 @@ pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript strict equality for JSON-shaped values (objects/arrays structural).
 pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
+    if crate::utf16::payload(left).is_some() || crate::utf16::payload(right).is_some() {
+        return crate::utf16::is_string(left)
+            && crate::utf16::is_string(right)
+            && crate::utf16::comparison_units(left) == crate::utf16::comparison_units(right);
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undefined_value(left) && is_undefined_value(right);
     }
