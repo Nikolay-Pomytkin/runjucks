@@ -5,7 +5,7 @@ use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, RJ_CALLABLE};
 use crate::render_common::{
-    add_like_js, apply_builtin_filter_chain_on_cow_value, as_number,
+    add_like_js, apply_builtin_filter_chain_on_cow_value, js_to_number,
     collect_attr_chain_from_getattr, compare_values, eval_in, is_test_parts, is_truthy,
     jinja_slice_array, json_num, peel_builtin_upper_lower_length_chain,
     resolve_plain_value_or_attr_chain_ref,
@@ -253,25 +253,20 @@ async fn eval_to_value_inner(
             UnaryOp::Neg => {
                 if let Expr::Variable(name) = expr.as_ref() {
                     let v = env.resolve_variable_ref(stack, name)?;
-                    let n = as_number(v.as_ref())
-                        .ok_or_else(|| RunjucksError::new("unary '-' expects a numeric value"))?;
+                    let n = js_to_number(v.as_ref());
                     return Ok(json_num(-n));
                 }
                 let v = eval_to_value_async(env, state, expr, stack).await?;
-                let n = as_number(&v)
-                    .ok_or_else(|| RunjucksError::new("unary '-' expects a numeric value"))?;
+                let n = js_to_number(&v);
                 Ok(json_num(-n))
             }
             UnaryOp::Pos => {
                 if let Expr::Variable(name) = expr.as_ref() {
                     let v = env.resolve_variable_ref(stack, name)?;
-                    if let Some(n) = as_number(v.as_ref()) {
-                        return Ok(json_num(n));
-                    }
-                    return Ok(v.into_owned());
+                    return Ok(json_num(js_to_number(v.as_ref())));
                 }
                 let v = eval_to_value_async(env, state, expr, stack).await?;
-                Ok(v)
+                Ok(json_num(js_to_number(&v)))
             }
         },
         Expr::Binary { op, left, right } => match op {
@@ -279,17 +274,19 @@ async fn eval_to_value_inner(
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| Ok(add_like_js(a, b)))
                     .await
             }
-            BinOp::Concat => Ok(Value::String(format!(
-                "{}{}",
-                eval_for_output_async(env, state, left, stack).await?,
-                eval_for_output_async(env, state, right, stack).await?
-            ))),
+            BinOp::Concat => {
+                let a = eval_to_value_async(env, state, left, stack).await?;
+                let b = eval_to_value_async(env, state, right, stack).await?;
+                let mut s = crate::value::js_to_string(&a);
+                s.push_str(&crate::value::js_to_string(&b));
+                Ok(Value::String(s))
+            }
             BinOp::Sub => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
                     let x =
-                        as_number(a).ok_or_else(|| RunjucksError::new("`-` expects numbers"))?;
+                        js_to_number(a);
                     let y =
-                        as_number(b).ok_or_else(|| RunjucksError::new("`-` expects numbers"))?;
+                        js_to_number(b);
                     Ok(json_num(x - y))
                 })
                 .await
@@ -297,9 +294,9 @@ async fn eval_to_value_inner(
             BinOp::Mul => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
                     let x =
-                        as_number(a).ok_or_else(|| RunjucksError::new("`*` expects numbers"))?;
+                        js_to_number(a);
                     let y =
-                        as_number(b).ok_or_else(|| RunjucksError::new("`*` expects numbers"))?;
+                        js_to_number(b);
                     Ok(json_num(x * y))
                 })
                 .await
@@ -307,22 +304,19 @@ async fn eval_to_value_inner(
             BinOp::Div => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
                     let x =
-                        as_number(a).ok_or_else(|| RunjucksError::new("`/` expects numbers"))?;
+                        js_to_number(a);
                     let y =
-                        as_number(b).ok_or_else(|| RunjucksError::new("`/` expects numbers"))?;
-                    Ok(json!(x / y))
+                        js_to_number(b);
+                    Ok(json_num(x / y))
                 })
                 .await
             }
             BinOp::FloorDiv => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
                     let x =
-                        as_number(a).ok_or_else(|| RunjucksError::new("`//` expects numbers"))?;
+                        js_to_number(a);
                     let y =
-                        as_number(b).ok_or_else(|| RunjucksError::new("`//` expects numbers"))?;
-                    if y == 0.0 {
-                        return Err(RunjucksError::new("division by zero"));
-                    }
+                        js_to_number(b);
                     Ok(json_num((x / y).floor()))
                 })
                 .await
@@ -330,9 +324,9 @@ async fn eval_to_value_inner(
             BinOp::Mod => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
                     let x =
-                        as_number(a).ok_or_else(|| RunjucksError::new("`%` expects numbers"))?;
+                        js_to_number(a);
                     let y =
-                        as_number(b).ok_or_else(|| RunjucksError::new("`%` expects numbers"))?;
+                        js_to_number(b);
                     Ok(json_num(x % y))
                 })
                 .await
@@ -340,10 +334,10 @@ async fn eval_to_value_inner(
             BinOp::Pow => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
                     let x =
-                        as_number(a).ok_or_else(|| RunjucksError::new("`**` expects numbers"))?;
+                        js_to_number(a);
                     let y =
-                        as_number(b).ok_or_else(|| RunjucksError::new("`**` expects numbers"))?;
-                    Ok(json!(x.powf(y)))
+                        js_to_number(b);
+                    Ok(json_num(x.powf(y)))
                 })
                 .await
             }
@@ -783,33 +777,35 @@ async fn eval_to_value_inner(
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
                     match name.as_str() {
                         "upper" => {
+                            crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
                             return Ok(Value::String(
-                                crate::value::value_to_string(input_v.as_ref()).to_uppercase(),
+                                crate::filters::case_filter_input(input_v.as_ref()).to_uppercase(),
                             ));
                         }
                         "lower" => {
+                            crate::filters::check_chain_filter_input("lower", input_v.as_ref())?;
                             return Ok(Value::String(
-                                crate::value::value_to_string(input_v.as_ref()).to_lowercase(),
+                                crate::filters::case_filter_input(input_v.as_ref()).to_lowercase(),
                             ));
                         }
                         "length" => {
-                            return Ok(match input_v.as_ref() {
-                                Value::String(s) => json!(s.chars().count()),
-                                Value::Array(a) => json!(a.len()),
-                                Value::Object(o) => json!(o.len()),
-                                v if is_undefined_value(v) => json!(0),
-                                _ => json!(0),
+                            return Ok(match crate::filters::value_length_nullable(input_v.as_ref()) {
+                                Some(n) => serde_json::json!(n),
+                                None => crate::value::undefined_value(),
                             });
                         }
                         "capitalize" => {
+                            crate::filters::check_chain_filter_input("capitalize", input_v.as_ref())?;
                             return Ok(crate::filters::chain_capitalize_like_builtin(
                                 input_v.as_ref(),
                             ));
                         }
                         "trim" => {
+                            crate::filters::check_chain_filter_input("trim", input_v.as_ref())?;
                             return Ok(crate::filters::chain_trim_like_builtin(input_v.as_ref()));
                         }
                         "title" => {
+                            crate::filters::check_chain_filter_input("title", input_v.as_ref())?;
                             return Ok(crate::filters::filter_title(input_v.as_ref()));
                         }
                         _ => {}
@@ -867,10 +863,12 @@ async fn eval_to_value_inner(
         Expr::Dict(pairs) => {
             let mut m = Map::new();
             for (k, v) in pairs {
-                let key_v = eval_to_value_async(env, state, k, stack).await?;
-                let key = match key_v {
-                    Value::String(s) => s,
-                    _ => crate::value::value_to_string(&key_v),
+                let key = match k {
+                    Expr::Variable(name) => name.clone(),
+                    _ => match eval_to_value_async(env, state, k, stack).await? {
+                        Value::String(s) => s,
+                        other => crate::value::value_to_string(&other),
+                    },
                 };
                 m.insert(key, eval_to_value_async(env, state, v, stack).await?);
             }
@@ -991,7 +989,7 @@ pub(super) async fn eval_for_output_async(
                     match name.as_str() {
                         "upper" => {
                             let out =
-                                crate::value::value_to_string(input_v.as_ref()).to_uppercase();
+                                crate::filters::case_filter_input(input_v.as_ref()).to_uppercase();
                             return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
@@ -1000,7 +998,7 @@ pub(super) async fn eval_for_output_async(
                         }
                         "lower" => {
                             let out =
-                                crate::value::value_to_string(input_v.as_ref()).to_lowercase();
+                                crate::filters::case_filter_input(input_v.as_ref()).to_lowercase();
                             return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {

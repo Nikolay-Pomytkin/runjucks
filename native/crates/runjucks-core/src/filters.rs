@@ -12,6 +12,101 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+use std::borrow::Cow;
+
+/// JS `null` / `undefined` (Nunjucks throws when a filter reads a property of these).
+#[inline]
+fn is_nullish(v: &Value) -> bool {
+    v.is_null() || is_undefined_value(v)
+}
+
+fn type_error(filter: &str) -> RunjucksError {
+    RunjucksError::new(format!("`{filter}` filter: cannot read properties of value"))
+}
+
+/// Nunjucks `normalize(value, '')`: `null`, `undefined` and `false` become `''`.
+fn normalized_string_input(input: &Value) -> Cow<'_, Value> {
+    if is_nullish(input) || input == &Value::Bool(false) {
+        Cow::Owned(Value::String(String::new()))
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+/// Filters that call a string method (`toUpperCase`, `split`, `replace`, `match`) after
+/// `normalize(str, '')`: only strings, SafeStrings, `null`, `undefined` and `false` work.
+pub(crate) fn requires_string_method(input: &Value) -> bool {
+    !(is_nullish(input)
+        || matches!(input, Value::Bool(false) | Value::String(_))
+        || is_marked_safe(input))
+}
+
+fn check_string_method(filter: &str, input: &Value) -> Result<()> {
+    if requires_string_method(input) {
+        return Err(type_error(filter));
+    }
+    Ok(())
+}
+
+/// `trim` calls `str.replace` without `normalize`, and SafeString has `replace`.
+fn check_trim_input(input: &Value) -> Result<()> {
+    if matches!(input, Value::String(_)) || is_marked_safe(input) {
+        Ok(())
+    } else {
+        Err(type_error("trim"))
+    }
+}
+
+fn array_like_units(input: &Value) -> Option<Vec<Value>> {
+    if let Some(v) = string_units_or_array(input) {
+        return Some(v);
+    }
+    match input {
+        // `Array.prototype.slice.call(obj)` copies index properties when `length` exists.
+        Value::Object(o) if !is_undefined_value(input) => {
+            let len = o.get("length").and_then(|l| l.as_u64())?;
+            Some((0..len).map(|i| o.get(&i.to_string()).cloned().unwrap_or(Value::Null)).collect())
+        }
+        _ => None,
+    }
+}
+
+
+/// Fast paths (fused chains, direct variable filters) must reject the same inputs as `apply_builtin`.
+pub(crate) fn check_chain_filter_input(name: &str, input: &Value) -> Result<()> {
+    match name {
+        "trim" => check_trim_input(input),
+        "upper" | "lower" | "capitalize" | "title" => check_string_method(name, input),
+        _ => Ok(()),
+    }
+}
+
+/// String used by the `upper` / `lower` filters; Nunjucks normalizes `false` to `''`.
+#[inline]
+pub(crate) fn case_filter_input(input: &Value) -> String {
+    if input == &Value::Bool(false) {
+        String::new()
+    } else {
+        value_to_string(input)
+    }
+}
+
+/// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
+pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if is_nullish(input) || input == &Value::Bool(false) {
+        return Some(0);
+    }
+    if is_marked_safe(input) {
+        return Some(value_to_string_raw(input).encode_utf16().count());
+    }
+    match input {
+        Value::String(s) => Some(s.encode_utf16().count()),
+        Value::Array(a) => Some(a.len()),
+        Value::Object(o) => Some(o.len()),
+        _ => None,
+    }
+}
+
 /// Preserves safe-string wrapper on `s` if `input` was marked safe (Nunjucks `copySafeness`).
 #[inline]
 fn copy_safeness(input: &Value, s: String) -> Value {
@@ -28,10 +123,10 @@ pub(crate) fn value_length(input: &Value) -> usize {
         return 0;
     }
     if is_marked_safe(input) {
-        return value_to_string_raw(input).chars().count();
+        return value_to_string_raw(input).encode_utf16().count();
     }
     match input {
-        Value::String(s) => s.chars().count(),
+        Value::String(s) => s.encode_utf16().count(),
         Value::Array(a) => a.len(),
         Value::Object(o) => o.len(),
         _ => 0,
@@ -97,11 +192,8 @@ pub fn escape_filter_value(v: &Value) -> Value {
 
 fn js_style_round(x: f64, precision: i64) -> f64 {
     if precision == 0 {
-        if x.is_sign_negative() {
-            -((-x) + 0.5).floor()
-        } else {
-            (x + 0.5).floor()
-        }
+        // JS Math.round: floor(x + 0.5), so negative halves round toward +inf.
+        (x + 0.5).floor()
     } else {
         let m = 10_f64.powi(precision as i32);
         js_style_round(x * m, 0) / m
@@ -157,6 +249,13 @@ fn get_attr_value(v: &Value, attr: &str) -> Value {
             Value::Object(o) => {
                 cur = o.get(part).unwrap_or(&Value::Null);
             }
+            Value::Array(a) => {
+                cur = part
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| a.get(i))
+                    .unwrap_or(&Value::Null);
+            }
             _ => return Value::Null,
         }
     }
@@ -186,9 +285,21 @@ fn filter_default(input: &Value, args: &[Value]) -> Value {
 }
 
 fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
-    let Some(Value::Array(arr)) = Some(input) else {
+    if is_marked_safe(input) {
+        // SafeString has no `length`, so the loop never runs.
         return Ok(Value::Array(vec![]));
+    }
+    let owned;
+    let arr: &[Value] = match input {
+        Value::Array(a) => a,
+        Value::String(s) => {
+            owned = utf16_units(s);
+            &owned
+        }
+        _ if is_nullish(input) => return Err(type_error("batch")),
+        _ => &[],
     };
+    let arr = &arr;
     let linecount = args
         .first()
         .and_then(|a| {
@@ -227,29 +338,70 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::Array(res))
 }
 
-fn filter_first(input: &Value) -> Value {
+
+/// JS string indexing is UTF-16 code units.
+fn utf16_units(s: &str) -> Vec<Value> {
+    s.encode_utf16()
+        .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+        .collect()
+}
+
+fn string_units_or_array(input: &Value) -> Option<Vec<Value>> {
     match input {
-        Value::Array(a) => a.first().cloned().unwrap_or(Value::Null),
-        _ => Value::Null,
+        Value::Array(a) => Some(a.clone()),
+        Value::String(s) => Some(utf16_units(s)),
+        Value::Object(_) if is_marked_safe(input) => {
+            Some(utf16_units(&value_to_string_raw(input)))
+        }
+        _ => None,
     }
 }
 
-fn filter_last(input: &Value) -> Value {
-    match input {
+fn filter_first(input: &Value) -> Result<Value> {
+    if is_nullish(input) {
+        return Err(type_error("first"));
+    }
+    if let Value::String(s) = input {
+        return Ok(utf16_units(s).into_iter().next().unwrap_or(Value::Null));
+    }
+
+    Ok(match input {
+        Value::Array(a) => a.first().cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    })
+}
+
+fn filter_last(input: &Value) -> Result<Value> {
+    if is_nullish(input) {
+        return Err(type_error("last"));
+    }
+    if let Value::String(s) = input {
+        return Ok(utf16_units(s).into_iter().last().unwrap_or(Value::Null));
+    }
+
+    Ok(match input {
         Value::Array(a) => a.last().cloned().unwrap_or(Value::Null),
         _ => Value::Null,
-    }
+    })
 }
 
 fn filter_reverse(input: &Value) -> Value {
+    if is_marked_safe(input) {
+        // SafeString is an object without `length`: `lib.map` yields [].
+        return Value::Array(vec![]);
+    }
     match input {
-        Value::String(s) => Value::String(s.chars().rev().collect()),
+        Value::String(s) => {
+            let mut units: Vec<u16> = s.encode_utf16().collect();
+            units.reverse();
+            Value::String(String::from_utf16_lossy(&units))
+        }
         Value::Array(a) => {
             let mut v = a.clone();
             v.reverse();
             Value::Array(v)
         }
-        _ => input.clone(),
+        _ => Value::Array(vec![]),
     }
 }
 
@@ -269,7 +421,8 @@ pub(crate) fn capitalize_string_slice(s: &str) -> String {
 
 /// Built-in `capitalize` for fused chains (same as `apply_builtin` `capitalize`).
 pub(crate) fn chain_capitalize_like_builtin(input: &Value) -> Value {
-    copy_safeness(input, capitalize_string_slice(&value_to_string(input)))
+    let input = normalized_string_input(input);
+    copy_safeness(&input, capitalize_string_slice(&value_to_string(&input)))
 }
 
 /// Built-in `trim` body; shared with fused filter chains in [`crate::renderer`].
@@ -288,7 +441,7 @@ fn filter_trim(input: &Value) -> Value {
 
 fn filter_sum(input: &Value, args: &[Value]) -> Result<Value> {
     let Value::Array(arr) = input else {
-        return Ok(json!(0));
+        return Err(type_error("sum"));
     };
     let (attr_opt, start): (Option<String>, f64) = match args.len() {
         0 => (None, 0.0),
@@ -322,25 +475,42 @@ fn filter_sum(input: &Value, args: &[Value]) -> Result<Value> {
     )
 }
 
-fn filter_wordcount(input: &Value) -> Value {
+fn filter_wordcount(input: &Value) -> Result<Value> {
+    check_string_method("wordcount", input)?;
+    if is_nullish(input) || input == &Value::Bool(false) {
+        return Ok(Value::Null);
+    }
     let s = value_to_string_raw(input);
+    if s.is_empty() {
+        // Nunjucks returns `null` when there is no string to match.
+        return Ok(Value::Null);
+    }
     let n = word_re().find_iter(&s).count();
-    json!(n)
+    Ok(json!(n))
 }
 
-fn filter_nl2br(input: &Value) -> Value {
+fn filter_nl2br(input: &Value) -> Result<Value> {
+    if is_nullish(input) {
+        return Ok(Value::String(String::new()));
+    }
+    if !(matches!(input, Value::String(_)) || is_marked_safe(input)) {
+        return Err(type_error("nl2br"));
+    }
     let s = value_to_string_raw(input);
     let out = Regex::new(r"\r\n|\n")
         .unwrap()
         .replace_all(&s, "<br />\n")
         .to_string();
-    copy_safeness(input, out)
+    Ok(copy_safeness(input, out))
 }
 
-fn filter_indent(input: &Value, args: &[Value]) -> Value {
+fn filter_indent(input: &Value, args: &[Value]) -> Result<Value> {
+    check_string_method("indent", input)?;
+    let input = normalized_string_input(input);
+    let input = input.as_ref();
     let s = value_to_string_raw(input);
     if s.is_empty() {
-        return copy_safeness(input, String::new());
+        return Ok(copy_safeness(input, String::new()));
     }
     let width = args
         .first()
@@ -365,7 +535,7 @@ fn filter_indent(input: &Value, args: &[Value]) -> Value {
             res.push_str(line);
         }
     }
-    copy_safeness(input, res)
+    Ok(copy_safeness(input, res))
 }
 
 pub(crate) fn title_string_slice(s: &str) -> String {
@@ -386,18 +556,25 @@ pub(crate) fn title_string_slice(s: &str) -> String {
 }
 
 pub(crate) fn filter_title(input: &Value) -> Value {
+    let input = normalized_string_input(input);
+    let input = input.as_ref();
     let s = value_to_string_raw(input);
     copy_safeness(input, title_string_slice(&s))
 }
 
-fn filter_truncate(input: &Value, args: &[Value]) -> Value {
+fn filter_truncate(input: &Value, args: &[Value]) -> Result<Value> {
+    if !matches!(input, Value::Array(_)) {
+        check_string_method("truncate", input)?;
+    }
+    let input = normalized_string_input(input);
+    let input = input.as_ref();
     let s = value_to_string_raw(input);
     let length = args
         .first()
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(255) as usize;
     if s.chars().count() <= length {
-        return copy_safeness(input, s.into_owned());
+        return Ok(copy_safeness(input, s.into_owned()));
     }
     let killwords = args
         .get(1)
@@ -417,11 +594,14 @@ fn filter_truncate(input: &Value, args: &[Value]) -> Value {
             _ => s.chars().take(length).collect(),
         }
     };
-    copy_safeness(input, format!("{out}{end}"))
+Ok(    copy_safeness(input, format!("{out}{end}")))
 }
 
 /// Matches Nunjucks `filters.js` `striptags` (including `preserveLinebreaks`).
-fn filter_striptags(input: &Value, args: &[Value]) -> Value {
+fn filter_striptags(input: &Value, args: &[Value]) -> Result<Value> {
+    check_string_method("striptags", input)?;
+    let input = normalized_string_input(input);
+    let input = input.as_ref();
     let s = value_to_string_raw(input);
     let stripped = striptags_re().replace_all(&s, "");
     let trimmed_input = stripped.trim();
@@ -434,7 +614,7 @@ fn filter_striptags(input: &Value, args: &[Value]) -> Value {
     } else {
         striptags_collapse_whitespace_nunjucks(trimmed_input)
     };
-    copy_safeness(input, res)
+    Ok(copy_safeness(input, res))
 }
 
 fn striptags_collapse_whitespace_nunjucks(s: &str) -> String {
@@ -456,22 +636,42 @@ fn striptags_preserve_linebreaks_nunjucks(s: &str) -> String {
     re_nl.replace_all(&res, "\n\n").into_owned()
 }
 
-fn filter_urlencode(input: &Value, _args: &[Value]) -> Value {
-    match input {
+fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
+    let enc = |v: &Value| encode_uri_component(&crate::value::js_to_string(v));
+    let undef = crate::value::undefined_value();
+    Ok(match input {
         Value::String(s) => Value::String(encode_uri_component(s)),
         Value::Array(pairs) => {
+            // Nunjucks destructures each element (`[_ref2[0], _ref2[1]]`).
             let mut parts = Vec::new();
             for p in pairs {
-                match p {
-                    Value::Array(kv) if kv.len() >= 2 => {
-                        let k = encode_uri_component(&value_to_string(&kv[0]));
-                        let v = encode_uri_component(&value_to_string(&kv[1]));
-                        parts.push(format!("{k}={v}"));
+                let (k, v) = match p {
+                    Value::Array(kv) => (
+                        kv.first().cloned().unwrap_or_else(|| undef.clone()),
+                        kv.get(1).cloned().unwrap_or_else(|| undef.clone()),
+                    ),
+                    Value::String(st) => {
+                        let units = utf16_units(st);
+                        (
+                            units.first().cloned().unwrap_or_else(|| undef.clone()),
+                            units.get(1).cloned().unwrap_or_else(|| undef.clone()),
+                        )
                     }
-                    _ => {}
-                }
+                    _ if is_nullish(p) => return Err(type_error("urlencode")),
+                    _ => (undef.clone(), undef.clone()),
+                };
+                parts.push(format!("{}={}", enc(&k), enc(&v)));
             }
             Value::String(parts.join("&"))
+        }
+        _ if is_undefined_value(input) => Value::String(String::new()),
+        Value::Object(o) if is_marked_safe(input) => {
+            let val = o.get(crate::value::RJ_SAFE).cloned().unwrap_or(Value::Null);
+            let len = crate::value::js_to_string(&val).encode_utf16().count();
+            Value::String(format!(
+                "val={}&length={len}",
+                enc(&val)
+            ))
         }
         Value::Object(o) => {
             let mut keys: Vec<&String> = o.keys().collect();
@@ -482,17 +682,24 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Value {
                     format!(
                         "{}={}",
                         encode_uri_component(k),
-                        encode_uri_component(&value_to_string(o.get(k).unwrap_or(&Value::Null)))
+                        enc(o.get(k).unwrap_or(&Value::Null))
                     )
                 })
                 .collect();
             Value::String(parts.join("&"))
         }
         _ => Value::String(String::new()),
-    }
+    })
 }
 
-fn filter_string(input: &Value) -> Value {
+fn filter_string(input: &Value) -> Result<Value> {
+    if is_nullish(input) {
+        return Err(type_error("string"));
+    }
+    Ok(filter_string_value(input))
+}
+
+fn filter_string_value(input: &Value) -> Value {
     if is_marked_safe(input) {
         input.clone()
     } else {
@@ -500,16 +707,102 @@ fn filter_string(input: &Value) -> Value {
     }
 }
 
+fn js_parse_float(s: &str) -> f64 {
+    let t = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    if t[i..].starts_with("Infinity") {
+        return if t.starts_with('-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > start {
+            i = j;
+        }
+    }
+    t[..i].parse::<f64>().unwrap_or(f64::NAN)
+}
+
 fn filter_float(input: &Value, args: &[Value]) -> Value {
     let def = args.first().cloned().unwrap_or(Value::Null);
-    let s = value_to_string_raw(input);
-    let res: f64 = s.parse().unwrap_or(f64::NAN);
+    let s = if is_undefined_value(input) {
+        "undefined".to_string()
+    } else {
+        crate::value::js_to_string(input)
+    };
+    let res = js_parse_float(&s);
     if res.is_nan() {
         def
-    } else if res.fract() == 0.0 && res >= i64::MIN as f64 && res <= i64::MAX as f64 {
-        json!(res as i64)
     } else {
-        json!(res)
+        crate::render_common::json_num(res)
+    }
+}
+
+fn js_parse_int(s: &str, base: u32) -> Option<f64> {
+    let t = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let (sign, mut rest) = if let Some(r) = t.strip_prefix('-') {
+        (-1.0, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (1.0, r)
+    } else {
+        (1.0, t)
+    };
+    let mut base = base;
+    if base == 0 {
+        base = 10;
+    }
+    if !(2..=36).contains(&base) {
+        return None;
+    }
+    if base == 16 {
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            rest = r;
+        }
+    }
+    let mut acc = 0.0;
+    let mut any = false;
+    for c in rest.chars() {
+        match c.to_digit(base) {
+            Some(d) => {
+                acc = acc * base as f64 + d as f64;
+                any = true;
+            }
+            None => break,
+        }
+    }
+    if any {
+        Some(sign * acc)
+    } else {
+        None
     }
 }
 
@@ -517,26 +810,31 @@ fn filter_int(input: &Value, args: &[Value]) -> Value {
     let default_val = args.first().cloned().unwrap_or(Value::Null);
     let base = args
         .get(1)
-        .and_then(|a| {
-            a.as_u64()
-                .or_else(|| value_to_string(a).parse().ok().map(|n: u64| n))
-        })
-        .unwrap_or(10) as u32;
-
-    let s = value_to_string_raw(input).trim().to_string();
-    let parsed = if base == 10 {
-        s.parse::<i64>().ok()
+        .map(crate::render_common::js_to_number)
+        .filter(|n| !n.is_nan())
+        .map(|n| n as i64)
+        .unwrap_or(10);
+    let base = if base == 0 { 10 } else { base };
+    if !(2..=36).contains(&base) {
+        return default_val;
+    }
+    // parseInt coerces via ToString first.
+    let s = if is_undefined_value(input) {
+        "undefined".to_string()
     } else {
-        i64::from_str_radix(&s, base).ok()
+        crate::value::js_to_string(input)
     };
-    match parsed {
-        Some(n) => json!(n),
+    match js_parse_int(&s, base as u32) {
+        Some(n) => crate::render_common::json_num(n),
         None => default_val,
     }
 }
 
 fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
-    let Value::Array(arr) = input else {
+    if is_marked_safe(input) {
+        return Ok(Value::Array(vec![]));
+    }
+    let Some(arr) = string_units_or_array(input) else {
         return Ok(Value::Array(vec![]));
     };
     let reversed = args
@@ -577,26 +875,39 @@ fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
-    let (mut sa, mut sb) = (value_to_string(a), value_to_string(b));
-    if !case_sensitive {
-        sa = sa.to_lowercase();
-        sb = sb.to_lowercase();
+    use crate::ast::CompareOp;
+    let (sa, sb);
+    let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
+        sa = Value::String(crate::value::js_to_string(a).to_lowercase());
+        sb = Value::String(crate::value::js_to_string(b).to_lowercase());
+        (&sa, &sb)
+    } else {
+        (a, b)
+    };
+    if crate::render_common::compare_values(x, CompareOp::Lt, y) {
+        std::cmp::Ordering::Less
+    } else if crate::render_common::compare_values(x, CompareOp::Gt, y) {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
     }
-    partial_cmp_str(&sa, &sb)
 }
 
-fn partial_cmp_str(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) if !x.is_nan() && !y.is_nan() => {
-            x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        _ => a.cmp(b),
-    }
-}
 
 fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
+    if is_undefined_value(input) {
+        return Err(RunjucksError::new("dictsort filter: val must be an object"));
+    }
+    if is_marked_safe(input) {
+        // SafeString own/prototype keys in Nunjucks: length, toString, val, valueOf.
+        let raw = value_to_string_raw(input);
+        return Ok(Value::Array(vec![
+            Value::Array(vec![Value::String("length".into()), json!(raw.encode_utf16().count())]),
+            Value::Array(vec![Value::String("val".into()), Value::String(raw.into_owned())]),
+        ]));
+    }
     let Value::Object(o) = input else {
-        return Ok(Value::Array(vec![]));
+        return Err(RunjucksError::new("dictsort filter: val must be an object"));
     };
     let case_sensitive = args
         .first()
@@ -630,12 +941,26 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn filter_center(input: &Value, args: &[Value]) -> Value {
-    let s = value_to_string_raw(input);
+    let input = normalized_string_input(input);
+    let input = input.as_ref();
+    if !(matches!(input, Value::String(_) | Value::Array(_)) || is_marked_safe(input)) {
+        // No `length`: Nunjucks computes `NaN` spaces and returns the value unchanged.
+        return input.clone();
+    }
+    let s = if let Value::Array(_) = input {
+        Cow::Owned(crate::value::js_to_string(input))
+    } else {
+        value_to_string_raw(input)
+    };
     let width = args
         .first()
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(80) as usize;
-    let len = s.chars().count();
+    // JS `length`: arrays count elements, strings count UTF-16 units.
+    let len = match input {
+        Value::Array(a) => a.len(),
+        _ => s.encode_utf16().count(),
+    };
     if len >= width {
         return copy_safeness(input, s.into_owned());
     }
@@ -652,20 +977,128 @@ fn filter_dump(input: &Value, args: &[Value]) -> Value {
         .first()
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(0) as usize;
-    let s = if spaces == 0 {
-        serde_json::to_string(input).unwrap_or_default()
-    } else {
-        serde_json::to_string_pretty(input).unwrap_or_default()
-    };
+    if is_undefined_value(input) {
+        // JSON.stringify(undefined) is undefined, which renders as empty.
+        return Value::String(String::new());
+    }
+    let cleaned = dump_normalize(input);
+    let mut s = String::new();
+    dump_write(&cleaned, spaces, 0, &mut s);
     Value::String(s)
 }
 
+/// Serialize like `JSON.stringify`, keeping SafeString key order (`val`, `length`).
+fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
+    let newline_indent = |out: &mut String, depth: usize| {
+        if spaces > 0 {
+            out.push('\n');
+            for _ in 0..spaces * depth {
+                out.push(' ');
+            }
+        }
+    };
+    match v {
+        Value::Array(a) if !a.is_empty() => {
+            out.push('[');
+            for (i, el) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                newline_indent(out, depth + 1);
+                dump_write(el, spaces, depth + 1, out);
+            }
+            newline_indent(out, depth);
+            out.push(']');
+        }
+        Value::Object(o) if !o.is_empty() => {
+            out.push('{');
+            let safe = o.contains_key("val") && o.contains_key("length") && o.len() == 2;
+            let mut keys: Vec<&String> = o.keys().collect();
+            if safe {
+                keys.sort_by_key(|k| if k.as_str() == "val" { 0 } else { 1 });
+            }
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                newline_indent(out, depth + 1);
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                if spaces > 0 {
+                    out.push(' ');
+                }
+                dump_write(&o[*k], spaces, depth + 1, out);
+            }
+            newline_indent(out, depth);
+            out.push('}');
+        }
+        Value::Number(n) => out.push_str(&crate::value::js_number_to_string(n)),
+        _ => out.push_str(&serde_json::to_string(v).unwrap_or_default()),
+    }
+}
+
+/// JSON.stringify semantics for internal markers: `undefined` array elements and
+/// NaN/Infinity become `null`; `undefined` object properties are omitted; SafeString
+/// serializes as `{ val, length }`; RegExp as `{}`.
+fn dump_normalize(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .map(|el| {
+                    if is_undefined_value(el) {
+                        Value::Null
+                    } else {
+                        dump_normalize(el)
+                    }
+                })
+                .collect(),
+        ),
+        Value::Object(o) => {
+            if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
+                return Value::Null;
+            }
+            if is_marked_safe(v) {
+                let inner = value_to_string_raw(v);
+                let mut m = serde_json::Map::new();
+                m.insert("val".to_string(), Value::String(inner.to_string()));
+                m.insert("length".to_string(), json!(inner.encode_utf16().count()));
+                return Value::Object(m);
+            }
+            if crate::value::is_regexp_value(v) {
+                return Value::Object(serde_json::Map::new());
+            }
+            let mut m = serde_json::Map::new();
+            for (k, val) in o {
+                if is_undefined_value(val) {
+                    continue;
+                }
+                m.insert(k.clone(), dump_normalize(val));
+            }
+            Value::Object(m)
+        }
+        Value::Number(n) => {
+            let a = n.as_f64().map(f64::abs).unwrap_or(1.0);
+            if (1e-6..1e-5).contains(&a) {
+                // Keep JS decimal formatting via string? serde prints exponent; handled below.
+                v.clone()
+            } else {
+                v.clone()
+            }
+        }
+        _ => v.clone(),
+    }
+}
+
 fn filter_list(input: &Value) -> Result<Value> {
+    if is_undefined_value(input) || input.is_null() || crate::value::nonfinite_kind(input).is_some() {
+        return Err(RunjucksError::new("list filter: type not iterable"));
+    }
     match input {
-        Value::String(s) => Ok(Value::Array(
-            s.chars().map(|c| Value::String(c.to_string())).collect(),
-        )),
+        Value::String(s) => Ok(Value::Array(utf16_units(s))),
         Value::Array(a) => Ok(Value::Array(a.clone())),
+        Value::Object(_) if is_marked_safe(input) => {
+            Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
+        }
         Value::Object(o) => {
             let mut keys: Vec<&String> = o.keys().collect();
             keys.sort();
@@ -687,9 +1120,10 @@ fn filter_list(input: &Value) -> Result<Value> {
 }
 
 fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
-    let Value::Array(arr) = input else {
-        return Ok(Value::Array(vec![]));
+    let Some(arr) = string_units_or_array(input) else {
+        return Err(type_error("slice"));
     };
+    let arr = &arr;
     let slices = args
         .first()
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
@@ -703,6 +1137,7 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     let extra = n % slices;
     let fill = args.get(1).cloned();
 
+    let is_string = !matches!(input, Value::Array(_));
     let mut res: Vec<Value> = Vec::new();
     let mut offset = 0_usize;
     for i in 0..slices {
@@ -712,9 +1147,16 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
         }
         let end = offset + (i + 1) * slice_length;
         let mut cur: Vec<Value> = arr.get(start..end).unwrap_or(&[]).to_vec();
-        if fill.is_some() && i >= extra {
+        if is_string {
+            let joined: String = cur.iter().map(crate::value::js_to_string).collect();
+            res.push(Value::String(joined));
+            continue;
+        }
+        if i >= extra {
             if let Some(ref f) = fill {
-                cur.push(f.clone());
+                if crate::render_common::is_truthy(f) {
+                    cur.push(f.clone());
+                }
             }
         }
         res.push(Value::Array(cur));
@@ -722,30 +1164,30 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::Array(res))
 }
 
-fn filter_selectattr(input: &Value, args: &[Value]) -> Value {
+fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let attr = args.first().map(value_to_string).unwrap_or_default();
     let Value::Array(arr) = input else {
-        return Value::Array(vec![]);
+        return Err(type_error("selectattr"));
     };
     let out: Vec<Value> = arr
         .iter()
         .filter(|item| is_truthy_filter(&get_attr_value(item, &attr)))
         .cloned()
         .collect();
-    Value::Array(out)
+    Ok(Value::Array(out))
 }
 
-fn filter_rejectattr(input: &Value, args: &[Value]) -> Value {
+fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let attr = args.first().map(value_to_string).unwrap_or_default();
     let Value::Array(arr) = input else {
-        return Value::Array(vec![]);
+        return Err(type_error("rejectattr"));
     };
     let out: Vec<Value> = arr
         .iter()
         .filter(|item| !is_truthy_filter(&get_attr_value(item, &attr)))
         .cloned()
         .collect();
-    Value::Array(out)
+    Ok(Value::Array(out))
 }
 
 fn is_truthy_filter(v: &Value) -> bool {
@@ -762,8 +1204,15 @@ fn filter_select(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RunjucksError::new("`select` filter expects a test name"))?;
     let test_args = &args[1..];
-    let Value::Array(items) = input else {
-        return Ok(Value::Array(vec![]));
+    let owned_units;
+    let items: &[Value] = match input {
+        Value::Array(a) => a,
+        Value::String(st) => {
+            owned_units = utf16_units(st);
+            &owned_units
+        }
+        _ if is_nullish(input) => return Err(type_error("select")),
+        _ => &[],
     };
     let mut out = Vec::new();
     for item in items {
@@ -781,8 +1230,15 @@ fn filter_reject(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RunjucksError::new("`reject` filter expects a test name"))?;
     let test_args = &args[1..];
-    let Value::Array(items) = input else {
-        return Ok(Value::Array(vec![]));
+    let owned_units;
+    let items: &[Value] = match input {
+        Value::Array(a) => a,
+        Value::String(st) => {
+            owned_units = utf16_units(st);
+            &owned_units
+        }
+        _ if is_nullish(input) => return Err(type_error("reject")),
+        _ => &[],
     };
     let mut out = Vec::new();
     for item in items {
@@ -798,8 +1254,16 @@ fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
         .first()
         .map(value_to_string)
         .ok_or_else(|| RunjucksError::new("`groupby` filter needs an attribute name"))?;
-    let Value::Array(arr) = input else {
-        return Ok(Value::Object(Map::new()));
+    if is_nullish(input) || is_marked_safe(input) {
+        return Err(type_error("groupby"));
+    }
+    let owned_units;
+    let arr: &[Value] = match input {
+        Value::Array(a) => a,
+        _ => {
+            owned_units = Vec::new();
+            &owned_units
+        }
     };
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
@@ -816,7 +1280,10 @@ fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
-fn filter_urlize(input: &Value, args: &[Value]) -> Value {
+fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
+    if !(matches!(input, Value::String(_)) || is_marked_safe(input)) {
+        return Err(type_error("urlize"));
+    }
     let s = value_to_string_raw(input);
     let len = args
         .first()
@@ -866,7 +1333,7 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Value {
         };
         out.push_str(&linked);
     }
-    Value::String(out)
+    Ok(Value::String(out))
 }
 
 /// Nunjucks `replace` (literal substring, optional max count, empty-needle split behavior).
@@ -998,14 +1465,25 @@ pub fn apply_builtin(
         return f(input, args);
     }
     match name {
-        "upper" => Ok(Value::String(value_to_string(input).to_uppercase())),
-        "lower" => Ok(Value::String(value_to_string(input).to_lowercase())),
-        "length" => Ok(json!(value_length(input))),
+        "upper" => {
+            check_string_method("upper", input)?;
+            let input = normalized_string_input(input);
+            Ok(Value::String(value_to_string(&input).to_uppercase()))
+        }
+        "lower" => {
+            check_string_method("lower", input)?;
+            let input = normalized_string_input(input);
+            Ok(Value::String(value_to_string(&input).to_lowercase()))
+        }
+        "length" => Ok(match value_length_nullable(input) {
+            Some(n) => json!(n),
+            None => crate::value::undefined_value(),
+        }),
         "join" => {
             let sep = args.first().map(value_to_string).unwrap_or_default();
             let attr = args.get(1).map(value_to_string);
             let Value::Array(items) = input else {
-                return Ok(Value::String(String::new()));
+                return Err(type_error("join"));
             };
             let mut s = String::new();
             for (i, it) in items.iter().enumerate() {
@@ -1023,9 +1501,14 @@ pub fn apply_builtin(
         }
         "replace" => filter_replace_nunjucks(input, args),
         "random" => {
-            let Value::Array(arr) = input else {
-                return Ok(Value::Null);
+            let Some(arr) = array_like_units(input) else {
+                if is_nullish(input) {
+                    return Err(type_error("random"));
+                }
+                // No `length`: `arr[NaN]` is undefined.
+                return Ok(crate::value::undefined_value());
             };
+            let arr = &arr;
             if arr.is_empty() {
                 return Ok(Value::Null);
             }
@@ -1033,8 +1516,7 @@ pub fn apply_builtin(
             Ok(arr[idx].clone())
         }
         "round" => {
-            let n = as_f64_arg(input)
-                .ok_or_else(|| RunjucksError::new("round filter expects a number"))?;
+            let n = crate::render_common::js_to_number(input);
             let prec = args
                 .first()
                 .and_then(|a| a.as_i64().or_else(|| value_to_string(a).parse().ok()))
@@ -1046,13 +1528,7 @@ pub fn apply_builtin(
                 "floor" => (n * factor).floor() / factor,
                 _ => js_style_round(n, prec),
             };
-            Ok(
-                if r.fract() == 0.0 && r >= i64::MIN as f64 && r <= i64::MAX as f64 {
-                    json!(r as i64)
-                } else {
-                    json!(r)
-                },
-            )
+            Ok(crate::render_common::json_num(r))
         }
         "escape" | "e" => {
             if is_marked_safe(input) {
@@ -1068,19 +1544,25 @@ pub fn apply_builtin(
         }
         "default" | "d" => Ok(filter_default(input, args)),
         "batch" => filter_batch(input, args),
-        "first" => Ok(filter_first(input)),
-        "last" => Ok(filter_last(input)),
+        "first" => filter_first(input),
+        "last" => filter_last(input),
         "reverse" => Ok(filter_reverse(input)),
-        "trim" => Ok(filter_trim(input)),
+        "trim" => {
+            check_trim_input(input)?;
+            Ok(filter_trim(input))
+        }
         "sum" => filter_sum(input, args),
-        "wordcount" => Ok(filter_wordcount(input)),
-        "nl2br" => Ok(filter_nl2br(input)),
-        "indent" => Ok(filter_indent(input, args)),
-        "title" => Ok(filter_title(input)),
-        "truncate" => Ok(filter_truncate(input, args)),
-        "striptags" => Ok(filter_striptags(input, args)),
-        "urlencode" => Ok(filter_urlencode(input, args)),
-        "string" => Ok(filter_string(input)),
+        "wordcount" => filter_wordcount(input),
+        "nl2br" => filter_nl2br(input),
+        "indent" => filter_indent(input, args),
+        "title" => {
+            check_string_method("title", input)?;
+            Ok(filter_title(input))
+        }
+        "truncate" => filter_truncate(input, args),
+        "striptags" => filter_striptags(input, args),
+        "urlencode" => filter_urlencode(input, args),
+        "string" => filter_string(input),
         "float" => Ok(filter_float(input, args)),
         "int" => Ok(filter_int(input, args)),
         "sort" => filter_sort(input, args),
@@ -1089,25 +1571,21 @@ pub fn apply_builtin(
         "dump" => Ok(filter_dump(input, args)),
         "list" => filter_list(input),
         "slice" => filter_slice_(input, args),
-        "urlize" => Ok(filter_urlize(input, args)),
-        "selectattr" => Ok(filter_selectattr(input, args)),
-        "rejectattr" => Ok(filter_rejectattr(input, args)),
+        "urlize" => filter_urlize(input, args),
+        "selectattr" => filter_selectattr(input, args),
+        "rejectattr" => filter_rejectattr(input, args),
         "select" => filter_select(env, input, args),
         "reject" => filter_reject(env, input, args),
         "groupby" => filter_groupby(input, args),
         "abs" => {
-            let n = as_f64_arg(input)
-                .ok_or_else(|| RunjucksError::new("abs filter expects a number"))?;
+            let n = crate::render_common::js_to_number(input);
             let a = n.abs();
-            Ok(
-                if a.fract() == 0.0 && a >= i64::MIN as f64 && a <= i64::MAX as f64 {
-                    json!(a as i64)
-                } else {
-                    json!(a)
-                },
-            )
+            Ok(crate::render_common::json_num(a))
         }
-        "capitalize" => Ok(chain_capitalize_like_builtin(input)),
+        "capitalize" => {
+            check_string_method("capitalize", input)?;
+            Ok(chain_capitalize_like_builtin(input))
+        }
         _ => Err(RunjucksError::new(format!("unknown filter `{name}`"))),
     }
 }

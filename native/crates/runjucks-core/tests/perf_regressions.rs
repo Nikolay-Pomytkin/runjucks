@@ -301,24 +301,31 @@ fn unary_not_on_missing_variable_is_true() {
 }
 
 #[test]
-fn unary_plus_on_string_variable_passthrough() {
+fn unary_plus_on_string_variable_is_js_tonumber() {
     let env = Environment::default();
+    // Nunjucks compiles `+x` to JS unary plus (ToNumber): non-numeric strings → NaN.
     let out = env
         .render_string("{{ +x }}".into(), json!({ "x": "plain" }))
         .unwrap();
-    assert_eq!(out, "plain");
+    assert_eq!(out, "NaN");
+    let out = env
+        .render_string("{{ +x }}".into(), json!({ "x": "3" }))
+        .unwrap();
+    assert_eq!(out, "3");
 }
 
 #[test]
-fn unary_neg_on_string_errors() {
+fn unary_neg_on_string_is_js_tonumber() {
     let env = Environment::default();
-    let err = env
+    // Nunjucks compiles `-x` to JS unary minus (ToNumber): non-numeric strings → NaN.
+    let out = env
         .render_string("{{ -x }}".into(), json!({ "x": "nope" }))
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("unary '-' expects"),
-        "unexpected error: {err}"
-    );
+        .unwrap();
+    assert_eq!(out, "NaN");
+    let out = env
+        .render_string("{{ -x }}".into(), json!({ "x": "3" }))
+        .unwrap();
+    assert_eq!(out, "-3");
 }
 
 #[test]

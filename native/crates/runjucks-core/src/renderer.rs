@@ -6,7 +6,7 @@ use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState, RJ_CALLABLE};
 use crate::loader::TemplateLoader;
 use crate::render_common::{
-    add_like_js, apply_builtin_filter_chain_on_cow_value, as_number, compare_values, eval_in,
+    add_like_js, apply_builtin_filter_chain_on_cow_value, js_to_number, compare_values, eval_in,
     is_test_parts, is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, json_num,
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
@@ -1971,7 +1971,7 @@ fn eval_for_output_into(
                                 v.as_ref(),
                                 rev_names,
                                 env.autoescape,
-                            );
+                            )?;
                             return Ok(());
                         }
                         match leaf {
@@ -1981,7 +1981,7 @@ fn eval_for_output_into(
                                     lit,
                                     rev_names,
                                     env.autoescape,
-                                );
+                                )?;
                                 return Ok(());
                             }
                             Expr::Literal(Value::Array(a)) if rev_names == ["length"] => {
@@ -2374,69 +2374,60 @@ fn eval_to_value(
             UnaryOp::Neg => {
                 if let Expr::Variable(name) = expr.as_ref() {
                     let v = env.resolve_variable_ref(stack, name)?;
-                    let n = as_number(v.as_ref())
-                        .ok_or_else(|| RunjucksError::new("unary '-' expects a numeric value"))?;
+                    let n = js_to_number(v.as_ref());
                     return Ok(json_num(-n));
                 }
                 let v = eval_to_value(env, state, expr, stack)?;
-                let n = as_number(&v)
-                    .ok_or_else(|| RunjucksError::new("unary '-' expects a numeric value"))?;
+                let n = js_to_number(&v);
                 Ok(json_num(-n))
             }
             UnaryOp::Pos => {
                 if let Expr::Variable(name) = expr.as_ref() {
                     let v = env.resolve_variable_ref(stack, name)?;
-                    if let Some(n) = as_number(v.as_ref()) {
-                        return Ok(json_num(n));
-                    }
-                    return Ok(v.into_owned());
+                    return Ok(json_num(js_to_number(v.as_ref())));
                 }
                 let v = eval_to_value(env, state, expr, stack)?;
-                Ok(v)
+                Ok(json_num(js_to_number(&v)))
             }
         },
         Expr::Binary { op, left, right } => match op {
             BinOp::Add => {
                 eval_binary_pair(env, state, stack, left, right, |a, b| Ok(add_like_js(a, b)))
             }
-            BinOp::Concat => {
-                let mut s = String::new();
-                eval_for_output_into(env, state, left, stack, &mut s)?;
-                eval_for_output_into(env, state, right, stack, &mut s)?;
+            BinOp::Concat => eval_binary_pair(env, state, stack, left, right, |a, b| {
+                let mut s = crate::value::js_to_string(a);
+                s.push_str(&crate::value::js_to_string(b));
                 Ok(Value::String(s))
-            }
+            }),
             BinOp::Sub => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let x = as_number(a).ok_or_else(|| RunjucksError::new("`-` expects numbers"))?;
-                let y = as_number(b).ok_or_else(|| RunjucksError::new("`-` expects numbers"))?;
+                let x = js_to_number(a);
+                let y = js_to_number(b);
                 Ok(json_num(x - y))
             }),
             BinOp::Mul => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let x = as_number(a).ok_or_else(|| RunjucksError::new("`*` expects numbers"))?;
-                let y = as_number(b).ok_or_else(|| RunjucksError::new("`*` expects numbers"))?;
+                let x = js_to_number(a);
+                let y = js_to_number(b);
                 Ok(json_num(x * y))
             }),
             BinOp::Div => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let x = as_number(a).ok_or_else(|| RunjucksError::new("`/` expects numbers"))?;
-                let y = as_number(b).ok_or_else(|| RunjucksError::new("`/` expects numbers"))?;
-                Ok(json!(x / y))
+                let x = js_to_number(a);
+                let y = js_to_number(b);
+                Ok(json_num(x / y))
             }),
             BinOp::FloorDiv => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let x = as_number(a).ok_or_else(|| RunjucksError::new("`//` expects numbers"))?;
-                let y = as_number(b).ok_or_else(|| RunjucksError::new("`//` expects numbers"))?;
-                if y == 0.0 {
-                    return Err(RunjucksError::new("division by zero"));
-                }
+                let x = js_to_number(a);
+                let y = js_to_number(b);
                 Ok(json_num((x / y).floor()))
             }),
             BinOp::Mod => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let x = as_number(a).ok_or_else(|| RunjucksError::new("`%` expects numbers"))?;
-                let y = as_number(b).ok_or_else(|| RunjucksError::new("`%` expects numbers"))?;
+                let x = js_to_number(a);
+                let y = js_to_number(b);
                 Ok(json_num(x % y))
             }),
             BinOp::Pow => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let x = as_number(a).ok_or_else(|| RunjucksError::new("`**` expects numbers"))?;
-                let y = as_number(b).ok_or_else(|| RunjucksError::new("`**` expects numbers"))?;
-                Ok(json!(x.powf(y)))
+                let x = js_to_number(a);
+                let y = js_to_number(b);
+                Ok(json_num(x.powf(y)))
             }),
             BinOp::And => {
                 let l = eval_to_value(env, state, left, stack)?;
@@ -2838,27 +2829,35 @@ fn eval_to_value(
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
                     match name.as_str() {
                         "upper" => {
+                            crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
                             return Ok(Value::String(
-                                crate::value::value_to_string(input_v.as_ref()).to_uppercase(),
+                                crate::filters::case_filter_input(input_v.as_ref()).to_uppercase(),
                             ));
                         }
                         "lower" => {
+                            crate::filters::check_chain_filter_input("lower", input_v.as_ref())?;
                             return Ok(Value::String(
-                                crate::value::value_to_string(input_v.as_ref()).to_lowercase(),
+                                crate::filters::case_filter_input(input_v.as_ref()).to_lowercase(),
                             ));
                         }
                         "length" => {
-                            return Ok(json!(crate::filters::value_length(input_v.as_ref())));
+                            return Ok(match crate::filters::value_length_nullable(input_v.as_ref()) {
+                                Some(n) => json!(n),
+                                None => crate::value::undefined_value(),
+                            });
                         }
                         "capitalize" => {
+                            crate::filters::check_chain_filter_input("capitalize", input_v.as_ref())?;
                             return Ok(crate::filters::chain_capitalize_like_builtin(
                                 input_v.as_ref(),
                             ));
                         }
                         "trim" => {
+                            crate::filters::check_chain_filter_input("trim", input_v.as_ref())?;
                             return Ok(crate::filters::chain_trim_like_builtin(input_v.as_ref()));
                         }
                         "title" => {
+                            crate::filters::check_chain_filter_input("title", input_v.as_ref())?;
                             return Ok(crate::filters::filter_title(input_v.as_ref()));
                         }
                         _ => {}
@@ -3021,10 +3020,12 @@ fn eval_to_value(
             use serde_json::Map;
             let mut m = Map::new();
             for (k, v) in pairs {
-                let key_v = eval_to_value(env, state, k, stack)?;
-                let key = match key_v {
-                    Value::String(s) => s,
-                    _ => crate::value::value_to_string(&key_v),
+                let key = match k {
+                    Expr::Variable(name) => name.clone(),
+                    _ => match eval_to_value(env, state, k, stack)? {
+                        Value::String(s) => s,
+                        other => crate::value::value_to_string(&other),
+                    },
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }

@@ -123,7 +123,7 @@ Cross-check the official [Nunjucks templating reference](https://mozilla.github.
 
 **Pointers:** API surface smoke: [`__test__/napi-surface.test.mjs`](__test__/napi-surface.test.mjs). Runjucks-only **error** substrings: [`__test__/error-cases.test.mjs`](__test__/error-cases.test.mjs). JSON ingress parity: [`json-ingress.test.mjs`](__test__/json-ingress.test.mjs).
 
-**Upstream-ported cases (maintainers):** [`__test__/upstream/README.md`](__test__/upstream/README.md) — scenarios inspired by Nunjucks’ upstream suite ([`tests/` on GitHub](https://github.com/mozilla/nunjucks/tree/master/tests)), optionally checked out beside this repo or via `RUNJUCKS_NUNJUCKS_TESTS` (see that README). Ported with `node:test`, not Mocha. Use for extra regression signal beyond JSON goldens; skipped tests document known partials (`is` tests not yet in core, `sameas` object identity, `int` vs `"3.5"` truncation, …). Does **not** replace the conformance allowlist or parity gate.
+**Upstream-ported cases (maintainers):** [`__test__/upstream/README.md`](__test__/upstream/README.md) — scenarios inspired by Nunjucks’ upstream suite ([`tests/` on GitHub](https://github.com/mozilla/nunjucks/tree/master/tests)), optionally checked out beside this repo or via `RUNJUCKS_NUNJUCKS_TESTS` (see that README). Ported with `node:test`, not Mocha. Use for extra regression signal beyond JSON goldens; skipped tests document known partials (`sameas` object identity across distinct bindings, `Map`/`Set` length). Does **not** replace the conformance allowlist or parity gate.
 
 **Follow-on epics (test-driven):**
 
@@ -169,7 +169,8 @@ If we optimize strictly for **Nunjucks 3.2.4 migration confidence** (not P3 brow
    - Multi-level `extends` executes leaf and intermediate template setup (variables, imports, and macros) in child-to-parent order before rendering the root, in both sync and async renderers. Block rendering remains deferred to the root.
 - Keep runjucks-only divergences explicitly tagged with `compareWithNunjucks: false` + `divergenceNote`.
 
-3. **Expression/runtime parity cleanup (P1)**
+3. **Expression/runtime parity cleanup (P1) — Shipped**
+   - Closed JS-semantics gaps in operators, comparisons, `in`, output stringification, dict literal keys, `is` tests, and filter coercion/type errors (see **Expressions & runtime**). Remaining known deltas: JS object/array **identity** across the JSON boundary (distinct equal-content arrays/objects compare equal structurally, while Nunjucks uses reference equality), `1e3` exponent literals (parser), SafeString `list`/`dictsort` exposing object internals, keyword filter arguments (`int(default=7)`), and lone UTF-16 surrogates.
    - Continue closing subtle `is`/comparison/coercion differences with upstream tests (especially mixed numeric/string relational cases and undefined propagation paths).
    - Prefer adding cases to JSON conformance so Rust + Node stay aligned automatically.
    - **Done when:** no open mismatches in `is` tests and comparison behavior for JSON-shaped data.
@@ -244,10 +245,21 @@ How Runjucks compares to the [documented Nunjucks API](https://mozilla.github.io
 | `defined`, `callable`, `null` / `none`, `undefined` | Shipped | `undefined` uses internal sentinel; JSON `null` is not undefined. |
 | `equalto`, **`eq`** (alias), **`sameas`** (alias of `equalto`) | Shipped | **`===` semantics** for values from **distinct** bindings: two objects/arrays from different context keys are **never** equal, even if structurally identical. **`{{ o is sameas(o) }}`** / **`{{ o is equalto(o) }}`** is **true** (same template variable). `select` / `reject` always use the “distinct binding” path. |
 | `truthy`, `falsy`, `number`, `string`, `lower`, `upper` | Shipped | |
-| `odd`, `even`, `divisibleby` | Shipped | |
-| **`greaterthan`**, **`gt`**, **`lessthan`**, **`lt`**, **`ge`**, **`le`**, **`ne`** | Shipped | Relational ops use JS-like numeric coercion where both sides parse as numbers; otherwise two **string** operands compare lexicographically; **`ne()`** with no arg → `!== undefined` (Nunjucks). |
+| `odd`, `even`, `divisibleby` | Shipped | JS `ToNumber` on both operands and JS `%` (`"4" is even`, `null is even`, `6 is divisibleby("3")`); non-numeric → `false`, no error. |
+| **`greaterthan`**, **`gt`**, **`lessthan`**, **`lt`**, **`ge`**, **`le`**, **`ne`** | Shipped | JS relational comparison (`"" is le(0)`, `"2" is lt(10)`, `[1] is lt(2)`); **`ne(x)`** is `!== x`; **`ne()`** with no arg → `!== undefined` (Nunjucks). |
 | **`escaped`** | Shipped | True for **`safe`** / marked-safe wrapper values. |
-| **`iterable`**, **`mapping`** | Shipped | JSON model: strings + arrays **iterable**; plain objects **mapping**; excludes undefined/safe/regexp markers. Not ECMAScript **`Map`/`Set`** (see below). |
+| **`iterable`**, **`mapping`** | Shipped | JSON model: strings + arrays + SafeString **iterable**; plain objects, SafeString and RegExp **mapping**. `is iterable` on `undefined`/`null` throws like Nunjucks. Not ECMAScript **`Map`/`Set`** (see below). |
+
+**Expression/runtime parity cleanup (P1 #3):**
+
+- **Operators follow JS semantics** (Nunjucks compiles them to JS operators): `+` concatenates when either primitive is a string (`"1" + 2` → `12`); `- * / % // **` and unary `+`/`-` apply JS `ToNumber` (`"6" / "2"` → `3`, undefined → `NaN`, no type errors); `/ 0` → `Infinity` / `NaN`; `~` uses JS `ToString` (`missing ~ 2` → `undefined2`, `[1,2] ~ ""` → `1,2`).
+- **`==` / `!=`** use JS abstract equality (`"1" == 1`, `null == missing`, `[] == false`); **`<` `<=` `>` `>=`** use JS relational comparison, including mixed strings, `null`, and booleans.
+- **`in` / `not in`**: arrays use `===`; strings and object keys use `ToString`; object lookups include `Object.prototype` keys (`"toString" in o`). `in` on `undefined` throws.
+- **Output**: arrays render with JS `Array.prototype.toString` (`[1,2]` → `1,2`, nested flattened, `null`/undefined elements empty) and objects render `[object Object]`. Numbers use JS formatting (`0.000001` instead of `1e-6`). `NaN` / `±Infinity` are kept as internal markers so they render and compare like JS.
+- **Dict literal bare-name keys** are literal property names (`{a: 1}` → key `a`), not variable lookups.
+- **Filters**: `int` uses `parseInt` (`"3.5"` → `3`, `"  12abc"` → `12`, `0x` prefix), `float` uses `parseFloat` prefix parsing, `round` uses `Math.round` (negative halves toward +∞), `round`/`abs` coerce with `ToNumber`. `length`, `first`, `last`, `reverse`, `list` use UTF-16 code units on strings. `sort` compares with JS relational operators (stable). `slice`/`batch`/`random` accept strings. `join(sep, attr)` reads array indexes. `dump` matches `JSON.stringify` for undefined/NaN and SafeString key order (`val`, `length`).
+- **Filter type errors match Nunjucks**: filters that read a property of `undefined`/`null` now throw instead of returning a value (`string`, `first`, `last`, `join`, `groupby`, `batch`, `slice`, `select`, `reject`, `selectattr`, `rejectattr`, `trim`, `sum`, `dictsort`, `random`, `urlize`). String-method filters (`upper`, `lower`, `capitalize`, `title`, `striptags`, `truncate`, `indent`, `wordcount`) normalize `null`/`undefined`/`false` to `''` and throw on booleans/numbers/objects/arrays, including the fused/direct fast paths (sync + async). `wordcount` returns `null` for empty/nullish input; `urlencode` no longer leaks internal markers for `undefined`/SafeString; `length` on booleans/numbers renders empty.
+- Added 14 vectors to `render_cases.json` and 17 to `filter_cases.json` (218 allowlisted total). Unskipped upstream `is`-test ports (`undefined`, `escaped`, `mapping`, comparison tests, `iterable`) and added `"3.5" | int`.
 
 ### Partial
 

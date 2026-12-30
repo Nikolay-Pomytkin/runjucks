@@ -278,7 +278,8 @@ fn selectattr_rejectattr_and_sort() {
     let rej = apply_builtin(&env, &mut rng, "rejectattr", &arr, &[json!("a")]).unwrap();
     assert_eq!(rej, json!([{"a": 0}]));
     let sorted = apply_builtin(&env, &mut rng, "sort", &arr, &[]).unwrap();
-    assert_eq!(sorted, json!([{"a": 0}, {"a": 1}, {"a": 2}]));
+    // Nunjucks `sort` compares objects via `<`/`>` after ToString ("[object Object]"), so order is stable.
+    assert_eq!(sorted, json!([{"a": 1}, {"a": 0}, {"a": 2}]));
 }
 
 #[test]
@@ -370,5 +371,40 @@ fn striptags_matches_nunjucks_preserve_and_flat() {
         )
         .unwrap(),
         json!("row1\nrow2\nrow3\n\nHEADER\n\noption 1\noption 2")
+    );
+}
+
+#[test]
+fn fused_filter_chain_validates_intermediate_inputs() {
+    let env = Environment::default();
+    for first in ["upper", "lower", "capitalize", "title"] {
+        let template = format!("{{{{ missing | {first} | trim }}}},{{{{ z | {first} | trim }}}}");
+        assert_eq!(
+            env.render_string(template, json!({"z": null})).unwrap(),
+            ",",
+            "{first}"
+        );
+    }
+    for template in [
+        "{{ missing | trim }}",
+        "{{ z | trim }}",
+        "{{ missing | trim | upper }}",
+        "{{ n | upper | trim }}",
+    ] {
+        assert!(
+            env.render_string(template.to_string(), json!({"z": null, "n": 3}))
+                .is_err(),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn float_filter_applies_default_to_nan_and_preserves_infinity() {
+    let env = Environment::default();
+    let template = "{{ (0 / 0) | float(7) }}|[{{ (0 / 0) | float }}]|{{ (1 / 0) | float(7) }}|{{ (-1 / 0) | float(7) }}";
+    assert_eq!(
+        env.render_string(template.to_string(), json!({})).unwrap(),
+        "7|[]|Infinity|-Infinity"
     );
 }

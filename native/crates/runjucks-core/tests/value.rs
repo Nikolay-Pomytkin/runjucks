@@ -16,7 +16,8 @@ fn bool_number_string() {
 }
 
 #[test]
-fn array_and_object_use_json_stringification() {
-    assert_eq!(value_to_string(&json!([1, 2])), "[1,2]");
-    assert_eq!(value_to_string(&json!({"a": 1})), r#"{"a":1}"#);
+fn array_and_object_use_js_tostring() {
+    // Nunjucks output uses JS `toString`: arrays join with commas, objects → "[object Object]".
+    assert_eq!(value_to_string(&json!([1, 2])), "1,2");
+    assert_eq!(value_to_string(&json!({"a": 1})), "[object Object]");
 }

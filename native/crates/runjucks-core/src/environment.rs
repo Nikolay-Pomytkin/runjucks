@@ -12,7 +12,7 @@ use crate::lexer::{LexerOptions, Tags};
 use crate::loader::TemplateLoader;
 use crate::parser::is_reserved_tag_keyword;
 use crate::value::{
-    is_marked_safe, is_regexp_value, is_undefined_value, undefined_value, value_to_string,
+    is_marked_safe, is_undefined_value, undefined_value,
 };
 use crate::{lexer, parser, renderer};
 use ahash::AHasher;
@@ -183,45 +183,25 @@ fn is_truthy_value(v: &Value) -> bool {
         Value::Bool(true) => true,
         Value::Number(n) => n.as_f64().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(true),
         Value::String(s) => !s.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
-}
-
-fn as_is_test_integer(v: &Value) -> Result<i64> {
-    v.as_i64()
-        .or_else(|| v.as_f64().map(|x| x as i64))
-        .ok_or_else(|| RunjucksError::new("test expected a number"))
-}
-
-/// `ToNumber`-style coercion for Nunjucks relational `is` tests (`gt`, `ge`, …).
-fn to_number_for_is_compare(v: &Value) -> Option<f64> {
-    if is_undefined_value(v) {
-        return None;
-    }
-    match v {
-        Value::Null => Some(0.0),
-        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
+        Value::Array(_) => true,
+        Value::Object(_) => match crate::value::nonfinite_kind(v) {
+            Some(crate::value::NonFinite::Nan) => false,
+            _ => true,
+        },
     }
 }
 
 fn relational_ordering(value: &Value, other: &Value) -> Option<std::cmp::Ordering> {
-    if let (Value::String(s1), Value::String(s2)) = (value, other) {
-        return Some(s1.cmp(s2));
+    use crate::ast::CompareOp;
+    if crate::render_common::compare_values(value, CompareOp::Lt, other) {
+        Some(std::cmp::Ordering::Less)
+    } else if crate::render_common::compare_values(value, CompareOp::Gt, other) {
+        Some(std::cmp::Ordering::Greater)
+    } else if crate::render_common::compare_values(value, CompareOp::Le, other) {
+        Some(std::cmp::Ordering::Equal)
+    } else {
+        None
     }
-    let (n1, n2) = (
-        to_number_for_is_compare(value),
-        to_number_for_is_compare(other),
-    );
-    if let (Some(a), Some(b)) = (n1, n2) {
-        if a.is_nan() || b.is_nan() {
-            return None;
-        }
-        return a.partial_cmp(&b);
-    }
-    None
 }
 
 fn is_test_gt(value: &Value, arg_vals: &[Value]) -> bool {
@@ -260,6 +240,15 @@ fn is_test_le(value: &Value, arg_vals: &[Value]) -> bool {
         .unwrap_or(false)
 }
 
+
+/// Strings and SafeStrings expose `toLowerCase` / `toUpperCase`; other values throw in Nunjucks.
+fn string_for_case_test(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 fn is_test_iterable(v: &Value) -> bool {
     match v {
         Value::String(_) | Value::Array(_) => true,
@@ -269,14 +258,10 @@ fn is_test_iterable(v: &Value) -> bool {
 }
 
 fn is_test_mapping(v: &Value) -> bool {
-    if is_undefined_value(v) {
+    if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
         return false;
     }
-    match v {
-        Value::Object(_) if is_marked_safe(v) || is_regexp_value(v) => false,
-        Value::Object(_) => true,
-        _ => false,
-    }
+    matches!(v, Value::Object(_))
 }
 
 /// Nunjucks `equalto` / `sameas` (`===`): same template variable binding is always true; two object
@@ -610,54 +595,61 @@ impl Environment {
             "escaped" => Ok(is_marked_safe(value)),
             "falsy" => Ok(!is_truthy_value(value)),
             "truthy" => Ok(is_truthy_value(value)),
-            "number" => Ok(value.is_number()),
+            "number" => Ok(value.is_number() || crate::value::nonfinite_kind(value).is_some()),
             "string" => Ok(value.is_string()),
-            "lower" => Ok(match value {
-                Value::String(s) => s.chars().all(|c| !c.is_uppercase()),
-                _ => false,
-            }),
-            "upper" => Ok(match value {
-                Value::String(s) => s.chars().all(|c| !c.is_lowercase()),
-                _ => false,
-            }),
+            "lower" => {
+                if is_marked_safe(value) {
+                    return Ok(false);
+                }
+                let Some(s) = string_for_case_test(value) else {
+                    return Err(RunjucksError::new("`lower` test expects a string"));
+                };
+                Ok(s.to_lowercase() == s)
+            }
+            "upper" => {
+                if is_marked_safe(value) {
+                    return Ok(false);
+                }
+                let Some(s) = string_for_case_test(value) else {
+                    return Err(RunjucksError::new("`upper` test expects a string"));
+                };
+                Ok(s.to_uppercase() == s)
+            }
             "callable" => Ok(value_is_callable(value)),
             "defined" => Ok(!is_undefined_value(value)),
             "odd" => {
-                let x = value
-                    .as_f64()
-                    .ok_or_else(|| RunjucksError::new("test expected a number"))?;
-                Ok((x % 2.0) == 1.0)
+                let x = crate::render_common::js_to_number(value);
+                Ok(x % 2.0 == 1.0)
             }
             "even" => {
-                let x = value
-                    .as_f64()
-                    .ok_or_else(|| RunjucksError::new("test expected a number"))?;
-                Ok((x % 2.0) == 0.0)
+                let x = crate::render_common::js_to_number(value);
+                Ok(x % 2.0 == 0.0)
             }
             "divisibleby" => {
                 let denom = arg_vals
                     .first()
-                    .and_then(|a| {
-                        a.as_i64()
-                            .or_else(|| a.as_f64().map(|x| x as i64))
-                            .or_else(|| value_to_string(a).parse().ok())
-                    })
-                    .ok_or_else(|| RunjucksError::new("`divisibleby` test expects a divisor"))?;
-                if denom == 0 {
-                    return Ok(false);
-                }
-                let n = as_is_test_integer(value)?;
-                Ok(n.rem_euclid(denom) == 0)
+                    .map(crate::render_common::js_to_number)
+                    .unwrap_or(f64::NAN);
+                let n = crate::render_common::js_to_number(value);
+                Ok(n % denom == 0.0)
             }
             "greaterthan" | "gt" => Ok(is_test_gt(value, arg_vals)),
             "lessthan" | "lt" => Ok(is_test_lt(value, arg_vals)),
             "ge" => Ok(is_test_ge(value, arg_vals)),
             "le" => Ok(is_test_le(value, arg_vals)),
             "ne" => Ok(match arg_vals.first() {
-                Some(a) => value != a,
+                Some(a) => !crate::render_common::js_strict_eq(value, a),
                 None => !is_undefined_value(value),
             }),
-            "iterable" => Ok(is_test_iterable(value)),
+            "iterable" => {
+                if value.is_null() || crate::value::is_undefined_value(value) {
+                    // Nunjucks: `Symbol.iterator in null` throws.
+                    return Err(crate::errors::RunjucksError::new(
+                        "`iterable` test: cannot convert value to object",
+                    ));
+                }
+                Ok(is_test_iterable(value))
+            }
             "mapping" => Ok(is_test_mapping(value)),
             _ => self.eval_user_is_test(test_name, value, arg_vals),
         }
