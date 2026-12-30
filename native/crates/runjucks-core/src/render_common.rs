@@ -935,6 +935,8 @@ pub fn js_to_number(v: &Value) -> f64 {
         Value::Object(_) => {
             if crate::value::is_marked_safe(v) {
                 js_string_to_number(&crate::value::value_to_string_raw(v))
+            } else if crate::value::date_display(v).is_some() {
+                date_timestamp(v)
             } else {
                 // "[object Object]" / function source -> NaN
                 f64::NAN

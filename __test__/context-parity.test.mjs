@@ -702,3 +702,67 @@ test('subclasses of boxed primitives retain their primitive values', async () =>
   e.addFilter('subReturn', () => new N(7))
   assert.equal(e.renderString('{{ 1 | subReturn }}', {}), '7')
 })
+
+test('boolean default filter replaces NaN but preserves infinities and boxed NaN', async () => {
+  class N extends Number {}
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  for (const name of ['default', 'd']) {
+    for (const suffix of ['', ', false', ', true']) {
+      const tpl = '{{ (x | ' + name + '("D"' + suffix + ')) }}'
+      for (const make of [() => NaN, () => Infinity, () => -Infinity, () => new Number(NaN), () => new N(NaN)]) {
+        const expected = n.renderString(tpl, { x: make() })
+        assert.equal(e.renderString(tpl, { x: make() }), expected, tpl)
+        assert.equal(await e.renderStringAsync(tpl, { x: make() }), expected, 'async ' + tpl)
+      }
+    }
+  }
+  assert.equal(e.renderString('{{ x | default("D", true) }}', { x: NaN }), 'D')
+})
+
+test('builtin filters handle boxed strings and related primitive values like Nunjucks', async () => {
+  class S extends String {}
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  const templates = [
+    '{{ x | batch(2) | dump }}',
+    '{{ x | batch(2, "z") | dump }}',
+    '{{ x | center(12) }}',
+    '{{ x | center(2) }}',
+    '{{ x | nl2br }}',
+    '{{ x | urlize }}',
+    '{{ x | select("string") | dump }}',
+    '{{ x | reject("string") | dump }}',
+    '{{ x | replace("a", "z") }}',
+    '{{ x | wordcount }}',
+    '{{ x | abs }}',
+    '{{ x | round(1) }}',
+    '{{ x - 1 }}',
+  ]
+  const makers = [
+    () => new String('ab\nc http://example.com'),
+    () => new String(''),
+    () => new S('abc'),
+    () => NaN,
+    () => Infinity,
+    () => new Date(1000),
+    () => new Date(NaN),
+  ]
+  for (const make of makers) {
+    for (const tpl of templates) {
+      const expected = capture(() => n.renderString(tpl, { x: make() }))
+      const actual = capture(() => e.renderString(tpl, { x: make() }))
+      const label = tpl + ' with ' + String(make())
+      assert.equal(actual.ok, expected.ok, label)
+      if (expected.ok) assert.equal(actual.value, expected.value, label)
+      let asyncResult
+      try {
+        asyncResult = { ok: true, value: await e.renderStringAsync(tpl, { x: make() }) }
+      } catch (err) {
+        asyncResult = { ok: false }
+      }
+      assert.equal(asyncResult.ok, expected.ok, 'async ' + label)
+      if (expected.ok) assert.equal(asyncResult.value, expected.value, 'async ' + label)
+    }
+  }
+})

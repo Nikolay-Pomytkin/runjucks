@@ -296,6 +296,7 @@ fn filter_default(input: &Value, args: &[Value]) -> Value {
             || matches!(input, Value::Bool(false))
             || (matches!(input, Value::String(s) if s.is_empty()))
             || input.as_f64().is_some_and(|x| x == 0.0 && !x.is_nan())
+            || crate::value::nonfinite_kind(input) == Some(crate::value::NonFinite::Nan)
         {
             def
         } else {
@@ -309,6 +310,9 @@ fn filter_default(input: &Value, args: &[Value]) -> Value {
 }
 
 fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
+    if let Some(s) = boxed_string(input) {
+        return filter_batch(&Value::String(s), args);
+    }
     if is_marked_safe(input) {
         // SafeString has no `length`, so the loop never runs.
         return Ok(Value::Array(vec![]));
@@ -518,6 +522,9 @@ fn filter_sum(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn filter_wordcount(input: &Value) -> Result<Value> {
+    if crate::value::nonfinite_kind(input) == Some(crate::value::NonFinite::Nan) {
+        return Ok(Value::Null);
+    }
     check_string_method("wordcount", input)?;
     if is_nullish(input) || input == &Value::Bool(false) {
         return Ok(Value::Null);
@@ -532,6 +539,9 @@ fn filter_wordcount(input: &Value) -> Result<Value> {
 }
 
 fn filter_nl2br(input: &Value) -> Result<Value> {
+    if let Some(s) = boxed_string(input) {
+        return filter_nl2br(&Value::String(s));
+    }
     if is_nullish(input) {
         return Ok(Value::String(String::new()));
     }
@@ -1049,6 +1059,16 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn filter_center(input: &Value, args: &[Value]) -> Value {
+    if let Some(s) = boxed_string(input) {
+        let width = args
+            .first()
+            .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
+            .unwrap_or(80) as usize;
+        if s.encode_utf16().count() >= width {
+            return input.clone();
+        }
+        return filter_center(&Value::String(s), args);
+    }
     let input = normalized_string_input(input);
     let input = input.as_ref();
     if !(matches!(input, Value::String(_) | Value::Array(_)) || is_marked_safe(input)) {
@@ -1340,6 +1360,10 @@ fn filter_select(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
             owned_units = utf16_units(st);
             &owned_units
         }
+        _ if crate::value::boxed_primitive(input).is_some_and(Value::is_string) => {
+            owned_units = utf16_units(&boxed_string(input).unwrap_or_default());
+            &owned_units
+        }
         _ if is_nullish(input) => return Err(type_error("select")),
         _ => &[],
     };
@@ -1364,6 +1388,10 @@ fn filter_reject(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         Value::Array(a) => a,
         Value::String(st) => {
             owned_units = utf16_units(st);
+            &owned_units
+        }
+        _ if crate::value::boxed_primitive(input).is_some_and(Value::is_string) => {
+            owned_units = utf16_units(&boxed_string(input).unwrap_or_default());
             &owned_units
         }
         _ if is_nullish(input) => return Err(type_error("reject")),
@@ -1410,6 +1438,9 @@ fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
 }
 
 fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
+    if let Some(s) = boxed_string(input) {
+        return filter_urlize(&Value::String(s), args);
+    }
     if !(matches!(input, Value::String(_)) || is_marked_safe(input)) {
         return Err(type_error("urlize"));
     }
@@ -1511,6 +1542,7 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     let hay = match input {
         Value::String(s) => s.clone(),
         Value::Number(_) => value_to_string(input),
+        _ if crate::value::nonfinite_kind(input).is_some() => value_to_string(input),
         _ if is_marked_safe(input) => value_to_string_raw(input).into_owned(),
         _ => {
             return Ok(input.clone());
