@@ -1772,5 +1772,53 @@
       }
     },
     "expected": "0(1(2(3(R))))"
+  },
+  {
+    "id": "codex_loop_from_import_shadows_outer_macro",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% macro m() %}old{% endmacro %}{% for x in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}new{% endmacro %}"
+      }
+    },
+    "expected": "new|old"
+  },
+  {
+    "id": "codex_loop_from_import_alias_shadows_outer_macro",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% macro n() %}old{% endmacro %}{% for x in [1] %}{% from 'lib.njk' import m as n %}{{ n() }}{% endfor %}|{{ n() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}new{% endmacro %}"
+      }
+    },
+    "expected": "new|old"
+  },
+  {
+    "id": "codex_loop_from_import_does_not_leak",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% for x in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}new{% endmacro %}"
+      }
+    },
+    "expected": "new|false"
+  },
+  {
+    "id": "codex_caller_body_from_import_does_not_leak",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% macro w() %}{{ caller() }}{% endmacro %}{% call w() %}{% from 'lib.njk' import m %}{{ m() }}{% endcall %}|{{ m is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}new{% endmacro %}"
+      }
+    },
+    "expected": "new|false"
   }
 ]

@@ -343,6 +343,10 @@
     "fix_object_integer_index_key_order",
     "fix_in_operator_shared_reference_identity",
     "codex_conditional_root_keeps_intermediate_super_layers",
-    "codex_conditional_root_five_level_super_chain"
+    "codex_conditional_root_five_level_super_chain",
+    "codex_loop_from_import_shadows_outer_macro",
+    "codex_loop_from_import_alias_shadows_outer_macro",
+    "codex_loop_from_import_does_not_leak",
+    "codex_caller_body_from_import_does_not_leak"
   ]
 }

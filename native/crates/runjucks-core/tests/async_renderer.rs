@@ -801,6 +801,42 @@ mod codex_review_regressions {
         assert_eq!(async_out, r#"0(1(2(3(R))))"#, r#"codex_conditional_root_five_level_super_chain async"#);
 
         templates.clear();
+        templates.insert(r#"lib.njk"#.into(), r#"{% macro m() %}new{% endmacro %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro m() %}old{% endmacro %}{% for x in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m() }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro m() %}old{% endmacro %}{% for x in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m() }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"new|old"#, r#"codex_loop_from_import_shadows_outer_macro sync"#);
+        assert_eq!(async_out, r#"new|old"#, r#"codex_loop_from_import_shadows_outer_macro async"#);
+
+        templates.clear();
+        templates.insert(r#"lib.njk"#.into(), r#"{% macro m() %}new{% endmacro %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro n() %}old{% endmacro %}{% for x in [1] %}{% from 'lib.njk' import m as n %}{{ n() }}{% endfor %}|{{ n() }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro n() %}old{% endmacro %}{% for x in [1] %}{% from 'lib.njk' import m as n %}{{ n() }}{% endfor %}|{{ n() }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"new|old"#, r#"codex_loop_from_import_alias_shadows_outer_macro sync"#);
+        assert_eq!(async_out, r#"new|old"#, r#"codex_loop_from_import_alias_shadows_outer_macro async"#);
+
+        templates.clear();
+        templates.insert(r#"lib.njk"#.into(), r#"{% macro m() %}new{% endmacro %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% for x in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m is defined }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% for x in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m is defined }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"new|false"#, r#"codex_loop_from_import_does_not_leak sync"#);
+        assert_eq!(async_out, r#"new|false"#, r#"codex_loop_from_import_does_not_leak async"#);
+
+        templates.clear();
+        templates.insert(r#"lib.njk"#.into(), r#"{% macro m() %}new{% endmacro %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro w() %}{{ caller() }}{% endmacro %}{% call w() %}{% from 'lib.njk' import m %}{{ m() }}{% endcall %}|{{ m is defined }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro w() %}{{ caller() }}{% endmacro %}{% call w() %}{% from 'lib.njk' import m %}{{ m() }}{% endcall %}|{{ m is defined }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"new|false"#, r#"codex_caller_body_from_import_does_not_leak sync"#);
+        assert_eq!(async_out, r#"new|false"#, r#"codex_caller_body_from_import_does_not_leak async"#);
+
+        templates.clear();
         templates.insert(r#"mid.njk"#.into(), r#"{% block b %}MIDBLOCK{% endblock %}|{% if false %}{% extends 'base.njk' %}{% endif %}|{{ c.next() }}"#.into());
         templates.insert(r#"base.njk"#.into(), r#"BASE{% block b %}{% endblock %}"#.into());
         let mut env = Environment::default();

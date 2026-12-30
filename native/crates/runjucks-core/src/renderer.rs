@@ -2270,7 +2270,9 @@ fn render_node_into(
             }
             for (local, mdef) in &scope {
                 if let Some(frame) = state.lex_macros.last_mut() {
-                    if frame.names.contains_key(local) {
+                    // Bind the import in the current function scope so it shadows an outer
+                    // declaration, and so loop / caller-body imports stay scoped to that frame.
+                    if frame.names.contains_key(local) || frame.has_parent {
                         frame.names.insert(local.clone(), mdef.clone());
                     }
                 }
@@ -2278,7 +2280,11 @@ fn render_node_into(
                     state.context_macros.insert(local.clone(), mdef.clone());
                 }
             }
-            state.push_macros(Arc::new(scope));
+            // Imports in loop or caller-body scopes live only in that lexical frame.
+            let scoped = state.lex_macros.last().is_some_and(|frame| frame.has_parent);
+            if !scoped {
+                state.push_macros(Arc::new(scope));
+            }
             Ok(())
         }
         Node::Extends { parent } => {
