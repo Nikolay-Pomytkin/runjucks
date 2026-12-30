@@ -241,3 +241,71 @@ test('structure-preserving builtin filters retain safe nested values', async () 
     await both(rj, units, context, nj.renderString(units, context))
   }
 })
+
+test('regex and literal replacements coerce encoded replacement arrays', async () => {
+  for (const autoescape of [false, true]) {
+    const rj = new Environment()
+    rj.setAutoescape(autoescape)
+    const nj = new nunjucks.Environment(null, { autoescape })
+    for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1, 2), '<b>', 'plain', '😀']) {
+      const templates = []
+      for (const replacement of ['[x]', '[x, none, missing, [x, 2]]', 'x', 'none', '0']) {
+        templates.push("{% set x %}{{icon}}{% endset %}{{ 'aa'|replace(r/a/g, " + replacement + ") }}")
+        templates.push("{% set x %}{{icon}}{% endset %}{% for c in '😀' %}{{ c|replace(c, " + replacement + ") }}{% endfor %}")
+      }
+      templates.push("{% for c in '😀' %}{{ 'a'|replace(r/a/, [[c]]) }}{% endfor %}|{% for c in '😀' %}{{ 'a'|replace(r/a/, c) }}{% endfor %}")
+      for (const t of templates) {
+        await both(rj, t, { icon }, nj.renderString(t, { icon }))
+      }
+    }
+  }
+})
+
+test('replacement defaults to undefined when its replacement argument is omitted', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const text of ['😀', 'abc', String.fromCharCode(0xE000)]) {
+    for (const t of [
+      '{% for c in text %}{{ c|replace(c) }};{% endfor %}',
+      '{% for c in text %}{{ c|replace(c, missing) }};{% endfor %}',
+      '{% for c in text %}{{ c|replace(c, "") }};{% endfor %}',
+      '{% for c in text %}{{ c|replace(c) ~ c|replace(c) }};{% endfor %}',
+      '{{ text|replace(text) }}',
+      '{% set x %}{{text}}{% endset %}{{ x|replace(x) }}',
+      '{{ text|replace(r/a/) }}',
+    ]) {
+      await both(rj, t, { text }, nj.renderString(t, { text }))
+    }
+  }
+})
+
+test('property lookups distinguish lone surrogate keys from replacement characters', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  const fffd = String.fromCharCode(0xFFFD)
+  const context = {
+    obj: {
+      [fffd]: 'BAD',
+      [fffd + ',x']: 'BAD ARRAY',
+      '😀': 'emoji',
+      [String.fromCharCode(0xE000)]: 'private',
+      plain: 'plain',
+    },
+  }
+  for (const text of ['😀', fffd, '😀' + fffd, String.fromCharCode(0xE000), 'plain']) {
+    for (const t of [
+      '{% for c in text %}[{{ obj[c] }}]{% endfor %}',
+      "{% for c in text %}[{{ obj[[c]] }}|{{ obj[[c, 'x']] }}]{% endfor %}",
+      '{% for c in text %}{{ obj[c ~ "😀"] }}{% endfor %}',
+      '{% set pair = "" %}{% for c in text %}{% set pair = pair ~ c %}{% endfor %}{{ obj[pair] }}',
+      '{{ obj[text] }}',
+      '{% set x %}{{text}}{% endset %}{{ obj[x] }}',
+      '{% for c in text %}[{{ [1,2][c] }}|{{ "ab"[c] }}]{% endfor %}',
+      '{% for c in text %}{{ cycler(1,2)[c] }}{% endfor %}',
+      '{% for c in text %}{{ r/a/ [c] }}{% endfor %}',
+    ]) {
+      const ctx = { ...context, text }
+      await both(rj, t, ctx, nj.renderString(t, ctx))
+    }
+  }
+})

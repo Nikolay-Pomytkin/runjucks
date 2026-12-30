@@ -1446,7 +1446,9 @@ fn canonical_index(k: &str) -> Option<usize> {
 /// (so `o[-1]` reads `o["-1"]`).
 pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
     if crate::value::carries_surrogates(key) {
-        let decoded = crate::value::decoded_surrogate_string(key).unwrap_or_default();
+        let Some(decoded) = crate::value::encoded_property_key(key) else {
+            return crate::value::undefined_value();
+        };
         return js_member_lookup(base, &Value::String(decoded));
     }
     use crate::value::undefined_value;
@@ -1517,8 +1519,10 @@ pub fn js_member_lookup_in_state(
     key: &Value,
 ) -> Value {
     if crate::value::carries_surrogates(key) {
-        let decoded = Value::String(crate::value::decoded_surrogate_string(key).unwrap_or_default());
-        return js_member_lookup_in_state(state, base, &decoded);
+        let Some(decoded) = crate::value::encoded_property_key(key) else {
+            return crate::value::undefined_value();
+        };
+        return js_member_lookup_in_state(state, base, &Value::String(decoded));
     }
     if crate::value::module_ns_index(base).is_some() {
         let k = crate::value::js_to_string(key);

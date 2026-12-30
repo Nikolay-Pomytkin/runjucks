@@ -343,7 +343,7 @@ fn store_index(state: &mut RenderState<'_>, v: &Value, index: usize) {
     }
 }
 
-fn regex_utf16(v: &Value) -> Vec<u16> {
+pub(crate) fn regex_utf16(v: &Value) -> Vec<u16> {
     if let Value::Array(items) = v {
         let mut out = Vec::new();
         for (i, item) in items.iter().enumerate() {
@@ -422,10 +422,8 @@ pub(crate) fn replace_value(
         let replacement = args
             .get(1)
             .map(|v| {
-                if crate::value::encoded_output_of(v).is_some()
-                    || crate::value::surrogate_unit_of(v).is_some()
-                {
-                    crate::value::filter_utf16(v)
+                if crate::value::carries_surrogates(v) {
+                    regex_utf16(v)
                 } else {
                     utf16(&crate::value::js_to_string(v))
                 }

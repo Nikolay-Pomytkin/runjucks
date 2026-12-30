@@ -513,6 +513,21 @@ pub fn decoded_surrogate_string(v: &Value) -> Option<String> {
     encoded_form(v).map(decode_surrogate_markers)
 }
 
+/// Convert an encoded property key to a string only when it contains no unpaired surrogates.
+/// Rust object keys cannot represent lone surrogates, and must not alias them to U+FFFD.
+pub fn encoded_property_key(v: &Value) -> Option<String> {
+    fn has_unpaired(v: &Value) -> bool {
+        match v {
+            Value::Array(items) => items.iter().any(has_unpaired),
+            _ => has_unpaired_surrogates(v),
+        }
+    }
+    if has_unpaired(v) {
+        return None;
+    }
+    decoded_surrogate_string(v)
+}
+
 /// Object key for HTML-safe output: not re-escaped when [`crate::Environment::autoescape`] is on.
 pub const RJ_SAFE: &str = "__runjucks_safe";
 

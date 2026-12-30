@@ -2256,7 +2256,10 @@ fn replace_with_surrogate_args(input: &Value, args: &[Value]) -> Result<Value> {
         let decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
         return filter_replace_nunjucks(input, &decoded);
     }
-    let to = args.get(1).map(crate::value::filter_utf16).unwrap_or_default();
+    let to = args
+        .get(1)
+        .map(crate::js_regex::regex_utf16)
+        .unwrap_or_else(|| "undefined".encode_utf16().collect());
     let limit = if let Some(v) = args.get(2) {
         replacement_limit(&[Value::Null, Value::Null, decode_filter_string_arg(v)])
     } else {
