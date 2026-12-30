@@ -468,7 +468,7 @@ fn dispatch(
 fn has_own_property(recv: &Value, kind: Kind, key: Option<&Value>) -> bool {
     let k = key.map(js_str).unwrap_or_else(|| "undefined".to_string());
     match kind {
-        Kind::Obj => recv.get(&k).is_some(),
+        Kind::Obj => !crate::value::is_rid_key(&k) && recv.get(&k).is_some(),
         Kind::Safe => k == "val" || k == "length",
         Kind::Regexp => k == "lastIndex",
         Kind::Arr => {
@@ -1704,62 +1704,52 @@ fn currency_layout(tag: &str) -> CurrencyLayout {
 
 /// Currency symbol as ICU/CLDR renders it for `locale` (symbol display).
 fn currency_symbol(tag: &str, code: &str) -> String {
+    type Symbols = std::collections::HashMap<
+        &'static str,
+        (&'static str, std::collections::HashMap<&'static str, &'static str>),
+    >;
+    static DATA: std::sync::OnceLock<Symbols> = std::sync::OnceLock::new();
+    let data = DATA.get_or_init(|| {
+        include_str!("js_currency_symbols.tsv")
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let mut fields = line.split('\t');
+                let locale = fields.next().unwrap();
+                let parent = fields.next().unwrap();
+                let symbols = fields.filter_map(|field| field.split_once('=')).collect();
+                (locale, (parent, symbols))
+            })
+            .collect()
+    });
     let lower = tag.to_ascii_lowercase().replace('_', "-");
-    let lang = lower.split('-').next().unwrap_or("");
-    let region = lower.split('-').nth(1).unwrap_or("");
     let code = code.to_ascii_uppercase();
-    let s: Option<&str> = match (lang, code.as_str()) {
-        ("en", "USD") => Some(if matches!(region, "gb" | "ca") { "US$" } else if region == "au" { "USD" } else { "$" }),
-        ("en", "EUR") => Some(if region == "au" { "EUR" } else { "\u{20ac}" }),
-        ("en", "GBP") => Some(if region == "au" { "GBP" } else { "\u{a3}" }),
-        ("en", "JPY") => Some(if matches!(region, "gb" | "ca") { "JP\u{a5}" } else if region == "au" { "JPY" } else { "\u{a5}" }),
-        ("de", "EUR") => Some(if region == "ch" { "EUR" } else { "\u{20ac}" }),
-        ("de", "USD") => Some("$"),
-        ("de", "GBP") => Some("\u{a3}"),
-        ("de", "JPY") => Some("\u{a5}"),
-        ("fr", "EUR") => Some("\u{20ac}"),
-        ("fr", "USD") => Some(if region == "ca" { "$\u{a0}US" } else { "$US" }),
-        ("fr", "GBP") => Some(if region == "ca" { "\u{a3}" } else { "\u{a3}GB" }),
-        ("fr", "JPY") => Some(if region == "ca" { "\u{a5}" } else { "JPY" }),
-        ("fr", "CAD") => Some(if region == "ca" { "$" } else { "$CA" }),
-        ("es", "EUR") => Some(if region == "mx" { "EUR" } else { "\u{20ac}" }),
-        ("es", "USD") => Some(if region == "mx" { "USD" } else { "US$" }),
-        ("es", "GBP") => Some("GBP"),
-        ("es", "JPY") => Some("JPY"),
-        ("es", "MXN") => Some(if region == "mx" { "$" } else { "MXN" }),
-        ("it", "EUR") => Some("\u{20ac}"),
-        ("it", "USD") => Some("USD"),
-        ("it", "GBP") => Some("\u{a3}"),
-        ("it", "JPY") => Some("JPY"),
-        ("pt", "EUR") => Some("\u{20ac}"),
-        ("pt", "USD") => Some("US$"),
-        ("pt", "GBP") => Some("\u{a3}"),
-        ("pt", "JPY") => Some("JP\u{a5}"),
-        ("pt", "BRL") => Some("R$"),
-        ("ru", "EUR") => Some("\u{20ac}"),
-        ("ru", "USD") => Some("$"),
-        ("ru", "GBP") => Some("\u{a3}"),
-        ("ru", "JPY") => Some("\u{a5}"),
-        ("ru", "RUB") => Some("\u{20bd}"),
-        ("ja", "EUR") => Some("\u{20ac}"),
-        ("ja", "USD") => Some("$"),
-        ("ja", "GBP") => Some("\u{a3}"),
-        ("ja", "JPY") => Some("\u{ffe5}"),
-        ("nl", "EUR") => Some("\u{20ac}"),
-        ("nl", "USD") => Some("US$"),
-        ("nl", "GBP") => Some("\u{a3}"),
-        ("nl", "JPY") => Some("JP\u{a5}"),
-        (_, "EUR") => Some("\u{20ac}"),
-        (_, "USD") => Some("$"),
-        (_, "GBP") => Some("\u{a3}"),
-        (_, "JPY") => Some("\u{a5}"),
-        (_, "BRL") => Some("R$"),
-        (_, "INR") => Some("\u{20b9}"),
-        (_, "KRW") => Some("\u{20a9}"),
-        (_, "CNY") => Some("CN\u{a5}"),
-        _ => None,
-    };
-    s.map(str::to_string).unwrap_or(code)
+    let mut parts: Vec<&str> = lower.split('-').collect();
+    // Extensions and private-use subtags do not affect the currency symbol locale.
+    if let Some(i) = parts.iter().enumerate().skip(1).find(|(_, p)| p.len() == 1).map(|(i, _)| i) {
+        parts.truncate(i);
+    }
+    let mut locale = "en";
+    while !parts.is_empty() {
+        let key = parts.join("-");
+        if let Some((&k, _)) = data.get_key_value(key.as_str()) {
+            locale = k;
+            break;
+        }
+        parts.pop();
+    }
+    loop {
+        let Some((parent, symbols)) = data.get(locale) else {
+            return code;
+        };
+        if let Some(symbol) = symbols.get(code.as_str()) {
+            return (*symbol).to_string();
+        }
+        if *parent == "-" {
+            return code;
+        }
+        locale = parent;
+    }
 }
 
 /// Read an explicit fraction-digit option, rejecting values outside 0..=100 like Intl.
@@ -2252,7 +2242,8 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         };
         // A symbol spelled as the ISO code is separated from the amount by a space
         // in prefix layouts that otherwise abut the symbol.
-        let code_like = symbol == currency_code;
+        let code_like = symbol == currency_code
+            || symbol.chars().last().is_some_and(|c| c.is_alphabetic() || c == '.');
         match currency_layout(&tag) {
             CurrencyLayout::Prefix => {
                 out.push_str(sign);

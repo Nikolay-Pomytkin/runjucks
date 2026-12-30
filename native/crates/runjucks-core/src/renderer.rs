@@ -84,6 +84,8 @@ impl Binding {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LoopFrame {
     pub(crate) frame_depth: usize,
+    // Nunjucks reuses one loop object throughout all iterations of a loop.
+    rid: u64,
     pub(crate) index0: usize,
     pub(crate) len: usize,
 }
@@ -713,6 +715,7 @@ impl CtxStack {
         let frame_depth = self.frames.len().saturating_sub(1);
         self.loop_stack.push(LoopFrame {
             frame_depth,
+            rid: crate::value::fresh_rid(),
             index0: 0,
             len,
         });
@@ -798,8 +801,10 @@ impl CtxStack {
 
     pub(crate) fn materialize_active_loop(&self) -> Option<Value> {
         let (i, len) = self.active_loop()?;
-        let mut m = Map::with_capacity(7);
+        let mut m = Map::with_capacity(8);
         crate::render_common::fill_loop_object(&mut m, i, len);
+        let rid = self.loop_stack.last()?.rid;
+        m.insert(crate::value::RJ_RID.to_string(), Value::Number(rid.into()));
         Some(Value::Object(m))
     }
 
@@ -1234,8 +1239,9 @@ impl CtxStack {
                 .rev()
                 .find(|lf| lf.frame_depth == depth)
             {
-                let mut lm = Map::with_capacity(7);
+                let mut lm = Map::with_capacity(8);
                 crate::render_common::fill_loop_object(&mut lm, lf.index0, lf.len);
+                lm.insert(crate::value::RJ_RID.to_string(), Value::Number(lf.rid.into()));
                 m.insert("loop".to_string(), Value::Object(lm));
             }
             for (k, v) in f.as_ref() {
