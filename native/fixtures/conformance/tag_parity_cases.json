@@ -817,7 +817,9 @@
     "source": "nunjucks single-quoted string containing `%}` inside statement tag",
     "template": "{% set s = 'hello %}' %}{{ s }}",
     "context": {},
-    "expected": "hello %}",
+    "expected": "hello %}"
+  },
+  {
     "id": "tag_comment_whitespace_control",
     "source": "upstream_runtime",
     "template": "a  {#- c -#}  b",

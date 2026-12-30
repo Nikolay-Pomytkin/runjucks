@@ -378,6 +378,7 @@ pub struct Lexer<'a> {
     tags: Tags,
     /// After a `{% … %}` tag when `trim_blocks` is on, strip the first newline from the next text.
     trim_block_newline: bool,
+    raw_open_trim_close: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -396,6 +397,7 @@ impl<'a> Lexer<'a> {
             opts,
             tags,
             trim_block_newline: false,
+            raw_open_trim_close: false,
         }
     }
 
@@ -459,7 +461,18 @@ impl<'a> Lexer<'a> {
         let rest = self.rest();
         let (body, total, trim_close) = parse_tag_prefix(rest, &self.tags)?;
         self.position += total;
-        if trim_close {
+        let is_raw_open = body == "raw"
+            || body.starts_with("raw ")
+            || body == "verbatim"
+            || body.starts_with("verbatim ");
+        let is_set_capture = body.strip_prefix("set").is_some_and(|r| {
+            (r.is_empty() || r.starts_with(char::is_whitespace)) && !r.contains('=')
+        });
+        if trim_close && is_raw_open && self.mode == LexerMode::Normal {
+            self.raw_open_trim_close = true;
+            self.strip_leading_next_text = false;
+        } else if trim_close && is_set_capture {
+        } else if trim_close {
             self.strip_leading_next_text = true;
         } else if self.opts.trim_blocks {
             self.trim_block_newline = true;
@@ -492,13 +505,19 @@ impl<'a> Lexer<'a> {
         let mut literal = rest[..idx].to_string();
         // Consume `trimBlocks` from the opening `{% raw %}` / `{% verbatim %}` tag so it does not
         // apply to text that follows `{% endraw %}` / `{% endverbatim %}` (matches Nunjucks).
+        self.strip_leading_next_text = false;
         self.apply_leading_strip(&mut literal);
         self.position += idx;
         let rest2 = self.rest();
+        let close_left_trim = rest2.starts_with(&format!("{}-", self.tags.block_start));
         let (body, total, trim_close) = parse_tag_prefix(rest2, &self.tags)?;
+        if close_left_trim || trim_close {
+            return Err(RunjucksError::new(format!("unknown block tag: {end_name}")));
+        }
         self.position += total;
-        if trim_close {
+        if self.raw_open_trim_close {
             self.strip_leading_next_text = true;
+            self.raw_open_trim_close = false;
         }
         self.mode = LexerMode::Normal;
         if !literal.is_empty() {
@@ -528,21 +547,23 @@ impl<'a> Lexer<'a> {
     ///
     /// Only strips when the opener is the first non-whitespace content on its line (i.e. only
     /// horizontal whitespace appears between the preceding newline (or start of text) and the opener).
-    fn apply_lstrip_trailing(&self, text: &mut String, kind: OpenKind) {
+    fn apply_lstrip_trailing(&self, text: &mut String, kind: OpenKind, tag_start: usize) {
         if !self.opts.lstrip_blocks {
             return;
         }
-        let is_block = matches!(kind, OpenKind::Tag { .. } | OpenKind::Comment { .. });
-        if !is_block {
+        if !matches!(kind, OpenKind::Tag { .. }) {
             return;
         }
-        if let Some(nl) = text.rfind('\n') {
-            let after_nl = &text[nl + 1..];
-            if after_nl.chars().all(|c| c == ' ' || c == '\t') {
-                text.truncate(nl + 1);
-            }
-        } else if text.chars().all(|c| c == ' ' || c == '\t') {
-            text.clear();
+        let before = &self.input[..tag_start];
+        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prefix = &before[line_start..];
+        if prefix.is_empty() || !prefix.chars().all(|c| c == ' ' || c == '\t') {
+            return;
+        }
+        let stripped = text.trim_end_matches([' ', '\t']);
+        let trim_len = text.len() - stripped.len();
+        if trim_len >= prefix.len() {
+            text.truncate(text.len() - prefix.len());
         }
     }
 
@@ -562,10 +583,12 @@ impl<'a> Lexer<'a> {
                     return Ok(Some(Token::Text(text)));
                 }
                 Some((0, OpenKind::Comment { .. })) => {
+                    self.strip_leading_next_text = false;
                     self.skip_comment()?;
                     continue;
                 }
                 Some((0, OpenKind::Tag { .. })) => {
+                    self.strip_leading_next_text = false;
                     let body = self.consume_tag_at_position()?;
                     if body == "raw" || body.starts_with("raw ") {
                         self.mode = LexerMode::Raw;
@@ -575,6 +598,7 @@ impl<'a> Lexer<'a> {
                     return Ok(Some(Token::Tag(body)));
                 }
                 Some((0, OpenKind::Var { trim_open })) => {
+                    self.strip_leading_next_text = false;
                     return self.consume_variable(trim_open).map(Some);
                 }
                 Some((idx, kind)) => {
@@ -589,7 +613,7 @@ impl<'a> Lexer<'a> {
                     if trim_open {
                         text = text.trim_end().to_string();
                     }
-                    self.apply_lstrip_trailing(&mut text, kind);
+                    self.apply_lstrip_trailing(&mut text, kind, self.position + idx);
                     self.position += idx;
                     if text.is_empty() {
                         continue;
