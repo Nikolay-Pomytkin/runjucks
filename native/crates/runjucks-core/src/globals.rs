@@ -60,6 +60,8 @@ pub fn is_builtin_marker_value(v: &Value, expected: &str) -> bool {
 /// Maximum number of elements materialized by one `range` call, preventing runaway
 /// templates from exhausting memory (for example, a non-finite bound).
 const MAX_RANGE_LEN: usize = 10_000_000;
+/// Maximum cumulative string bytes retained by one coerced `range` call.
+const MAX_RANGE_STRING_BYTES: usize = 10_000_000;
 
 fn range_error() -> RunjucksError {
     RunjucksError::new("Invalid array length: `range` is infinite or too large")
@@ -116,6 +118,7 @@ pub fn builtin_range(args: &[Value]) -> Result<Value> {
 
     let ascending = js_to_number(&step) > 0.0;
     let mut i = start;
+    let mut string_bytes = 0usize;
     while compare_values(
         &i,
         if ascending {
@@ -138,10 +141,13 @@ pub fn builtin_range(args: &[Value]) -> Result<Value> {
             }
         }
         let next = js_add(&i, &step);
-        if let Value::String(s) = &next {
-            if s.len() > 10_000_000 {
-                return Err(range_error());
-            }
+        let current_bytes = i.as_str().map_or(0, str::len);
+        let next_bytes = next.as_str().map_or(0, str::len);
+        string_bytes = string_bytes.saturating_add(current_bytes);
+        // Every retained string counts toward the budget. Also avoid continuing when the
+        // next string could not fit, although that string may simply terminate the range.
+        if string_bytes > MAX_RANGE_STRING_BYTES || next_bytes > MAX_RANGE_STRING_BYTES {
+            return Err(range_error());
         }
         out.push(i);
         if next == *out.last().unwrap() {

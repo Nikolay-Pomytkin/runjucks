@@ -387,3 +387,17 @@ fn filter_inputs_are_captured_before_mutating_arguments() {
         assert_eq!(render(template), expected, "{template}");
     }
 }
+
+#[test]
+fn range_bounds_cumulative_string_storage() {
+    assert_eq!(
+        builtin_range(&[json!("0"), json!(3)]).unwrap(),
+        json!(["0", "01"])
+    );
+    for args in [
+        vec![json!("1"), json!("2")],
+        vec![json!("1"), json!("2"), json!("11")],
+    ] {
+        assert!(builtin_range(&args).is_err());
+    }
+}

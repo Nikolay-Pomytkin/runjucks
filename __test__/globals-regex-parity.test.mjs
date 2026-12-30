@@ -397,3 +397,10 @@ test('filter inputs are captured before arguments mutate cyclers or regexes', as
     assert.deepEqual({ output: await env.renderStringAsync(template, {}) }, expected, template)
   }
 })
+
+test('range limits cumulative memory used by growing string values', () => {
+  for (const expression of ['range("1", "2")', 'range("1", "2", "11")']) {
+    assert.deepEqual(render(runjucks, '{{ ' + expression + ' }}'), { error: true }, expression)
+  }
+  check('{{ range("0", 3) | dump }}')
+})
