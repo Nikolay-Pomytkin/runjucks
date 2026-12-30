@@ -308,3 +308,22 @@ test('worker rendering preserves customized Date serialization and separate Safe
   }, { autoescape: true })
   assert.equal(await callback((cb) => worker.render('main', make(rj), cb)), expected)
 })
+
+test('default filters preserve serialization wrappers on inputs and fallbacks', async () => {
+  const make = () => ({
+    x: Object.assign([1, 2], { toJSON() { return 'serialized' } }),
+    empty: '',
+    rows: [{ a: 1 }, { a: 2 }],
+  })
+  const cases = []
+  for (const f of ['default', 'd']) {
+    for (const template of [
+      '{{ missing | FILTER(x) | dump }}',
+      '{{ x | FILTER("fallback") | dump }}',
+      '{{ empty | FILTER(x, true) | dump }}',
+      '{{ empty | FILTER(x) | dump }}',
+    ]) cases.push([template.replace('FILTER', f), make])
+  }
+  cases.push(['{{ (x | reverse) | dump }}|{{ x | first }}|{{ rows | first | dump }}|{{ rows | last | dump }}', make])
+  await compare(cases)
+})

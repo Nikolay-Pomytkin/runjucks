@@ -2365,16 +2365,16 @@ pub fn apply_builtin(
     };
     let original_input = input;
     let original_args = args;
-    let unwrapped_input;
-    // `default` can return its input unchanged, so keep any toJSON wrapper on it.
-    let input = if name != "dump" && name != "default" {
-        unwrapped_input = crate::value::unwrap_json_array(input).clone();
-        &unwrapped_input
-    } else {
+    // `default` and its alias can return their input or fallback unchanged,
+    // so keep any toJSON wrapper on those values.
+    let preserves_wrappers = matches!(name, "dump" | "default" | "d");
+    let input = if preserves_wrappers {
         input
+    } else {
+        crate::value::unwrap_json_array(input)
     };
     let unwrapped_args: Vec<Value>;
-    let args = if name != "dump" && args.iter().any(|a| crate::value::json_array_items(a).is_some()) {
+    let args = if !preserves_wrappers && args.iter().any(|a| crate::value::json_array_items(a).is_some()) {
         unwrapped_args = args
             .iter()
             .map(|a| crate::value::unwrap_json_array(a).clone())
