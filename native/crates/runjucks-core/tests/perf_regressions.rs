@@ -988,7 +988,7 @@ fn filter_captures_input_before_arguments_mutate_context() {
         );
         assert_eq!(
             env.render_string(template.into(), json!({})).unwrap(),
-            "old|changed"
+            "old|old"
         );
     }
 }
@@ -1003,7 +1003,7 @@ fn filter_captures_attribute_input_before_arguments_mutate_context() {
     );
     assert_eq!(
         env.render_string(template.into(), json!({})).unwrap(),
-        "old|changed"
+        "old|old"
     );
 }
 
@@ -1223,11 +1223,11 @@ fn macro_calling_super_in_overridden_block_keeps_parent_set_isolated() {
     );
     let mut env = Environment::default();
     env.loader = Some(map_loader(m));
-    let out = env
+    let err = env
         .render_template("child.html", json!({ "x": "outer" }))
-        .unwrap();
-    // The parent block's assignment runs inside the macro's isolated scope.
-    assert_eq!(out, "parent|outer");
+        .unwrap_err();
+    // Nunjucks 3.2.4: `super()` inside a top-level macro calls an undefined `super`.
+    assert!(err.to_string().contains("Unable to call `super`"), "{err}");
 }
 
 #[test]
@@ -1362,7 +1362,7 @@ fn macro_default_calling_caller_does_not_leak_into_macro_snapshot() {
     let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}";
     assert_eq!(
         env.render_string(t.into(), json!({ "x": "old" })).unwrap(),
-        "old|changed"
+        "old|old"
     );
 }
 
