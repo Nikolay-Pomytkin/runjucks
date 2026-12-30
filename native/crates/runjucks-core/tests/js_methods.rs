@@ -1047,6 +1047,22 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ (1234567).toLocaleString('en-IN') }}", "{}", true, Some("12,34,567")),
     ("{{ [1234.5, 1.2345].toLocaleString('de-DE') }}", "{}", true, Some("1.234,5,1,235")),
     ("{{ (1234).toLocaleString('es-ES') }}", "{}", true, Some("1234")),
+    ("{{ (1).toLocaleString('en-US', {minimumIntegerDigits: 22}) }}", "{}", false, None),
+    ("{{ '😀'.split('').join('') == '😀' }}", "{}", false, Some("true")),
+    ("{{ '😀'.charAt(0).charCodeAt(0) }}", "{}", false, Some("55357")),
+    ("{{ '😀'.charAt(0) + '😀'.charAt(1) == '😀' }}", "{}", false, Some("true")),
+    ("{% set j = joiner('trim') %}{{ j()[j()]() }}", "{}", false, Some("")),
+    ("{% set m = 'banana'.match(r/a/) %}{{ m is iterable }}|{{ m is mapping }}", "{}", false, Some("true|false")),
+    ("{{ 'I'.toLocaleLowerCase('tr') }}", "{}", false, Some("ı")),
+    ("{{ 'i'.toLocaleUpperCase('tr') }}", "{}", false, Some("İ")),
+    ("{{ (1).toLocaleString('en-US', {minimumIntegerDigits: 22}) }}", "{}", true, None),
+    ("{{ '😀'.split('').join('') == '😀' }}", "{}", true, Some("true")),
+    ("{{ '😀'.charAt(0).charCodeAt(0) }}", "{}", true, Some("55357")),
+    ("{{ '😀'.charAt(0) + '😀'.charAt(1) == '😀' }}", "{}", true, Some("true")),
+    ("{% set j = joiner('trim') %}{{ j()[j()]() }}", "{}", true, Some("")),
+    ("{% set m = 'banana'.match(r/a/) %}{{ m is iterable }}|{{ m is mapping }}", "{}", true, Some("true|false")),
+    ("{{ 'I'.toLocaleLowerCase('tr') }}", "{}", true, Some("ı")),
+    ("{{ 'i'.toLocaleUpperCase('tr') }}", "{}", true, Some("İ")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

@@ -287,13 +287,16 @@ fn string_for_case_test(v: &Value) -> Option<String> {
 fn is_test_iterable(v: &Value) -> bool {
     match v {
         Value::String(_) | Value::Array(_) => true,
-        Value::Object(_) if is_marked_safe(v) => true,
+        Value::Object(_) if is_marked_safe(v) || crate::value::match_items(v).is_some() => true,
         _ => false,
     }
 }
 
 fn is_test_mapping(v: &Value) -> bool {
-    if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
+    if is_undefined_value(v)
+        || crate::value::nonfinite_kind(v).is_some()
+        || crate::value::match_items(v).is_some()
+    {
         return false;
     }
     matches!(v, Value::Object(_))

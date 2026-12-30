@@ -136,6 +136,8 @@ fn kind_of(v: &Value) -> Kind {
                 Kind::Regexp
             } else if crate::value::match_items(v).is_some() {
                 Kind::Arr
+            } else if crate::value::is_utf16_string(v) {
+                Kind::Str
             } else {
                 Kind::Obj
             }
@@ -222,8 +224,8 @@ fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn from_units(u: &[u16]) -> String {
-    String::from_utf16_lossy(u)
+fn from_units(u: &[u16]) -> Value {
+    crate::value::string_from_utf16(u)
 }
 
 /// Clamp a possibly negative relative index like `slice` does.
@@ -353,7 +355,7 @@ fn dispatch(
                     Some(v) if is_undefined_value(v) => ",".to_string(),
                     Some(v) => js_str(v),
                 };
-                Ok(Value::String(array_join(a, &sep)))
+                Ok(array_join(a, &sep))
             } else {
                 let depth = match args.first() {
                     None => 1.0,
@@ -379,13 +381,13 @@ fn dispatch(
                     }
                 }
                 Kind::Str | Kind::Safe => {
-                    let u = units(&value_to_string_raw(recv));
+                    let u = crate::value::value_utf16_units(recv).unwrap_or_else(|| units(&value_to_string_raw(recv)));
                     let len = u.len() as f64;
                     let k = if idx < 0.0 { len + idx } else { idx };
                     if k < 0.0 || k >= len {
                         Ok(crate::value::undefined_value())
                     } else {
-                        Ok(Value::String(from_units(&u[k as usize..k as usize + 1])))
+                        Ok(from_units(&u[k as usize..k as usize + 1]))
                     }
                 }
                 _ => Err(not_callable(name)),
@@ -393,12 +395,12 @@ fn dispatch(
         }
         "slice" | "includes" | "indexOf" | "lastIndexOf" | "concat" => match kind {
             Kind::Arr => array_method(crate::value::array_like(recv).unwrap(), name, args),
-            Kind::Str | Kind::Safe => string_method(state, &value_to_string_raw(recv), name, args),
+            Kind::Str | Kind::Safe => string_method_units(state, &crate::value::value_utf16_units(recv).unwrap_or_else(|| units(&value_to_string_raw(recv))), name, args),
             _ => Err(not_callable(name)),
         },
         _ => {
             if is_str {
-                string_method(state, &value_to_string_raw(recv), name, args)
+                string_method_units(state, &crate::value::value_utf16_units(recv).unwrap_or_else(|| units(&value_to_string_raw(recv))), name, args)
             } else {
                 Err(not_callable(name))
             }
@@ -505,18 +507,23 @@ fn group_en_us(s: &str) -> String {
     }
 }
 
-fn array_join(a: &[Value], sep: &str) -> String {
-    let mut out = String::new();
+fn array_join(a: &[Value], sep: &str) -> Value {
+    let mut out: Vec<u16> = Vec::new();
+    let sep_units = units(sep);
     for (i, el) in a.iter().enumerate() {
         if i > 0 {
-            out.push_str(sep);
+            out.extend_from_slice(&sep_units);
         }
         if el.is_null() || is_undefined_value(el) {
             continue;
         }
-        out.push_str(&js_str(el));
+        if let Some(u) = crate::value::value_utf16_units(el) {
+            out.extend(u);
+        } else {
+            out.extend(units(&js_str(el)));
+        }
     }
-    out
+    from_units(&out)
 }
 
 fn flatten_into(a: &[Value], depth: f64, out: &mut Vec<Value>) {
@@ -763,15 +770,16 @@ fn pad(s: &[u16], args: &[Value], at_start: bool) -> Vec<u16> {
     out
 }
 
-fn string_method(
+fn string_method_units(
     state: &mut RenderState<'_>,
-    s: &str,
+    u: &[u16],
     name: &str,
     args: &[Value],
 ) -> Result<Value> {
-    let u = units(s);
+    let s_owned = String::from_utf16_lossy(u);
+    let s = s_owned.as_str();
     let len = u.len();
-    let str_val = |v: Vec<u16>| Ok(Value::String(from_units(&v)));
+    let str_val = |v: Vec<u16>| Ok(from_units(&v));
     match name {
         "trim" => Ok(Value::String(s.trim_matches(is_js_whitespace).to_string())),
         "trimStart" | "trimLeft" => Ok(Value::String(
@@ -780,8 +788,10 @@ fn string_method(
         "trimEnd" | "trimRight" => Ok(Value::String(
             s.trim_end_matches(is_js_whitespace).to_string(),
         )),
-        "toLowerCase" | "toLocaleLowerCase" => Ok(Value::String(s.to_lowercase())),
-        "toUpperCase" | "toLocaleUpperCase" => Ok(Value::String(s.to_uppercase())),
+        "toLowerCase" => Ok(Value::String(s.to_lowercase())),
+        "toUpperCase" => Ok(Value::String(s.to_uppercase())),
+        "toLocaleLowerCase" => Ok(Value::String(locale_case(s, args, false))),
+        "toLocaleUpperCase" => Ok(Value::String(locale_case(s, args, true))),
         "slice" => {
             let start = slice_index(to_integer(args.first(), 0.0), len);
             let end = match args.get(1) {
@@ -923,11 +933,15 @@ fn string_method(
         "padStart" => str_val(pad(&u, args, true)),
         "padEnd" => str_val(pad(&u, args, false)),
         "concat" => {
-            let mut out = s.to_string();
+            let mut out = u.to_vec();
             for a in args {
-                out.push_str(&js_str(a));
+                if let Some(part) = crate::value::value_utf16_units(a) {
+                    out.extend(part);
+                } else {
+                    out.extend(units(&js_str(a)));
+                }
             }
-            Ok(Value::String(out))
+            Ok(from_units(&out))
         }
         "replace" | "replaceAll" => {
             let all = name == "replaceAll";
@@ -973,7 +987,7 @@ fn string_method(
             let mut parts: Vec<Value> = Vec::new();
             if sep.is_empty() {
                 for unit in u.iter().take(limit as usize) {
-                    parts.push(Value::String(from_units(&[*unit])));
+                    parts.push(from_units(&[*unit]));
                 }
                 return Ok(Value::Array(parts));
             }
@@ -981,7 +995,7 @@ fn string_method(
             while (parts.len() as u64) < limit as u64 {
                 match find_units(&u, &sep, start) {
                     Some(pos) => {
-                        parts.push(Value::String(from_units(&u[start..pos])));
+                        parts.push(from_units(&u[start..pos]));
                         start = pos + sep.len();
                         if parts.len() as u64 >= limit as u64 {
                             return Ok(Value::Array(parts));
@@ -991,7 +1005,7 @@ fn string_method(
                 }
             }
             if (parts.len() as u64) < limit as u64 {
-                parts.push(Value::String(from_units(&u[start..])));
+                parts.push(from_units(&u[start..]));
             }
             Ok(Value::Array(parts))
         }
@@ -1286,6 +1300,11 @@ fn number_to_radix_string(x: f64, radix: u32) -> String {
     out
 }
 
+
+pub(crate) fn member_key_name(key: &Value) -> String {
+    js_str(key)
+}
+
 /// If `callee` is a member access (`base.name` or `base[expr]`), return the base
 /// expression and the property name.
 pub(crate) fn member_call_target<'e>(
@@ -1293,13 +1312,14 @@ pub(crate) fn member_call_target<'e>(
     state: &mut RenderState<'_>,
     callee: &'e crate::ast::Expr,
     stack: &mut crate::renderer::CtxStack,
-) -> Result<Option<(&'e crate::ast::Expr, String)>> {
+) -> Result<Option<(&'e crate::ast::Expr, Option<String>, Option<&'e crate::ast::Expr>)>> {
     use crate::ast::Expr;
     match callee {
-        Expr::GetAttr { base, attr } => Ok(Some((base.as_ref(), attr.clone()))),
+        Expr::GetAttr { base, attr } => Ok(Some((base.as_ref(), Some(attr.clone()), None))),
         Expr::GetItem { base, index } if !matches!(index.as_ref(), Expr::Slice { .. }) => {
-            let key = crate::renderer::eval_to_value(env, state, index, stack)?;
-            Ok(Some((base.as_ref(), js_str(&key))))
+            // Leave the key unevaluated so the caller can evaluate the receiver first.
+            let _ = (env, state, stack);
+            Ok(Some((base.as_ref(), None, Some(index.as_ref()))))
         }
         _ => Ok(None),
     }
@@ -1312,14 +1332,13 @@ pub(crate) async fn member_call_target_async<'e>(
     state: &mut RenderState<'_>,
     callee: &'e crate::ast::Expr,
     stack: &mut crate::renderer::CtxStack,
-) -> Result<Option<(&'e crate::ast::Expr, String)>> {
+) -> Result<Option<(&'e crate::ast::Expr, Option<String>, Option<&'e crate::ast::Expr>)>> {
     use crate::ast::Expr;
     match callee {
-        Expr::GetAttr { base, attr } => Ok(Some((base.as_ref(), attr.clone()))),
+        Expr::GetAttr { base, attr } => Ok(Some((base.as_ref(), Some(attr.clone()), None))),
         Expr::GetItem { base, index } if !matches!(index.as_ref(), Expr::Slice { .. }) => {
-            let key =
-                crate::async_renderer::eval::eval_to_value_async(env, state, index, stack).await?;
-            Ok(Some((base.as_ref(), js_str(&key))))
+            let _ = (env, state, stack);
+            Ok(Some((base.as_ref(), None, Some(index.as_ref()))))
         }
         _ => Ok(None),
     }
@@ -1554,7 +1573,19 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     if min_frac > 100 {
         min_frac = 100;
     }
-    let min_int = option_usize(opts, "minimumIntegerDigits").unwrap_or(1).max(1);
+    let min_int = match opts.and_then(|o| o.get("minimumIntegerDigits")) {
+        None => 1,
+        Some(v) if is_undefined_value(v) => 1,
+        Some(v) => {
+            let n = crate::render_common::js_to_number(v);
+            if !n.is_finite() || n < 1.0 || n > 21.0 {
+                return Err(RunjucksError::new(
+                    "RangeError: minimumIntegerDigits value is out of range.",
+                ));
+            }
+            n.trunc() as usize
+        }
+    };
     let grouping = option_bool(opts, "useGrouping", true);
 
     let neg = x.is_sign_negative();
@@ -1617,4 +1648,35 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         out.push('%');
     }
     Ok(out)
+}
+
+fn locale_case(s: &str, args: &[Value], upper: bool) -> String {
+    let tag = requested_locale(args).unwrap_or_else(|_| "en-US".to_string());
+    let lang = tag.to_ascii_lowercase();
+    let lang = lang.split(['-', '_']).next().unwrap_or("");
+    let turkic = matches!(lang, "tr" | "az");
+    if !turkic {
+        return if upper {
+            s.to_uppercase()
+        } else {
+            s.to_lowercase()
+        };
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if upper {
+            match c {
+                'i' => out.push('İ'),
+                'ı' => out.push('I'),
+                _ => out.extend(c.to_uppercase()),
+            }
+        } else {
+            match c {
+                'I' => out.push('ı'),
+                'İ' => out.push('i'),
+                _ => out.extend(c.to_lowercase()),
+            }
+        }
+    }
+    out
 }

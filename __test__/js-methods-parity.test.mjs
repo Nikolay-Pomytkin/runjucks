@@ -1049,6 +1049,22 @@ const cases = [
   ["{{ (1234567).toLocaleString('en-IN') }}", {}, true],
   ["{{ [1234.5, 1.2345].toLocaleString('de-DE') }}", {}, true],
   ["{{ (1234).toLocaleString('es-ES') }}", {}, true],
+  ["{{ (1).toLocaleString('en-US', {minimumIntegerDigits: 22}) }}", {}, false],
+  ["{{ '😀'.split('').join('') == '😀' }}", {}, false],
+  ["{{ '😀'.charAt(0).charCodeAt(0) }}", {}, false],
+  ["{{ '😀'.charAt(0) + '😀'.charAt(1) == '😀' }}", {}, false],
+  ["{% set j = joiner('trim') %}{{ j()[j()]() }}", {}, false],
+  ["{% set m = 'banana'.match(r/a/) %}{{ m is iterable }}|{{ m is mapping }}", {}, false],
+  ["{{ 'I'.toLocaleLowerCase('tr') }}", {}, false],
+  ["{{ 'i'.toLocaleUpperCase('tr') }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {minimumIntegerDigits: 22}) }}", {}, true],
+  ["{{ '😀'.split('').join('') == '😀' }}", {}, true],
+  ["{{ '😀'.charAt(0).charCodeAt(0) }}", {}, true],
+  ["{{ '😀'.charAt(0) + '😀'.charAt(1) == '😀' }}", {}, true],
+  ["{% set j = joiner('trim') %}{{ j()[j()]() }}", {}, true],
+  ["{% set m = 'banana'.match(r/a/) %}{{ m is iterable }}|{{ m is mapping }}", {}, true],
+  ["{{ 'I'.toLocaleLowerCase('tr') }}", {}, true],
+  ["{{ 'i'.toLocaleUpperCase('tr') }}", {}, true],
 ]
 
 function attempt(fn) {

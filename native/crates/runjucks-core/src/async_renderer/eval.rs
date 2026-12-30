@@ -356,9 +356,12 @@ fn eval_pure_sync(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(&eval_pure_sync(
-                        env, state, left, stack,
-                    )?));
+                    let left_v = eval_pure_sync(env, state, left, stack)?;
+                    let mut acc = if crate::value::is_utf16_string(&left_v) {
+                        left_v
+                    } else {
+                        Value::String(crate::value::js_to_string(&left_v))
+                    };
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e)
@@ -707,9 +710,12 @@ async fn eval_to_value_inner(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(
-                        &eval_to_value_async(env, state, left, stack).await?,
-                    ));
+                    let left_v = eval_to_value_async(env, state, left, stack).await?;
+                    let mut acc = if crate::value::is_utf16_string(&left_v) {
+                        left_v
+                    } else {
+                        Value::String(crate::value::js_to_string(&left_v))
+                    };
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -730,9 +736,7 @@ async fn eval_to_value_inner(
                 } else {
                     let a = eval_to_value_async(env, state, left, stack).await?;
                     let b = eval_to_value_async(env, state, right, stack).await?;
-                    let mut s = crate::value::js_to_string(&a);
-                    s.push_str(&crate::value::js_to_string(&b));
-                    Ok(Value::String(s))
+                    Ok(crate::render_common::concat_strings(&a, &b))
                 }
             }
             BinOp::Sub => {
@@ -1207,12 +1211,19 @@ async fn eval_to_value_inner(
                     if member {
                         // Evaluate the receiver once. Evaluating the callee itself would
                         // run a call in the receiver (`j().concat`) and then run it again.
-                        if let Some((base, name)) =
+                        if let Some((base, attr, key_expr)) =
                             crate::js_methods::member_call_target_async(env, state, callee, stack).await?
                         {
                             let recv = match method_base.take() {
                                 Some(v) => v,
                                 None => eval_to_value_async(env, state, base, stack).await?,
+                            };
+                            let name = match attr {
+                                Some(name) => name,
+                                None => {
+                                    let key = eval_to_value_async(env, state, key_expr.unwrap(), stack).await?;
+                                    crate::js_methods::member_key_name(&key)
+                                }
                             };
                             if let Some(result) = crate::globals::joiner_member_call(state, &recv, &name) {
                                 return Ok(result);
@@ -1233,14 +1244,21 @@ async fn eval_to_value_inner(
                     Expr::GetAttr { base, .. } | Expr::GetItem { base, .. } => base.as_ref(),
                     _ => callee.as_ref(),
                 };
-                Some((base, name))
+                Some((base, Some(name), None))
             } else {
                 crate::js_methods::member_call_target_async(env, state, callee, stack).await?
             };
-            if let Some((base, name)) = member_target {
+            if let Some((base, attr, key_expr)) = member_target {
                 let recv = match method_base {
                     Some(v) => v,
                     None => eval_to_value_async(env, state, base, stack).await?,
+                };
+                let name = match attr {
+                    Some(name) => name,
+                    None => {
+                        let key = eval_to_value_async(env, state, key_expr.unwrap(), stack).await?;
+                        crate::js_methods::member_key_name(&key)
+                    }
                 };
                 let mut call_args = arg_vals;
                 crate::render_common::append_filter_kwargs(&mut call_args, kw_vals);

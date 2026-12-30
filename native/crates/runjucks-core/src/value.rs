@@ -25,6 +25,49 @@ pub const RJ_NONFINITE: &str = "__runjucks_nonfinite";
 /// Shape: `{ "__runjucks_match": [items...], "index": n, "input": s, "groups": ... }`.
 pub const RJ_MATCH: &str = "__runjucks_match";
 
+/// Marker for a string value that contains unpaired UTF-16 surrogate code units,
+/// which a Rust `String` cannot hold. Shape: `{ "__runjucks_utf16": [code units...] }`.
+pub const RJ_UTF16: &str = "__runjucks_utf16";
+
+pub fn utf16_units_value(v: &Value) -> Option<Vec<u16>> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    let arr = o.get(RJ_UTF16)?.as_array()?;
+    Some(arr.iter().filter_map(|x| x.as_u64().map(|n| n as u16)).collect())
+}
+
+pub fn is_utf16_string(v: &Value) -> bool {
+    utf16_units_value(v).is_some()
+}
+
+/// Build a string value, preserving unpaired surrogates in a wrapper when needed.
+pub fn string_from_utf16(units: &[u16]) -> Value {
+    match String::from_utf16(units) {
+        Ok(s) => Value::String(s),
+        Err(_) => {
+            let mut m = Map::new();
+            m.insert(
+                RJ_UTF16.to_string(),
+                Value::Array(units.iter().map(|u| Value::Number((*u as u64).into())).collect()),
+            );
+            Value::Object(m)
+        }
+    }
+}
+
+/// UTF-16 code units of a string, safe string, or surrogate wrapper.
+pub fn value_utf16_units(v: &Value) -> Option<Vec<u16>> {
+    if let Some(u) = utf16_units_value(v) {
+        return Some(u);
+    }
+    match v {
+        Value::String(s) => Some(s.encode_utf16().collect()),
+        _ if is_marked_safe(v) => Some(value_to_string_raw(v).encode_utf16().collect()),
+        _ => None,
+    }
+}
+
 /// Items of a match-result wrapper, if `v` is one.
 pub fn match_items(v: &Value) -> Option<&[Value]> {
     match v {
@@ -285,6 +328,11 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
             }
             if let Some(items) = o.get(RJ_MATCH).and_then(Value::as_array) {
                 push_js_array_join(out, items);
+                return;
+            }
+            if let Some(units) = o.get(RJ_UTF16).and_then(Value::as_array) {
+                let units: Vec<u16> = units.iter().filter_map(|x| x.as_u64().map(|n| n as u16)).collect();
+                out.push_str(&String::from_utf16_lossy(&units));
                 return;
             }
             out.push_str("[object Object]");

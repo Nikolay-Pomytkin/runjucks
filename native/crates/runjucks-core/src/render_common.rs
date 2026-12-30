@@ -879,6 +879,21 @@ fn is_undef_or_null(v: &Value) -> bool {
 /// JavaScript abstract equality. Object/array identity is approximated structurally
 /// (JS object identity is not tracked across the JSON model).
 pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
+    if crate::value::is_utf16_string(left) || crate::value::is_utf16_string(right) {
+        if let (Some(a), Some(b)) = (
+            crate::value::value_utf16_units(left),
+            crate::value::value_utf16_units(right),
+        ) {
+            return a == b;
+        }
+        // A surrogate wrapper is a string primitive; compare via UTF-16 when the other side is string-like.
+        if crate::value::is_utf16_string(left) && (right.is_string() || crate::value::is_marked_safe(right)) {
+            return crate::value::value_utf16_units(left) == crate::value::value_utf16_units(right);
+        }
+        if crate::value::is_utf16_string(right) && (left.is_string() || crate::value::is_marked_safe(left)) {
+            return crate::value::value_utf16_units(left) == crate::value::value_utf16_units(right);
+        }
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undef_or_null(left) && is_undef_or_null(right);
     }
@@ -939,6 +954,15 @@ pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript strict equality for JSON-shaped values (objects/arrays structural).
 pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
+    if crate::value::is_utf16_string(left) || crate::value::is_utf16_string(right) {
+        return match (
+            crate::value::value_utf16_units(left),
+            crate::value::value_utf16_units(right),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undefined_value(left) && is_undefined_value(right);
     }
@@ -970,7 +994,19 @@ pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
 pub fn js_add(a: &Value, b: &Value) -> Value {
     let pa = to_primitive(a);
     let pb = to_primitive(b);
-    if matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {
+    if crate::value::is_utf16_string(a) || crate::value::is_utf16_string(b)
+        || matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {
+        if crate::value::is_utf16_string(a) || crate::value::is_utf16_string(b) {
+            let mut out = Vec::new();
+            for v in [a, b] {
+                if let Some(u) = crate::value::value_utf16_units(v) {
+                    out.extend(u);
+                } else {
+                    out.extend(crate::value::js_to_string(v).encode_utf16());
+                }
+            }
+            return crate::value::string_from_utf16(&out);
+        }
         let mut s = String::new();
         match &pa {
             Prim::Str(x) => s.push_str(x),
@@ -1057,6 +1093,25 @@ fn flatten_additive_chain<'a>(
 }
 
 /// Applies one `+` step of a concat chain with JavaScript `+` semantics.
+
+/// Concatenate two values as JavaScript strings, preserving unpaired surrogates.
+pub fn concat_strings(a: &Value, b: &Value) -> Value {
+    if crate::value::is_utf16_string(a) || crate::value::is_utf16_string(b) {
+        let mut out = Vec::new();
+        for v in [a, b] {
+            if let Some(u) = crate::value::value_utf16_units(v) {
+                out.extend(u);
+            } else {
+                out.extend(crate::value::js_to_string(v).encode_utf16());
+            }
+        }
+        return crate::value::string_from_utf16(&out);
+    }
+    let mut s = crate::value::js_to_string(a);
+    s.push_str(&crate::value::js_to_string(b));
+    Value::String(s)
+}
+
 pub fn concat_chain_add(acc: Value, rhs: &Value) -> Value {
     add_like_js(&acc, rhs)
 }

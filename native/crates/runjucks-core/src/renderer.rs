@@ -3315,10 +3315,12 @@ pub(crate) fn eval_to_value(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc =
-                        Value::String(crate::value::js_to_string(&eval_to_value(
-                            env, state, left, stack,
-                        )?));
+                    let left_v = eval_to_value(env, state, left, stack)?;
+                    let mut acc = if crate::value::is_utf16_string(&left_v) {
+                        left_v
+                    } else {
+                        Value::String(crate::value::js_to_string(&left_v))
+                    };
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -3338,9 +3340,7 @@ pub(crate) fn eval_to_value(
                     Ok(acc)
                 } else {
                     eval_binary_pair(env, state, stack, left, right, |a, b| {
-                        let mut s = crate::value::js_to_string(a);
-                        s.push_str(&crate::value::js_to_string(b));
-                        Ok(Value::String(s))
+                        Ok(crate::render_common::concat_strings(a, b))
                     })
                 }
             }
@@ -3760,12 +3760,19 @@ pub(crate) fn eval_to_value(
                     if member {
                         // Evaluate the receiver once. Evaluating the callee itself would
                         // run a call in the receiver (`j().concat`) and then run it again.
-                        if let Some((base, name)) =
+                        if let Some((base, attr, key_expr)) =
                             crate::js_methods::member_call_target(env, state, callee, stack)?
                         {
                             let recv = match method_base.take() {
                                 Some(v) => v,
                                 None => eval_to_value(env, state, base, stack)?,
+                            };
+                            let name = match attr {
+                                Some(name) => name,
+                                None => {
+                                    let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                                    crate::js_methods::member_key_name(&key)
+                                }
                             };
                             if let Some(result) = crate::globals::joiner_member_call(state, &recv, &name) {
                                 return Ok(result);
@@ -3786,14 +3793,21 @@ pub(crate) fn eval_to_value(
                     Expr::GetAttr { base, .. } | Expr::GetItem { base, .. } => base.as_ref(),
                     _ => callee.as_ref(),
                 };
-                Some((base, name))
+                Some((base, Some(name), None))
             } else {
                 crate::js_methods::member_call_target(env, state, callee, stack)?
             };
-            if let Some((base, name)) = member_target {
+            if let Some((base, attr, key_expr)) = member_target {
                 let recv = match method_base {
                     Some(v) => v,
                     None => eval_to_value(env, state, base, stack)?,
+                };
+                let name = match attr {
+                    Some(name) => name,
+                    None => {
+                        let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                        crate::js_methods::member_key_name(&key)
+                    }
                 };
                 let mut call_args = arg_vals;
                 crate::render_common::append_filter_kwargs(&mut call_args, kw_vals);
