@@ -21,6 +21,9 @@ pub const RJ_DATE: &str = "__runjucks_date";
 pub const RJ_TOJSON: &str = "__runjucks_tojson_ref";
 /// Converted elements of an array that defines toJSON, kept so non-dump uses stay array-like.
 pub const RJ_JSON_ARRAY: &str = "__runjucks_json_array";
+/// Names of enumerable properties inherited from the prototype (visible to lookup,
+/// loops and dictsort, but not own properties for dump, length and list).
+pub const RJ_INHERITED: &str = "__runjucks_inherited";
 
 /// Render context argument. Accepts any JS value and converts it like Nunjucks would see it.
 pub struct JsContext(pub Value);
@@ -830,9 +833,15 @@ impl Converter {
         let mut len = 0u32;
         unsafe { sys::napi_get_array_length(env, names, &mut len) };
         let mut map = Map::new();
+        let mut inherited: Vec<Value> = Vec::new();
         for i in 0..len {
             let mut k = ptr::null_mut();
             unsafe { sys::napi_get_element(env, names, i, &mut k) };
+            let mut own = true;
+            if unsafe { sys::napi_has_own_property(env, obj, k, &mut own) } != sys::Status::napi_ok {
+                unsafe { clear_exception(env) };
+                own = true;
+            }
             let mut val = ptr::null_mut();
             if unsafe { sys::napi_get_property(env, obj, k, &mut val) } != sys::Status::napi_ok {
                 return Err(Error::from_reason("Failed to read JS object property"));
@@ -850,7 +859,13 @@ impl Converter {
             } else {
                 unsafe { coerce_to_string(env, k) }.unwrap_or_default()
             };
+            if !own {
+                inherited.push(Value::String(key.clone()));
+            }
             map.insert(key, converted);
+        }
+        if !inherited.is_empty() {
+            map.insert(RJ_INHERITED.to_string(), Value::Array(inherited));
         }
         Ok(Value::Object(map))
     }

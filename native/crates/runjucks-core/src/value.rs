@@ -60,6 +60,19 @@ pub fn mark_boxed(inner: Value) -> Value {
 /// Internal marker for a JS Date passed in the render context.
 /// Shape: { "__runjucks_date": Date.prototype.toString(), "iso": toISOString() | null }.
 pub const RJ_DATE: &str = "__runjucks_date";
+/// Names of enumerable properties inherited from the prototype.
+pub const RJ_INHERITED: &str = "__runjucks_inherited";
+
+/// True when `KEY` is an inherited (not own) enumerable property of this object marker.
+pub fn is_inherited_key(v: &Value, key: &str) -> bool {
+    match v {
+        Value::Object(o) => match o.get(RJ_INHERITED) {
+            Some(Value::Array(keys)) => keys.iter().any(|k| k.as_str() == Some(key)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 /// Shape: { "__runjucks_symbol": String(symbol) }, e.g. "Symbol(s)".
 pub const RJ_SYMBOL: &str = "__runjucks_symbol";
 

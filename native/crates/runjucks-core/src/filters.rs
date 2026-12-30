@@ -128,7 +128,11 @@ pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
     match input {
         Value::String(s) => Some(s.encode_utf16().count()),
         Value::Array(a) => Some(a.len()),
-        Value::Object(o) => Some(o.keys().filter(|k| !k.starts_with("__runjucks_")).count()),
+        Value::Object(o) => Some(
+            o.keys()
+                .filter(|k| !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k))
+                .count(),
+        ),
         _ => None,
     }
 }
@@ -968,7 +972,9 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             Value::String(parts.join("&"))
         }
         Value::Object(o) => {
-            let visible = |k: &str| !k.starts_with("__runjucks_");
+            let visible = |k: &str| {
+                !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k)
+            };
             let keys: Vec<&String> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.keys().filter(|k| visible(k)).collect()
             } else {
@@ -1563,6 +1569,7 @@ fn dump_normalize(v: &Value) -> Value {
             let mut m = serde_json::Map::new();
             for (k, val) in o {
                 if k.starts_with("__runjucks_")
+                    || crate::value::is_inherited_key(v, k)
                     || is_undefined_value(val)
                     || tojson_is_undefined(val)
                     || crate::value::symbol_display(val).is_some()
@@ -1637,7 +1644,9 @@ fn filter_list(input: &Value) -> Result<Value> {
         Value::Object(o) => {
             let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.iter()
-                    .filter(|(k, _)| !k.starts_with("__runjucks_"))
+                    .filter(|(k, _)| {
+                        !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k)
+                    })
                     .map(|(k, v)| {
                         json!({
                             "key": k,
@@ -1648,7 +1657,7 @@ fn filter_list(input: &Value) -> Result<Value> {
             } else {
                 crate::render_common::js_ordered_object_keys(o)
                     .into_iter()
-                    .filter(|k| !k.starts_with("__runjucks_"))
+                    .filter(|k| !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k))
                     .map(|k| {
                         json!({
                             "key": k,

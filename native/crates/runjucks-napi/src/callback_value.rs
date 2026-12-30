@@ -80,8 +80,12 @@ const FACTORY: &str = r#"
       const re = new RegExp(v.__runjucks_regexp_pattern, typeof v.__runjucks_regexp_flags === 'string' ? v.__runjucks_regexp_flags : '');
       return copy(re, v, ['__runjucks_regexp', '__runjucks_regexp_pattern', '__runjucks_regexp_flags']);
     }
+    if (has(v, '__runjucks_inherited') && Array.isArray(v.__runjucks_inherited)) {
+      for (const k of v.__runjucks_inherited) delete v[k];
+      delete v.__runjucks_inherited;
+    }
     for (const k of Object.keys(v)) {
-      if (k === '__runjucks_tojson_ref' || k === '__runjucks_tojson' || k === '__runjucks_tojson_undefined' || k === '__runjucks_tojson_error') {
+      if (k === '__runjucks_inherited' || k === '__runjucks_tojson_ref' || k === '__runjucks_tojson' || k === '__runjucks_tojson_undefined' || k === '__runjucks_tojson_error') {
         delete v[k];
         continue;
       }
@@ -192,7 +196,7 @@ pub(crate) fn contains_markers(v: &Value) -> bool {
         Value::Object(o) => o.iter().any(|(k, child)| {
             matches!(
                 k.as_str(),
-                RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE | "__runjucks_symbol" | "__runjucks_json_array" | "__runjucks_tojson_ref"
+                RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE | "__runjucks_symbol" | "__runjucks_json_array" | "__runjucks_inherited" | "__runjucks_tojson_ref"
             ) || contains_markers(child)
         }),
         _ => false,

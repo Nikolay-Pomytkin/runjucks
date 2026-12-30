@@ -1327,3 +1327,31 @@ test('dump applies JSON symbol semantics and skips boxed-primitive extras', asyn
     assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
   }
 })
+
+test('inherited enumerable properties are not own properties for dump, length, list and callbacks', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  for (const e of [actual, expected]) e.addFilter('id', (x) => JSON.stringify(Object.keys(x)) + ':' + JSON.stringify(x))
+  const mk = () => Object.assign(Object.create({ inherited: 'prototype' }), { own: 'instance' })
+  class C { constructor() { this.own = 1 } }
+  C.prototype.inh = 2
+  for (const [t, make] of [
+    ['{{ x | dump }}', mk],
+    ['{{ x | length }}', mk],
+    ['{{ x | list | dump }}', mk],
+    ['{{ x.inherited }}', mk],
+    ['{% for k,v in x %}[{{ k }}:{{ v }}]{% endfor %}', mk],
+    ['{{ x | dictsort | dump }}', mk],
+    ['{{ "inherited" in x }}', mk],
+    ['{{ x | id }}', mk],
+    ['{{ x.nested | id }}', () => ({ nested: mk() })],
+    ['{{ x | urlencode }}', mk],
+    ['{{ x | dump }}|{{ x | length }}', () => new C()],
+    ['{% for k,v in x %}[{{ k }}:{{ v }}]{% endfor %}', () => new C()],
+    ['{{ x | dump }}', () => ({ nested: mk() })],
+  ]) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})
