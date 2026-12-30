@@ -369,6 +369,7 @@ impl Environment {
             &self.extension_tags,
             &self.extension_closing_tag_names,
         )
+        .map_err(|e| locate_in_source(e, src, &tokens, self.lexer_options()))
     }
 
     /// If `ast` is a pure static template (empty or a single `Node::Text`), returns its literal text.
@@ -673,12 +674,14 @@ impl Environment {
 
     /// Lexes and parses `src` with this environment’s extension tags (for eager-compile validation).
     pub fn validate_lex_parse(&self, src: &str) -> Result<()> {
-        let tokens = lexer::tokenize_with_options(src, self.lexer_options())?;
+        let tokens = lexer::tokenize_with_options(src, self.lexer_options())
+            .map_err(|e| locate_in_source(e, src, &[], self.lexer_options()))?;
         let _ = parser::parse_with_env(
             &tokens,
             &self.extension_tags,
             &self.extension_closing_tag_names,
-        )?;
+        )
+        .map_err(|e| locate_in_source(e, src, &tokens, self.lexer_options()))?;
         Ok(())
     }
 
@@ -924,15 +927,51 @@ impl Environment {
     }
 }
 
-/// Prefixes a load/parse error with the template name (`(name) message`) unless the message
-/// already mentions that name (e.g. `template not found: name`) or already carries a template
-/// prefix from a nested include/extends.
+/// Attaches the template name to a load/parse error (displayed as `(name) …`) unless the message
+/// already mentions that name (e.g. `template not found: name`) or the error already carries a
+/// template name / prefix from a nested include/extends.
 fn with_template_name(name: &str, err: RunjucksError) -> RunjucksError {
-    let msg = err.to_string();
-    if name.is_empty() || msg.contains(name) || msg.starts_with('(') {
+    let msg = err.raw_message();
+    if name.is_empty()
+        || msg.contains(name)
+        || msg.starts_with('(')
+        || err.template_name().is_some()
+    {
         return err;
     }
-    RunjucksError::new(format!("({name}) {msg}"))
+    err.with_template_name(name)
+}
+
+/// Resolves the line/column of a lex or parse error raised for `src`.
+///
+/// Error path only: lexer errors carry a byte offset; parser errors carry a token index, which is
+/// mapped to a byte offset by re-tokenizing `src` with token start positions recorded.
+#[cold]
+#[inline(never)]
+fn locate_in_source(
+    err: RunjucksError,
+    src: &str,
+    tokens: &[lexer::Token],
+    opts: lexer::LexerOptions,
+) -> RunjucksError {
+    if err.line().is_some() {
+        return err;
+    }
+    if let Some(offset) = err.offset() {
+        let (line, column) = crate::errors::line_col_at(src, offset);
+        return err.with_location(line, column);
+    }
+    if err.token_index().is_some() {
+        if let Ok((located_tokens, starts)) = lexer::tokenize_with_starts(src, opts) {
+            let tokens = if tokens.is_empty() {
+                located_tokens.as_slice()
+            } else {
+                tokens
+            };
+            return parser::locate_parse_error(err, src, tokens, &starts);
+        }
+    }
+    err
 }
 
 /// Prefixes a runtime render error with the template it occurred in (the innermost template on

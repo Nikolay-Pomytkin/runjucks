@@ -490,26 +490,8 @@ pub fn try_dispatch_builtin(
             Some(Ok(cycler_handle_value(id)))
         }
         "joiner" => {
-            let sep = match arg_vals.len() {
-                0 => ",".to_string(),
-                1 => {
-                    // Nunjucks: sep = sep || ',' (0, false, null, undefined and '' are falsy).
-                    let v = &arg_vals[0];
-                    let falsy = matches!(v, Value::Null)
-                        || matches!(v, Value::Bool(false))
-                        || matches!(v, Value::String(s) if s.is_empty())
-                        || matches!(v, Value::Number(n) if n.as_f64() == Some(0.0))
-                        || crate::value::is_undefined_value(v);
-                    if falsy {
-                        ",".to_string()
-                    } else {
-                        crate::value::value_to_string(v)
-                    }
-                }
-                _ => return Some(Err(RunjucksError::new("`joiner` expects 0 or 1 arguments"))),
-            };
             let id = joiners.len();
-            joiners.push(JoinerState::new(sep));
+            joiners.push(JoinerState::from_args(arg_vals));
             Some(Ok(joiner_handle_value(id)))
         }
         _ => None,
@@ -614,8 +596,12 @@ where
                 }
             }
 
+            let dynamic = crate::globals::has_dynamic_property;
             if overflow_attrs.is_empty() {
                 for &attr in inline_attrs[..inline_len].iter().rev() {
+                    if dynamic(cur) {
+                        return Ok(None);
+                    }
                     let Some(next) = step(cur, attr) else {
                         return Ok(Some(Cow::Owned(crate::value::undefined_value())));
                     };
@@ -623,6 +609,9 @@ where
                 }
             } else {
                 for &attr in overflow_attrs.iter().rev() {
+                    if dynamic(cur) {
+                        return Ok(None);
+                    }
                     let Some(next) = step(cur, attr) else {
                         return Ok(Some(Cow::Owned(crate::value::undefined_value())));
                     };

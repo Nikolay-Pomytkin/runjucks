@@ -33,13 +33,14 @@ pub fn default_globals_map() -> HashMap<String, Value> {
 }
 
 /// `true` if `v` should be considered callable (built-in function markers, user `add_global` tag).
-/// Cycler/joiner **instances** are objects, not functions — Nunjucks `typeof` would be `object`.
+/// Cyclers are objects; joiners are functions in Nunjucks.
 pub fn value_is_callable(v: &Value) -> bool {
     match v {
         Value::Object(o) => {
             o.contains_key(RJ_BUILTIN)
                 || o.contains_key(RJ_CALLABLE)
                 || o.contains_key("__runjucks_macro")
+                || parse_joiner_id(v).is_some()
         }
         _ => false,
     }
@@ -57,133 +58,115 @@ pub fn is_builtin_marker_value(v: &Value, expected: &str) -> bool {
     }
 }
 
-/// JS ToNumber for range operands.
-fn js_to_number(v: &Value) -> f64 {
-    match v {
-        Value::Null => 0.0,
-        Value::Bool(b) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
-        Value::String(st) => {
-            let t = st.trim();
-            if t.is_empty() {
-                0.0
-            } else {
-                t.parse::<f64>().unwrap_or(f64::NAN)
-            }
-        }
-        Value::Array(_) | Value::Object(_) => {
-            if crate::value::is_undefined_value(v) {
-                f64::NAN
-            } else {
-                let st = crate::value::js_to_string(v);
-                let t = st.trim();
-                if t.is_empty() {
-                    0.0
-                } else {
-                    t.parse::<f64>().unwrap_or(f64::NAN)
-                }
-            }
-        }
-    }
+/// Maximum number of elements materialized by one `range` call, preventing runaway
+/// templates from exhausting memory (for example, a non-finite bound).
+const MAX_RANGE_LEN: usize = 10_000_000;
+/// Maximum cumulative string bytes retained by one coerced `range` call.
+const MAX_RANGE_STRING_BYTES: usize = 10_000_000;
+
+fn range_error() -> RunjucksError {
+    RunjucksError::new("Invalid array length: `range` is infinite or too large")
 }
 
-fn js_is_string(v: &Value) -> bool {
-    matches!(v, Value::String(_)) || crate::value::is_marked_safe(v)
-}
-
-/// JS addition.
-fn js_add(a: &Value, b: &Value) -> Value {
-    if js_is_string(a) || js_is_string(b) {
-        return Value::String(format!(
-            "{}{}",
-            crate::value::js_to_string(a),
-            crate::value::js_to_string(b)
-        ));
-    }
-    json_num_or_nan(js_to_number(a) + js_to_number(b))
-}
-
-fn json_num_or_nan(x: f64) -> Value {
-    if x.is_finite() {
-        json_num(x)
-    } else {
-        crate::value::nonfinite_value(x).unwrap_or(Value::Null)
-    }
-}
-
-/// JS abstract relational comparison.
-fn js_lt(a: &Value, b: &Value) -> bool {
-    if let (Value::String(x), Value::String(y)) = (a, b) {
-        return x.encode_utf16().lt(y.encode_utf16());
-    }
-    js_to_number(a) < js_to_number(b)
-}
-
-fn js_gt(a: &Value, b: &Value) -> bool {
-    if let (Value::String(x), Value::String(y)) = (a, b) {
-        return x.encode_utf16().gt(y.encode_utf16());
-    }
-    js_to_number(a) > js_to_number(b)
-}
-
-fn js_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(true),
-        Value::String(st) => !st.is_empty(),
-        Value::Array(_) => true,
-        Value::Object(_) => !crate::value::is_undefined_value(v),
-    }
-}
-
-/// Nunjucks range(start, stop?, step?) - see globals.js. Extra arguments are ignored and
-/// omitted / non-numeric operands follow JavaScript coercion.
+/// Nunjucks `range(start, stop?, step?)` — see `globals.js`.
+///
+/// Non-numeric arguments follow JavaScript's addition and relational coercion rules.
 pub fn builtin_range(args: &[Value]) -> Result<Value> {
-    let undef = crate::value::undefined_value();
-    let mut start = args.first().cloned().unwrap_or_else(|| undef.clone());
-    let mut stop = args.get(1).cloned().unwrap_or_else(|| undef.clone());
-    let mut step = args.get(2).cloned().unwrap_or_else(|| undef.clone());
-    if args.len() < 2 {
-        stop = start;
-        start = json!(0);
-        step = json!(1);
-    } else if !js_truthy(&step) {
-        step = json!(1);
-    }
+    use crate::ast::CompareOp;
+    use crate::render_common::{compare_values, is_truthy, js_add, js_to_number};
+    use crate::value::{is_undefined_value, undefined_value};
+
+    let undefined = undefined_value();
+    let mut start = args.first().unwrap_or(&undefined).clone();
+    let stop_arg = args.get(1).unwrap_or(&undefined);
+    let (stop, step) = if is_undefined_value(stop_arg) {
+        let stop = std::mem::replace(&mut start, json!(0));
+        (stop, json!(1))
+    } else {
+        let step = args
+            .get(2)
+            .filter(|v| is_truthy(v))
+            .cloned()
+            .unwrap_or_else(|| json!(1));
+        (stop_arg.clone(), step)
+    };
 
     let mut out = Vec::new();
-    const LIMIT: usize = 1_000_000;
-    if js_to_number(&step) > 0.0 {
-        let mut i = start;
-        while js_lt(&i, &stop) {
-            if out.len() >= LIMIT {
-                return Err(RunjucksError::new("range produced too many values"));
+
+    // Preserve a direct numeric loop for the common case.
+    if let (Some(mut i), Some(stop), Some(step)) = (start.as_f64(), stop.as_f64(), step.as_f64()) {
+        let ascending = step > 0.0;
+        while if ascending { i < stop } else { i > stop } {
+            if out.len() >= MAX_RANGE_LEN
+                || !i.is_finite()
+                || (stop.is_infinite() && step.is_finite())
+            {
+                return Err(range_error());
             }
-            out.push(i.clone());
-            i = js_add(&i, &step);
-        }
-    } else {
-        let mut i = start;
-        while js_gt(&i, &stop) {
-            if out.len() >= LIMIT {
-                return Err(RunjucksError::new("range produced too many values"));
+            if out.len() == 0 {
+                out.push(start.clone());
+            } else {
+                out.push(json_num(i));
             }
-            out.push(i.clone());
-            i = js_add(&i, &step);
+            let next = i + step;
+            if next == i {
+                return Err(range_error());
+            }
+            i = next;
         }
+        return Ok(Value::Array(out));
+    }
+
+    let ascending = js_to_number(&step) > 0.0;
+    let mut i = start;
+    let mut string_bytes = 0usize;
+    while compare_values(
+        &i,
+        if ascending {
+            CompareOp::Lt
+        } else {
+            CompareOp::Gt
+        },
+        &stop,
+    ) {
+        if out.len() >= MAX_RANGE_LEN {
+            return Err(range_error());
+        }
+        let numeric = |v: &Value| v.is_number() || crate::value::nonfinite_kind(v).is_some();
+        if numeric(&i) && numeric(&step) && numeric(&stop) {
+            let current = js_to_number(&i);
+            let bound = js_to_number(&stop);
+            let increment = js_to_number(&step);
+            if !current.is_finite() || (bound.is_infinite() && increment.is_finite()) {
+                return Err(range_error());
+            }
+        }
+        let next = js_add(&i, &step);
+        let current_bytes = i.as_str().map_or(0, str::len);
+        let next_bytes = next.as_str().map_or(0, str::len);
+        string_bytes = string_bytes.saturating_add(current_bytes);
+        // Every retained string counts toward the budget. Also avoid continuing when the
+        // next string could not fit, although that string may simply terminate the range.
+        if string_bytes > MAX_RANGE_STRING_BYTES || next_bytes > MAX_RANGE_STRING_BYTES {
+            return Err(range_error());
+        }
+        out.push(i);
+        if next == *out.last().unwrap() {
+            return Err(range_error());
+        }
+        i = next;
     }
     Ok(Value::Array(out))
 }
 
 fn json_num(x: f64) -> Value {
-    if x.fract() == 0.0 && x >= i64::MIN as f64 && x <= i64::MAX as f64 {
+    if let Some(v) = crate::value::nonfinite_value(x) {
+        return v;
+    }
+    if x == 0.0 && x.is_sign_negative() {
+        return json!(x);
+    }
+    if x.fract() == 0.0 && x >= i64::MIN as f64 && x < i64::MAX as f64 {
         json!(x as i64)
     } else {
         json!(x)
@@ -206,41 +189,58 @@ impl CyclerState {
     /// Nunjucks `cycler(...).next()` — not `Iterator::next`.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Value {
-        if self.items.is_empty() {
-            return Value::Null;
-        }
         self.pos += 1;
         if self.pos >= self.items.len() as isize {
             self.pos = 0;
         }
-        self.items[self.pos as usize].clone()
+        self.current()
     }
 
-    /// Nunjucks cycler.current: null before the first next() / after reset().
+    /// `null` initially and after reset; otherwise the value returned by the last `next()`.
     pub fn current(&self) -> Value {
-        if self.pos < 0 || self.items.is_empty() {
+        if self.pos < 0 {
             Value::Null
         } else {
-            self.items[self.pos as usize].clone()
+            self.items
+                .get(self.pos as usize)
+                .cloned()
+                .unwrap_or_else(crate::value::undefined_value)
         }
     }
 
-    /// Nunjucks cycler.reset().
     pub fn reset(&mut self) {
         self.pos = -1;
     }
+
 }
 
 /// State for one `joiner(sep?)` instance.
 #[derive(Debug)]
 pub struct JoinerState {
     pub sep: String,
+    value: Option<Value>,
     first: bool,
 }
 
 impl JoinerState {
     pub fn new(sep: String) -> Self {
-        Self { sep, first: true }
+        Self {
+            sep,
+            value: None,
+            first: true,
+        }
+    }
+
+    /// Construct a joiner using JavaScript truthiness, preserving the original separator value.
+    pub fn from_args(args: &[Value]) -> Self {
+        match args.first() {
+            Some(v) if crate::render_common::is_truthy(v) => Self {
+                sep: crate::value::value_to_string(v),
+                value: Some(v.clone()),
+                first: true,
+            },
+            _ => Self::new(",".to_string()),
+        }
     }
 
     pub fn invoke(&mut self) -> String {
@@ -249,6 +249,18 @@ impl JoinerState {
             String::new()
         } else {
             self.sep.clone()
+        }
+    }
+
+    /// Return the separator itself, including non-string and HTML-safe values.
+    pub fn invoke_value(&mut self) -> Value {
+        if self.first {
+            self.first = false;
+            Value::String(String::new())
+        } else if let Some(v) = &self.value {
+            v.clone()
+        } else {
+            Value::String(self.sep.clone())
         }
     }
 }
@@ -279,4 +291,111 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
             .map(|x| x as usize),
         _ => None,
     }
+}
+
+pub(crate) fn has_dynamic_property(v: &Value) -> bool {
+    parse_cycler_id(v).is_some() || crate::value::is_regexp_value(v)
+}
+
+/// Resolve properties whose values live in per-render state.
+pub(crate) fn dynamic_property(
+    state: &crate::renderer::RenderState<'_>,
+    v: &Value,
+    attr: &str,
+) -> Option<Value> {
+    if let Some(id) = parse_cycler_id(v) {
+        return Some(match attr {
+            "current" => state
+                .cyclers
+                .get(id)
+                .map(CyclerState::current)
+                .unwrap_or_else(crate::value::undefined_value),
+            _ => v
+                .get(attr)
+                .cloned()
+                .unwrap_or_else(crate::value::undefined_value),
+        });
+    }
+    crate::js_regex::property(state, v, attr)
+}
+
+pub(crate) fn call_cycler(
+    state: &mut crate::renderer::RenderState<'_>,
+    id: usize,
+    method: &str,
+) -> Value {
+    match state.cyclers.get_mut(id) {
+        Some(c) if method == "reset" => {
+            c.reset();
+            crate::value::undefined_value()
+        }
+        Some(c) => c.next(),
+        None => Value::Null,
+    }
+}
+
+pub(crate) fn is_direct_joiner_call(callee: &crate::ast::Expr) -> bool {
+    matches!(callee, crate::ast::Expr::Call { callee: inner, .. }
+        if matches!(inner.as_ref(), crate::ast::Expr::Variable(n) if n == "joiner"))
+}
+
+pub(crate) fn call_joiner(
+    state: &mut crate::renderer::RenderState<'_>,
+    v: &Value,
+) -> Option<Value> {
+    parse_joiner_id(v)
+        .and_then(|id| state.joiners.get_mut(id))
+        .map(JoinerState::invoke_value)
+}
+
+/// Call a joiner stored under a property whose base was already evaluated for method dispatch.
+pub(crate) fn call_joiner_property(
+    state: &mut crate::renderer::RenderState<'_>,
+    base: &Value,
+    attr: &str,
+) -> Option<Value> {
+    if state.joiners.is_empty() {
+        return None;
+    }
+    if parse_cycler_id(base).is_some() {
+        let value = dynamic_property(state, base, attr)?;
+        return call_joiner(state, &value);
+    }
+    let value = base.as_object()?.get(attr)?;
+    call_joiner(state, value)
+}
+
+/// Resolve a dotted path through a snapshot if it crosses a cycler or regex.
+pub(crate) fn dynamic_path(
+    state: &crate::renderer::RenderState<'_>,
+    root: &Value,
+    expr: &crate::ast::Expr,
+) -> Option<Value> {
+    let mut attrs = Vec::new();
+    let mut e = expr;
+    while let crate::ast::Expr::GetAttr { base, attr } = e {
+        attrs.push(attr.as_str());
+        e = base;
+    }
+    let mut cur = root;
+    let mut owned: Option<Value> = None;
+    for attr in attrs.into_iter().rev() {
+        if let Some(v) = dynamic_property(state, cur, attr) {
+            owned = Some(v);
+        } else {
+            match cur {
+                Value::Object(o) => match o.get(attr) {
+                    Some(v) if owned.is_some() => owned = Some(v.clone()),
+                    Some(v) => {
+                        cur = v;
+                        continue;
+                    }
+                    None => return owned.map(|_| crate::value::undefined_value()),
+                },
+                _ => return owned.map(|_| crate::value::undefined_value()),
+            }
+        }
+        cur = owned.as_ref().unwrap();
+    }
+    owned
 }
