@@ -149,6 +149,11 @@ async fn render_node_into_inner(
                 } else {
                     None
                 };
+                let copied = shared_binding.is_none();
+                let alias_src = match expr {
+                    Expr::Variable(src) if shared_binding.is_some() => Some(src.clone()),
+                    _ => None,
+                };
                 let binding = match shared_binding {
                     Some(b) => b,
                     None => crate::renderer::Binding::Owned(std::sync::Arc::new(
@@ -157,6 +162,14 @@ async fn render_node_into_inner(
                 };
                 for t in targets {
                     stack.set_binding(t, binding.clone());
+                    if copied {
+                        crate::renderer::register_set_binding(env, state, stack, t, expr);
+                        crate::renderer::register_set_literal_children(env, state, stack, t, expr);
+                        crate::renderer::register_set_reverse_children(env, state, stack, t, expr);
+                    }
+                    if let Some(src) = alias_src.as_deref() {
+                        crate::renderer::register_alias_clone(stack, t, src);
+                    }
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();

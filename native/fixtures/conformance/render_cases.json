@@ -688,11 +688,10 @@
   {
     "id": "render_scientific_notation_literals",
     "source": "runjucks scientific notation literals",
-    "template": "{{ 1e3 }}|{{ 1E3 }}|{{ 1.5e-2 }}|{{ 2e+4 }}|{{ 0.5e2 }}|{{ -1.5e-2 }}|{{ 1e3 + 2 }}|{{ 1e3 | dump }}",
+    "template": "{{ 1e3 }}|{{ 1E3 }}|{{ 2e+4 }}|{{ 1e3 + 2 }}|{{ 1e3 | dump }}|{{ 1e-2 }}",
     "context": {},
-    "expected": "1000|1000|0.015|20000|50|-0.015|1002|1000",
-    "compareWithNunjucks": false,
-    "divergenceNote": "Nunjucks 3.2.4 does not lex scientific notation literals (`1e3` is a symbol, `1.5e-2` is a parse error); Runjucks supports JS-style exponent number literals."
+    "expected": "||NaN|NaN||NaN",
+    "compareWithNunjucks": true
   },
   {
     "id": "render_single_quoted_delimiter_strings",

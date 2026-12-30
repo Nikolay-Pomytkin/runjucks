@@ -276,6 +276,7 @@ pub(super) fn expr_is_pure_sync_pub(env: &Environment, e: &Expr) -> bool {
         // evaluator, which would route pure expressions straight back here, so
         // they are not treated as pure.
         Expr::GetItem { .. } => false,
+        Expr::Comma(items) => items.iter().all(|i| expr_is_pure_sync_pub(env, i)),
         Expr::Slice { start, stop, step } => [start, stop, step]
             .iter()
             .all(|b| b.as_deref().is_none_or(|b| expr_is_pure_sync_pub(env, b))),
@@ -543,17 +544,24 @@ fn eval_pure_sync(
                 let (op, rhs_e) = &rest[0];
                 if let Expr::Variable(n) = head.as_ref() {
                     let r = eval_pure_sync(env, state, rhs_e, stack)?;
-                    let left = env.resolve_variable_ref(stack, n)?;
-                    return Ok(Value::Bool(compare_values(left.as_ref(), *op, &r)));
+                    let left = env.resolve_variable_ref(stack, n)?.into_owned();
+                    return Ok(Value::Bool(crate::renderer::compare_exprs(
+                        env, state, stack, head, *op, rhs_e, &left, &r,
+                    )?));
                 }
                 let left = eval_pure_sync(env, state, head, stack)?;
                 let r = eval_pure_sync(env, state, rhs_e, stack)?;
-                return Ok(Value::Bool(compare_values(&left, *op, &r)));
+                return Ok(Value::Bool(crate::renderer::compare_exprs(
+                    env, state, stack, head, *op, rhs_e, &left, &r,
+                )?));
             }
             let mut acc = eval_pure_sync(env, state, head, stack)?;
+            let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
                 let r = eval_pure_sync(env, state, rhs_e, stack)?;
-                let ok = compare_values(&acc, *op, &r);
+                let ok =
+                    crate::renderer::compare_exprs(env, state, stack, acc_e, *op, rhs_e, &acc, &r)?;
+                acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }
             Ok(acc)
@@ -577,7 +585,7 @@ fn eval_pure_sync(
             } else if let Some(els) = else_expr {
                 eval_pure_sync(env, state, els, stack)
             } else {
-                Ok(Value::Null)
+                Ok(Value::String(String::new()))
             }
         }
         Expr::GetAttr { base, attr } => {
@@ -658,6 +666,13 @@ fn eval_pure_sync(
         Expr::GetItem { .. } | Expr::Filter { .. } => {
             unreachable!("indexing and filters are excluded by expr_is_pure_sync_pub")
         }
+        Expr::Comma(items) => {
+            let mut last = Value::Null;
+            for it in items {
+                last = eval_pure_sync(env, state, it, stack)?;
+            }
+            Ok(last)
+        }
         Expr::Slice { .. } => Err(RunjucksError::new(
             "slice expression is only valid inside the index brackets",
         )),
@@ -669,6 +684,17 @@ fn eval_pure_sync(
 /// context values (loop items bound by index, root bindings) instead of
 /// deep-cloning them into a fresh shared value.
 async fn eval_to_binding_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<crate::renderer::Binding> {
+    let binding = eval_to_binding_async_inner(env, state, e, stack).await?;
+    crate::renderer::register_binding_identity(env, state, stack, &binding, e);
+    Ok(binding)
+}
+
+async fn eval_to_binding_async_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -1022,20 +1048,27 @@ async fn eval_to_value_inner(
                 match head.as_ref() {
                     Expr::Variable(n) => {
                         let r = eval_to_value_async(env, state, rhs_e, stack).await?;
-                        let left = env.resolve_variable_ref(stack, n)?;
-                        return Ok(Value::Bool(compare_values(left.as_ref(), *op, &r)));
+                        let left = env.resolve_variable_ref(stack, n)?.into_owned();
+                        return Ok(Value::Bool(crate::renderer::compare_exprs(
+                            env, state, stack, head, *op, rhs_e, &left, &r,
+                        )?));
                     }
                     _ => {
                         let left = eval_to_value_async(env, state, head, stack).await?;
                         let r = eval_to_value_async(env, state, rhs_e, stack).await?;
-                        return Ok(Value::Bool(compare_values(&left, *op, &r)));
+                        return Ok(Value::Bool(crate::renderer::compare_exprs(
+                            env, state, stack, head, *op, rhs_e, &left, &r,
+                        )?));
                     }
                 }
             }
             let mut acc = eval_to_value_async(env, state, head, stack).await?;
+            let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
                 let r = eval_to_value_async(env, state, rhs_e, stack).await?;
-                let ok = compare_values(&acc, *op, &r);
+                let ok =
+                    crate::renderer::compare_exprs(env, state, stack, acc_e, *op, rhs_e, &acc, &r)?;
+                acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }
             Ok(acc)
@@ -1062,7 +1095,7 @@ async fn eval_to_value_inner(
             } else if let Some(els) = else_expr {
                 eval_to_value_async(env, state, els, stack).await
             } else {
-                Ok(Value::Null)
+                Ok(Value::String(String::new()))
             }
         }
         Expr::GetAttr { base, attr } => {
@@ -1170,6 +1203,13 @@ async fn eval_to_value_inner(
                 ))
             }
         },
+        Expr::Comma(items) => {
+            let mut last = Value::Null;
+            for it in items {
+                last = eval_to_value_async(env, state, it, stack).await?;
+            }
+            Ok(last)
+        }
         Expr::Slice { .. } => Err(RunjucksError::new(
             "slice expression is only valid inside `[ ]`",
         )),

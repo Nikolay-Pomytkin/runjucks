@@ -1,6 +1,8 @@
 //! Walks [`crate::ast::Node`] trees and produces output strings using an [`crate::Environment`] and JSON context.
 
-use crate::ast::{BinOp, Expr, ForVars, MacroDef, MacroParam, Node, SwitchCase, UnaryOp};
+use crate::ast::{
+    BinOp, CompareOp, Expr, ForVars, MacroDef, MacroParam, Node, SwitchCase, UnaryOp,
+};
 use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState, RJ_CALLABLE};
@@ -880,6 +882,7 @@ pub fn render_entry(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
+    let _obj_ids = ObjIdScope::enter();
     if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
         let macro_base = state.macro_scopes.len();
         let result = (|| {
@@ -1514,12 +1517,25 @@ fn render_node_into(
                 } else {
                     None
                 };
+                let copied = shared_binding.is_none();
+                let alias_src = match expr {
+                    Expr::Variable(src) if shared_binding.is_some() => Some(src.clone()),
+                    _ => None,
+                };
                 let binding = match shared_binding {
                     Some(b) => b,
                     None => Binding::Owned(Arc::new(eval_to_value(env, state, expr, stack)?)),
                 };
                 for t in targets {
                     stack.set_binding(t, binding.clone());
+                    if copied {
+                        register_set_binding(env, state, stack, t, expr);
+                        register_set_literal_children(env, state, stack, t, expr);
+                        register_set_reverse_children(env, state, stack, t, expr);
+                    }
+                    if let Some(src) = alias_src.as_deref() {
+                        register_alias_clone(stack, t, src);
+                    }
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -2013,6 +2029,7 @@ fn expr_calls_caller(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_calls_caller(base),
         Expr::GetItem { base, index } => expr_calls_caller(base) || expr_calls_caller(index),
+        Expr::Comma(items) => items.iter().any(expr_calls_caller),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_calls_caller)
                 || stop.as_deref().is_some_and(expr_calls_caller)
@@ -2220,6 +2237,7 @@ fn render_for_into(
                 for i in 0..len {
                     stack.set_loop_index(i);
                     stack.set_local_root_array_elem(x, &root, &key, i);
+                    register_loop_binding(env, state, stack, x, iter_expr, i, None);
                     render_children_into(env, state, body, stack, out)?;
                 }
                 stack.pop_loop_frame();
@@ -2250,6 +2268,7 @@ fn render_for_into(
                     for (i, item) in items.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(x, item);
+                        register_loop_binding(env, state, stack, x, iter_expr, i, None);
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();
@@ -2281,7 +2300,20 @@ fn render_for_into(
                     for (i, (k, v)) in pairs.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(&names[0], Value::String(k));
+                        let pair_key = match stack.get_ref(&names[0]) {
+                            Some(Value::String(pk)) => pk.clone(),
+                            _ => String::new(),
+                        };
                         stack.set_local(&names[1], v);
+                        register_loop_binding(
+                            env,
+                            state,
+                            stack,
+                            &names[1],
+                            iter_expr,
+                            i,
+                            Some(&pair_key),
+                        );
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();
@@ -2323,6 +2355,7 @@ fn render_for_into(
                     for i in 0..len {
                         stack.set_loop_index(i);
                         stack.set_local_array_elem(x, &arc_v, i);
+                        register_loop_binding(env, state, stack, x, iter_expr, i, None);
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();
@@ -2356,6 +2389,15 @@ fn render_for_into(
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());
+                            register_loop_binding(
+                                env,
+                                state,
+                                stack,
+                                &names[1],
+                                iter_expr,
+                                i,
+                                Some(k),
+                            );
                             render_children_into(env, state, body, stack, out)?;
                         }
                     } else {
@@ -2365,6 +2407,15 @@ fn render_for_into(
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
                             stack.set_local(&names[0], Value::String(k.to_string()));
                             stack.set_local(&names[1], v);
+                            register_loop_binding(
+                                env,
+                                state,
+                                stack,
+                                &names[1],
+                                iter_expr,
+                                i,
+                                Some(k),
+                            );
                             render_children_into(env, state, body, stack, out)?;
                         }
                     }
@@ -2557,30 +2608,46 @@ fn eval_for_output_into(
         }
         Expr::GetAttr { base, attr } => {
             if !stack.loop_stack.is_empty() {
-              if let Expr::Variable(root) = base.as_ref() {
-                if root == "loop"
-                    && !state.macro_namespaces.contains_key("loop")
-                    && !state.macro_namespace_values.contains_key("loop")
-                {
-                    if let Some((i, len)) = stack.active_loop() {
-                        use std::fmt::Write as _;
-                        match attr.as_str() {
-                            "index" => { let _ = write!(out, "{}", i + 1); }
-                            "index0" => { let _ = write!(out, "{i}"); }
-                            "first" => out.push_str(if i == 0 { "true" } else { "false" }),
-                            "last" => out.push_str(if len > 0 && i + 1 == len { "true" } else { "false" }),
-                            "length" => { let _ = write!(out, "{len}"); }
-                            "revindex" => { let _ = write!(out, "{}", len.saturating_sub(i)); }
-                            "revindex0" => { let _ = write!(out, "{}", len.saturating_sub(1).saturating_sub(i)); }
-                            // Unknown `loop` attributes are `undefined` in Nunjucks.
-                            _ => {
-                                crate::render_common::check_output_defined(env, &undefined_value())?
+                if let Expr::Variable(root) = base.as_ref() {
+                    if root == "loop"
+                        && !state.macro_namespaces.contains_key("loop")
+                        && !state.macro_namespace_values.contains_key("loop")
+                    {
+                        if let Some((i, len)) = stack.active_loop() {
+                            use std::fmt::Write as _;
+                            match attr.as_str() {
+                                "index" => {
+                                    let _ = write!(out, "{}", i + 1);
+                                }
+                                "index0" => {
+                                    let _ = write!(out, "{i}");
+                                }
+                                "first" => out.push_str(if i == 0 { "true" } else { "false" }),
+                                "last" => out.push_str(if len > 0 && i + 1 == len {
+                                    "true"
+                                } else {
+                                    "false"
+                                }),
+                                "length" => {
+                                    let _ = write!(out, "{len}");
+                                }
+                                "revindex" => {
+                                    let _ = write!(out, "{}", len.saturating_sub(i));
+                                }
+                                "revindex0" => {
+                                    let _ =
+                                        write!(out, "{}", len.saturating_sub(1).saturating_sub(i));
+                                }
+                                // Unknown `loop` attributes are `undefined` in Nunjucks.
+                                _ => crate::render_common::check_output_defined(
+                                    env,
+                                    &undefined_value(),
+                                )?,
                             }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                 }
-              }
             }
             let skip_root = |root_name: &str| {
                 state.macro_namespaces.contains_key(root_name)
@@ -2612,7 +2679,11 @@ fn eval_for_output_into(
                     }
                     if let Expr::Literal(k @ (Value::Number(_) | Value::String(_))) = index.as_ref()
                     {
-                        let item = crate::render_common::js_member_lookup_in_state(state, base_val.as_ref(), k);
+                        let item = crate::render_common::js_member_lookup_in_state(
+                            state,
+                            base_val.as_ref(),
+                            k,
+                        );
                         crate::render_common::push_output_value(env, out, &item, env.autoescape)?;
                     }
                     return Ok(());
@@ -3023,6 +3094,7 @@ fn expr_contains_call(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_contains_call(base),
         Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Comma(items) => items.iter().any(expr_contains_call),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_contains_call)
                 || stop.as_deref().is_some_and(expr_contains_call)
@@ -3268,6 +3340,17 @@ fn render_caller_call_shared_into(
 }
 
 fn eval_to_binding(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Binding> {
+    let binding = eval_to_binding_inner(env, state, e, stack)?;
+    register_binding_identity(env, state, stack, &binding, e);
+    Ok(binding)
+}
+
+fn eval_to_binding_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -3703,14 +3786,18 @@ fn eval_to_value(
         Expr::Compare { head, rest } => {
             if rest.len() == 1 {
                 let (op, rhs_e) = &rest[0];
-                return eval_binary_pair(env, state, stack, head, rhs_e, |l, r| {
-                    Ok(Value::Bool(compare_values(l, *op, r)))
-                });
+                let l = eval_to_value(env, state, head, stack)?;
+                let r = eval_to_value(env, state, rhs_e, stack)?;
+                return Ok(Value::Bool(compare_exprs(
+                    env, state, stack, head, *op, rhs_e, &l, &r,
+                )?));
             }
             let mut acc = eval_to_value(env, state, head, stack)?;
+            let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
                 let r = eval_to_value(env, state, rhs_e, stack)?;
-                let ok = compare_values(&acc, *op, &r);
+                let ok = compare_exprs(env, state, stack, acc_e, *op, rhs_e, &acc, &r)?;
+                acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }
             Ok(acc)
@@ -3725,7 +3812,7 @@ fn eval_to_value(
             } else if let Some(els) = else_expr {
                 eval_to_value(env, state, els, stack)
             } else {
-                Ok(Value::Null)
+                Ok(Value::String(String::new()))
             }
         }
         Expr::GetAttr { base, attr } => {
@@ -3818,6 +3905,13 @@ fn eval_to_value(
                 ))
             }
         },
+        Expr::Comma(items) => {
+            let mut last = Value::Null;
+            for it in items {
+                last = eval_to_value(env, state, it, stack)?;
+            }
+            Ok(last)
+        }
         Expr::Slice { .. } => Err(RunjucksError::new(
             "slice expression is only valid inside `[ ]`",
         )),
@@ -4285,5 +4379,774 @@ fn eval_to_value(
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
         }
+    }
+}
+
+/// JavaScript object identity for `==` / `===` between arrays, plain objects, SafeStrings,
+/// and regexes. Nunjucks compares those by reference, which the JSON value model does not
+/// track, so identity is recovered from the expression that produced the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ObjId {
+    Ptr(usize),
+    Fresh(u64),
+    Slot(Box<ObjId>, String),
+}
+
+thread_local! {
+    static OBJ_ID_MAP: std::cell::RefCell<AHashMap<usize, ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+    static OBJ_ID_NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn fresh_obj_id() -> ObjId {
+    ObjId::Fresh(OBJ_ID_NEXT.with(|c| {
+        let n = c.get();
+        c.set(n + 1);
+        n
+    }))
+}
+
+fn ptr_obj_id(v: &Value) -> ObjId {
+    let p = v as *const Value as usize;
+    OBJ_ID_MAP
+        .with(|m| m.borrow().get(&p).cloned())
+        .unwrap_or(ObjId::Ptr(p))
+}
+
+fn remember_obj_id(v: &Value, id: ObjId) {
+    let p = v as *const Value as usize;
+    OBJ_ID_MAP.with(|m| {
+        m.borrow_mut().insert(p, id);
+    });
+}
+
+fn is_ref_object(v: &Value) -> bool {
+    match v {
+        Value::Array(_) => true,
+        Value::Object(_) => {
+            !crate::value::is_undefined_value(v) && crate::value::nonfinite_kind(v).is_none()
+        }
+        _ => false,
+    }
+}
+
+fn dict_key_name(k: &Expr) -> Option<String> {
+    match k {
+        Expr::Variable(n) => Some(n.clone()),
+        Expr::Literal(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn literal_index(v: &Value) -> Option<usize> {
+    let f = js_to_number(v);
+    if f >= 0.0 && f.fract() == 0.0 && f < usize::MAX as f64 {
+        Some(f as usize)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn object_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<ObjId> {
+    match expr {
+        Expr::Variable(name) => {
+            if let Some(v) = stack.get_ref(name) {
+                return Ok(ptr_obj_id(v));
+            }
+            if let Some(v) = env.globals.get(name) {
+                return Ok(ptr_obj_id(v));
+            }
+            Ok(fresh_obj_id())
+        }
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => {
+            if let Expr::Comma(items) = expr.as_ref() {
+                if let Some(last) = items.last() {
+                    return object_identity(env, state, last, stack);
+                }
+            }
+            object_identity(env, state, expr, stack)
+        }
+        Expr::Comma(items) => match items.last() {
+            Some(last) => object_identity(env, state, last, stack),
+            None => Ok(fresh_obj_id()),
+        },
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            if eval_is_truthy(env, state, cond, stack)? {
+                object_identity(env, state, then_expr, stack)
+            } else if let Some(e) = else_expr {
+                object_identity(env, state, e, stack)
+            } else {
+                Ok(fresh_obj_id())
+            }
+        }
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            if eval_is_truthy(env, state, left, stack)? {
+                object_identity(env, state, right, stack)
+            } else {
+                object_identity(env, state, left, stack)
+            }
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => {
+            if eval_is_truthy(env, state, left, stack)? {
+                object_identity(env, state, left, stack)
+            } else {
+                object_identity(env, state, right, stack)
+            }
+        }
+        Expr::GetAttr { base, attr } => {
+            if let Some(v) = literal_container_member(base, attr) {
+                return object_identity(env, state, v, stack);
+            }
+            if dict_literal_of(base).is_some() || list_literal_of(base).is_some() {
+                return Ok(fresh_obj_id());
+            }
+            if let Some(id) = mapped_member_identity(env, state, stack, base, attr) {
+                return Ok(id);
+            }
+            Ok(ObjId::Slot(
+                Box::new(object_identity(env, state, base, stack)?),
+                attr.clone(),
+            ))
+        }
+        Expr::GetItem { base, index } => {
+            if matches!(index.as_ref(), Expr::Slice { .. }) {
+                return Ok(fresh_obj_id());
+            }
+            let idx_v = eval_to_value(env, state, index, stack)?;
+            if let Some(i) = literal_index(&idx_v) {
+                if let Some(el) = literal_container_member(base, &i.to_string()) {
+                    return object_identity(env, state, el, stack);
+                }
+            }
+            if list_literal_of(base).is_some() {
+                return Ok(fresh_obj_id());
+            }
+            if let Some(dict) = dict_literal_of(base) {
+                let key = crate::value::js_to_string(&idx_v);
+                for (k, v) in dict.iter().rev() {
+                    if dict_key_name(k).as_deref() == Some(key.as_str()) {
+                        return object_identity(env, state, v, stack);
+                    }
+                }
+                return Ok(fresh_obj_id());
+            }
+            if let Expr::Filter { name, input, .. } = unwrap_group(base) {
+                if name == "reverse" {
+                    let base_v = eval_to_value(env, state, input, stack)?;
+                    if let Value::Array(a) = &base_v {
+                        if let Some(i) = literal_index(&idx_v) {
+                            if i < a.len() {
+                                let orig = a.len() - 1 - i;
+                                return Ok(ObjId::Slot(
+                                    Box::new(object_identity(env, state, input, stack)?),
+                                    orig.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let key = crate::value::js_to_string(&idx_v);
+            if let Some(id) = mapped_member_identity(env, state, stack, base, &key) {
+                return Ok(id);
+            }
+            Ok(ObjId::Slot(
+                Box::new(object_identity(env, state, base, stack)?),
+                key,
+            ))
+        }
+        Expr::Filter {
+            name, input, args, ..
+        } => match name.as_str() {
+            "default" | "d" => {
+                let v = eval_to_value(env, state, input, stack)?;
+                let missing = crate::value::is_undefined_value(&v);
+                if missing {
+                    if let Some(a) = args.first() {
+                        return object_identity(env, state, a, stack);
+                    }
+                    return Ok(fresh_obj_id());
+                }
+                object_identity(env, state, input, stack)
+            }
+            "list" => {
+                let v = eval_to_value(env, state, input, stack)?;
+                if matches!(v, Value::Array(_)) {
+                    object_identity(env, state, input, stack)
+                } else {
+                    Ok(fresh_obj_id())
+                }
+            }
+            "first" => element_identity(env, state, input, stack, false),
+            "last" => element_identity(env, state, input, stack, true),
+            _ => Ok(fresh_obj_id()),
+        },
+        Expr::List(_) | Expr::Dict(_) | Expr::RegexLiteral { .. } => Ok(fresh_obj_id()),
+        _ => Ok(fresh_obj_id()),
+    }
+}
+
+fn list_literal_of(e: &Expr) -> Option<&Vec<Expr>> {
+    match e {
+        Expr::List(items) => Some(items),
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => list_literal_of(expr),
+        _ => None,
+    }
+}
+
+fn dict_literal_of(e: &Expr) -> Option<&Vec<(Expr, Expr)>> {
+    match e {
+        Expr::Dict(p) => Some(p),
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => dict_literal_of(expr),
+        _ => None,
+    }
+}
+
+fn element_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    input: &Expr,
+    stack: &mut CtxStack,
+    last: bool,
+) -> Result<ObjId> {
+    let v = eval_to_value(env, state, input, stack)?;
+    let Value::Array(a) = &v else {
+        return Ok(fresh_obj_id());
+    };
+    if a.is_empty() {
+        return Ok(fresh_obj_id());
+    }
+    let i = if last { a.len() - 1 } else { 0 };
+    if let Some(items) = list_literal_of(input) {
+        if let Some(el) = items.get(i) {
+            return object_identity(env, state, el, stack);
+        }
+    }
+    Ok(ObjId::Slot(
+        Box::new(object_identity(env, state, input, stack)?),
+        i.to_string(),
+    ))
+}
+
+/// Equality / inequality with JavaScript reference semantics for objects and arrays.
+pub(crate) fn compare_exprs(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    left_e: &Expr,
+    op: CompareOp,
+    right_e: &Expr,
+    left: &Value,
+    right: &Value,
+) -> Result<bool> {
+    if matches!(
+        op,
+        CompareOp::Eq | CompareOp::Ne | CompareOp::StrictEq | CompareOp::StrictNe
+    ) && is_ref_object(left)
+        && is_ref_object(right)
+    {
+        // SafeString vs plain object is not reference equality in the same way; keep value rules
+        // unless both are reference types. SafeString is an object, and Nunjucks compares it by
+        // reference too, so identity applies.
+        let eq = object_identity(env, state, left_e, stack)?
+            == object_identity(env, state, right_e, stack)?;
+        return Ok(if matches!(op, CompareOp::Eq | CompareOp::StrictEq) {
+            eq
+        } else {
+            !eq
+        });
+    }
+    Ok(compare_values(left, op, right))
+}
+
+thread_local! {
+    static OBJ_ID_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Clears recorded object identities at the start of a top-level render so pointers
+/// freed by an earlier render cannot be mistaken for identities in this one.
+pub(crate) struct ObjIdScope;
+
+impl ObjIdScope {
+    pub(crate) fn enter() -> Self {
+        OBJ_ID_DEPTH.with(|d| {
+            if d.get() == 0 {
+                OBJ_ID_MAP.with(|m| m.borrow_mut().clear());
+            }
+            d.set(d.get() + 1);
+        });
+        ObjIdScope
+    }
+}
+
+impl Drop for ObjIdScope {
+    fn drop(&mut self) {
+        OBJ_ID_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn unwrap_group(e: &Expr) -> &Expr {
+    match e {
+        Expr::Unary {
+            op: UnaryOp::Group,
+            expr,
+        } => unwrap_group(expr),
+        _ => e,
+    }
+}
+
+/// Records the JavaScript identity of a loop variable after it has been bound.
+pub(crate) fn register_loop_binding(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    name: &str,
+    iter_expr: &Expr,
+    index: usize,
+    key: Option<&str>,
+) {
+    let Some(bound) = stack.get_ref(name) else {
+        return;
+    };
+    if !is_ref_object(bound) {
+        return;
+    }
+    // Do not trust an address recorded earlier: a cloned loop element can reuse the
+    // address of a temporary freed earlier in this render.
+    let id = loop_element_identity(env, state, stack, iter_expr, index, key);
+    if let (Some(bound), Ok(id)) = (stack.get_ref(name), id) {
+        remember_obj_id(bound, id);
+    }
+    if key.is_none() {
+        if let Expr::List(items) = unwrap_group(iter_expr) {
+            if let Some(el) = items.get(index) {
+                if let Some(b) = stack.get_binding(name) {
+                    register_binding_identity(env, state, stack, &b, el);
+                }
+            }
+        }
+    }
+}
+
+fn loop_element_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    iter_expr: &Expr,
+    index: usize,
+    key: Option<&str>,
+) -> Result<ObjId> {
+    let iter_expr = unwrap_group(iter_expr);
+    if let Some(k) = key {
+        if let Some(id) = mapped_member_identity(env, state, stack, iter_expr, k) {
+            return Ok(id);
+        }
+        return Ok(ObjId::Slot(
+            Box::new(object_identity(env, state, iter_expr, stack)?),
+            k.to_string(),
+        ));
+    }
+    if let Expr::List(items) = iter_expr {
+        if let Some(el) = items.get(index) {
+            return object_identity(env, state, el, stack);
+        }
+    }
+    if let Expr::Filter { name, input, .. } = iter_expr {
+        if name == "reverse" {
+            let v = eval_to_value(env, state, input, stack)?;
+            if let Value::Array(a) = &v {
+                if index < a.len() {
+                    let orig = a.len() - 1 - index;
+                    return loop_element_identity(env, state, stack, input, orig, None);
+                }
+            }
+        }
+    }
+    if let Some(id) = mapped_member_identity(env, state, stack, iter_expr, &index.to_string()) {
+        return Ok(id);
+    }
+    Ok(ObjId::Slot(
+        Box::new(object_identity(env, state, iter_expr, stack)?),
+        index.to_string(),
+    ))
+}
+
+/// Records the identity of `{% set target = expr %}` when the assignment stored a copy.
+pub(crate) fn register_set_binding(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    target: &str,
+    expr: &Expr,
+) {
+    if matches!(unwrap_group(expr), Expr::Variable(_)) {
+        return;
+    }
+    let Some(bound) = stack.get_ref(target) else {
+        return;
+    };
+    if !is_ref_object(bound) {
+        return;
+    }
+    let id = object_identity(env, state, expr, stack);
+    if let (Some(bound), Ok(id)) = (stack.get_ref(target), id) {
+        remember_obj_id(bound, id);
+    }
+}
+
+/// Maps the stored elements of a container literal assigned by `{% set %}` to the
+/// identities of the expressions that produced them, so `a[0] == arr` after
+/// `{% set a = [arr] %}` compares the same reference.
+fn collect_literal_children(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    stored: &Value,
+    expr: &Expr,
+    out: &mut Vec<(usize, ObjId)>,
+) {
+    let expr = unwrap_group(expr);
+    match (stored, expr) {
+        (Value::Array(vals), Expr::List(items)) => {
+            for (v, e) in vals.iter().zip(items.iter()) {
+                if is_ref_object(v) {
+                    if let Ok(id) = object_identity(env, state, e, stack) {
+                        out.push((v as *const Value as usize, id));
+                    }
+                }
+                collect_literal_children(env, state, stack, v, e, out);
+            }
+        }
+        (Value::Object(map), Expr::Dict(pairs)) => {
+            for (k, e) in pairs {
+                let Some(name) = dict_key_name(k) else {
+                    continue;
+                };
+                let Some(v) = map.get(&name) else { continue };
+                if is_ref_object(v) {
+                    if let Ok(id) = object_identity(env, state, e, stack) {
+                        out.push((v as *const Value as usize, id));
+                    }
+                }
+                collect_literal_children(env, state, stack, v, e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn register_set_reverse_children(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    target: &str,
+    expr: &Expr,
+) {
+    let Some(b) = stack.get_binding(target) else {
+        return;
+    };
+    register_reverse_children(env, state, stack, &b, expr);
+}
+
+pub(crate) fn register_set_literal_children(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    target: &str,
+    expr: &Expr,
+) {
+    if !matches!(unwrap_group(expr), Expr::List(_) | Expr::Dict(_)) {
+        return;
+    }
+    let Some(bound) = stack.get_ref(target) else {
+        return;
+    };
+    if !matches!(bound, Value::Array(_) | Value::Object(_)) {
+        return;
+    }
+    // The binding is only read while identities are computed; record them afterwards.
+    let mut found = Vec::new();
+    let snapshot = bound.clone();
+    collect_literal_children(env, state, stack, &snapshot, expr, &mut found);
+    // The snapshot has its own addresses; translate positions onto the stored value.
+    let Some(bound) = stack.get_ref(target) else {
+        return;
+    };
+    let mut mapped = Vec::new();
+    remap_literal_children(bound, &snapshot, expr, &found, &mut mapped);
+    found = mapped;
+    for (p, id) in found {
+        OBJ_ID_MAP.with(|m| {
+            m.borrow_mut().insert(p, id);
+        });
+    }
+}
+
+fn remap_literal_children(
+    stored: &Value,
+    snapshot: &Value,
+    expr: &Expr,
+    found: &[(usize, ObjId)],
+    out: &mut Vec<(usize, ObjId)>,
+) {
+    let expr = unwrap_group(expr);
+    match (stored, snapshot, expr) {
+        (Value::Array(vals), Value::Array(snaps), Expr::List(items)) => {
+            for ((v, sv), e) in vals.iter().zip(snaps.iter()).zip(items.iter()) {
+                let sp = sv as *const Value as usize;
+                if let Some((_, id)) = found.iter().find(|(p, _)| *p == sp) {
+                    out.push((v as *const Value as usize, id.clone()));
+                }
+                remap_literal_children(v, sv, e, found, out);
+            }
+        }
+        (Value::Object(map), Value::Object(smap), Expr::Dict(pairs)) => {
+            for (k, e) in pairs {
+                let Some(name) = dict_key_name(k) else {
+                    continue;
+                };
+                let (Some(v), Some(sv)) = (map.get(&name), smap.get(&name)) else {
+                    continue;
+                };
+                let sp = sv as *const Value as usize;
+                if let Some((_, id)) = found.iter().find(|(p, _)| *p == sp) {
+                    out.push((v as *const Value as usize, id.clone()));
+                }
+                remap_literal_children(v, sv, e, found, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mapped_ptr_id(v: &Value) -> Option<ObjId> {
+    let p = v as *const Value as usize;
+    OBJ_ID_MAP.with(|m| m.borrow().get(&p).cloned())
+}
+
+fn stored_member<'a>(base: &'a Value, key: &str) -> Option<&'a Value> {
+    match base {
+        Value::Array(a) => {
+            let i: usize = key.parse().ok()?;
+            a.get(i)
+        }
+        Value::Object(m) => m.get(key),
+        _ => None,
+    }
+}
+
+/// Stored value of an expression, borrowed from the context when possible so that
+/// recorded member identities (keyed by address) remain visible.
+fn stored_expr_ref<'a>(
+    env: &'a Environment,
+    stack: &'a CtxStack,
+    expr: &Expr,
+) -> Option<&'a Value> {
+    match unwrap_group(expr) {
+        Expr::Variable(name) => stack.get_ref(name).or_else(|| env.globals.get(name)),
+        Expr::GetAttr { base, attr } => stored_member(stored_expr_ref(env, stack, base)?, attr),
+        Expr::GetItem { base, index } => {
+            let key = match unwrap_group(index) {
+                Expr::Literal(v) => crate::value::js_to_string(v),
+                Expr::Variable(n) => {
+                    let v = stack.get_ref(n).or_else(|| env.globals.get(n))?;
+                    crate::value::js_to_string(v)
+                }
+                _ => return None,
+            };
+            stored_member(stored_expr_ref(env, stack, base)?, &key)
+        }
+        _ => None,
+    }
+}
+
+/// Identity recorded for a member stored inside a container, without cloning it.
+fn mapped_member_identity(
+    env: &Environment,
+    _state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    base: &Expr,
+    key: &str,
+) -> Option<ObjId> {
+    let container = stored_expr_ref(env, stack, base)?;
+    mapped_ptr_id(stored_member(container, key)?)
+}
+
+/// Expression that produced a member when the container is a literal, possibly
+/// reached through further literal lookups (`{k: [arr]}.k`).
+fn literal_container_member<'a>(container: &'a Expr, key: &str) -> Option<&'a Expr> {
+    match unwrap_group(container) {
+        Expr::List(items) => {
+            let i: usize = key.parse().ok()?;
+            items.get(i)
+        }
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| dict_key_name(k).as_deref() == Some(key))
+            .map(|(_, v)| v),
+        Expr::GetAttr { base, attr } => {
+            let inner = literal_container_member(base, attr)?;
+            literal_container_member(inner, key)
+        }
+        Expr::GetItem { base, index } => {
+            let k = match unwrap_group(index) {
+                Expr::Literal(v) => crate::value::js_to_string(v),
+                _ => return None,
+            };
+            let inner = literal_container_member(base, &k)?;
+            literal_container_member(inner, key)
+        }
+        _ => None,
+    }
+}
+
+/// Records identity for a value held by `binding` as if it were produced by `expr`,
+/// including members of container literals.
+pub(crate) fn register_binding_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    binding: &Binding,
+    expr: &Expr,
+) {
+    let v = binding.as_value();
+    if is_ref_object(v) && !matches!(unwrap_group(expr), Expr::Variable(_)) {
+        if let Ok(id) = object_identity(env, state, expr, stack) {
+            remember_obj_id(binding.as_value(), id);
+        }
+    }
+    if !matches!(unwrap_group(expr), Expr::List(_) | Expr::Dict(_)) {
+        return;
+    }
+    let v = binding.as_value();
+    if !matches!(v, Value::Array(_) | Value::Object(_)) {
+        return;
+    }
+    let snapshot = v.clone();
+    let mut found = Vec::new();
+    collect_literal_children(env, state, stack, &snapshot, expr, &mut found);
+    let v = binding.as_value();
+    let mut mapped = Vec::new();
+    remap_literal_children(v, &snapshot, expr, &found, &mut mapped);
+    for (p, id) in mapped {
+        OBJ_ID_MAP.with(|m| {
+            m.borrow_mut().insert(p, id);
+        });
+    }
+}
+
+/// Records identities of elements inside a reversed array stored in `binding`.
+fn register_reverse_children(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    binding: &Binding,
+    expr: &Expr,
+) {
+    let Expr::Filter { name, input, .. } = unwrap_group(expr) else {
+        return;
+    };
+    if name != "reverse" {
+        return;
+    }
+    let Value::Array(vals) = binding.as_value() else {
+        return;
+    };
+    let len = vals.len();
+    let snapshot: Vec<bool> = vals.iter().map(is_ref_object).collect();
+    let mut ids = Vec::new();
+    for (i, is_obj) in snapshot.iter().enumerate() {
+        if !is_obj {
+            continue;
+        }
+        let orig = len - 1 - i;
+        if let Ok(id) = loop_element_identity(env, state, stack, input, orig, None) {
+            ids.push((i, id));
+        }
+    }
+    let Value::Array(vals) = binding.as_value() else {
+        return;
+    };
+    for (i, id) in ids {
+        if let Some(v) = vals.get(i) {
+            remember_obj_id(v, id);
+        }
+    }
+}
+
+/// Copies identities recorded on members of `src` onto the members of `dst`,
+/// which holds a clone of the same container.
+fn copy_member_ids(src: &Value, dst: &Value) {
+    match (src, dst) {
+        (Value::Array(a), Value::Array(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                if let Some(id) = mapped_ptr_id(x) {
+                    remember_obj_id(y, id);
+                }
+                copy_member_ids(x, y);
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, x) in a.iter() {
+                let Some(y) = b.get(k) else { continue };
+                if let Some(id) = mapped_ptr_id(x) {
+                    remember_obj_id(y, id);
+                }
+                copy_member_ids(x, y);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `{% set target = source %}` normally shares the binding, but assigning over a root
+/// context key stores a clone. Record the source identity (and member identities) on
+/// that clone so alias comparisons still see the same reference.
+pub(crate) fn register_alias_clone(stack: &mut CtxStack, target: &str, source: &str) {
+    let Some(src) = stack.get_ref(source) else {
+        return;
+    };
+    let src_ptr = src as *const Value;
+    let src_id = ptr_obj_id(src);
+    let Some(dst) = stack.get_ref(target) else {
+        return;
+    };
+    let dst_ptr = dst as *const Value;
+    if std::ptr::eq(src_ptr, dst_ptr) {
+        return;
+    }
+    if is_ref_object(dst) {
+        remember_obj_id(dst, src_id);
+    }
+    // Both pointers refer to values stored in `stack`, which is only read here.
+    unsafe {
+        copy_member_ids(&*src_ptr, &*dst_ptr);
     }
 }

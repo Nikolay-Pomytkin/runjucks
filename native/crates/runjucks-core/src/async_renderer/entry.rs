@@ -28,6 +28,7 @@ pub async fn render_entry_async(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
+    let _obj_ids = crate::renderer::ObjIdScope::enter();
     if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
         let macro_base = state.macro_scopes.len();
         let result = async {
@@ -37,7 +38,10 @@ pub async fn render_entry_async(
                     if matches!(child, Node::Extends { .. }) {
                         if parent_value.is_none() {
                             let value = super::eval::eval_to_value_async(
-                                env, state, &parent_expr, ctx_stack,
+                                env,
+                                state,
+                                &parent_expr,
+                                ctx_stack,
                             )
                             .await?;
                             parent_value = Some(crate::value::value_to_string(&value));

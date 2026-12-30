@@ -45,6 +45,7 @@ fn expr_calls_caller(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_calls_caller(base),
         Expr::GetItem { base, index } => expr_calls_caller(base) || expr_calls_caller(index),
+        Expr::Comma(items) => items.iter().any(expr_calls_caller),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_calls_caller)
                 || stop.as_deref().is_some_and(expr_calls_caller)
@@ -87,6 +88,7 @@ fn expr_contains_call(expr: &Expr) -> bool {
         }
         Expr::GetAttr { base, .. } => expr_contains_call(base),
         Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Comma(items) => items.iter().any(expr_contains_call),
         Expr::Slice { start, stop, step } => {
             start.as_deref().is_some_and(expr_contains_call)
                 || stop.as_deref().is_some_and(expr_contains_call)

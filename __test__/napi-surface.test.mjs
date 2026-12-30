@@ -156,7 +156,8 @@ test('lone UTF-16 surrogates in context strings render as U+FFFD on every conver
   // Valid surrogate pairs are preserved.
   assert.equal(env.renderString('{{ s }}', { s: '😀', extra: {} }), '😀')
   // A literal backslash followed by "ud800" is text, not an escape.
-  assert.equal(env.renderString('{{ s }}', { s: '\\ud800', extra: {} }), '\\ud800')
+  // Nunjucks autoescape encodes backslash as `&#92;`.
+  assert.equal(env.renderString('{{ s }}', { s: '\\ud800', extra: {} }), '&#92;ud800')
   // Lone surrogate in a property key.
   const keyed = { ['\ud800']: 'v', extra: {} }
   assert.equal(env.renderString("{{ '\ufffd' in ctx }}", { ctx: keyed }), 'true')

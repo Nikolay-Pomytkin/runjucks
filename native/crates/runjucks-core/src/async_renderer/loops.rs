@@ -48,6 +48,9 @@ pub(super) async fn render_for_async_into(
                 for i in 0..len {
                     stack.set_loop_index(i);
                     stack.set_local_root_array_elem(x, &root, &key, i);
+                    crate::renderer::register_loop_binding(
+                        env, state, stack, x, iter_expr, i, None,
+                    );
                     render_children_into_async(env, state, body, stack, out).await?;
                 }
                 stack.pop_loop_frame();
@@ -79,6 +82,9 @@ pub(super) async fn render_for_async_into(
                     for (i, item) in items.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(x, item);
+                        crate::renderer::register_loop_binding(
+                            env, state, stack, x, iter_expr, i, None,
+                        );
                         render_children_into_async(env, state, body, stack, out).await?;
                     }
                     stack.pop_loop_frame();
@@ -110,7 +116,20 @@ pub(super) async fn render_for_async_into(
                     for (i, (k, v)) in pairs.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(&names[0], Value::String(k));
+                        let pair_key = match stack.get_ref(&names[0]) {
+                            Some(Value::String(pk)) => pk.clone(),
+                            _ => String::new(),
+                        };
                         stack.set_local(&names[1], v);
+                        crate::renderer::register_loop_binding(
+                            env,
+                            state,
+                            stack,
+                            &names[1],
+                            iter_expr,
+                            i,
+                            Some(&pair_key),
+                        );
                         render_children_into_async(env, state, body, stack, out).await?;
                     }
                     stack.pop_loop_frame();
@@ -154,6 +173,9 @@ pub(super) async fn render_for_async_into(
                     for i in 0..len {
                         stack.set_loop_index(i);
                         stack.set_local_array_elem(x, &arc_v, i);
+                        crate::renderer::register_loop_binding(
+                            env, state, stack, x, iter_expr, i, None,
+                        );
                         render_children_into_async(env, state, body, stack, out).await?;
                     }
                     stack.pop_loop_frame();
@@ -187,6 +209,15 @@ pub(super) async fn render_for_async_into(
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());
+                            crate::renderer::register_loop_binding(
+                                env,
+                                state,
+                                stack,
+                                &names[1],
+                                iter_expr,
+                                i,
+                                Some(k),
+                            );
                             render_children_into_async(env, state, body, stack, out).await?;
                         }
                     } else {
@@ -196,6 +227,15 @@ pub(super) async fn render_for_async_into(
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
                             stack.set_local(&names[0], Value::String(k.to_string()));
                             stack.set_local(&names[1], v);
+                            crate::renderer::register_loop_binding(
+                                env,
+                                state,
+                                stack,
+                                &names[1],
+                                iter_expr,
+                                i,
+                                Some(k),
+                            );
                             render_children_into_async(env, state, body, stack, out).await?;
                         }
                     }

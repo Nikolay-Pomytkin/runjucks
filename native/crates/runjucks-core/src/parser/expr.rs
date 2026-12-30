@@ -541,7 +541,7 @@ fn parse_postfix(input: &str, mut node: Expr) -> IResult<&str, Expr> {
     loop {
         let r = trim_start(rest);
         if let Some(r2) = r.strip_prefix('.') {
-            let (r3, attr) = parse_identifier(trim_start(r2))?;
+            let (r3, attr) = parse_lookup_name(trim_start(r2))?;
             node = Expr::GetAttr {
                 base: Box::new(node),
                 attr,
@@ -608,7 +608,7 @@ fn parse_dict_literal(input: &str) -> IResult<&str, Expr> {
     }
     let mut pairs = Vec::new();
     loop {
-        let (r, k) = parse_inline_if(rest)?;
+        let (r, k) = parse_dict_key(rest)?;
         let r = trim_start(r);
         let r = r.strip_prefix(':').ok_or_else(|| {
             nom::Err::Failure(nom::error::Error::new(r, nom::error::ErrorKind::Tag))
@@ -640,26 +640,190 @@ fn is_additive_chain(e: &Expr) -> bool {
     }
 }
 
+/// Nunjucks lexer whitespace inside code.
+fn is_nj_ws(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\t' | '\r' | '\u{a0}')
+}
+
+/// Nunjucks `delimChars`.
+fn is_nj_delim(c: char) -> bool {
+    matches!(
+        c,
+        '(' | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '%'
+            | '*'
+            | '-'
+            | '+'
+            | '~'
+            | '/'
+            | '#'
+            | ','
+            | ':'
+            | '|'
+            | '.'
+            | '<'
+            | '>'
+            | '='
+            | '!'
+    )
+}
+
+enum Word<'a> {
+    Int(&'a str),
+    Float(String),
+    Bool(bool),
+    None,
+    Symbol(&'a str),
+}
+
+/// Reads one Nunjucks code token that is not a string, regex, or delimiter.
+///
+/// The lexer extracts until whitespace or a delimiter, then classifies the text: a run of
+/// ASCII digits is an int, and if `.` follows it becomes a float (fraction digits optional);
+/// `true`/`false`/`none`/`null` are literals; anything else, including `1e5`, `0x10`, `$a`,
+/// is a symbol.
+fn parse_word(input: &str) -> IResult<&str, Word<'_>> {
+    let input = input.trim_start_matches(is_nj_ws);
+    let end = input
+        .char_indices()
+        .find(|(_, c)| is_nj_ws(*c) || is_nj_delim(*c))
+        .map(|(i, _)| i)
+        .unwrap_or(input.len());
+    if end == 0 {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+    let word = &input[..end];
+    let rest = &input[end..];
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let lit = format!("{word}.{}", &after_dot[..frac_len]);
+            return Ok((&after_dot[frac_len..], Word::Float(lit)));
+        }
+        return Ok((rest, Word::Int(word)));
+    }
+    Ok((
+        rest,
+        match word {
+            "true" => Word::Bool(true),
+            "false" => Word::Bool(false),
+            "none" | "null" => Word::None,
+            _ => Word::Symbol(word),
+        },
+    ))
+}
+
+fn number_literal(x: f64) -> Value {
+    if !x.is_finite() {
+        return crate::value::nonfinite_value(x).unwrap_or(Value::Null);
+    }
+    if x.fract() == 0.0
+        && !(x == 0.0 && x.is_sign_negative())
+        && x >= i64::MIN as f64
+        && x < i64::MAX as f64
+    {
+        return json!(x as i64);
+    }
+    json!(x)
+}
+
+fn word_to_expr(word: Word<'_>) -> Expr {
+    match word {
+        // `parseInt(tok, 10)` / `parseFloat` produce doubles, so integer literals beyond
+        // 2^53 round to the nearest representable value.
+        Word::Int(s) => Expr::Literal(number_literal(s.parse::<f64>().unwrap_or(f64::NAN))),
+        Word::Float(s) => Expr::Literal(number_literal(s.parse::<f64>().unwrap_or(f64::NAN))),
+        Word::Bool(b) => Expr::Literal(json!(b)),
+        Word::None => Expr::Literal(Value::Null),
+        Word::Symbol(s) => Expr::Variable(s.to_string()),
+    }
+}
+
+/// Name after `.` in a lookup: must be a symbol token, not a number or `true`/`false`/`none`/`null`.
+fn parse_lookup_name(input: &str) -> IResult<&str, String> {
+    let (rest, word) = parse_word(input)?;
+    match word {
+        Word::Symbol(s) => Ok((rest, s.to_string())),
+        _ => Err(nom::Err::Failure(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        ))),
+    }
+}
+
+/// Dict literal key: Nunjucks parses a primary (with postfix) but compiles only string
+/// literals and symbol names.
+fn parse_dict_key(input: &str) -> IResult<&str, Expr> {
+    let input = trim_start(input);
+    if let Ok((rest, v)) = parse_string(input) {
+        return Ok((rest, Expr::Literal(json!(v))));
+    }
+    let (rest, name) = parse_lookup_name(input)?;
+    // Postfix after the key (`a.b`, `a[0]`, `a()`) makes the key a lookup/call, which
+    // Nunjucks rejects at compile time.
+    let after = trim_start(rest);
+    if after.starts_with('.') || after.starts_with('[') || after.starts_with('(') {
+        return Err(nom::Err::Failure(nom::error::Error::new(
+            rest,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
+    Ok((rest, Expr::Variable(name)))
+}
+
 fn parse_atom(input: &str) -> IResult<&str, Expr> {
     let input = trim_start(input);
     if let Some(after) = input.strip_prefix('(') {
-        let (rest, e) = parse_inline_if(after)?;
-        let rest = trim_start(rest);
-        let r = rest.strip_prefix(')').ok_or_else(|| {
-            nom::Err::Failure(nom::error::Error::new(rest, nom::error::ErrorKind::Tag))
-        })?;
-        // Keep parentheses around `+`/`-` chains: Nunjucks compiles `~` to `+ "" +` without
-        // parentheses, so `(1 + 2)` must stay distinguishable from `1 + 2` (see
-        // [`UnaryOp::Group`]).
-        let e = if is_additive_chain(&e) {
-            Expr::Unary {
-                op: UnaryOp::Group,
-                expr: Box::new(e),
+        // Nunjucks parenthesized groups are aggregates: `(a, b)` compiles to the JavaScript
+        // comma operator and yields the last element. `()` and trailing commas are errors.
+        let mut items = Vec::new();
+        let mut rest = after;
+        if trim_start(rest).starts_with(')') {
+            return Err(nom::Err::Failure(nom::error::Error::new(
+                rest,
+                nom::error::ErrorKind::Tag,
+            )));
+        }
+        loop {
+            let (r, e) = parse_inline_if(rest)?;
+            items.push(e);
+            let r = trim_start(r);
+            if let Some(r2) = r.strip_prefix(',') {
+                let r2 = trim_start(r2);
+                if r2.starts_with(')') {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        r2,
+                        nom::error::ErrorKind::Tag,
+                    )));
+                }
+                rest = r2;
+                continue;
             }
-        } else {
-            e
-        };
-        return Ok((r, e));
+            let r = r.strip_prefix(')').ok_or_else(|| {
+                nom::Err::Failure(nom::error::Error::new(r, nom::error::ErrorKind::Tag))
+            })?;
+            // Always keep parentheses: Nunjucks emits them, so `(1 == 2) < 3` must stay
+            // isolated from JavaScript precedence reassociation (see [`UnaryOp::Group`]).
+            let e = if items.len() == 1 {
+                items.pop().unwrap()
+            } else {
+                Expr::Comma(items)
+            };
+            return Ok((
+                r,
+                Expr::Unary {
+                    op: UnaryOp::Group,
+                    expr: Box::new(e),
+                },
+            ));
+        }
     }
     if input.starts_with('[') {
         return parse_list_literal(input);
@@ -670,12 +834,6 @@ fn parse_atom(input: &str) -> IResult<&str, Expr> {
     if let Ok((rest, v)) = parse_string(input) {
         return Ok((rest, Expr::Literal(json!(v))));
     }
-    if let Ok((rest, v)) = parse_bool_or_none(input) {
-        return Ok((rest, Expr::Literal(v)));
-    }
-    if let Ok((rest, v)) = parse_number(input) {
-        return Ok((rest, Expr::Literal(v)));
-    }
     match parse_regex_literal(input) {
         Ok((rest, rx)) => return Ok((rest, rx)),
         Err(nom::Err::Failure(e)) if e.code == nom::error::ErrorKind::Verify => {
@@ -683,8 +841,8 @@ fn parse_atom(input: &str) -> IResult<&str, Expr> {
         }
         Err(_) => {}
     }
-    let (rest, name) = parse_identifier(input)?;
-    Ok((rest, Expr::Variable(name)))
+    let (rest, word) = parse_word(input)?;
+    Ok((rest, word_to_expr(word)))
 }
 
 /// `r/pattern/flags` — see [Nunjucks lexer](https://github.com/mozilla/nunjucks/blob/master/nunjucks/src/lexer.js).
@@ -766,14 +924,6 @@ fn parse_filter_chain(input: &str, mut node: Expr) -> IResult<&str, Expr> {
 
 fn parse_unary_no_filters(input: &str) -> IResult<&str, Expr> {
     let t = trim_start(input);
-    if t.starts_with('-')
-        && t.as_bytes()
-            .get(1)
-            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
-    {
-        let (rest, v) = parse_number(t)?;
-        return Ok((rest, Expr::Literal(v)));
-    }
     if let Some(rest) = t.strip_prefix('-') {
         let (rest, e) = parse_unary_no_filters(rest)?;
         return Ok((
@@ -1312,6 +1462,10 @@ fn try_parse_simple_path(s: &str) -> Option<Expr> {
         while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
             j += 1;
         }
+        // `a.true` / `a.null` are syntax errors in Nunjucks (those are literal tokens).
+        if matches!(&s[start..j], "true" | "false" | "none" | "null") {
+            return None;
+        }
         let base = node
             .take()
             .unwrap_or_else(|| Expr::Variable(head.to_string()));
@@ -1321,6 +1475,505 @@ fn try_parse_simple_path(s: &str) -> Option<Expr> {
         });
         i = j;
     }
+}
+
+/// JavaScript binary operators as emitted by the Nunjucks compiler (which prints binary
+/// operators without parentheses, so the compiled JavaScript precedence applies).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsBin {
+    Or,
+    And,
+    Eq,
+    StrictEq,
+    Ne,
+    StrictNe,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+impl JsBin {
+    fn prec(self) -> u8 {
+        match self {
+            JsBin::Or => 1,
+            JsBin::And => 2,
+            JsBin::Eq | JsBin::StrictEq | JsBin::Ne | JsBin::StrictNe => 3,
+            JsBin::Lt | JsBin::Gt | JsBin::Le | JsBin::Ge => 4,
+            JsBin::Add | JsBin::Sub => 5,
+            JsBin::Mul | JsBin::Div | JsBin::Mod => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum JsUn {
+    Neg,
+    Pos,
+    Not,
+}
+
+enum Tok {
+    Atom(Expr),
+    Bin(JsBin),
+    Un(JsUn),
+}
+
+fn compare_js(op: CompareOp) -> JsBin {
+    match op {
+        CompareOp::Eq => JsBin::Eq,
+        CompareOp::StrictEq => JsBin::StrictEq,
+        CompareOp::Ne => JsBin::Ne,
+        CompareOp::StrictNe => JsBin::StrictNe,
+        CompareOp::Lt => JsBin::Lt,
+        CompareOp::Gt => JsBin::Gt,
+        CompareOp::Le => JsBin::Le,
+        CompareOp::Ge => JsBin::Ge,
+    }
+}
+
+fn boxed(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
+
+/// Rewrites children of an isolated construct (one whose compiled form is delimited).
+fn rewrite_isolated(e: Expr) -> Result<Expr> {
+    Ok(match e {
+        Expr::Unary { op, expr } => Expr::Unary {
+            op,
+            expr: boxed(rewrite_js_precedence(*expr)?),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op,
+            left: boxed(rewrite_js_precedence(*left)?),
+            right: boxed(rewrite_js_precedence(*right)?),
+        },
+        Expr::Compare { head, rest } => Expr::Compare {
+            head: boxed(rewrite_js_precedence(*head)?),
+            rest: rest
+                .into_iter()
+                .map(|(op, e)| Ok((op, rewrite_js_precedence(e)?)))
+                .collect::<Result<Vec<_>>>()?,
+        },
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr::InlineIf {
+            cond: boxed(rewrite_js_precedence(*cond)?),
+            then_expr: boxed(rewrite_js_precedence(*then_expr)?),
+            else_expr: match else_expr {
+                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
+                None => None,
+            },
+        },
+        Expr::List(items) => Expr::List(
+            items
+                .into_iter()
+                .map(rewrite_js_precedence)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Expr::Comma(items) => Expr::Comma(
+            items
+                .into_iter()
+                .map(rewrite_js_precedence)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Expr::Dict(pairs) => Expr::Dict(
+            pairs
+                .into_iter()
+                .map(|(k, v)| Ok((rewrite_js_precedence(k)?, rewrite_js_precedence(v)?)))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Expr::GetAttr { base, attr } => Expr::GetAttr {
+            base: boxed(rewrite_js_precedence(*base)?),
+            attr,
+        },
+        Expr::GetItem { base, index } => Expr::GetItem {
+            base: boxed(rewrite_js_precedence(*base)?),
+            index: boxed(rewrite_js_precedence(*index)?),
+        },
+        Expr::Slice { start, stop, step } => Expr::Slice {
+            start: match start {
+                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
+                None => None,
+            },
+            stop: match stop {
+                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
+                None => None,
+            },
+            step: match step {
+                Some(e) => Some(boxed(rewrite_js_precedence(*e)?)),
+                None => None,
+            },
+        },
+        Expr::Call {
+            callee,
+            args,
+            kwargs,
+        } => Expr::Call {
+            callee: boxed(rewrite_js_precedence(*callee)?),
+            args: args
+                .into_iter()
+                .map(rewrite_js_precedence)
+                .collect::<Result<Vec<_>>>()?,
+            kwargs: kwargs
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_js_precedence(v)?)))
+                .collect::<Result<Vec<_>>>()?,
+        },
+        Expr::Filter {
+            name,
+            input,
+            args,
+            kwargs,
+        } => Expr::Filter {
+            name,
+            input: boxed(rewrite_js_precedence(*input)?),
+            args: args
+                .into_iter()
+                .map(rewrite_js_precedence)
+                .collect::<Result<Vec<_>>>()?,
+            kwargs: kwargs
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_js_precedence(v)?)))
+                .collect::<Result<Vec<_>>>()?,
+        },
+        other => other,
+    })
+}
+
+fn flatten(e: Expr, out: &mut Vec<Tok>) -> Result<()> {
+    match e {
+        Expr::Binary { op, left, right } => match op {
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::And
+            | BinOp::Or => {
+                flatten(*left, out)?;
+                out.push(Tok::Bin(match op {
+                    BinOp::Add => JsBin::Add,
+                    BinOp::Sub => JsBin::Sub,
+                    BinOp::Mul => JsBin::Mul,
+                    BinOp::Div => JsBin::Div,
+                    BinOp::Mod => JsBin::Mod,
+                    BinOp::And => JsBin::And,
+                    _ => JsBin::Or,
+                }));
+                flatten(*right, out)
+            }
+            BinOp::Concat => {
+                flatten(*left, out)?;
+                out.push(Tok::Bin(JsBin::Add));
+                out.push(Tok::Atom(Expr::Literal(Value::String(String::new()))));
+                out.push(Tok::Bin(JsBin::Add));
+                flatten(*right, out)
+            }
+            BinOp::FloorDiv => {
+                let mut inner = Vec::new();
+                flatten(*left, &mut inner)?;
+                inner.push(Tok::Bin(JsBin::Div));
+                flatten(*right, &mut inner)?;
+                let interior = parse_js(&inner, &mut 0, 0)?;
+                out.push(Tok::Atom(Expr::Binary {
+                    op: BinOp::FloorDiv,
+                    left: boxed(interior),
+                    right: boxed(Expr::Literal(json!(1))),
+                }));
+                Ok(())
+            }
+            BinOp::Pow | BinOp::In | BinOp::Is => {
+                out.push(Tok::Atom(rewrite_isolated(Expr::Binary {
+                    op,
+                    left,
+                    right,
+                })?));
+                Ok(())
+            }
+        },
+        Expr::Compare { head, rest } => {
+            flatten(*head, out)?;
+            for (op, rhs) in rest {
+                out.push(Tok::Bin(compare_js(op)));
+                flatten(rhs, out)?;
+            }
+            Ok(())
+        }
+        Expr::Unary { op, expr } => match op {
+            UnaryOp::Neg => {
+                out.push(Tok::Un(JsUn::Neg));
+                flatten(*expr, out)
+            }
+            UnaryOp::Pos => {
+                out.push(Tok::Un(JsUn::Pos));
+                flatten(*expr, out)
+            }
+            UnaryOp::Not => {
+                out.push(Tok::Un(JsUn::Not));
+                flatten(*expr, out)
+            }
+            UnaryOp::Group => {
+                out.push(Tok::Atom(rewrite_isolated(Expr::Unary { op, expr })?));
+                Ok(())
+            }
+        },
+        other => {
+            out.push(Tok::Atom(rewrite_isolated(other)?));
+            Ok(())
+        }
+    }
+}
+
+fn parse_js(toks: &[Tok], pos: &mut usize, min_prec: u8) -> Result<Expr> {
+    let mut left = parse_js_unary(toks, pos)?;
+    while let Some(Tok::Bin(op)) = toks.get(*pos) {
+        let op = *op;
+        if op.prec() < min_prec {
+            break;
+        }
+        *pos += 1;
+        let right = parse_js(toks, pos, op.prec() + 1)?;
+        left = combine_js(left, op, right);
+    }
+    Ok(left)
+}
+
+fn parse_js_unary(toks: &[Tok], pos: &mut usize) -> Result<Expr> {
+    match toks.get(*pos) {
+        Some(Tok::Un(u)) => {
+            let u = *u;
+            *pos += 1;
+            let operand = parse_js_unary(toks, pos)?;
+            Ok(Expr::Unary {
+                op: match u {
+                    JsUn::Neg => UnaryOp::Neg,
+                    JsUn::Pos => UnaryOp::Pos,
+                    JsUn::Not => UnaryOp::Not,
+                },
+                expr: boxed(operand),
+            })
+        }
+        Some(Tok::Atom(_)) => {
+            let Some(Tok::Atom(e)) = toks.get(*pos) else {
+                unreachable!();
+            };
+            let e = e.clone();
+            *pos += 1;
+            Ok(e)
+        }
+        _ => Err(RunjucksError::new(
+            "expression parse error: expected operand",
+        )),
+    }
+}
+
+fn combine_js(left: Expr, op: JsBin, right: Expr) -> Expr {
+    match op {
+        JsBin::Or => Expr::Binary {
+            op: BinOp::Or,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        JsBin::And => Expr::Binary {
+            op: BinOp::And,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        JsBin::Add => Expr::Binary {
+            op: BinOp::Add,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        JsBin::Sub => Expr::Binary {
+            op: BinOp::Sub,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        JsBin::Mul => Expr::Binary {
+            op: BinOp::Mul,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        JsBin::Div => Expr::Binary {
+            op: BinOp::Div,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        JsBin::Mod => Expr::Binary {
+            op: BinOp::Mod,
+            left: boxed(left),
+            right: boxed(right),
+        },
+        cmp => {
+            let cop = match cmp {
+                JsBin::Eq => CompareOp::Eq,
+                JsBin::StrictEq => CompareOp::StrictEq,
+                JsBin::Ne => CompareOp::Ne,
+                JsBin::StrictNe => CompareOp::StrictNe,
+                JsBin::Lt => CompareOp::Lt,
+                JsBin::Gt => CompareOp::Gt,
+                JsBin::Le => CompareOp::Le,
+                _ => CompareOp::Ge,
+            };
+            Expr::Compare {
+                head: boxed(left),
+                rest: vec![(cop, right)],
+            }
+        }
+    }
+}
+
+/// First character of the JavaScript emitted by Nunjucks for `e`.
+fn compiled_start(e: &Expr) -> char {
+    match e {
+        Expr::Unary { op, expr } => match op {
+            UnaryOp::Neg => '-',
+            UnaryOp::Pos => '+',
+            UnaryOp::Not => '!',
+            UnaryOp::Group => '(',
+        },
+        Expr::Binary { op, left, .. } => match op {
+            BinOp::Pow | BinOp::FloorDiv => 'M',
+            BinOp::In => 'r',
+            BinOp::Is => 'e',
+            _ => compiled_start(left),
+        },
+        Expr::Compare { head, .. } => compiled_start(head),
+        Expr::InlineIf { .. } | Expr::Call { .. } => '(',
+        Expr::Filter { .. } => 'e',
+        Expr::GetAttr { .. } | Expr::GetItem { .. } | Expr::Variable(_) => 'r',
+        Expr::List(_) => '[',
+        Expr::Dict(_) => '{',
+        Expr::RegexLiteral { .. } => '/',
+        Expr::Comma(_) => '(',
+        Expr::Slice { .. } => 'r',
+        Expr::Literal(v) => match v {
+            Value::String(_) => '"',
+            Value::Bool(true) => 't',
+            Value::Bool(false) => 'f',
+            Value::Null => 'n',
+            Value::Number(n) => {
+                if n.as_f64().is_some_and(|f| f < 0.0) {
+                    '-'
+                } else {
+                    '0'
+                }
+            }
+            _ => 'r',
+        },
+    }
+}
+
+fn check_unary_syntax(e: &Expr) -> Result<()> {
+    match e {
+        Expr::Unary { op, expr } => {
+            let start = compiled_start(expr);
+            if (*op == UnaryOp::Neg && start == '-') || (*op == UnaryOp::Pos && start == '+') {
+                return Err(RunjucksError::new(
+                    "SyntaxError: Invalid left-hand side expression in prefix operation",
+                ));
+            }
+            check_unary_syntax(expr)
+        }
+        Expr::Binary { left, right, .. } => {
+            check_unary_syntax(left)?;
+            check_unary_syntax(right)
+        }
+        Expr::Compare { head, rest } => {
+            check_unary_syntax(head)?;
+            for (_, r) in rest {
+                check_unary_syntax(r)?;
+            }
+            Ok(())
+        }
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            check_unary_syntax(cond)?;
+            check_unary_syntax(then_expr)?;
+            if let Some(e) = else_expr {
+                check_unary_syntax(e)?;
+            }
+            Ok(())
+        }
+        Expr::List(items) | Expr::Comma(items) => {
+            for i in items {
+                check_unary_syntax(i)?;
+            }
+            Ok(())
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs {
+                check_unary_syntax(k)?;
+                check_unary_syntax(v)?;
+            }
+            Ok(())
+        }
+        Expr::GetAttr { base, .. } => check_unary_syntax(base),
+        Expr::GetItem { base, index } => {
+            check_unary_syntax(base)?;
+            check_unary_syntax(index)
+        }
+        Expr::Slice { start, stop, step } => {
+            for b in [start, stop, step].into_iter().flatten() {
+                check_unary_syntax(b)?;
+            }
+            Ok(())
+        }
+        Expr::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            check_unary_syntax(callee)?;
+            for a in args {
+                check_unary_syntax(a)?;
+            }
+            for (_, v) in kwargs {
+                check_unary_syntax(v)?;
+            }
+            Ok(())
+        }
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            check_unary_syntax(input)?;
+            for a in args {
+                check_unary_syntax(a)?;
+            }
+            for (_, v) in kwargs {
+                check_unary_syntax(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn rewrite_js_precedence(e: Expr) -> Result<Expr> {
+    let mut toks = Vec::new();
+    flatten(e, &mut toks)?;
+    let mut pos = 0usize;
+    let out = parse_js(&toks, &mut pos, 0)?;
+    if pos != toks.len() {
+        return Err(RunjucksError::new(
+            "expression parse error: unexpected token",
+        ));
+    }
+    Ok(out)
 }
 
 pub fn parse_expression(source: &str) -> Result<Expr> {
@@ -1334,7 +1987,10 @@ pub fn parse_expression(source: &str) -> Result<Expr> {
         ));
     }
     match all_consuming(parse_inline_if).parse(s) {
-        Ok((_, expr)) => Ok(expr),
+        Ok((_, expr)) => {
+            check_unary_syntax(&expr)?;
+            rewrite_js_precedence(expr)
+        }
         Err(e) => Err(RunjucksError::new(format!("expression parse error: {e}"))),
     }
 }
