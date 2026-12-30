@@ -3982,7 +3982,7 @@ fn eval_to_value(
                     if let Some(inst) = state.macro_instance(id) {
                         let mut rendered = String::new();
                         render_macro_instance_into(env, state, &inst, args, kwargs, stack, &mut rendered)?;
-                        return Ok(mark_safe(rendered));
+                        return Ok(crate::value::mark_safe_rendered(rendered));
                     }
                 }
                 if let Some(mdef) = state.lookup_macro(name).cloned() {
@@ -3995,7 +3995,7 @@ fn eval_to_value(
                         stack,
                         None,
                     )?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if name == "caller" {
                     let frame = state.caller_stack.last().cloned().ok_or_else(|| {
@@ -4007,7 +4007,7 @@ fn eval_to_value(
                     render_caller_call_shared_into(
                         env, state, &frame, args, kwargs, stack, &mut s,
                     )?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -4023,7 +4023,7 @@ fn eval_to_value(
                             stack,
                             mc.as_ref(),
                         )?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
             }
@@ -4108,7 +4108,7 @@ fn eval_to_value(
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
 
                 if arg_vals.is_empty() {
@@ -4144,7 +4144,7 @@ fn eval_to_value(
                     stack,
                     &mut rendered,
                 )?;
-                return Ok(mark_safe(rendered));
+                return Ok(crate::value::mark_safe_rendered(rendered));
             }
 
             Err(RunjucksError::new(

@@ -629,7 +629,7 @@ async fn eval_to_value_inner(
                             } else {
                                 render_macro_call_no_kwargs_async(env, state, inst.def.as_ref(), args, stack, None).await?
                             };
-                            return Ok(mark_safe(s));
+                            return Ok(crate::value::mark_safe_rendered(s));
                         }
                     }
                     if let Some(mdef) = state.lookup_macro(name).cloned() {
@@ -642,7 +642,7 @@ async fn eval_to_value_inner(
                             None,
                         )
                         .await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
                 if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -658,7 +658,7 @@ async fn eval_to_value_inner(
                                 mc.as_ref(),
                             )
                             .await?;
-                            return Ok(mark_safe(s));
+                            return Ok(crate::value::mark_safe_rendered(s));
                         }
                     }
                 }
@@ -724,7 +724,7 @@ async fn eval_to_value_inner(
                         } else {
                             render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
                         };
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
                 if name == "super" {
@@ -762,7 +762,7 @@ async fn eval_to_value_inner(
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if name == "caller" {
                     let frame = state.caller_stack.last().cloned().ok_or_else(|| {
@@ -774,7 +774,7 @@ async fn eval_to_value_inner(
                         env, state, &frame, &arg_vals, &kw_vals, stack,
                     )
                     .await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if let Some(mdef) = state.lookup_macro(name).cloned() {
                     let s = render_macro_body_async(
@@ -787,7 +787,7 @@ async fn eval_to_value_inner(
                         None,
                     )
                     .await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
                 if arg_vals.is_empty() {
                     let v = env.resolve_variable_ref(stack, name)?;
@@ -823,7 +823,7 @@ async fn eval_to_value_inner(
                             mc.as_ref(),
                         )
                         .await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::value::mark_safe_rendered(s));
                     }
                 }
             }
@@ -843,7 +843,7 @@ async fn eval_to_value_inner(
                     } else {
                         render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
                     };
-                    return Ok(mark_safe(s));
+                    return Ok(crate::value::mark_safe_rendered(s));
                 }
             }
             Err(RunjucksError::new(

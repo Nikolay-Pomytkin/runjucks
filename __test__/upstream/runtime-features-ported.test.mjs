@@ -152,6 +152,17 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     await assertSame("{% filter upper %}{% for c in '😀' %}{{ c }}{% endfor %}{% endfilter %}")
   })
 
+  test('encoded captures keep autoescaping, filter args, arrays, and macro safeness', async () => {
+    const pua = String.fromCharCode(0xe000)
+    const payload = '<img src=x onerror=alert(1)>'
+    await assertSame('{% set x %}{{ icon }}{% endset %}{{ x ~ payload }}', { icon: pua, payload }, { autoescape: true })
+    await assertSame('{% set x %}{{ icon }}<b>{% endset %}{{ x }}', { icon: pua }, { autoescape: true })
+    await assertSame('{% set x %}{{ icon }}{% endset %}{{ [x] | join }}', { icon: pua })
+    await assertSame("{% set x %}{{ icon }}abc{% endset %}{{ x | replace('abc', 'XYZ') }}", { icon: pua })
+    await assertSame('{% macro m() %}{{ icon }}{% endmacro %}{% set x=m() %}{{ x }}', { icon: pua })
+    await assertSame('{% macro m() %}{{ icon }}<b>{% endmacro %}{% set x=m() %}{{ x }}|{{ m() }}', { icon: pua }, { autoescape: true })
+  })
+
   test('caller parameters and non-cycler current attributes', async () => {
     const map = {
       'lib.njk': "{% macro wrap() %}[{{ caller('ARG') }}]{% endmacro %}{% macro wrap2(x) %}[{{ caller(x, k='K') }}]{% endmacro %}",

@@ -1524,6 +1524,31 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
 
 /// One builtin filter step on a value that carries surrogate units (no custom filters involved).
 pub(crate) fn apply_surrogate_chain_step(name: &str, input: &Value) -> Result<Value> {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(0);
+    let env = Environment::default();
+    apply_surrogate_filter(&env, &mut rng, name, input, &[])
+}
+
+/// Applies builtin filter to an input that carries surrogate units, forwarding args.
+fn apply_surrogate_filter(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if let Value::Array(items) = input {
+        // Decode surrogate-carrying elements so the builtin sees ordinary values (no redispatch).
+        let decoded: Vec<Value> = items
+            .iter()
+            .map(|el| match crate::value::decoded_surrogate_string(el) {
+                Some(s) => Value::String(s),
+                None => el.clone(),
+            })
+            .collect();
+        return apply_builtin(env, rng, name, &Value::Array(decoded), args);
+    }
     if crate::value::surrogate_unit_of(input).is_some() {
         match name {
             "length" => return Ok(Value::from(1)),
@@ -1533,21 +1558,14 @@ pub(crate) fn apply_surrogate_chain_step(name: &str, input: &Value) -> Result<Va
             _ => {}
         }
         let decoded = Value::String(crate::value::decoded_surrogate_string(input).unwrap_or_default());
-        return apply_surrogate_chain_step_plain(name, &decoded);
+        return apply_builtin(env, rng, name, &decoded, args);
     }
     if let Some(decoded) = crate::value::encoded_output_of(input)
         .map(|e| crate::value::decode_surrogate_markers(e.to_string()))
     {
-        return apply_surrogate_chain_step_plain(name, &Value::String(decoded));
+        return apply_builtin(env, rng, name, &Value::String(decoded), args);
     }
-    apply_surrogate_chain_step_plain(name, input)
-}
-
-fn apply_surrogate_chain_step_plain(name: &str, input: &Value) -> Result<Value> {
-    use rand::SeedableRng;
-    let mut rng = rand::rngs::SmallRng::seed_from_u64(0);
-    let env = Environment::default();
-    apply_builtin(&env, &mut rng, name, input, &[])
+    apply_builtin(env, rng, name, input, args)
 }
 
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).
@@ -1561,7 +1579,7 @@ pub fn apply_builtin(
     args: &[Value],
 ) -> Result<Value> {
     if crate::value::carries_surrogates(input) && env.custom_filters.get(name).is_none() {
-        return apply_surrogate_chain_step(name, input);
+        return apply_surrogate_filter(env, rng, name, input, args);
     }
     if let Some(decoded) = crate::value::decoded_surrogate_string(input) {
         // Custom filters receive the decoded text.

@@ -70,6 +70,50 @@ fn encoded_value(s: String) -> Value {
     Value::Object(m)
 }
 
+/// Wraps rendered output (macro, caller, super results) as a safe value, keeping the
+/// output encoding when the buffer contains it.
+pub fn mark_safe_rendered(s: String) -> Value {
+    if s.contains(OUT_ESC) {
+        let mut m = Map::new();
+        m.insert(RJ_ENC.to_string(), Value::String(s.clone()));
+        m.insert(RJ_SAFE.to_string(), Value::String(s));
+        Value::Object(m)
+    } else {
+        mark_safe(s)
+    }
+}
+
+/// Appends output-encoded text to an output buffer, HTML-escaping the genuine text when
+/// autoescape is set while leaving the encoding sequences intact.
+fn push_encoded_output(out: &mut String, enc: &str, autoescape: bool) {
+    if !autoescape {
+        out.push_str(enc);
+        return;
+    }
+    // Escape each genuine segment between encoding sequences; sequences contain no HTML specials.
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < enc.len() {
+        let c = enc[i..].chars().next().unwrap();
+        if c == OUT_ESC {
+            crate::filters::push_escaped_html(out, &enc[seg_start..i]);
+            let mut j = i + c.len_utf8();
+            // sequence: OUT_ESC, tag, payload char
+            for _ in 0..2 {
+                if j < enc.len() {
+                    j += enc[j..].chars().next().unwrap().len_utf8();
+                }
+            }
+            out.push_str(&enc[i..j]);
+            i = j;
+            seg_start = j;
+            continue;
+        }
+        i += c.len_utf8();
+    }
+    crate::filters::push_escaped_html(out, &enc[seg_start..]);
+}
+
 /// Appends genuine text (template text or ordinary values) to an output buffer, escaping
 /// characters that the output encoding uses.
 pub fn push_genuine_output(out: &mut String, s: &str) {
@@ -346,7 +390,7 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
                 return;
             }
             if let Some(enc) = decoded_or_encoded_output(v) {
-                out.push_str(&enc);
+                push_encoded_output(out, &enc, autoescape && !is_marked_safe(v));
                 return;
             }
             if let Some(safe_s) = safe_payload(v) {
