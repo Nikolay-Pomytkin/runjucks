@@ -94,6 +94,9 @@ pub struct ExtensionDescriptor {
     pub name: String,
     pub tags: Vec<String>,
     pub blocks: HashMap<String, String>,
+    /// Per-extension autoescape flag (Nunjucks `ext.autoescape`). Defaults to `true`; when `false`,
+    /// output of this extension's tags is never HTML-escaped, even if [`Environment::autoescape`] is on.
+    pub autoescape: bool,
 }
 
 /// Configuration and entry point for rendering templates.
@@ -149,6 +152,8 @@ pub struct Environment {
     pub(crate) extension_tags: HashMap<String, ExtensionTagMeta>,
     pub(crate) extension_closing_tag_names: HashSet<String>,
     pub(crate) custom_extensions: HashMap<String, CustomExtensionHandler>,
+    /// Extension name → per-extension autoescape flag. Missing entries mean `true` (Nunjucks default).
+    pub(crate) extension_autoescape: HashMap<String, bool>,
     inline_parse_cache: Arc<Mutex<HashMap<u64, CachedParse>>>,
     named_parse_cache: Arc<Mutex<HashMap<String, CachedParse>>>,
     #[cfg(feature = "async")]
@@ -300,6 +305,7 @@ impl Default for Environment {
             extension_tags: HashMap::new(),
             extension_closing_tag_names: HashSet::new(),
             custom_extensions: HashMap::new(),
+            extension_autoescape: HashMap::new(),
             inline_parse_cache: Arc::new(Mutex::new(HashMap::new())),
             named_parse_cache: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "async")]
@@ -499,13 +505,32 @@ impl Environment {
     }
 
     /// Registers a custom tag extension (Nunjucks `addExtension`): `tag_specs` lists `(opening_tag, optional_end_tag)`.
+    ///
+    /// The extension's output is HTML-escaped whenever [`Environment::autoescape`] is on (Nunjucks
+    /// default `ext.autoescape = true`). Use [`Environment::register_extension_with_autoescape`] to opt out.
+    /// Re-registering an existing name resets its per-extension flag to `true`.
     pub fn register_extension(
         &mut self,
         extension_name: impl Into<String>,
         tag_specs: Vec<(String, Option<String>)>,
         handler: CustomExtensionHandler,
     ) -> Result<()> {
+        self.register_extension_with_autoescape(extension_name, tag_specs, handler, true)
+    }
+
+    /// Like [`Environment::register_extension`], with an explicit per-extension autoescape flag
+    /// (Nunjucks `ext.autoescape`). When `autoescape` is `false`, output produced by this extension's
+    /// tags is emitted verbatim regardless of [`Environment::autoescape`] — matching Nunjucks'
+    /// `suppressValue(result, ext.autoescape && env.opts.autoescape)`.
+    pub fn register_extension_with_autoescape(
+        &mut self,
+        extension_name: impl Into<String>,
+        tag_specs: Vec<(String, Option<String>)>,
+        handler: CustomExtensionHandler,
+        autoescape: bool,
+    ) -> Result<()> {
         let extension_name = extension_name.into();
+        let key = extension_name.clone();
         register_extension_inner(
             &mut self.extension_tags,
             &mut self.extension_closing_tag_names,
@@ -514,7 +539,25 @@ impl Environment {
             tag_specs,
             handler,
             is_reserved_tag_keyword,
-        )
+        )?;
+        self.extension_autoescape.insert(key, autoescape);
+        Ok(())
+    }
+
+    /// Returns the per-extension autoescape flag for a registered extension (Nunjucks `ext.autoescape`),
+    /// or `None` if no extension with this name is registered.
+    pub fn extension_autoescape(&self, name: &str) -> Option<bool> {
+        if !self.custom_extensions.contains_key(name) {
+            return None;
+        }
+        Some(self.extension_autoescape.get(name).copied().unwrap_or(true))
+    }
+
+    /// Whether output of the extension named `name` should be HTML-escaped:
+    /// `self.autoescape && ext.autoescape` (Nunjucks `compileCallExtension`).
+    #[inline]
+    pub(crate) fn should_escape_extension_output(&self, name: &str) -> bool {
+        self.autoescape && self.extension_autoescape.get(name).copied().unwrap_or(true)
     }
 
     /// Returns whether a custom extension with this name is registered (Nunjucks `hasExtension`).
@@ -542,11 +585,13 @@ impl Environment {
             name: name.to_string(),
             tags,
             blocks,
+            autoescape: self.extension_autoescape.get(name).copied().unwrap_or(true),
         })
     }
 
     /// Unregisters a custom extension by name (Nunjucks `removeExtension`). Returns `true` if it existed.
     pub fn remove_extension(&mut self, name: &str) -> bool {
+        self.extension_autoescape.remove(name);
         remove_extension_inner(
             &mut self.extension_tags,
             &mut self.extension_closing_tag_names,

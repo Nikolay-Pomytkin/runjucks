@@ -385,7 +385,7 @@ async fn render_node_into_inner(
                 None
             };
             let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
-            if env.autoescape {
+            if env.should_escape_extension_output(extension_name) {
                 out.push_str(&crate::filters::escape_html(&rendered));
             } else {
                 out.push_str(&rendered);

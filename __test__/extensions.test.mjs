@@ -96,6 +96,7 @@ test('getExtension returns a stub descriptor for introspection', () => {
     name: 'wrap',
     tags: ['show', 'wrap'],
     blocks: { wrap: 'endwrap' },
+    autoescape: true,
   })
   assert.equal(env.getExtension('missing'), null)
 })
@@ -106,4 +107,28 @@ test('getExtension tags are sorted alphabetically', () => {
   env.addExtension('z', ['zebra', 'apple', 'mango'], null, () => '')
   const d = env.getExtension('z')
   assert.deepEqual(d.tags, ['apple', 'mango', 'zebra'])
+})
+
+test('addExtension: { autoescape: false } opts the extension out of HTML escaping', () => {
+  const env = new Environment()
+  env.setAutoescape(true)
+  env.addExtension('e', ['rawhtml'], null, () => '<em>x</em>', { autoescape: false })
+  assert.equal(env.renderString('{% rawhtml %}', {}), '<em>x</em>')
+  assert.equal(env.getExtension('e').autoescape, false)
+})
+
+test('addExtension: block extension with autoescape false emits raw wrapper, escaped body', () => {
+  const env = new Environment()
+  env.setAutoescape(true)
+  env.addExtension(
+    'wrap',
+    ['wrap'],
+    { wrap: 'endwrap' },
+    (ctx, args, body) => `<div>${body}</div>`,
+    { autoescape: false },
+  )
+  assert.equal(
+    env.renderString('{% wrap %}{{ x }}{% endwrap %}', { x: '<i>' }),
+    '<div>&lt;i&gt;</div>',
+  )
 })

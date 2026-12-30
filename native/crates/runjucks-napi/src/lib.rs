@@ -1,7 +1,7 @@
 #![deny(clippy::all)]
 
 use napi::bindgen_prelude::ToNapiValue;
-use napi::bindgen_prelude::{FromNapiValue, JsValue, Uint8Array, Unknown};
+use napi::bindgen_prelude::{FromNapiValue, JsValue, Object, Uint8Array, Unknown};
 use napi::{check_pending_exception, check_status, sys, Env, Error, Result, Status, ValueType};
 use napi_derive::napi;
 use runjucks_core::ast::Node;
@@ -506,6 +506,33 @@ pub struct ExtensionDescriptor {
     pub name: String,
     pub tags: Vec<String>,
     pub blocks: HashMap<String, String>,
+    /// Per-extension autoescape flag (Nunjucks `ext.autoescape`); `true` unless registered with `{ autoescape: false }`.
+    pub autoescape: bool,
+}
+
+/// Resolve the per-extension autoescape flag from the optional 5th `addExtension` argument.
+///
+/// Accepts an options object `{ autoescape?: boolean }` or a bare boolean. Mirrors Nunjucks
+/// `compileCallExtension`: only a boolean `false` opts out; omitted / `undefined` / `null` / any
+/// non-boolean `autoescape` keeps the default `true`.
+fn extension_autoescape_option(options: Option<Unknown>) -> Result<bool> {
+    let Some(opts) = options else {
+        return Ok(true);
+    };
+    match opts.get_type()? {
+        ValueType::Undefined | ValueType::Null => Ok(true),
+        ValueType::Boolean => Ok(FromNapiValue::from_unknown(opts)?),
+        ValueType::Object => {
+            let obj = Object::from_unknown(opts)?;
+            match obj.get::<Unknown>("autoescape")? {
+                Some(v) if v.get_type()? == ValueType::Boolean => {
+                    Ok(FromNapiValue::from_unknown(v)?)
+                }
+                _ => Ok(true),
+            }
+        }
+        _ => Ok(true),
+    }
 }
 
 fn validate_parse(env: &Environment, src: &str) -> std::result::Result<(), RunjucksError> {
@@ -788,6 +815,10 @@ impl JsEnvironment {
     }
 
     /// Custom tag extension (Nunjucks `addExtension`): `tags`, optional `blocks` map (opening tag → end tag name), and `process(context, args, body)` — `body` is `null` for simple tags.
+    ///
+    /// Optional 5th argument `options`: `{ autoescape?: boolean }` (or a bare boolean). With `autoescape: false`
+    /// the extension's output is never HTML-escaped, even when the environment's `autoescape` is on
+    /// (Nunjucks `ext.autoescape = false`). Defaults to `true`.
     #[napi(js_name = "addExtension")]
     pub fn add_extension(
         &self,
@@ -796,7 +827,9 @@ impl JsEnvironment {
         tags: Vec<String>,
         blocks: Option<HashMap<String, String>>,
         process: Unknown,
+        options: Option<Unknown>,
     ) -> Result<()> {
+        let autoescape = extension_autoescape_option(options)?;
         if tags.is_empty() {
             return Err(Error::from_reason(
                 "addExtension: `tags` must list at least one tag name",
@@ -813,7 +846,12 @@ impl JsEnvironment {
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner
-            .register_extension(extension_name, tag_specs, napi_extension_process(js))
+            .register_extension_with_autoescape(
+                extension_name,
+                tag_specs,
+                napi_extension_process(js),
+                autoescape,
+            )
             .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
     }
 
@@ -840,6 +878,7 @@ impl JsEnvironment {
                 name: desc.name,
                 tags: desc.tags,
                 blocks: desc.blocks,
+                autoescape: desc.autoescape,
             }))
     }
 

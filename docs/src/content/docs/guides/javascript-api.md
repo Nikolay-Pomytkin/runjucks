@@ -75,15 +75,18 @@ env.addExtension(
   (context, argsString, body) => {
     // body is null for simple tags; a string for block tags
     return '…'
-  }
+  },
+  { autoescape: false } // optional: omit or true to escape output when env autoescape is on
 )
 ```
+
+By default, extension output is HTML-escaped whenever the environment's `autoescape` is on. Pass **`{ autoescape: false }`** (or `false`) as the optional 5th argument to emit that extension's output verbatim, matching Nunjucks' `ext.autoescape = false`. Only boolean `false` opts out; a block tag's body is still rendered with the environment's normal escaping.
 
 Tag **parsing** is fixed in the engine; your callback only **produces output** from the already-parsed arguments and optional inner body. This differs from Nunjucks’ JavaScript `parse()` hook for extensions.
 
 ### `getExtension` (introspection)
 
-- **`getExtension(name)`** returns **`{ name, tags, blocks }`** when a custom extension is registered, or **`null`** if not. **`tags`** lists opening tag names (**sorted** for stable output); **`blocks`** maps an opening tag name to its closing tag name (for block-style tags only). This object is for **tooling and tests** — it does not expose the underlying Rust or JavaScript `process` callback. Nunjucks’ **`getExtension`** returns the **live extension object** (including any `parse` hook); Runjucks only exposes this **descriptor**, not parser hooks or the same object identity as upstream.
+- **`getExtension(name)`** returns **`{ name, tags, blocks, autoescape }`** when a custom extension is registered, or **`null`** if not. **`tags`** lists opening tag names (**sorted** for stable output); **`blocks`** maps an opening tag name to its closing tag name (for block-style tags only). This object is for **tooling and tests** — it does not expose the underlying Rust or JavaScript `process` callback. Nunjucks’ **`getExtension`** returns the **live extension object** (including any `parse` hook); Runjucks only exposes this **descriptor**, not parser hooks or the same object identity as upstream.
 
 ## Express (optional)
 

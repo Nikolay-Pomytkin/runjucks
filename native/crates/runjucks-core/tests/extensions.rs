@@ -306,3 +306,231 @@ fn has_extension_and_remove_extension() {
     assert!(!env.has_extension("myext"));
     assert!(!env.remove_extension("myext"));
 }
+
+fn html_handler() -> runjucks_core::extension::CustomExtensionHandler {
+    Arc::new(|_, _, body| Ok(format!("<b>{}</b>", body.as_deref().unwrap_or("Foo"))))
+}
+
+/// Nunjucks 3.2.4 reference outputs (probed against the npm package):
+/// extension output is escaped iff `env.opts.autoescape && ext.autoescape`, where a missing /
+/// non-boolean `ext.autoescape` means `true`.
+#[test]
+fn per_extension_autoescape_sync_matrix() {
+    for global in [true, false] {
+        for ext_flag in [None, Some(true), Some(false)] {
+            let mut env = Environment::default();
+            env.autoescape = global;
+            match ext_flag {
+                None => env
+                    .register_extension("e", vec![("rawhtml".into(), None)], html_handler())
+                    .unwrap(),
+                Some(flag) => env
+                    .register_extension_with_autoescape(
+                        "e",
+                        vec![("rawhtml".into(), None)],
+                        html_handler(),
+                        flag,
+                    )
+                    .unwrap(),
+            }
+            let out = env.render_string("{% rawhtml %}".into(), json!({})).unwrap();
+            let expect_escaped = global && ext_flag != Some(false);
+            let expected = if expect_escaped {
+                "&lt;b&gt;Foo&lt;/b&gt;"
+            } else {
+                "<b>Foo</b>"
+            };
+            assert_eq!(out, expected, "global={global} ext={ext_flag:?}");
+        }
+    }
+}
+
+#[test]
+fn per_extension_autoescape_block_extension_body_still_escaped() {
+    // Nunjucks: block body is rendered (and escaped) normally; only the extension's returned
+    // string is exempt when ext.autoescape is false.
+    for (flag, expected) in [
+        (true, "&lt;w&gt;&amp;lt;i&amp;gt;x&amp;lt;/i&amp;gt;&lt;u&gt;&lt;/w&gt;"),
+        (false, "<w>&lt;i&gt;x&lt;/i&gt;<u></w>"),
+    ] {
+        let mut env = Environment::default();
+        env.autoescape = true;
+        env.register_extension_with_autoescape(
+            "w",
+            vec![("wrap".into(), Some("endwrap".into()))],
+            html_handler_wrap(),
+            flag,
+        )
+        .unwrap();
+        let out = env
+            .render_string(
+                "{% wrap b %}{{ x }}<u>{% endwrap %}".into(),
+                json!({ "x": "<i>x</i>" }),
+            )
+            .unwrap();
+        assert_eq!(out, expected, "flag={flag}");
+    }
+}
+
+fn html_handler_wrap() -> runjucks_core::extension::CustomExtensionHandler {
+    Arc::new(|_, _, body| Ok(format!("<w>{}</w>", body.as_deref().unwrap_or(""))))
+}
+
+#[test]
+fn per_extension_autoescape_does_not_affect_other_extensions_or_variables() {
+    let mut env = Environment::default();
+    env.autoescape = true;
+    env.register_extension_with_autoescape(
+        "raw",
+        vec![("rawhtml".into(), None)],
+        html_handler(),
+        false,
+    )
+    .unwrap();
+    env.register_extension("esc", vec![("eschtml".into(), None)], html_handler())
+        .unwrap();
+    let out = env
+        .render_string(
+            "{% rawhtml %}|{% eschtml %}|{{ x }}".into(),
+            json!({ "x": "<i>" }),
+        )
+        .unwrap();
+    assert_eq!(out, "<b>Foo</b>|&lt;b&gt;Foo&lt;/b&gt;|&lt;i&gt;");
+}
+
+#[test]
+fn per_extension_autoescape_descriptor_reregister_and_remove() {
+    let mut env = Environment::default();
+    assert_eq!(env.extension_autoescape("e"), None);
+    env.register_extension("e", vec![("rawhtml".into(), None)], html_handler())
+        .unwrap();
+    assert_eq!(env.extension_autoescape("e"), Some(true));
+    assert!(env.get_extension_descriptor("e").unwrap().autoescape);
+
+    env.register_extension_with_autoescape(
+        "e",
+        vec![("rawhtml".into(), None)],
+        html_handler(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(env.extension_autoescape("e"), Some(false));
+    assert!(!env.get_extension_descriptor("e").unwrap().autoescape);
+    assert_eq!(
+        env.render_string("{% rawhtml %}".into(), json!({})).unwrap(),
+        "<b>Foo</b>"
+    );
+
+    // Re-registering through the plain API resets the flag to the default (true).
+    env.register_extension("e", vec![("rawhtml".into(), None)], html_handler())
+        .unwrap();
+    assert_eq!(env.extension_autoescape("e"), Some(true));
+
+    env.register_extension_with_autoescape(
+        "e",
+        vec![("rawhtml".into(), None)],
+        html_handler(),
+        false,
+    )
+    .unwrap();
+    assert!(env.has_extension("e"));
+    assert!(env.remove_extension("e"));
+    assert!(!env.has_extension("e"));
+    assert_eq!(env.extension_autoescape("e"), None);
+    assert!(env.get_extension_descriptor("e").is_none());
+
+    // A fresh registration under the same name after removal starts from the default again.
+    env.register_extension("e", vec![("rawhtml".into(), None)], html_handler())
+        .unwrap();
+    assert_eq!(env.extension_autoescape("e"), Some(true));
+    assert_eq!(
+        env.render_string("{% rawhtml %}".into(), json!({})).unwrap(),
+        "&lt;b&gt;Foo&lt;/b&gt;"
+    );
+}
+
+#[test]
+fn failed_registration_keeps_previous_autoescape_flag() {
+    let mut env = Environment::default();
+    env.register_extension_with_autoescape(
+        "e",
+        vec![("rawhtml".into(), None)],
+        html_handler(),
+        false,
+    )
+    .unwrap();
+    // Conflicting tag owned by another extension → error, previous registration untouched.
+    env.register_extension("other", vec![("taken".into(), None)], html_handler())
+        .unwrap();
+    assert!(env
+        .register_extension("e", vec![("taken".into(), None)], html_handler())
+        .is_err());
+    assert_eq!(env.extension_autoescape("e"), Some(false));
+}
+
+#[cfg(feature = "async")]
+mod async_per_extension_autoescape {
+    use super::*;
+
+    #[tokio::test]
+    async fn per_extension_autoescape_async_matrix() {
+        for global in [true, false] {
+            for ext_flag in [None, Some(true), Some(false)] {
+                let mut env = Environment::default();
+                env.autoescape = global;
+                match ext_flag {
+                    None => env
+                        .register_extension("e", vec![("rawhtml".into(), None)], html_handler())
+                        .unwrap(),
+                    Some(flag) => env
+                        .register_extension_with_autoescape(
+                            "e",
+                            vec![("rawhtml".into(), None)],
+                            html_handler(),
+                            flag,
+                        )
+                        .unwrap(),
+                }
+                let sync_out = env.render_string("{% rawhtml %}".into(), json!({})).unwrap();
+                let async_out = env
+                    .render_string_async("{% rawhtml %}".into(), json!({}))
+                    .await
+                    .unwrap();
+                let expect_escaped = global && ext_flag != Some(false);
+                let expected = if expect_escaped {
+                    "&lt;b&gt;Foo&lt;/b&gt;"
+                } else {
+                    "<b>Foo</b>"
+                };
+                assert_eq!(sync_out, expected, "sync global={global} ext={ext_flag:?}");
+                assert_eq!(async_out, expected, "async global={global} ext={ext_flag:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn per_extension_autoescape_async_block_extension() {
+        for (flag, expected) in [
+            (true, "&lt;w&gt;&amp;lt;i&amp;gt;x&amp;lt;/i&amp;gt;&lt;u&gt;&lt;/w&gt;"),
+            (false, "<w>&lt;i&gt;x&lt;/i&gt;<u></w>"),
+        ] {
+            let mut env = Environment::default();
+            env.autoescape = true;
+            env.register_extension_with_autoescape(
+                "w",
+                vec![("wrap".into(), Some("endwrap".into()))],
+                html_handler_wrap(),
+                flag,
+            )
+            .unwrap();
+            let out = env
+                .render_string_async(
+                    "{% wrap b %}{{ x }}<u>{% endwrap %}".into(),
+                    json!({ "x": "<i>x</i>" }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out, expected, "flag={flag}");
+        }
+    }
+}

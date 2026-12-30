@@ -16,8 +16,14 @@ export declare class Environment {
   addFilter(name: string, func: unknown): void
   /** Registers `(value, ...args) => boolean` (truthy return) for `is` tests and for `select` / `reject`. Built-in tests (`odd`, `even`, …) take precedence over the same name. */
   addTest(name: string, func: unknown): void
-  /** Custom tag extension (Nunjucks `addExtension`): `tags`, optional `blocks` map (opening tag → end tag name), and `process(context, args, body)` — `body` is `null` for simple tags. */
-  addExtension(extensionName: string, tags: Array<string>, blocks: Record<string, string> | undefined | null, process: unknown): void
+  /**
+   * Custom tag extension (Nunjucks `addExtension`): `tags`, optional `blocks` map (opening tag → end tag name), and `process(context, args, body)` — `body` is `null` for simple tags.
+   *
+   * Optional 5th argument `options`: `{ autoescape?: boolean }` (or a bare boolean). With `autoescape: false`
+   * the extension's output is never HTML-escaped, even when the environment's `autoescape` is on
+   * (Nunjucks `ext.autoescape = false`). Defaults to `true`.
+   */
+  addExtension(extensionName: string, tags: Array<string>, blocks: Record<string, string> | undefined | null, process: unknown, options?: unknown | undefined | null): void
   /** Returns whether a custom extension with this name is registered (Nunjucks `hasExtension`). */
   hasExtension(name: string): boolean
   /** Returns an introspection-only descriptor for a registered extension (tags + block end tags). */
@@ -109,6 +115,8 @@ export interface ExtensionDescriptor {
   name: string
   tags: Array<string>
   blocks: Record<string, string>
+  /** Per-extension autoescape flag (Nunjucks `ext.autoescape`); `true` unless registered with `{ autoescape: false }`. */
+  autoescape: boolean
 }
 
 /** Top-level `render(name, ctx)` using the environment from [`configure_default`]. */
