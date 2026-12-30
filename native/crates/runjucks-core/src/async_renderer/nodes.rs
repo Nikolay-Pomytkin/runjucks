@@ -168,13 +168,16 @@ async fn render_node_into_inner(
                 Err(e) => return Err(e),
             };
             state.push_template(&name)?;
+            let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
-                render_entry_async(env, state, included.as_ref(), &mut isolated).await?
+                render_entry_async(env, state, included.as_ref(), &mut isolated).await
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
-                render_entry_async(env, state, included.as_ref(), &mut scoped).await?
+                render_entry_async(env, state, included.as_ref(), &mut scoped).await
             };
+            state.inheritance_setup = prev_setup;
+            let rendered = rendered?;
             state.pop_template();
             out.push_str(&rendered);
             Ok(())
@@ -250,6 +253,7 @@ async fn render_node_into_inner(
         Node::Extends { .. } => Err(RunjucksError::new(
             "`extends` is only valid at the top level of a loaded template",
         )),
+        Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
             let to_render: Vec<crate::ast::Node> = if let Some(ref chains) = state.block_chains {
                 chains

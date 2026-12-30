@@ -184,6 +184,8 @@ pub struct RenderState<'a> {
     /// multi-target `=` forms (same value per target) and block `{% set x %}…{% endset %}`, evaluated
     /// in source order. Also used with `macro_namespaces` for resolving `ns.*`.
     pub macro_namespace_values: HashMap<String, HashMap<String, Value>>,
+    /// While running child-template setup, blocks are deferred until the root ancestor renders.
+    pub(crate) inheritance_setup: bool,
     /// Per-block inheritance: innermost template first (child → parent → …) for `{{ super() }}`.
     pub block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
@@ -221,6 +223,7 @@ impl<'a> RenderState<'a> {
             macro_scopes: Vec::new(),
             macro_namespaces: HashMap::new(),
             macro_namespace_values: HashMap::new(),
+            inheritance_setup: false,
             block_chains: None,
             super_context: None,
             caller_stack: Vec::new(),
@@ -300,14 +303,28 @@ pub fn render_entry(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks, top_sets)) = extract_layout_if_any(root)? {
-        let mut scratch = String::new();
-        for set_node in &top_sets {
-            render_node_into(env, state, set_node, ctx_stack, &mut scratch)?;
-        }
-        let parent_name =
-            crate::value::value_to_string(&eval_to_value(env, state, &parent_expr, ctx_stack)?);
-        render_extends(env, state, &parent_name, blocks, ctx_stack)
+    if let Some((parent_expr, blocks, _)) = extract_layout_if_any(root)? {
+        let macro_base = state.macro_scopes.len();
+        let result = (|| {
+            let mut parent_value = None;
+            if let Node::Root(children) = root {
+                for child in children {
+                    if matches!(child, Node::Extends { .. }) {
+                        if parent_value.is_none() {
+                            parent_value = Some(crate::value::value_to_string(&eval_to_value(
+                                env, state, &parent_expr, ctx_stack,
+                            )?));
+                        }
+                    } else {
+                        render_inheritance_setup_node(env, state, child, ctx_stack)?;
+                    }
+                }
+            }
+            let parent_name = parent_value.unwrap_or_default();
+            render_extends(env, state, &parent_name, blocks, ctx_stack)
+        })();
+        state.macro_scopes.truncate(macro_base);
+        result
     } else {
         render_with_state(env, state, root, ctx_stack)
     }
@@ -326,7 +343,7 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
                 top_sets.push(children[idx].clone());
                 idx += 1;
             }
-            Node::MacroDef(_) => idx += 1,
+            Node::MacroDef(_) | Node::Import { .. } | Node::FromImport { .. } => idx += 1,
             Node::Extends { parent } => {
                 let parent = parent.clone();
                 let mut blocks = HashMap::new();
@@ -340,7 +357,7 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
                             top_sets.push(n.clone());
                         }
                         Node::Text(s) if s.chars().all(|c| c.is_whitespace()) => {}
-                        Node::MacroDef(_) => {}
+                        Node::MacroDef(_) | Node::Import { .. } | Node::FromImport { .. } => {}
                         _ => {
                             return Err(RunjucksError::new(
                                 "invalid content in template with `extends` (only `block` allowed)",
@@ -420,6 +437,41 @@ pub(crate) fn extends_parent_expr(root: &Node) -> Option<&Expr> {
     None
 }
 
+/// Nunjucks runs child templates before their parents and discards the child output.
+/// Retain setup and its side effects; blocks render only when the root ancestor renders.
+pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
+    !matches!(
+        node,
+        Node::Text(_) | Node::Output(_) | Node::Block { .. } | Node::Extends { .. }
+    )
+}
+
+pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
+    let mut scope = MacroScopeMap::new();
+    scope.insert(def.name.clone(), Arc::new(def.clone()));
+    state.push_macros(Arc::new(scope));
+}
+
+fn render_inheritance_setup_node(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    node: &Node,
+    ctx_stack: &mut CtxStack,
+) -> Result<()> {
+    if !inheritance_setup_executes(node) {
+        return Ok(());
+    }
+    if let Node::MacroDef(def) = node {
+        register_inheritance_macro(state, def);
+        return Ok(());
+    }
+    let prev = std::mem::replace(&mut state.inheritance_setup, true);
+    let mut discarded = String::new();
+    let result = render_node_into(env, state, node, ctx_stack, &mut discarded);
+    state.inheritance_setup = prev;
+    result
+}
+
 /// Block bodies from innermost (overriding child) to outermost for each block name.
 #[allow(clippy::too_many_arguments)]
 fn build_block_chains(
@@ -441,9 +493,22 @@ fn build_block_chains(
     let result = (|| {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
-            if let Some(gp_expr) = extends_parent_expr(parent_ast.as_ref()) {
-                let gp_name =
-                    crate::value::value_to_string(&eval_to_value(env, state, gp_expr, ctx_stack)?);
+            if extends_parent_expr(parent_ast.as_ref()).is_some() {
+                let mut gp_name = None;
+                if let Node::Root(children) = parent_ast.as_ref() {
+                    for child in children {
+                        if let Node::Extends { parent } = child {
+                            if gp_name.is_none() {
+                                gp_name = Some(crate::value::value_to_string(&eval_to_value(
+                                    env, state, parent, ctx_stack,
+                                )?));
+                            }
+                        } else {
+                            render_inheritance_setup_node(env, state, child, ctx_stack)?;
+                        }
+                    }
+                }
+                let gp_name = gp_name.unwrap_or_default();
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains(
                     &gp_name,
@@ -498,7 +563,8 @@ fn render_extends(
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
-    let (chains, root_ast) = build_block_chains(
+    let macro_base = state.macro_scopes.len();
+    let (chains, root_ast) = match build_block_chains(
         parent_name,
         parent_ast,
         &blocks,
@@ -507,10 +573,18 @@ fn render_extends(
         env,
         state,
         ctx_stack,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            state.macro_scopes.truncate(macro_base);
+            return Err(e);
+        }
+    };
     let prev_chains = state.block_chains.take();
     state.block_chains = Some(chains);
-    let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack)?;
+    let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack);
+    state.macro_scopes.truncate(macro_base);
+    let out = out?;
     state.block_chains = prev_chains;
     state.pop_template();
     Ok(out)
@@ -841,13 +915,16 @@ fn render_node_into(
                 Err(e) => return Err(e),
             };
             state.push_template(&name)?;
+            let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
-                render_entry(env, state, included.as_ref(), &mut isolated)?
+                render_entry(env, state, included.as_ref(), &mut isolated)
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
-                render_entry(env, state, included.as_ref(), &mut scoped)?
+                render_entry(env, state, included.as_ref(), &mut scoped)
             };
+            state.inheritance_setup = prev_setup;
+            let rendered = rendered?;
             state.pop_template();
             out.push_str(&rendered);
             Ok(())
@@ -907,6 +984,7 @@ fn render_node_into(
         Node::Extends { .. } => Err(RunjucksError::new(
             "`extends` is only valid at the top level of a loaded template",
         )),
+        Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
             let to_render: Vec<Node> = if let Some(ref chains) = state.block_chains {
                 chains

@@ -162,11 +162,12 @@ If we optimize strictly for **Nunjucks 3.2.4 migration confidence** (not P3 brow
 
 1. **Safe-string/copySafeness hardening (P1) — Shipped**
    - Closed `copySafeness` mismatches across `capitalize`, `center`, `indent`, `nl2br`, `striptags`, `title`, `trim`, `truncate`, regex `replace`, variable/fused filter fast-paths (`upper`/`lower`), macro/`caller()`/`super()` + `trim`, `length` on safe/undefined, `SafeString == string`, and `SafeString is iterable`.
-   - Added 15 new vectors in [`filter_cases.json`](native/fixtures/conformance/filter_cases.json), 2 in [`render_cases.json`](native/fixtures/conformance/render_cases.json), and upstream coverage in [`__test__/upstream/filters-ported.test.mjs`](__test__/upstream/filters-ported.test.mjs) (183 total allowlisted conformance vectors: 182 compared with Nunjucks 3.2.4, 1 runjucks-only golden, 0 skipped).
+   - Added 15 new vectors in [`filter_cases.json`](native/fixtures/conformance/filter_cases.json), 2 in [`render_cases.json`](native/fixtures/conformance/render_cases.json), and upstream coverage in [`__test__/upstream/filters-ported.test.mjs`](__test__/upstream/filters-ported.test.mjs) (187 total allowlisted conformance vectors: 186 compared with Nunjucks 3.2.4, 1 runjucks-only golden, 0 skipped).
 
 2. **`include`/`extends` edge-behavior parity (P1) — Progressed**
    - Fixed 3-level `extends` root-ancestor rendering (middle-template block skip + dynamic parent chains), nested block `super()`, and top-level `{% set %}` in child templates extending a parent (sync + async). Added 5 new vectors in [`tag_parity_cases.json`](native/fixtures/conformance/tag_parity_cases.json).
-   - Keep runjucks-only divergences explicitly tagged with `compareWithNunjucks: false` + `divergenceNote`.
+   - Multi-level `extends` executes leaf and intermediate template setup (variables, imports, and macros) in child-to-parent order before rendering the root, in both sync and async renderers. Block rendering remains deferred to the root.
+- Keep runjucks-only divergences explicitly tagged with `compareWithNunjucks: false` + `divergenceNote`.
 
 3. **Expression/runtime parity cleanup (P1)**
    - Continue closing subtle `is`/comparison/coercion differences with upstream tests (especially mixed numeric/string relational cases and undefined propagation paths).

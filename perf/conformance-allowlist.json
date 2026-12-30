@@ -186,6 +186,10 @@
     "tag_extends_super_middle_skip",
     "tag_extends_super_nested_block",
     "tag_extends_dynamic_parent_chain",
-    "tag_extends_top_level_set_visible_in_parent"
+    "tag_extends_top_level_set_visible_in_parent",
+    "tag_extends_three_level_intermediate_set",
+    "tag_extends_three_level_intermediate_setup_order",
+    "tag_extends_three_level_intermediate_macros_imports",
+    "tag_extends_leaf_macros_imports_isolated_include"
   ]
 }
