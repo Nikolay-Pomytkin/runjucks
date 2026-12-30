@@ -80,14 +80,18 @@ fn lexer_unclosed_string_and_nested_variable() {
 }
 
 #[test]
-fn lexer_unclosed_raw_points_at_opening_tag() {
-    let err = render_err("x\ny {% raw %}abc");
-    assert!(err.raw_message().contains("unclosed endraw"), "{err}");
-    assert_eq!(loc(&err), (Some(2), Some(3)));
-
-    let err = render_err("{% verbatim %}{% verbatim %}x{% endverbatim %}");
-    assert!(err.raw_message().contains("unclosed endverbatim"), "{err}");
-    assert_eq!(loc(&err), (Some(1), Some(1)));
+fn unclosed_raw_parses_remainder_like_nunjucks() {
+    // Nunjucks `parseRaw` does not fail on a missing end tag: the remainder is parsed normally.
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string("x\ny {% raw %}abc".into(), json!({})).unwrap(),
+        "x\ny abc"
+    );
+    assert_eq!(
+        env.render_string("{% verbatim %}{% verbatim %}x{% endverbatim %}".into(), json!({}))
+            .unwrap(),
+        "{% verbatim %}x{% endverbatim %}"
+    );
 }
 
 #[test]
