@@ -34,6 +34,15 @@ pub trait TemplateLoader: Send + Sync {
     fn cache_keys_are_stable(&self) -> bool {
         false
     }
+
+    /// Filesystem path the loader resolved `name` to on its most recent successful load of
+    /// `name`, when the loader can report one (e.g. a JS callback returning `{ src, path }`).
+    /// Used to anchor relative `./` / `../` references to the directory of the file that was
+    /// actually loaded, which matters when several search roots are configured.
+    fn resolved_path(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
 }
 
 impl TemplateLoader for HashMap<String, String> {

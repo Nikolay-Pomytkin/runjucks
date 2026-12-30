@@ -166,6 +166,7 @@ async fn render_node_into_inner(
                 Err(_) if *ignore_missing => return Ok(()),
                 Err(e) => return Err(e),
             };
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
@@ -197,6 +198,7 @@ async fn render_node_into_inner(
             );
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
@@ -232,6 +234,7 @@ async fn render_node_into_inner(
             );
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
@@ -365,6 +368,7 @@ async fn render_node_into_inner(
             };
             let mdef = resolve_macro_target(state, macro_target)?;
             let frame = crate::renderer::CallerFrame {
+                defining: state.defining_template.clone(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
             };

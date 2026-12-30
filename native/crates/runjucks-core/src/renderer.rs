@@ -549,6 +549,9 @@ impl CtxStack {
 pub struct CallerFrame {
     pub body: Arc<[Node]>,
     pub params: Arc<[MacroParam]>,
+    /// Defining-template override in effect where the `{% call %}` block was written, restored
+    /// while `caller()` renders the body.
+    pub defining: Option<String>,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -573,6 +576,12 @@ pub struct RenderState<'a> {
     /// Template whose source is currently executing, when it differs from the include/extends
     /// stack top (block bodies inherited from child templates).
     pub defining_template: Option<String>,
+    /// Template each collected macro was defined in, keyed by the `Arc<MacroDef>` pointer.
+    pub macro_owners: HashMap<usize, String>,
+    /// Absolute filesystem path each loaded template name resolved to, when the loader reports
+    /// it. Relative references resolve against this path so they stay in the search root that
+    /// supplied the referring template.
+    pub resolved_paths: HashMap<String, String>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
     pub super_context: Option<(String, usize)>,
     /// Innermost `{% call %}` frame for `caller()` / `caller(args…)` inside macro execution.
@@ -611,6 +620,8 @@ impl<'a> RenderState<'a> {
             block_chains: None,
             block_chain_owners: None,
             defining_template: None,
+            macro_owners: HashMap::new(),
+            resolved_paths: HashMap::new(),
             super_context: None,
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
@@ -646,6 +657,39 @@ impl<'a> RenderState<'a> {
         true
     }
 
+    /// Records the loader-reported path for `name`, if any.
+    pub fn note_loaded_template(&mut self, name: &str) {
+        if let Some(loader) = self.loader {
+            if let Some(path) = loader.resolved_path(name) {
+                self.resolved_paths.insert(name.to_string(), path);
+            }
+        }
+    }
+
+    /// Template whose source is currently executing (defining override or stack top).
+    pub fn current_template_name(&self) -> Option<String> {
+        self.defining_template
+            .clone()
+            .or_else(|| self.stack.last().cloned())
+    }
+
+    /// Records the defining template for each macro in a freshly collected scope.
+    pub fn remember_macro_owners(&mut self, defs: &MacroScopeMap) {
+        let Some(owner) = self.current_template_name() else {
+            return;
+        };
+        for def in defs.values() {
+            self.macro_owners
+                .entry(Arc::as_ptr(def) as usize)
+                .or_insert_with(|| owner.clone());
+        }
+    }
+
+    /// Template that defined `mdef`, if recorded.
+    pub fn macro_owner(&self, mdef: &MacroDef) -> Option<String> {
+        self.macro_owners.get(&(mdef as *const MacroDef as usize)).cloned()
+    }
+
     /// Template that defined block `name` at inheritance `layer`, if tracked.
     pub fn block_owner(&self, name: &str, layer: usize) -> Option<String> {
         self.block_chain_owners
@@ -675,6 +719,7 @@ impl<'a> RenderState<'a> {
                 .as_ref()
                 .or_else(|| self.stack.last());
             if let Some(parent) = parent {
+                let parent = self.resolved_paths.get(parent).unwrap_or(parent);
                 return crate::loader::resolve_relative_template_name(parent, name);
             }
         }
@@ -928,6 +973,7 @@ fn build_block_chains(
                 }
                 let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
+                state.note_loaded_template(&gp_name);
                 build_block_chains(
                     &gp_name,
                     parent_name,
@@ -1002,6 +1048,7 @@ fn render_extends(
         .loader
         .ok_or_else(|| RunjucksError::new("`extends` requires a template loader"))?;
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
+    state.note_loaded_template(parent_name);
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
@@ -1109,6 +1156,15 @@ pub(crate) fn collect_top_level_macros(root: &Node) -> Arc<MacroScopeMap> {
 }
 
 pub(crate) fn collect_top_level_macros_cached(
+    state: &mut RenderState<'_>,
+    root: &Node,
+) -> Arc<MacroScopeMap> {
+    let defs = collect_top_level_macros_cached_inner(state, root);
+    state.remember_macro_owners(&defs);
+    defs
+}
+
+fn collect_top_level_macros_cached_inner(
     state: &mut RenderState<'_>,
     root: &Node,
 ) -> Arc<MacroScopeMap> {
@@ -1226,6 +1282,7 @@ pub(crate) fn scan_literal_extends_graph(
     let path = &resolved;
     state.push_template(path)?;
     let nested = env.load_and_parse_named(path, loader)?;
+    state.note_loaded_template(path);
     let r = scan_literal_extends_graph(env, state, nested.as_ref(), loader);
     state.pop_template();
     r
@@ -1252,6 +1309,7 @@ pub(crate) fn scan_literal_import_graph(
         let path = &resolved;
         state.push_template(path)?;
         let nested = env.load_and_parse_named(path, loader)?;
+        state.note_loaded_template(path);
         scan_literal_import_graph(env, state, nested.as_ref(), loader)?;
         state.pop_template();
     }
@@ -1362,6 +1420,7 @@ fn render_node_into(
                 Err(_) if *ignore_missing => return Ok(()),
                 Err(e) => return Err(e),
             };
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
@@ -1392,6 +1451,7 @@ fn render_node_into(
             let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
@@ -1419,6 +1479,7 @@ fn render_node_into(
             let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
+            state.note_loaded_template(&name);
             state.push_template(&name)?;
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
@@ -1547,6 +1608,7 @@ fn render_node_into(
                         ));
                     };
                     let frame = CallerFrame {
+                        defining: state.defining_template.clone(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
                     };
@@ -2709,7 +2771,7 @@ fn render_macro_body_shared_into(
         populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
         outer.frames.push(Arc::new(frame));
         outer.bump_revision();
-        let res = render_children_into(env, state, &m.body, outer, out);
+        let res = render_macro_body_with_owner(env, state, m, outer, out);
         outer.pop_frame();
         return res;
     }
@@ -2719,7 +2781,28 @@ fn render_macro_body_shared_into(
     populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
     stack.frames.push(Arc::new(frame));
     stack.bump_revision();
-    render_children_into(env, state, &m.body, &mut stack, out)
+    render_macro_body_with_owner(env, state, m, &mut stack, out)
+}
+
+/// Renders a macro body with relative references anchored to the template that defined the macro.
+fn render_macro_body_with_owner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let owner = state.macro_owner(m);
+    let prev_defining = if owner.is_some() {
+        Some(std::mem::replace(&mut state.defining_template, owner))
+    } else {
+        None
+    };
+    let res = render_children_into(env, state, &m.body, stack, out);
+    if let Some(prev) = prev_defining {
+        state.defining_template = prev;
+    }
+    res
 }
 
 /// Returns true if the expression contains any call, which may run caller() indirectly.
@@ -2871,7 +2954,10 @@ fn render_caller_invocation_shared_into(
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
-        return render_children_into(env, state, &frame.body, stack, out);
+        let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let res = render_children_into(env, state, &frame.body, stack, out);
+        state.defining_template = prev_defining;
+        return res;
     }
     stack.push_frame_with_capacity(frame.params.len());
     for (i, p) in frame.params.iter().enumerate() {
@@ -2886,7 +2972,9 @@ fn render_caller_invocation_shared_into(
         };
         stack.insert_local_shared(&p.name, val);
     }
+    let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     let res = render_children_into(env, state, &frame.body, stack, out);
+    state.defining_template = prev_defining;
     stack.pop_frame();
     res
 }

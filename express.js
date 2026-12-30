@@ -67,7 +67,8 @@ function createMultiRootLoader(roots) {
       }
       const realRel = path.relative(root, real)
       if (isOutsideRoot(realRel)) continue
-      return fs.readFileSync(real, 'utf8')
+      // `path` lets relative ./ and ../ references stay in the root that supplied this template.
+      return { src: fs.readFileSync(real, 'utf8'), path: real }
     }
     return null
   }

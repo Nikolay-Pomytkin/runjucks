@@ -793,6 +793,7 @@ impl Environment {
         let mut stack = renderer::CtxStack::from_root(root);
         let mut state = renderer::RenderState::new(Some(loader.as_ref()), self.random_seed);
         state.push_template(name)?;
+        state.note_loaded_template(name);
         let out = renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())
             .and_then(|()| renderer::render_entry(self, &mut state, ast.as_ref(), &mut stack))
             .map_err(|e| with_render_template_name(&state.stack, name, e));
@@ -840,6 +841,7 @@ impl Environment {
         let loader_ref = self.loader.as_ref().map(|l| l.as_ref());
         let mut state = renderer::RenderState::new(loader_ref, self.random_seed);
         state.push_template(name)?;
+        state.note_loaded_template(name);
         let out = async {
             renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())?;
             crate::async_renderer::entry::render_entry_async(self, &mut state, ast.as_ref(), &mut stack)

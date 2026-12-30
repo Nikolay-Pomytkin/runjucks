@@ -409,3 +409,83 @@ test('relative includes inside templates included from blocks, and in root ances
     runjucks.reset()
   }
 })
+
+test('relative includes inside imported macros resolve against the macro template', async () => {
+  const dir = makeViews({
+    'part.njk': 'ROOT-PART',
+    'macros2.njk': '{% macro m() %}[{% include "./part.njk" %}]{% endmacro %}',
+    'macros.njk': '{% macro m() %}[{% include "./part.njk" %}][{{ caller() }}]{% endmacro %}',
+    'sub/part.njk': 'SUB-PART',
+    'sub/page.njk': '{% import "../macros2.njk" as mm %}{{ mm.m() }}',
+    'sub/page2.njk': '{% from "../macros2.njk" import m %}{{ m() }}',
+    'sub/page3.njk': '{% import "../macros.njk" as mm %}{% call mm.m() %}[{% include "./part.njk" %}]{% endcall %}',
+    'sub/local.njk': '{% macro m() %}[{% include "./part.njk" %}]{% endmacro %}{{ m() }}',
+  })
+  try {
+    const nj = nunjucks.configure(dir)
+    const env = runjucks.configure(dir)
+    const expectedByName = {
+      'sub/page.njk': '[ROOT-PART]',
+      'sub/page2.njk': '[ROOT-PART]',
+      'sub/page3.njk': '[ROOT-PART][[SUB-PART]]',
+      'sub/local.njk': '[SUB-PART]',
+    }
+    for (const [name, literal] of Object.entries(expectedByName)) {
+      const expected = nj.render(name)
+      assert.equal(expected, literal, `nunjucks ${name}`)
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, `${name} async`)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})
+
+test('multi-root relative references stay in the root that supplied the parent template', async () => {
+  const a = makeViews({
+    'part.njk': 'A-PART',
+    'sub/part.njk': 'A-SUBPART',
+    'page.njk': '[{% include "./part.njk" %}]',
+    'only.njk': 'A-ONLY',
+  })
+  const b = makeViews({
+    'part.njk': 'B-PART',
+    'sub/part.njk': 'B-SUBPART',
+    'sub/page.njk': '[{% include "./part.njk" %}]',
+    'sub/up.njk': '[{% include "../part.njk" %}]',
+    'sub/child.njk': '{% extends "./base.njk" %}{% block b %}X{% endblock %}',
+    'sub/base.njk': 'BASE[{% include "./part.njk" %}][{% block b %}{% endblock %}]',
+    'sub/imp.njk': '{% import "./macros.njk" as m %}{{ m.m() }}',
+    'sub/macros.njk': '{% macro m() %}[{% include "./part.njk" %}]{% endmacro %}',
+    'page.njk': '[{% include "./sub/part.njk" %}][{% include "./part.njk" %}]',
+  })
+  try {
+    const roots = [a, b]
+    const nj = nunjucks.configure(roots)
+    const env = runjucks.configure(roots)
+    const literals = {
+      'sub/page.njk': '[B-SUBPART]',
+      'sub/up.njk': '[B-PART]',
+      'sub/child.njk': 'BASE[B-SUBPART][X]',
+      'sub/imp.njk': '[B-SUBPART]',
+      'page.njk': '[A-PART]',
+      'only.njk': 'A-ONLY',
+    }
+    for (const [name, literal] of Object.entries(literals)) {
+      const expected = nj.render(name)
+      assert.equal(expected, literal, `nunjucks ${name}`)
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, `${name} async`)
+    }
+    const njRev = nunjucks.configure([b, a])
+    const envRev = runjucks.configure([b, a])
+    assert.equal(njRev.render('page.njk'), '[B-SUBPART][B-PART]')
+    assert.equal(envRev.renderTemplate('page.njk', {}), njRev.render('page.njk'))
+    assert.equal(await envRev.renderTemplateAsync('page.njk', {}), njRev.render('page.njk'))
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true })
+    fs.rmSync(b, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})

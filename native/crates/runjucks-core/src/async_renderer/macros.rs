@@ -91,7 +91,17 @@ pub(super) async fn render_macro_body_shared_async(
             inner.insert(p.name.clone(), Binding::Owned(val));
         }
     }
-    render_children_async(env, state, &m.body, &mut stack).await
+    let owner = state.macro_owner(m);
+    let prev_defining = if owner.is_some() {
+        Some(std::mem::replace(&mut state.defining_template, owner))
+    } else {
+        None
+    };
+    let res = render_children_async(env, state, &m.body, &mut stack).await;
+    if let Some(prev) = prev_defining {
+        state.defining_template = prev;
+    }
+    res
 }
 
 pub(super) async fn render_caller_invocation_async(
@@ -106,7 +116,10 @@ pub(super) async fn render_caller_invocation_async(
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
-        return render_children_async(env, state, &frame.body, stack).await;
+        let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let res = render_children_async(env, state, &frame.body, stack).await;
+        state.defining_template = prev_defining;
+        return res;
     }
     stack.push_frame_with_capacity(frame.params.len());
     let kw_lookup = (!kwargs.is_empty()).then(|| {
@@ -130,7 +143,10 @@ pub(super) async fn render_caller_invocation_async(
         };
         stack.insert_local_shared(&p.name, val);
     }
-    let out = render_children_async(env, state, &frame.body, stack).await?;
+    let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let out = render_children_async(env, state, &frame.body, stack).await;
+    state.defining_template = prev_defining;
+    let out = out?;
     stack.pop_frame();
     Ok(out)
 }
@@ -166,6 +182,7 @@ pub(super) async fn render_extends_async(
         .loader
         .ok_or_else(|| RunjucksError::new("`extends` requires a template loader"))?;
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
+    state.note_loaded_template(parent_name);
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
@@ -279,6 +296,7 @@ async fn build_block_chains_inner(
                 }
                 let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
+                state.note_loaded_template(&gp_name);
                 build_block_chains_async(
                     &gp_name,
                     parent_name,
