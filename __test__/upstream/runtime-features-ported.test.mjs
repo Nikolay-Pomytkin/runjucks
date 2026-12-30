@@ -1355,6 +1355,38 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('imported namespaces do not expose internal metadata', async () => {
+    const map = {
+      lib: "{% set x='X' %}",
+      t: "{% import 'lib' as l %}{{ l|length }}|{% for k, v in l %}{{ k }}={{ v }};{% endfor %}|{{ l|dictsort|length }}|{{ l.x }}|{{ l.__runjucks_import_ns is defined }}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: true }
+      },
+    })
+    const ne = new nunjucks.Environment(new L(), { autoescape: false })
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    const expected = ne.render('t', {})
+    assert.equal(expected, '1|x=X;|1|X|false')
+    assert.equal(env.renderTemplate('t', {}), expected)
+    assert.equal(await env.renderTemplateAsync('t', {}), expected)
+  })
+
+  test('escaping filters mark direct loop surrogate units safe', async () => {
+    for (const expr of [
+      'c|safe is escaped',
+      'c|escape is escaped',
+      'c|e is escaped',
+      'c|forceescape is escaped',
+    ]) {
+      await assertSame("{% for c in '😀' %}{{ " + expr + " }}|{% endfor %}")
+      await assertSame("{% set x %}😀{% endset %}{% for c in x %}{{ " + expr + " }}|{% endfor %}")
+    }
+  })
+
   test('dynamic template loading decodes captured template names', async () => {
     for (const icon of ['\uE000', '\u0001', '\uE7FF', 'plain']) {
       const capture = '{% set name %}{{ icon }}.njk{% endset %}'

@@ -249,7 +249,6 @@ async fn render_node_into_inner(
             state.defining_template = saved_defining;
             state.pop_template();
             let mut ns = serde_json::Map::new();
-            ns.insert("__runjucks_import_ns".to_string(), Value::Bool(true));
             for (k, v) in exported {
                 ns.insert(k, v);
             }

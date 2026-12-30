@@ -1653,8 +1653,15 @@ fn apply_surrogate_filter(
     if crate::value::surrogate_unit_of(input).is_some() {
         match name {
             "length" => return Ok(Value::from(1)),
-            "upper" | "lower" | "capitalize" | "title" | "trim" | "escape" | "e" | "forceescape"
-            | "safe" | "string" | "first" | "last" => return Ok(input.clone()),
+            "upper" | "lower" | "capitalize" | "title" | "trim" | "string" | "first" | "last" => {
+                return Ok(input.clone())
+            }
+            // Escaping filters leave a lone surrogate unit unchanged but mark the result safe.
+            "escape" | "e" | "forceescape" | "safe" => {
+                let mut enc = String::new();
+                crate::value::push_surrogate_unit_encoded(&mut enc, crate::value::surrogate_unit_of(input).unwrap_or(0));
+                return Ok(crate::value::mark_safe_rendered(enc));
+            }
             "dump" => return Ok(crate::value::dump_surrogate_unit(input)),
             _ => {}
         }

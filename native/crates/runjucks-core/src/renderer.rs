@@ -1837,7 +1837,6 @@ fn render_node_into(
             state.defining_template = saved_defining;
             state.pop_template();
             let mut ns = Map::new();
-            ns.insert("__runjucks_import_ns".to_string(), Value::Bool(true));
             for (k, v) in exported {
                 ns.insert(k, v);
             }

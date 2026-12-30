@@ -134,6 +134,10 @@ pub fn push_genuine_output(out: &mut String, s: &str) {
     }
 }
 
+pub(crate) fn push_surrogate_unit_encoded(out: &mut String, unit: u16) {
+    push_surrogate_output(out, unit);
+}
+
 fn push_surrogate_output(out: &mut String, unit: u16) {
     out.push(OUT_ESC);
     out.push(OUT_SURROGATE);
