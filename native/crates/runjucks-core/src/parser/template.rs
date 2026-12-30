@@ -56,14 +56,19 @@ pub(crate) struct ParseCtx<'a> {
     pub ext_closing: &'a HashSet<String>,
 }
 
+/// True when s is kw followed by an ASCII space (the original "{kw} " prefix test).
+#[inline]
+fn starts_with_keyword_space(s: &str, kw: &str) -> bool {
+    s.len() > kw.len() && s.starts_with(kw) && s.as_bytes()[kw.len()] == b' '
+}
+
 fn strip_first_tag_word<'a>(body: &'a str, tag: &str) -> Result<&'a str> {
     let s = body.trim();
     if s == tag {
         return Ok("");
     }
-    let prefix = format!("{tag} ");
-    if s.starts_with(&prefix) {
-        return Ok(s[prefix.len()..].trim_start());
+    if starts_with_keyword_space(s, tag) {
+        return Ok(s[tag.len() + 1..].trim_start());
     }
     Err(RunjucksError::new(format!(
         "malformed extension tag: expected `{tag}` or `{tag} …`"
@@ -97,18 +102,18 @@ fn parse_extension_stmt(
     })
 }
 
-fn first_tag_keyword(body: &str) -> String {
+fn first_tag_keyword(body: &str) -> &str {
     let s = body.trim();
     // Nunjucks allows `{% call(item) macro %}` with no space before `(`.
     if s.starts_with("call(") {
-        return "call".to_string();
+        return "call";
     }
     for kw in TAG_KEYWORDS {
-        if s == *kw || s.starts_with(&format!("{kw} ")) {
-            return (*kw).to_string();
+        if s == *kw || starts_with_keyword_space(s, kw) {
+            return kw;
         }
     }
-    s.split_whitespace().next().unwrap_or("").to_string()
+    s.split_whitespace().next().unwrap_or("")
 }
 
 fn strip_keyword_prefix<'a>(body: &'a str, kws: &[&str]) -> Result<&'a str> {
@@ -117,9 +122,8 @@ fn strip_keyword_prefix<'a>(body: &'a str, kws: &[&str]) -> Result<&'a str> {
         if s == *kw {
             return Ok("");
         }
-        let prefix = format!("{kw} ");
-        if s.starts_with(&prefix) {
-            return Ok(s[prefix.len()..].trim_start());
+        if starts_with_keyword_space(s, kw) {
+            return Ok(s[kw.len() + 1..].trim_start());
         }
     }
     Err(RunjucksError::new(format!(
@@ -144,7 +148,7 @@ fn strip_call_prefix(body: &str) -> Result<&str> {
     )))
 }
 
-fn peek_tag_keyword(tokens: &[Token], i: usize) -> Option<String> {
+fn peek_tag_keyword(tokens: &[Token], i: usize) -> Option<&str> {
     match tokens.get(i)? {
         Token::Tag(b) => Some(first_tag_keyword(b)),
         _ => None,
@@ -156,7 +160,7 @@ fn expect_tag(tokens: &[Token], i: &mut usize, kws: &[&str]) -> Result<()> {
         return Err(RunjucksError::new("expected `{% %}` tag"));
     };
     let kw = first_tag_keyword(b);
-    if !kws.iter().any(|k| *k == kw.as_str()) {
+    if !kws.iter().any(|k| *k == kw) {
         return Err(RunjucksError::new(format!(
             "expected one of {kws:?}, found `{kw}`"
         )));
@@ -555,7 +559,7 @@ fn parse_until_tags(
     let mut out = Vec::new();
     while *i < tokens.len() {
         if let Some(kw) = peek_tag_keyword(tokens, *i) {
-            if stop.iter().any(|s| *s == kw.as_str()) {
+            if stop.iter().any(|s| *s == kw) {
                 break;
             }
         }
@@ -585,7 +589,7 @@ fn parse_if_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
             return Err(RunjucksError::new("internal parse state"));
         };
         let kw = first_tag_keyword(b);
-        match kw.as_str() {
+        match kw {
             "elif" | "elseif" => {
                 let rest = strip_keyword_prefix(b, &["elif", "elseif"])?;
                 let c = parse_expr(rest)?;
@@ -703,7 +707,7 @@ fn parse_switch_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
         }
         let kw = peek_tag_keyword(tokens, *i)
             .ok_or_else(|| RunjucksError::new("expected tag inside `switch`"))?;
-        match kw.as_str() {
+        match kw {
             "case" => {
                 let Token::Tag(b) = &tokens[*i] else {
                     return Err(RunjucksError::new("internal parse state"));
@@ -946,7 +950,7 @@ fn parse_if_async_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
             return Err(RunjucksError::new("internal parse state"));
         };
         let kw = first_tag_keyword(b);
-        match kw.as_str() {
+        match kw {
             "elif" | "elseif" => {
                 let rest = strip_keyword_prefix(b, &["elif", "elseif"])?;
                 let c = parse_expr(rest)?;
@@ -980,7 +984,7 @@ fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Nod
     match &tokens[*i] {
         Token::Text(s) => {
             *i += 1;
-            Ok(Node::Text(std::sync::Arc::from(s.clone())))
+            Ok(Node::Text(std::sync::Arc::from(s.as_str())))
         }
         Token::Expression(inner) => {
             let e = parse_expr(inner)?;
@@ -989,7 +993,7 @@ fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Nod
         }
         Token::Tag(body) => {
             let kw = first_tag_keyword(body);
-            match kw.as_str() {
+            match kw {
                 "if" => parse_if_chain(tokens, i, ctx),
                 "for" => parse_for_stmt(tokens, i, ctx),
                 "switch" => parse_switch_stmt(tokens, i, ctx),
@@ -1013,13 +1017,13 @@ fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Nod
                     format!("unexpected `{{%{body}%}}` (no matching opening tag)"),
                 )),
                 _ => {
-                    if ctx.ext_closing.contains(kw.as_str()) {
+                    if ctx.ext_closing.contains(kw) {
                         return Err(RunjucksError::new(format!(
                             "unexpected `{{%{body}%}}` (extension end tag `{kw}` without matching opening tag)"
                         )));
                     }
-                    if let Some(meta) = ctx.ext_tags.get(kw.as_str()) {
-                        return parse_extension_stmt(tokens, i, meta, kw.as_str(), ctx);
+                    if let Some(meta) = ctx.ext_tags.get(kw) {
+                        return parse_extension_stmt(tokens, i, meta, kw, ctx);
                     }
                     Err(RunjucksError::new(format!(
                         "unsupported tag keyword `{kw}`"

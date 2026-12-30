@@ -61,48 +61,118 @@ enum OpenKind {
     Var { trim_open: bool },
 }
 
-fn next_opener(rest: &str, tags: &Tags) -> Option<(usize, OpenKind)> {
-    let bs = &tags.block_start;
-    let vs = &tags.variable_start;
-    let cs = &tags.comment_start;
-    let bs_trim = format!("{bs}-");
-    let vs_trim = format!("{vs}-");
-    let cs_trim = format!("{cs}-");
-
-    let mut best: Option<(usize, OpenKind)> = None;
-    for (i, _) in rest.char_indices() {
-        let s = &rest[i..];
-        let candidate = if s.starts_with(cs_trim.as_str()) {
-            Some((i, OpenKind::Comment { trim_open: true }))
-        } else if s.starts_with(cs.as_str()) {
-            Some((i, OpenKind::Comment { trim_open: false }))
-        } else if s.starts_with(bs_trim.as_str()) {
-            Some((i, OpenKind::Tag { trim_open: true }))
-        } else if s.starts_with(bs.as_str()) {
-            Some((i, OpenKind::Tag { trim_open: false }))
-        } else if s.starts_with(vs_trim.as_str()) {
-            Some((i, OpenKind::Var { trim_open: true }))
-        } else if s.starts_with(vs.as_str()) {
-            Some((i, OpenKind::Var { trim_open: false }))
-        } else {
-            None
-        };
-        if let Some((idx, kind)) = candidate {
-            best = match best {
-                None => Some((idx, kind)),
-                Some((bi, _)) if idx < bi => Some((idx, kind)),
-                Some(b) => Some(b),
-            };
-        }
-    }
-    best
+/// Precomputed delimiter strings (including the '-' whitespace-control variants) so the
+/// hot scan does not re-format them for every text run / tag.
+#[derive(Clone, Debug)]
+struct Delims {
+    block_start: String,
+    block_start_trim: String,
+    variable_start: String,
+    variable_start_trim: String,
+    comment_start: String,
+    comment_start_trim: String,
+    block_end: String,
+    block_end_trim: String,
+    variable_end: String,
+    variable_end_trim: String,
+    /// First bytes of the opener strings (used to skip plain text quickly).
+    first_bytes: [u8; 3],
+    first_len: usize,
+    /// True when any opener string is empty (degenerate custom tags): fall back to the
+    /// generic per-character scan.
+    has_empty: bool,
 }
 
-fn parse_tag_prefix(rest: &str, tags: &Tags) -> Result<(String, usize, bool)> {
-    let bs = &tags.block_start;
-    let bs_trim = format!("{bs}-");
-    let open_len = if rest.starts_with(bs_trim.as_str()) {
-        bs_trim.len()
+impl Delims {
+    fn new(tags: &Tags) -> Self {
+        let openers = [
+            &tags.comment_start,
+            &tags.block_start,
+            &tags.variable_start,
+        ];
+        let mut first_bytes = [0u8; 3];
+        let mut first_len = 0usize;
+        let mut has_empty = false;
+        for o in openers {
+            match o.as_bytes().first() {
+                Some(&b) => {
+                    if !first_bytes[..first_len].contains(&b) {
+                        first_bytes[first_len] = b;
+                        first_len += 1;
+                    }
+                }
+                None => has_empty = true,
+            }
+        }
+        Self {
+            block_start: tags.block_start.clone(),
+            block_start_trim: format!("{}-", tags.block_start),
+            variable_start: tags.variable_start.clone(),
+            variable_start_trim: format!("{}-", tags.variable_start),
+            comment_start: tags.comment_start.clone(),
+            comment_start_trim: format!("{}-", tags.comment_start),
+            block_end: tags.block_end.clone(),
+            block_end_trim: format!("-{}", tags.block_end),
+            variable_end: tags.variable_end.clone(),
+            variable_end_trim: format!("-{}", tags.variable_end),
+            first_bytes,
+            first_len,
+            has_empty,
+        }
+    }
+
+    /// Same priority as the original scan at a given position: comment-trim, comment,
+    /// block-trim, block, variable-trim, variable.
+    #[inline]
+    fn opener_at(&self, s: &str) -> Option<OpenKind> {
+        if s.starts_with(self.comment_start_trim.as_str()) {
+            Some(OpenKind::Comment { trim_open: true })
+        } else if s.starts_with(self.comment_start.as_str()) {
+            Some(OpenKind::Comment { trim_open: false })
+        } else if s.starts_with(self.block_start_trim.as_str()) {
+            Some(OpenKind::Tag { trim_open: true })
+        } else if s.starts_with(self.block_start.as_str()) {
+            Some(OpenKind::Tag { trim_open: false })
+        } else if s.starts_with(self.variable_start_trim.as_str()) {
+            Some(OpenKind::Var { trim_open: true })
+        } else if s.starts_with(self.variable_start.as_str()) {
+            Some(OpenKind::Var { trim_open: false })
+        } else {
+            None
+        }
+    }
+}
+
+/// Finds the earliest opener in rest. Equivalent to scanning every char boundary and
+/// keeping the smallest index (ties resolved by the opener priority), but stops at
+/// the first match and skips bytes that cannot start an opener.
+fn next_opener(rest: &str, d: &Delims) -> Option<(usize, OpenKind)> {
+    if d.has_empty {
+        for (i, _) in rest.char_indices() {
+            if let Some(kind) = d.opener_at(&rest[i..]) {
+                return Some((i, kind));
+            }
+        }
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let fb = &d.first_bytes[..d.first_len];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if fb.contains(&bytes[i]) {
+            if let Some(kind) = d.opener_at(&rest[i..]) {
+                return Some((i, kind));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_tag_prefix(rest: &str, d: &Delims) -> Result<(String, usize, bool)> {
+    let bs = &d.block_start;
+    let open_len = if rest.starts_with(d.block_start_trim.as_str()) {
+        d.block_start_trim.len()
     } else if rest.starts_with(bs.as_str()) {
         bs.len()
     } else {
@@ -111,9 +181,8 @@ fn parse_tag_prefix(rest: &str, tags: &Tags) -> Result<(String, usize, bool)> {
         )));
     };
     let after_open = &rest[open_len..];
-    let (body_end, close_len) = find_tag_close(after_open, &tags.block_end)?;
-    let trim_close_marker = format!("-{}", tags.block_end);
-    let trim_close = after_open[body_end..].starts_with(trim_close_marker.as_str());
+    let (body_end, close_len) = find_tag_close(after_open, d)?;
+    let trim_close = after_open[body_end..].starts_with(d.block_end_trim.as_str());
     let body = after_open[..body_end].trim().to_string();
     let total = open_len + body_end + close_len;
     Ok((body, total, trim_close))
@@ -128,23 +197,22 @@ fn find_matching_block_close(
     rest: &str,
     open_name: &str,
     end_name: &str,
-    tags: &Tags,
+    d: &Delims,
 ) -> Result<usize> {
-    let bs = &tags.block_start;
-    let bs_trim = format!("{bs}-");
+    let bs = &d.block_start;
     let open_prefix = format!("{open_name} ");
     let end_prefix = format!("{end_name} ");
     let mut pos = 0usize;
     let mut level = 1usize;
     while pos < rest.len() {
         let slice = &rest[pos..];
-        if !slice.starts_with(bs.as_str()) && !slice.starts_with(bs_trim.as_str()) {
+        if !slice.starts_with(bs.as_str()) && !slice.starts_with(d.block_start_trim.as_str()) {
             let adv = slice.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
             pos += adv;
             continue;
         }
         let tag_start = pos;
-        let (body, total, _) = match parse_tag_prefix(slice, tags) {
+        let (body, total, _) = match parse_tag_prefix(slice, d) {
             Ok(t) => t,
             Err(_) => {
                 pos += slice.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
@@ -169,7 +237,7 @@ fn find_matching_block_close(
     }
     Err(RunjucksError::new(format!(
         "unclosed {end_name} block: expected matching `{}` tag",
-        tags.block_end
+        d.block_end
     )))
 }
 
@@ -194,46 +262,53 @@ fn is_regex_literal_start(after_open: &str, i: usize) -> bool {
     !(prev.is_ascii_alphanumeric() || prev == b'_')
 }
 
-fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
-    let ve = &tags.variable_end;
-    let vs = &tags.variable_start;
-    let trim_close = format!("-{ve}");
+/// Scans the body of a {{ ... }} region for its closing delimiter, honoring quoted strings
+/// (both quote kinds, backslash escapes), r/.../ regex literals, and rejecting nested {{.
+///
+/// Byte-wise scan: every delimiter / quote / escape byte is ASCII, and UTF-8 continuation
+/// bytes (>= 0x80) can never equal them, so stepping one byte at a time is equivalent to the
+/// previous char-wise scan (including skipping an escaped multi-byte character).
+fn find_var_close(after_open: &str, d: &Delims) -> Result<(usize, usize)> {
+    let ve = &d.variable_end;
+    let vs = &d.variable_start;
+    let trim_close = &d.variable_end_trim;
+    let bytes = after_open.as_bytes();
     let mut state = StringScan::Code;
     let mut i = 0usize;
-    while i < after_open.len() {
+    while i < bytes.len() {
+        let c = bytes[i];
         match state {
             StringScan::StringEscape(q) => {
-                let c = after_open[i..].chars().next().unwrap();
                 state = StringScan::String(q);
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::String(q) => {
-                let rest = &after_open[i..];
-                let c = rest.chars().next().unwrap();
-                if c == '\\' {
+                if c == b'\\' {
                     state = StringScan::StringEscape(q);
-                } else if c == q {
+                } else if c == q as u8 {
                     state = StringScan::Code;
                 }
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::RegexEscape => {
-                let c = after_open[i..].chars().next().unwrap();
                 state = StringScan::Regex;
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::Regex => {
-                let rest = &after_open[i..];
-                let c = rest.chars().next().unwrap();
-                if c == '\\' {
+                if c == b'\\' {
                     state = StringScan::RegexEscape;
-                } else if c == '/' {
+                } else if c == b'/' {
                     state = StringScan::Code;
                 }
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::Code => {
-                let rest = &after_open[i..];
+                // `i` advances byte-wise, so it may sit inside a multi-byte character;
+                // such a position can never start an ASCII delimiter, quote, or regex.
+                let Some(rest) = after_open.get(i..) else {
+                    i += 1;
+                    continue;
+                };
                 if rest.starts_with(trim_close.as_str()) {
                     return Ok((i, trim_close.len()));
                 }
@@ -250,18 +325,17 @@ fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
                     i += 2;
                     continue;
                 }
-                if rest.starts_with('"') {
+                if c == b'"' {
                     state = StringScan::String('"');
                     i += 1;
                     continue;
                 }
-                if rest.starts_with('\'') {
+                if c == b'\'' {
                     state = StringScan::String('\'');
                     i += 1;
                     continue;
                 }
-                let c = rest.chars().next().unwrap();
-                i += c.len_utf8();
+                i += 1;
             }
         }
     }
@@ -270,44 +344,48 @@ fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
     )))
 }
 
-fn find_tag_close(after_open: &str, block_end: &str) -> Result<(usize, usize)> {
-    let trim_close = format!("-{block_end}");
+/// Scans the body of a {% ... %} region for its closing delimiter (quoted strings and
+/// r/.../ regex literals respected). Byte-wise, see find_var_close.
+fn find_tag_close(after_open: &str, d: &Delims) -> Result<(usize, usize)> {
+    let block_end = d.block_end.as_str();
+    let trim_close = &d.block_end_trim;
+    let bytes = after_open.as_bytes();
     let mut state = StringScan::Code;
     let mut i = 0usize;
-    while i < after_open.len() {
+    while i < bytes.len() {
+        let c = bytes[i];
         match state {
             StringScan::StringEscape(q) => {
-                let c = after_open[i..].chars().next().unwrap();
                 state = StringScan::String(q);
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::String(q) => {
-                let rest = &after_open[i..];
-                let c = rest.chars().next().unwrap();
-                if c == '\\' {
+                if c == b'\\' {
                     state = StringScan::StringEscape(q);
-                } else if c == q {
+                } else if c == q as u8 {
                     state = StringScan::Code;
                 }
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::RegexEscape => {
-                let c = after_open[i..].chars().next().unwrap();
                 state = StringScan::Regex;
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::Regex => {
-                let rest = &after_open[i..];
-                let c = rest.chars().next().unwrap();
-                if c == '\\' {
+                if c == b'\\' {
                     state = StringScan::RegexEscape;
-                } else if c == '/' {
+                } else if c == b'/' {
                     state = StringScan::Code;
                 }
-                i += c.len_utf8();
+                i += 1;
             }
             StringScan::Code => {
-                let rest = &after_open[i..];
+                // `i` advances byte-wise, so it may sit inside a multi-byte character;
+                // such a position can never start an ASCII delimiter, quote, or regex.
+                let Some(rest) = after_open.get(i..) else {
+                    i += 1;
+                    continue;
+                };
                 if rest.starts_with(trim_close.as_str()) {
                     return Ok((i, trim_close.len()));
                 }
@@ -319,18 +397,17 @@ fn find_tag_close(after_open: &str, block_end: &str) -> Result<(usize, usize)> {
                     i += 2;
                     continue;
                 }
-                if rest.starts_with('"') {
+                if c == b'"' {
                     state = StringScan::String('"');
                     i += 1;
                     continue;
                 }
-                if rest.starts_with('\'') {
+                if c == b'\'' {
                     state = StringScan::String('\'');
                     i += 1;
                     continue;
                 }
-                let c = rest.chars().next().unwrap();
-                i += c.len_utf8();
+                i += 1;
             }
         }
     }
@@ -376,6 +453,7 @@ pub struct Lexer<'a> {
     strip_leading_next_text: bool,
     opts: LexerOptions,
     tags: Tags,
+    delims: Delims,
     /// After a `{% … %}` tag when `trim_blocks` is on, strip the first newline from the next text.
     trim_block_newline: bool,
     raw_open_trim_close: bool,
@@ -388,7 +466,9 @@ impl<'a> Lexer<'a> {
 
     pub fn with_options(input: &'a str, opts: LexerOptions) -> Self {
         let tags = opts.tags.clone().unwrap_or_default();
+        let delims = Delims::new(&tags);
         Self {
+            delims,
             input,
             position: 0,
             mode: LexerMode::Normal,
@@ -435,19 +515,16 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_variable(&mut self, trim_open: bool) -> Result<Token> {
-        let vs = &self.tags.variable_start;
-        let vs_trim = format!("{vs}-");
         let rest = self.rest();
-        let open_len = if rest.starts_with(vs_trim.as_str()) {
-            vs_trim.len()
+        let open_len = if rest.starts_with(self.delims.variable_start_trim.as_str()) {
+            self.delims.variable_start_trim.len()
         } else {
-            vs.len()
+            self.delims.variable_start.len()
         };
         self.position += open_len;
         let after_open = self.rest();
-        let (body_end, close_len) = find_var_close(after_open, &self.tags)?;
-        let trim_close_marker = format!("-{}", self.tags.variable_end);
-        let trim_close = after_open[body_end..].starts_with(trim_close_marker.as_str());
+        let (body_end, close_len) = find_var_close(after_open, &self.delims)?;
+        let trim_close = after_open[body_end..].starts_with(self.delims.variable_end_trim.as_str());
         let body = &after_open[..body_end];
         let expr = apply_var_trim(body, trim_open, trim_close);
         self.position += body_end + close_len;
@@ -459,7 +536,7 @@ impl<'a> Lexer<'a> {
 
     fn consume_tag_at_position(&mut self) -> Result<String> {
         let rest = self.rest();
-        let (body, total, trim_close) = parse_tag_prefix(rest, &self.tags)?;
+        let (body, total, trim_close) = parse_tag_prefix(rest, &self.delims)?;
         self.position += total;
         let is_raw_open = body == "raw"
             || body.starts_with("raw ")
@@ -501,7 +578,7 @@ impl<'a> Lexer<'a> {
         let open_name = Self::open_tag_name(mode);
         let end_name = Self::end_tag_name(mode);
         let rest = self.rest();
-        let idx = find_matching_block_close(rest, open_name, end_name, &self.tags)?;
+        let idx = find_matching_block_close(rest, open_name, end_name, &self.delims)?;
         let mut literal = rest[..idx].to_string();
         // Consume `trimBlocks` from the opening `{% raw %}` / `{% verbatim %}` tag so it does not
         // apply to text that follows `{% endraw %}` / `{% endverbatim %}` (matches Nunjucks).
@@ -509,8 +586,8 @@ impl<'a> Lexer<'a> {
         self.apply_leading_strip(&mut literal);
         self.position += idx;
         let rest2 = self.rest();
-        let close_left_trim = rest2.starts_with(&format!("{}-", self.tags.block_start));
-        let (body, total, trim_close) = parse_tag_prefix(rest2, &self.tags)?;
+        let close_left_trim = rest2.starts_with(self.delims.block_start_trim.as_str());
+        let (body, total, trim_close) = parse_tag_prefix(rest2, &self.delims)?;
         if close_left_trim || trim_close {
             return Err(RunjucksError::new(format!("unknown block tag: {end_name}")));
         }
@@ -530,7 +607,8 @@ impl<'a> Lexer<'a> {
     /// Apply `trim_blocks` (strip leading `\n`) and `strip_leading_next_text` (`-%}` / `-}}`) to a text fragment.
     fn apply_leading_strip(&mut self, text: &mut String) {
         if self.strip_leading_next_text {
-            *text = text.trim_start().to_string();
+            let keep_from = text.len() - text.trim_start().len();
+            text.drain(..keep_from);
             self.strip_leading_next_text = false;
             self.trim_block_newline = false;
         } else if self.trim_block_newline {
@@ -575,7 +653,7 @@ impl<'a> Lexer<'a> {
 
             let rest = self.rest();
 
-            match next_opener(rest, &self.tags) {
+            match next_opener(rest, &self.delims) {
                 None => {
                     let mut text = rest.to_owned();
                     self.apply_leading_strip(&mut text);
@@ -611,7 +689,8 @@ impl<'a> Lexer<'a> {
                             | OpenKind::Comment { trim_open: true }
                     );
                     if trim_open {
-                        text = text.trim_end().to_string();
+                        let keep = text.trim_end().len();
+                        text.truncate(keep);
                     }
                     self.apply_lstrip_trailing(&mut text, kind, self.position + idx);
                     self.position += idx;
