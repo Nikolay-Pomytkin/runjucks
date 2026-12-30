@@ -1518,3 +1518,25 @@ test('default keeps toJSON wrappers, SafeString keeps its stored length, boxed B
     assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
   }
 })
+
+test('selectattr/rejectattr look up literal attribute names and dump honors disabled Date toJSON', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const xs = () => [{ 'a.b': true, a: { b: false } }, { 'a.b': false, a: { b: true } }]
+  const cases = [
+    ['{{ xs | selectattr("a.b") | dump }}', () => ({ xs: xs() })],
+    ['{{ xs | rejectattr("a.b") | dump }}', () => ({ xs: xs() })],
+    ['{{ xs | selectattr("a.b", "equalto", true) | dump }}', () => ({ xs: xs() })],
+    ['{{ xs | selectattr("length") | length }}', () => ({ xs: [new NjSafe('abc'), new NjSafe('')] })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toJSON: null }) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toJSON: undefined }) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toJSON: 5, z: 1 }) })],
+    ['{{ x | dump }}', () => ({ x: { d: Object.assign(new Date(0), { toJSON: null }) } })],
+    ['{{ x | dump }}', () => ({ x: new Date(0) })],
+  ]
+  for (const [t, ctx] of cases) {
+    const want = expected.renderString(t, ctx())
+    assert.equal(actual.renderString(t, ctx()), want, t)
+    assert.equal(await actual.renderStringAsync(t, ctx()), want, t + ' (async)')
+  }
+})

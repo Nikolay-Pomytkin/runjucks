@@ -1768,6 +1768,28 @@ fn dump_normalize(v: &Value) -> Value {
                 return dump_normalize(inner);
             }
             if crate::value::date_display(v).is_some() {
+                // A Date whose toJSON is not callable (e.g. overridden with null) is not
+                // replaced by JSON.stringify; it serializes its enumerable properties.
+                // Dates with a callable toJSON were already resolved before this point.
+                if TOJSON_RESOLVER.get().is_some() {
+                    let mut m = serde_json::Map::new();
+                    for (k, val) in o {
+                        if k.starts_with("__runjucks_")
+                            || crate::value::is_inherited_key(v, k)
+                            || is_undefined_value(val)
+                            || tojson_is_undefined(val)
+                            || crate::value::symbol_display(val).is_some()
+                        {
+                            continue;
+                        }
+                        let normalized = dump_normalize(val);
+                        if is_undefined_value(&normalized) {
+                            continue;
+                        }
+                        m.insert(k.clone(), normalized);
+                    }
+                    return Value::Object(m);
+                }
                 // JSON.stringify(date) is the ISO string, or null for an Invalid Date.
                 return match v.get(crate::value::RJ_DATE_ISO).and_then(|x| x.as_str()) {
                     Some(iso) => Value::String(iso.to_string()),
@@ -1933,6 +1955,25 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::Array(res))
 }
 
+/// Single-property attribute lookup (no dotted-path traversal), with the
+/// SafeString / boxed-string fallback for `val`, `length` and character indices.
+fn get_literal_attr_cow<'a>(v: &'a Value, attr: &str) -> std::borrow::Cow<'a, Value> {
+    if let Value::Object(o) = v {
+        if let Some(found) = o.get(attr) {
+            return std::borrow::Cow::Borrowed(found);
+        }
+    }
+    if let Some(found) = crate::value::safe_string_attr(v, attr) {
+        return std::borrow::Cow::Owned(found);
+    }
+    if let (Value::Array(a), Ok(i)) = (v, attr.parse::<usize>()) {
+        if let Some(found) = a.get(i) {
+            return std::borrow::Cow::Borrowed(found);
+        }
+    }
+    std::borrow::Cow::Owned(Value::Null)
+}
+
 fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let attr: Cow<'_, str> = match args.first() {
         Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
@@ -1944,7 +1985,7 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let out: Vec<Value> = arr
         .iter()
-        .filter(|item| is_truthy_filter(get_attr_value_cow(item, &attr).as_ref()))
+        .filter(|item| is_truthy_filter(get_literal_attr_cow(item, &attr).as_ref()))
         .cloned()
         .collect();
     Ok(Value::Array(out))
@@ -1961,7 +2002,7 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let out: Vec<Value> = arr
         .iter()
-        .filter(|item| !is_truthy_filter(get_attr_value_cow(item, &attr).as_ref()))
+        .filter(|item| !is_truthy_filter(get_literal_attr_cow(item, &attr).as_ref()))
         .cloned()
         .collect();
     Ok(Value::Array(out))
