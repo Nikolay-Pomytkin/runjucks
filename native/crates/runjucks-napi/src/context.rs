@@ -330,6 +330,23 @@ impl Converter {
         if !unsafe { self.proto_chain_has(obj, sp) } {
             return None;
         }
+        // Boxed strings (including subclasses) also inherit from String.prototype.
+        // Their own `val` property does not make them SafeString instances.
+        if unsafe { strict_eq(env, proto_of(env, obj), sp) } {
+            return None;
+        }
+        if let Some(value_of) = unsafe { named(env, sp, "valueOf") } {
+            if unsafe { typeof_(env, value_of) }.ok() == Some(7) {
+                let mut result = ptr::null_mut();
+                let status = unsafe {
+                    sys::napi_call_function(env, obj, value_of, 0, ptr::null(), &mut result)
+                };
+                if status == sys::Status::napi_ok {
+                    return None;
+                }
+                unsafe { clear_exception(env) };
+            }
+        }
         let val = unsafe { named(env, obj, "val") }?;
         if unsafe { typeof_(env, val) }.ok() == Some(4) {
             Some(val)

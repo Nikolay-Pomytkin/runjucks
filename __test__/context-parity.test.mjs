@@ -616,3 +616,20 @@ test('non-finite and undefined values have no loop entries or length', async () 
     }
   }
 })
+
+test('boxed strings with a val property are not treated as SafeString', async () => {
+  class SubString extends String {}
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  const make = (Type) => Object.assign(new Type('<b>text</b>'), { val: '<i>different</i>' })
+  const tpl = '{{ x }}|{{ x is escaped }}|{{ x.val }}'
+  const expected = n.renderString(tpl, { x: make(String) })
+  assert.equal(e.renderString(tpl, { x: make(String) }), expected)
+  assert.equal(await e.renderStringAsync(tpl, { x: make(String) }), expected)
+  e.addFilter('boxedReturn', () => make(String))
+  assert.equal(e.renderString('{{ 1 | boxedReturn }}', {}), '&lt;b&gt;text&lt;/b&gt;')
+
+  assert.equal(e.renderString('{{ x is escaped }}', { x: make(SubString) }), 'false')
+  class SafeSubclass extends NjSafe {}
+  assert.equal(e.renderString('{{ x }}', { x: new SafeSubclass('<b>') }), '<b>')
+})
