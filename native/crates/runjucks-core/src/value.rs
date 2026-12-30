@@ -528,6 +528,30 @@ pub fn encoded_property_key(v: &Value) -> Option<String> {
     decoded_surrogate_string(v)
 }
 
+/// Distinct representable keys for groups whose UTF-16 keys contain unpaired surrogates.
+/// Use private-use markers, falling back to unused keys if genuine keys occupy those markers.
+pub fn distinct_surrogate_keys(keys: &[&[u16]], existing: &Map<String, Value>) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = existing.keys().cloned().collect();
+    let mut result = Vec::with_capacity(keys.len());
+    for units in keys {
+        let mut base = String::new();
+        for c in char::decode_utf16(units.iter().copied()) {
+            match c {
+                Ok(c) => base.push(c),
+                Err(e) => base.push(marker_for_unit(e.unpaired_surrogate())),
+            }
+        }
+        let mut key = base.clone();
+        let mut suffix = 0usize;
+        while !used.insert(key.clone()) {
+            suffix += 1;
+            key = format!("{}{}{}", base, OUT_ESC, suffix);
+        }
+        result.push(key);
+    }
+    result
+}
+
 /// Object key for HTML-safe output: not re-escaped when [`crate::Environment::autoescape`] is on.
 pub const RJ_SAFE: &str = "__runjucks_safe";
 

@@ -386,3 +386,63 @@ test('urlencode rejects unpaired surrogates in dictionaries and query pairs', as
     }
   }
 })
+
+test('selection tests preserve encoded SafeString argument types', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1), 'plain']) {
+    for (const filter of ['select', 'reject']) {
+      for (const test of ['equalto', 'eq', 'sameas', 'ne']) {
+        for (const arg of ['m()', 'x', 'icon', '[m()]']) {
+          // The ne test compares two SafeStrings by value, for both plain and encoded text,
+          // whereas Nunjucks compares separate SafeString objects by identity.
+          const items = test === 'ne' && arg === 'm()' ? '[icon, x]' : '[icon, x, m()]'
+          const t = "{% macro m() %}{{icon}}{% endmacro %}{% set x %}{{icon}}{% endset %}{{ " + items + "|" + filter + "('" + test + "', " + arg + ")|length }}"
+          await both(rj, t, { icon }, nj.renderString(t, { icon }))
+        }
+      }
+    }
+  }
+  for (const t of [
+    "{% for c in '😀' %}{{ [c, replacement, '😀']|select('equalto', c)|length }}{{ [c, replacement]|reject('equalto', c)|length }};{% endfor %}",
+    "{% macro m() %}{{icon}}{% endmacro %}{% for item in [1,2,3]|slice(2,m()) %}{{ item|last }}|{% endfor %}",
+    "{% macro m() %}{{icon}}{% endmacro %}{% for item in [1]|batch(2,m()) %}{{ item|last }}|{% endfor %}",
+  ]) {
+    const ctx = { icon: String.fromCharCode(0xE000), replacement: String.fromCharCode(0xFFFD) }
+    await both(rj, t, ctx, nj.renderString(t, ctx))
+  }
+})
+
+test('groupby keeps unpaired surrogate keys separate from other keys', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const text of ['😀', 'a😀a', String.fromCharCode(0xE000) + '😀', 'plain']) {
+    for (const expr of [
+      "[{'k':c},{'k':replacement},{'k':c}]|groupby('k')",
+      "[replacement,c,'start',c,marker,'start']|groupby()",
+      "[[c],[[c]],[replacement,c]]|groupby()",
+      "[{'k':[c]},{'k':replacement}]|groupby('k')",
+      "[c,{'x':1}]|groupby('')",
+    ]) {
+      const ctx = { text, replacement: String.fromCharCode(0xFFFD), marker: String.fromCharCode(0xE000) }
+      const count = '{% for c in text %}{{ (' + expr + ')|length }};{% endfor %}'
+      await both(rj, count, ctx, nj.renderString(count, ctx))
+    }
+  }
+  const summarize = (groups) => {
+    const sizes = Object.values(groups).map(g => g.length)
+    return sizes.join(',')
+  }
+  rj.addFilter('groupSizes', summarize)
+  nj.addFilter('groupSizes', summarize)
+  for (const text of ['😀', 'a😀a', 'plain']) {
+    const ctx = { text, replacement: String.fromCharCode(0xFFFD), marker: String.fromCharCode(0xE000) }
+    for (const expr of [
+      "[replacement,c,'start',c,marker,'start']|groupby()",
+      "[{'k':c},{'k':replacement},{'k':c},{'k':marker}]|groupby('k')",
+    ]) {
+      const t = '{% for c in text %}{{ (' + expr + ')|groupSizes }};{% endfor %}'
+      await both(rj, t, ctx, nj.renderString(t, ctx))
+    }
+  }
+})

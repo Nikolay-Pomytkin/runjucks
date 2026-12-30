@@ -1763,6 +1763,45 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
             &owned_units
         }
     };
+    // Rust object keys cannot contain unpaired UTF-16 units. Assign distinct keys
+    // so these values never merge with ordinary replacement-character keys.
+    let mut surrogate_keys: Vec<(Vec<u16>, String)> = Vec::new();
+    for item in arr {
+        let key_v = match attr {
+            Some(ref a) => get_attr_value_ref(item, a),
+            None => Some(item),
+        };
+        if let Some(key_v) = key_v.filter(|v| crate::value::carries_surrogates(v)) {
+            let units = crate::js_regex::regex_utf16(key_v);
+            if String::from_utf16(&units).is_err()
+                && !surrogate_keys.iter().any(|(u, _)| *u == units)
+            {
+                surrogate_keys.push((units, String::new()));
+            }
+        }
+    }
+    if !surrogate_keys.is_empty() {
+        let mut existing = Map::new();
+        for item in arr {
+            let key_v = match attr {
+                Some(ref a) => get_attr_value_ref(item, a).filter(|v| !is_undefined_value(v)),
+                None => Some(item),
+            };
+            let undef = crate::value::undefined_value();
+            let key_v = key_v.unwrap_or(&undef);
+            let key = crate::value::decoded_surrogate_string(key_v)
+                .unwrap_or_else(|| crate::value::js_to_string(key_v));
+            existing.insert(key, Value::Null);
+        }
+        let names = crate::value::distinct_surrogate_keys(
+            &surrogate_keys.iter().map(|(u, _)| u.as_slice()).collect::<Vec<_>>(),
+            &existing,
+        );
+        for ((_, name), distinct) in surrogate_keys.iter_mut().zip(names) {
+            *name = distinct;
+        }
+    }
+
     let undef = crate::value::undefined_value();
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
@@ -1778,8 +1817,19 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
         }
         // Decode only the grouping key; retain the original item and its encoded attributes.
         let key_v = resolved.unwrap_or(&undef);
-        let key = crate::value::decoded_surrogate_string(key_v)
-            .unwrap_or_else(|| crate::value::js_to_string(key_v));
+        let surrogate_key = if !surrogate_keys.is_empty() && crate::value::carries_surrogates(key_v) {
+            let units = crate::js_regex::regex_utf16(key_v);
+            surrogate_keys
+                .iter()
+                .find(|(u, _)| *u == units)
+                .map(|(_, k)| k.clone())
+        } else {
+            None
+        };
+        let key = surrogate_key.unwrap_or_else(|| {
+            crate::value::decoded_surrogate_string(key_v)
+                .unwrap_or_else(|| crate::value::js_to_string(key_v))
+        });
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -2391,6 +2441,14 @@ fn apply_builtin_with_args(
         if !custom && matches!(name, "default" | "d") {
             return apply_builtin_dispatch(env, rng, name, input, args);
         }
+        // Selection tests inspect types and UTF-16 identity themselves.
+        if !custom && matches!(name, "select" | "reject") {
+            let mut preserved = args.to_vec();
+            if let Some(test) = preserved.first_mut() {
+                *test = decode_filter_string_arg(test);
+            }
+            return apply_builtin_dispatch(env, rng, name, input, &preserved);
+        }
 
         if !custom && args.iter().any(crate::value::has_unpaired_surrogates) {
             if name == "join" {
@@ -2451,8 +2509,8 @@ fn apply_builtin_with_args(
             }
         }
         let mut decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
-        // Batch stores its fill value unchanged.
-        if !custom && name == "batch" && args.len() > 1 {
+        // Batch and slice store their fill values unchanged.
+        if !custom && matches!(name, "batch" | "slice") && args.len() > 1 {
             decoded[1] = args[1].clone();
         }
         return apply_builtin_dispatch(env, rng, name, input, &decoded);
