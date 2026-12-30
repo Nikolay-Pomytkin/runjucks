@@ -569,6 +569,17 @@ const CASES: &[(&str, Option<&str>)] = &[
     (r#"{% set c=cycler(arr) %}{{ [c.next()]|first==arr }}"#, Some(r#"true"#)),
     (r#"{% set c=cycler(arr) %}{% for x in [c.next()] %}{{ x==arr }}{% endfor %}"#, Some(r#"true"#)),
     (r#"{% set c=cycler(arr) %}{{ [[c.next()]][0][0]==arr }}"#, Some(r#"true"#)),
+    // Codex follow-up: macro default bindings and slice padding identities.
+    (r#"{% macro m(p=arr) %}{{ p==arr }}{% endmacro %}{{ m() }}"#, Some(r#"true"#)),
+    (r#"{% macro m(p=o) %}{{ p==o }}{% endmacro %}{{ m() }}"#, Some(r#"true"#)),
+    (r#"{% macro m(a, p=arr) %}{{ p==arr }}{% endmacro %}{{ m(1) }}"#, Some(r#"true"#)),
+    (r#"{% macro m(p=arr, q=p) %}{{ q==arr }}{% endmacro %}{{ m() }}"#, Some(r#"true"#)),
+    (r#"{% macro m(p=(arr)) %}{{ p==arr }}{% endmacro %}{{ m() }}"#, Some(r#"true"#)),
+    (r#"{% macro m(p=[arr]) %}{{ p[0]==arr }}{% endmacro %}{{ m() }}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{% macro m(p=c.next()) %}{{ p==arr }}{% endmacro %}{{ m() }}"#, Some(r#"true"#)),
+    (r#"{{ (items|slice(3,o))[1][1]==items[2] }}|{{ (items|slice(3,o))[1][1]==o }}|{{ (items|slice(3,o))[2][0]==items[2] }}|{{ (items|slice(3,o))[2][1]==o }}"#, Some(r#"false|true|true|true"#)),
+    (r#"{% set s=items|slice(3,o) %}{{ s[1][1]==items[2] }}|{{ s[1][1]==o }}|{{ s[2][1]==o }}|{{ s[0][0]==items[0] }}"#, Some(r#"false|true|true|true"#)),
+    (r#"{{ (items|slice(3,arr))[2][1]==arr }}|{{ (items|slice(3,arr))[2][1]==items[2] }}"#, Some(r#"true|false"#)),
 ];
 
 #[test]

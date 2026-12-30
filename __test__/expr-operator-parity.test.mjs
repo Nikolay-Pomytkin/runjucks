@@ -221,6 +221,17 @@ groups['object identity follow-up'] = [
   "{% set c=cycler(arr) %}{{ [c.next()]|first==arr }}",
   "{% set c=cycler(arr) %}{% for x in [c.next()] %}{{ x==arr }}{% endfor %}",
   "{% set c=cycler(arr) %}{{ [[c.next()]][0][0]==arr }}",
+  // Codex follow-up: macro default bindings and slice padding identities.
+  "{% macro m(p=arr) %}{{ p==arr }}{% endmacro %}{{ m() }}",
+  "{% macro m(p=o) %}{{ p==o }}{% endmacro %}{{ m() }}",
+  "{% macro m(a, p=arr) %}{{ p==arr }}{% endmacro %}{{ m(1) }}",
+  "{% macro m(p=arr, q=p) %}{{ q==arr }}{% endmacro %}{{ m() }}",
+  "{% macro m(p=(arr)) %}{{ p==arr }}{% endmacro %}{{ m() }}",
+  "{% macro m(p=[arr]) %}{{ p[0]==arr }}{% endmacro %}{{ m() }}",
+  "{% set c=cycler(arr) %}{% macro m(p=c.next()) %}{{ p==arr }}{% endmacro %}{{ m() }}",
+  "{{ (items|slice(3,o))[1][1]==items[2] }}|{{ (items|slice(3,o))[1][1]==o }}|{{ (items|slice(3,o))[2][0]==items[2] }}|{{ (items|slice(3,o))[2][1]==o }}",
+  "{% set s=items|slice(3,o) %}{{ s[1][1]==items[2] }}|{{ s[1][1]==o }}|{{ s[2][1]==o }}|{{ s[0][0]==items[0] }}",
+  "{{ (items|slice(3,arr))[2][1]==arr }}|{{ (items|slice(3,arr))[2][1]==items[2] }}",
 ]
 
 for (const [name, templates] of Object.entries(groups)) {

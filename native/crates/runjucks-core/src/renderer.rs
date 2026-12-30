@@ -3192,7 +3192,9 @@ fn populate_macro_frame(
             } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
                 v.clone()
             } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
+                let binding = Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?));
+                register_default_identity(env, state, outer, &binding, d);
+                binding
             } else {
                 Binding::Owned(Arc::new(undefined_value()))
             };
@@ -5551,6 +5553,24 @@ fn literal_container_member<'a>(container: &'a Expr, key: &str) -> Option<&'a Ex
 
 /// Records identity for a value held by `binding` as if it were produced by `expr`,
 /// including members of container literals.
+/// A macro default is always stored as an owned clone, even when it is a plain
+/// variable, so (unlike explicit arguments) it must record the source identity.
+pub(crate) fn register_default_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    binding: &Binding,
+    expr: &Expr,
+) {
+    let v = binding.as_value();
+    if is_ref_object(v) && mapped_ptr_id(v).is_none() {
+        if let Ok(id) = literal_member_identity(env, state, expr, stack) {
+            remember_obj_id(binding.as_value(), id);
+        }
+    }
+    register_binding_identity(env, state, stack, binding, expr);
+}
+
 pub(crate) fn register_binding_identity(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -5730,7 +5750,11 @@ pub(crate) fn propagate_filter_member_identities(
                 }
             }
         }
-        "batch" | "slice" | "selectattr" | "rejectattr" => {
+        "slice" => {
+            let _ = args;
+            propagate_slice_filter(env, state, stack, input, args, result);
+        }
+        "batch" | "selectattr" | "rejectattr" => {
             // Handled below through positional correspondence where it is unambiguous.
             let _ = args;
             propagate_positional_filter(env, state, stack, name, input, result);
@@ -5784,6 +5808,72 @@ fn propagate_positional_filter(
             }
         }
         _ => {}
+    }
+}
+
+/// `slice` distributes input elements across chunks in order, but chunks that do not
+/// receive an extra element are padded with the fill argument. Padding carries the
+/// fill's identity, and the source index only advances for real elements.
+fn propagate_slice_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    args: &[Expr],
+    result: &Value,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    let Some(src_len) = stored_expr_ref(env, stack, input).and_then(|v| match v {
+        Value::Array(a) => Some(a.len()),
+        _ => None,
+    }) else {
+        return;
+    };
+    let fill = args.get(1).filter(|f| {
+        stored_expr_ref(env, stack, f)
+            .map(crate::render_common::is_truthy)
+            .unwrap_or(true)
+    });
+    // Mirror `filter_slice_`: the first `extra` chunks hold one more source element,
+    // and every other chunk is padded with the fill when a truthy fill is given.
+    let slices_count = out.len();
+    let slice_length = src_len / slices_count.max(1);
+    let extra = src_len % slices_count.max(1);
+    let mut next = 0usize;
+    for (ci, chunk) in out.iter().enumerate() {
+        let Value::Array(items) = chunk else {
+            continue;
+        };
+        let real = (slice_length + usize::from(ci < extra)).min(items.len());
+        for (k, y) in items.iter().enumerate() {
+            if k >= real {
+                if let Some(f) = fill {
+                    if is_ref_object(y) {
+                        if let Ok(id) = literal_member_identity(env, state, f, stack) {
+                            let src = stored_expr_ref(env, stack, f);
+                            attach_identity(y, id, src);
+                        }
+                    }
+                }
+                continue;
+            }
+            if !is_ref_object(y) {
+                next += 1;
+                continue;
+            }
+            if next < src_len {
+                if let Some(id) =
+                    filter_input_member_identity(env, state, stack, input, &next.to_string())
+                {
+                    let x = stored_expr_ref(env, stack, input)
+                        .and_then(|c| stored_member(c, &next.to_string()));
+                    attach_identity(y, id, x);
+                }
+                next += 1;
+            }
+        }
     }
 }
 

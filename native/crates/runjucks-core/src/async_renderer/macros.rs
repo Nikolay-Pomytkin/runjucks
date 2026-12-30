@@ -291,7 +291,11 @@ async fn populate_macro_frame_async(
             v.clone()
         } else if let Some(ref d) = p.default {
             match eval_to_value_async(env, state, d, outer).await {
-                Ok(v) => Binding::Owned(Arc::new(v)),
+                Ok(v) => {
+                    let binding = Binding::Owned(Arc::new(v));
+                    crate::renderer::register_default_identity(env, state, outer, &binding, d);
+                    binding
+                }
                 Err(e) => {
                     result = Err(e);
                     break;
