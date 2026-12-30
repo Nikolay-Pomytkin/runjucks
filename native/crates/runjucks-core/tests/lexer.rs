@@ -206,3 +206,28 @@ fn comment_before_variable_even_when_comment_contains_tag_like_text() {
     let tokens = tokenize("{# {% #}{{ x }}").unwrap();
     assert_eq!(tokens, vec![Token::Expression(" x ".into())]);
 }
+
+/// Non-ASCII characters inside `{{ }}` / `{% %}` bodies must not panic the byte-wise
+/// close-delimiter scan (regression: slicing at a non-char-boundary byte index).
+#[test]
+fn non_ascii_inside_variable_and_tag_bodies_does_not_panic() {
+    let tokens = tokenize("{{ café }}{% if naïve %}{{ 'π' }}{% endif %}{{ \\u }}xé{{ y }}").unwrap();
+    assert_eq!(
+        tokens,
+        vec![
+            Token::Expression(" café ".into()),
+            Token::Tag("if naïve".into()),
+            Token::Expression(" 'π' ".into()),
+            Token::Tag("endif".into()),
+            Token::Expression(" \\u ".into()),
+            Token::Text("xé".into()),
+            Token::Expression(" y ".into()),
+        ]
+    );
+    // Unescaped multi-byte char right after a backslash inside a string.
+    let tokens = tokenize("{{ '\\\\é' }}{{ z }}").unwrap();
+    assert_eq!(
+        tokens,
+        vec![Token::Expression(" '\\\\é' ".into()), Token::Expression(" z ".into())]
+    );
+}
