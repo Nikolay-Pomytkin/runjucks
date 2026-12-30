@@ -34,6 +34,10 @@ function addConstants(context, getOverrides) {
   }
 
   const merged = { ...value }
+  // The root hook has already run; do not serialize its returned object again.
+  if (context !== null && typeof context.toJSON === 'function') {
+    delete merged.toJSON
+  }
   let overrides
   for (const [name, constant] of CONSTANTS) {
     const present = Object.prototype.hasOwnProperty.call(merged, name)

@@ -812,3 +812,33 @@ test('Jinja compatibility preserves globals for existing templates and previousl
     uninstallNj()
   }
 })
+
+test('Jinja compatibility invokes root context toJSON only once', () => {
+  const env = new runjucks.Environment()
+  const uninstall = installJinjaCompat()
+  try {
+    let calls = 0
+    const context = {
+      x: 1,
+      toJSON() {
+        calls++
+        this.x++
+        return this
+      },
+    }
+    assert.equal(env.renderString('{{ x }}|{{ True }}', context), '2|true')
+    assert.equal(calls, 1)
+
+    let nestedCalls = 0
+    const returningHook = {
+      toJSON() {
+        nestedCalls++
+        return { x: 5, toJSON: () => ({ x: 9 }) }
+      },
+    }
+    assert.equal(env.renderString('{{ x }}|{{ False }}', returningHook), '5|false')
+    assert.equal(nestedCalls, 1)
+  } finally {
+    uninstall()
+  }
+})
