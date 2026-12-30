@@ -691,9 +691,17 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                 self.position += consumed;
                 if consumed > 0 {
                     self.apply_trim_blocks_newline(&mut literal);
+                } else if self.trim_block_newline {
+                    // Nothing consumed: trimBlocks removes one newline only when the remainder
+                    // starts with it. It must not carry across a following tag or expression.
+                    let rest = self.rest();
+                    if rest.starts_with('\n') {
+                        self.position += 1;
+                    } else if rest.starts_with("\r\n") {
+                        self.position += 2;
+                    }
+                    self.trim_block_newline = false;
                 }
-                // Nothing consumed: the remainder is lexed normally, so keep the pending
-                // trimBlocks newline removal for it.
                 self.mode = LexerMode::Normal;
                 if open_trim_close {
                     self.strip_leading_next_text = true;

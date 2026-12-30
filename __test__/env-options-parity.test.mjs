@@ -356,6 +356,18 @@ const cases = [
   ["a{{- \"\" -}}{% raw %}x{% endraw %}\n  y", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
   ["{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
   ["{% if true -%}{% raw %}  x{% endraw %}y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
+  ["{% raw %}{{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% raw %}{# c #}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% verbatim %}{{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["a{% raw %}{{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% raw %}\r\nabc", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% verbatim %}\r\nabc", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% raw %}{{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
+  ["{% raw %}{# c #}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
+  ["{% verbatim %}{{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
+  ["a{% raw %}{{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
+  ["{% raw %}\r\nabc", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
+  ["{% verbatim %}\r\nabc", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
 ]
 
 function outcome(fn) {
