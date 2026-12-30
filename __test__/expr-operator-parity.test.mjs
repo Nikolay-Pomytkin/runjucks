@@ -234,6 +234,54 @@ groups['object identity follow-up'] = [
   "{{ (items|slice(3,arr))[2][1]==arr }}|{{ (items|slice(3,arr))[2][1]==items[2] }}",
 ]
 
+groups['recorded identities of selected branches'] = [
+  '{% set c=cycler(arr) %}{{ (c.next() if true else o)==arr }}',
+  '{% set c=cycler(arr) %}{{ (c.next() or o)==arr }}',
+  '{% set c=cycler(arr) %}{{ (o if false else c.next())==arr }}',
+  '{% set c=cycler(arr) %}{{ (true and c.next())==arr }}',
+  '{% set c=cycler(arr) %}{{ (c.next() and arr)==arr }}',
+  '{% set c=cycler(arr) %}{{ (missing or c.next())==arr }}',
+  '{% set c=cycler(arr) %}{{ arr==(c.next() if false else c.next()) }}',
+  '{% set c=cycler(arr,o) %}{{ (c.next() if true else o)==arr }}|{{ (c.next() or arr)==o }}',
+  '{% set c=cycler(arr) %}{% set v=c.next() if true else o %}{{ v==arr }}',
+  '{% set c=cycler(arr) %}{{ [(c.next() or o)][0]==arr }}',
+  '{% set c=cycler(arr) %}{{ ((c.next() if true else o) or arr2)==arr2 }}',
+  '{% set c=cycler(arr) %}{{ (o, c.next())==arr }}',
+  '{% set c=cycler(arr) %}{{ (missing|default(c.next()))==arr }}',
+  '{% set c=cycler([]) %}{{ (c.next() if false else o)==o }}|{{ (c.next() and arr)==arr }}',
+]
+
+groups['batch padding identities'] = [
+  '{{ (items|batch(2,o))[1][1]==o }}',
+  '{% set four=[[1],[2],[3],[4]] %}{{ (four|batch(3,o))[1][1]==o }}',
+  '{% set p=items|batch(2,o) %}{{ p[0][0]==items[0] }}|{{ p[1][0]==items[2] }}|{{ p[1][1]==o }}',
+  '{{ (items|batch(4,arr))[0][3]==arr }}|{{ (items|batch(4,arr))[0][0]==items[0] }}',
+  '{% set p=items|batch(4,o) %}{{ p[0][3]==o }}|{{ p[0][3]==o2 }}',
+  '{% set c=cycler(o) %}{% set p=items|batch(4,c.next()) %}{{ p[0][3]==o }}',
+  '{% set p=items|batch(3.5,o) %}{{ (p|last)|last==o }}',
+  '{% set p=[arr,o]|batch(4,arr2) %}{{ p[0][0]==arr }}|{{ p[0][1]==o }}|{{ p[0][2]==arr2 }}',
+  '{% set p=items|batch(2) %}{{ p[1][0]==items[2] }}|{{ p[1]|length }}',
+  '{% set p=s|batch(2,o) %}{{ p[1][1]==o }}',
+  '{% set fill={inner:arr} %}{% set p=items|batch(2,fill) %}{{ p[1][1].inner==arr }}',
+  '{% set p={inner:o} %}{% set b=items|batch(4,p.inner) %}{{ b[0][3]==o }}',
+]
+
+groups['duplicate dictionary key identities'] = [
+  '{% set p={k:arr,k:o}|list %}{{ p[0].value==o }}|{{ p[0].value==arr }}',
+  '{% set a=[] %}{% set p={k:a,k:o}|list %}{{ p[0].value==o }}|{{ p[0].value==a }}',
+  '{% set p={k:arr,k:o} %}{{ p.k==o }}|{{ p.k==arr }}',
+  '{{ ({k:arr,k:o}|list)[0].value==o }}',
+  '{% set p={k:arr,\'k\':arr2,j:arr,"k":o} if true else {} %}{{ p.k==o }}|{{ p.j==arr }}',
+  '{% set p=[{outer: arr, outer: o}] %}{{ p[0].outer==o }}|{{ p[0].outer==arr }}',
+  '{% set p=[{k:arr,k:o}] %}{{ p[0].k==o }}',
+  '{% set p={k: [arr], k: [o]} %}{{ p.k[0]==o }}|{{ p.k[0]==arr }}',
+  '{% set c=cycler(arr,o) %}{% set p={k:c.next(),k:c.next()}|list %}{{ p[0].value==o }}',
+  '{% set p={k:arr,k:1}|list %}{{ p[0].value }}',
+  '{% for key,value in {k:arr,k:o} %}{{ value==o }}|{{ value==arr }}{% endfor %}',
+  '{% macro m(p={k:arr,k:o}) %}{{ p.k==o }}|{{ p.k==arr }}{% endmacro %}{{ m() }}',
+  '{% set a=[] %}{% set b=[a] %}{{ {k: b}.k|last == a }}',
+]
+
 for (const [name, templates] of Object.entries(groups)) {
   test(`expression parity: ${name}`, async () => {
     for (const autoescape of [true, false]) {

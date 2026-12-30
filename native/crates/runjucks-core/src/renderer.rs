@@ -6204,13 +6204,13 @@ pub(crate) fn object_identity(
         } => {
             if let Expr::Comma(items) = expr.as_ref() {
                 if let Some(last) = items.last() {
-                    return object_identity(env, state, last, stack);
+                    return literal_member_identity(env, state, last, stack);
                 }
             }
             object_identity(env, state, expr, stack)
         }
         Expr::Comma(items) => match items.last() {
-            Some(last) => object_identity(env, state, last, stack),
+            Some(last) => literal_member_identity(env, state, last, stack),
             None => Ok(fresh_obj_id()),
         },
         Expr::InlineIf {
@@ -6222,9 +6222,9 @@ pub(crate) fn object_identity(
                 return Ok(fresh_obj_id());
             };
             if taken {
-                object_identity(env, state, then_expr, stack)
+                literal_member_identity(env, state, then_expr, stack)
             } else if let Some(e) = else_expr {
-                object_identity(env, state, e, stack)
+                literal_member_identity(env, state, e, stack)
             } else {
                 Ok(fresh_obj_id())
             }
@@ -6238,9 +6238,9 @@ pub(crate) fn object_identity(
                 return Ok(fresh_obj_id());
             };
             if truthy {
-                object_identity(env, state, right, stack)
+                literal_member_identity(env, state, right, stack)
             } else {
-                object_identity(env, state, left, stack)
+                literal_member_identity(env, state, left, stack)
             }
         }
         Expr::Binary {
@@ -6252,9 +6252,9 @@ pub(crate) fn object_identity(
                 return Ok(fresh_obj_id());
             };
             if truthy {
-                object_identity(env, state, left, stack)
+                literal_member_identity(env, state, left, stack)
             } else {
-                object_identity(env, state, right, stack)
+                literal_member_identity(env, state, right, stack)
             }
         }
         Expr::GetAttr { base, attr } => {
@@ -6351,11 +6351,11 @@ pub(crate) fn object_identity(
                 };
                 if missing {
                     if let Some(a) = args.first() {
-                        return object_identity(env, state, a, stack);
+                        return literal_member_identity(env, state, a, stack);
                     }
                     return Ok(fresh_obj_id());
                 }
-                object_identity(env, state, input, stack)
+                literal_member_identity(env, state, input, stack)
             }
             "list" => {
                 let Some(is_array) = array_kind_without_eval(env, state, stack, input)? else {
@@ -6400,6 +6400,22 @@ pub(crate) fn register_literal_members(
     }
 }
 
+/// A repeated dictionary key keeps the position of its first occurrence and the
+/// value of its last occurrence. Identity registration must use the surviving value.
+fn surviving_dict_pairs(pairs: &[(Expr, Expr)]) -> Vec<(String, &Expr)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs.iter().rev() {
+        if let Some(name) = dict_key_name(k) {
+            if seen.insert(name.clone()) {
+                result.push((name, v));
+            }
+        }
+    }
+    result.reverse();
+    result
+}
+
 pub(crate) fn register_dict_members(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -6410,8 +6426,7 @@ pub(crate) fn register_dict_members(
     let Value::Object(map) = out else {
         return;
     };
-    for (k, vexpr) in pairs {
-        let Some(name) = dict_key_name(k) else { continue };
+    for (name, vexpr) in surviving_dict_pairs(pairs) {
         let Some(value) = map.get(&name) else { continue };
         if !is_ref_object(value) || mapped_ptr_id(value).is_some() {
             continue;
@@ -6757,10 +6772,7 @@ fn collect_literal_children(
             }
         }
         (Value::Object(map), Expr::Dict(pairs)) => {
-            for (k, e) in pairs {
-                let Some(name) = dict_key_name(k) else {
-                    continue;
-                };
+            for (name, e) in surviving_dict_pairs(pairs) {
                 let Some(v) = map.get(&name) else { continue };
                 if is_ref_object(v) {
                     if let Ok(id) = literal_member_identity(env, state, e, stack) {
@@ -6793,10 +6805,7 @@ fn remap_literal_children(
             }
         }
         (Value::Object(map), Value::Object(smap), Expr::Dict(pairs)) => {
-            for (k, e) in pairs {
-                let Some(name) = dict_key_name(k) else {
-                    continue;
-                };
+            for (name, e) in surviving_dict_pairs(pairs) {
                 let (Some(v), Some(sv)) = (map.get(&name), smap.get(&name)) else {
                     continue;
                 };
@@ -7096,7 +7105,8 @@ pub(crate) fn propagate_filter_member_identities(
             let _ = args;
             propagate_slice_filter(env, state, stack, input, args, result);
         }
-        "batch" | "selectattr" | "rejectattr" => {
+        "batch" => propagate_batch_filter(env, state, stack, input, args, result),
+        "selectattr" | "rejectattr" => {
             // Handled below through positional correspondence where it is unambiguous.
             let _ = args;
             propagate_positional_filter(env, state, stack, name, input, result);
@@ -7150,6 +7160,63 @@ fn propagate_positional_filter(
             }
         }
         _ => {}
+    }
+}
+
+/// Batch lays input elements out in order. Only the final chunk can be padded,
+/// and every padded entry is a reference to the fill argument.
+fn propagate_batch_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    args: &[Expr],
+    result: &Value,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    let src_len = match stored_expr_ref(env, stack, input) {
+        Some(Value::Array(a)) => a.len(),
+        Some(Value::String(s)) => s.encode_utf16().count(),
+        _ => match unwrap_group(input) {
+            Expr::List(items) => items.len(),
+            Expr::Literal(Value::String(s)) => s.encode_utf16().count(),
+            _ => {
+                propagate_positional_filter(env, state, stack, "batch", input, result);
+                return;
+            }
+        },
+    };
+    let mut next = 0usize;
+    let mut fill_identity: Option<ObjId> = None;
+    for chunk in out.iter() {
+        let Value::Array(items) = chunk else {
+            continue;
+        };
+        for y in items.iter() {
+            if next < src_len {
+                if is_ref_object(y) {
+                    let key = next.to_string();
+                    if let Some(id) = filter_input_member_identity(env, state, stack, input, &key) {
+                        let x = stored_expr_ref(env, stack, input)
+                            .and_then(|c| stored_member(c, &key));
+                        attach_identity(y, id, x);
+                    }
+                }
+                next += 1;
+            } else if is_ref_object(y) {
+                if let Some(f) = args.get(1) {
+                    if fill_identity.is_none() {
+                        fill_identity = literal_member_identity(env, state, f, stack).ok();
+                    }
+                    if let Some(id) = &fill_identity {
+                        let src = stored_expr_ref(env, stack, f);
+                        attach_identity(y, id.clone(), src);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -8134,8 +8201,7 @@ fn literal_child_paths(
             }
         }
         (Value::Object(map), Expr::Dict(pairs)) => {
-            for (k, e) in pairs {
-                let Some(name) = dict_key_name(k) else { continue };
+            for (name, e) in surviving_dict_pairs(pairs) {
                 let Some(v) = map.get(&name) else { continue };
                 path.push(name);
                 if is_ref_object(v) {

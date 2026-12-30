@@ -344,6 +344,19 @@ fn eval_pure_sync(
     e: &Expr,
     stack: &mut CtxStack,
 ) -> Result<Value> {
+    let v = eval_pure_sync_inner(env, state, e, stack)?;
+    // The enclosing async evaluator records the root, but nested pure expressions
+    // must also retain the identities observed during evaluation.
+    crate::renderer::note_result_identity(env, state, stack, e, &v);
+    Ok(v)
+}
+
+fn eval_pure_sync_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
         Expr::Variable(name) => env.resolve_variable(stack, name),
