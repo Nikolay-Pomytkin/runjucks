@@ -5699,7 +5699,7 @@ fn eval_to_value(
                         ));
                     }
                     if let Some(lifted) = lifted_super_output(state) {
-                        return Ok(mark_safe(lifted));
+                        return Ok(crate::value::mark_safe_rendered(lifted));
                     }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")

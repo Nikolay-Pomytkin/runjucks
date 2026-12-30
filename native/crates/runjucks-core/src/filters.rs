@@ -1239,10 +1239,12 @@ fn lowercase_sort_key(v: &Value) -> Value {
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
     use crate::ast::CompareOp;
     let (sa, sb);
+    // SafeString keys are objects in Nunjucks and are not case-folded.
     let is_string = |v: &Value| {
-        matches!(v, Value::String(_))
-            || crate::value::encoded_output_of(v).is_some()
-            || crate::value::surrogate_unit_of(v).is_some()
+        !is_marked_safe(v)
+            && (matches!(v, Value::String(_))
+                || crate::value::encoded_output_of(v).is_some()
+                || crate::value::surrogate_unit_of(v).is_some())
     };
     let (x, y) = if !case_sensitive && is_string(a) && is_string(b) {
         sa = lowercase_sort_key(a);
