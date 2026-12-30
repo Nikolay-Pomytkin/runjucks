@@ -303,7 +303,7 @@ pub fn render_entry(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks, _)) = extract_layout_if_any(root)? {
+    if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
         let macro_base = state.macro_scopes.len();
         let result = (|| {
             let mut parent_value = None;
@@ -334,43 +334,20 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
     let Node::Root(children) = root else {
         return Ok(None);
     };
-    let mut idx = 0usize;
-    let mut top_sets: Vec<Node> = Vec::new();
-    while idx < children.len() {
-        match &children[idx] {
-            Node::Text(s) if s.trim().is_empty() => idx += 1,
-            Node::Set { .. } => {
-                top_sets.push(children[idx].clone());
-                idx += 1;
-            }
-            Node::MacroDef(_) | Node::Import { .. } | Node::FromImport { .. } => idx += 1,
-            Node::Extends { parent } => {
-                let parent = parent.clone();
-                let mut blocks = HashMap::new();
-                for n in children.iter().skip(idx + 1) {
-                    match n {
-                        Node::Block { name, body } => {
-                            blocks.insert(name.clone(), body.clone());
-                            collect_blocks_into(body, &mut blocks);
-                        }
-                        Node::Set { .. } => {
-                            top_sets.push(n.clone());
-                        }
-                        Node::Text(s) if s.chars().all(|c| c.is_whitespace()) => {}
-                        Node::MacroDef(_) | Node::Import { .. } | Node::FromImport { .. } => {}
-                        _ => {
-                            return Err(RunjucksError::new(
-                                "invalid content in template with `extends` (only `block` allowed)",
-                            ));
-                        }
-                    }
-                }
-                return Ok(Some((parent, blocks, top_sets)));
-            }
-            _ => return Ok(None),
-        }
+    let parent = match extends_parent_expr(root) {
+        Some(parent) => parent.clone(),
+        None => return Ok(None),
+    };
+    let extends_count = children
+        .iter()
+        .filter(|n| matches!(n, Node::Extends { .. }))
+        .count();
+    if extends_count > 1 {
+        return Err(RunjucksError::new(
+            "invalid content in template with extends (multiple extends tags)",
+        ));
     }
-    Ok(None)
+    Ok(Some((parent, collect_blocks_in_root(root))))
 }
 
 fn collect_blocks_into(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
@@ -438,12 +415,10 @@ pub(crate) fn extends_parent_expr(root: &Node) -> Option<&Expr> {
 }
 
 /// Nunjucks runs child templates before their parents and discards the child output.
-/// Retain setup and its side effects; blocks render only when the root ancestor renders.
+/// Output expressions are still evaluated for their side effects.
+/// Blocks render only when the root ancestor renders.
 pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
-    !matches!(
-        node,
-        Node::Text(_) | Node::Output(_) | Node::Block { .. } | Node::Extends { .. }
-    )
+    !matches!(node, Node::Text(_) | Node::Block { .. } | Node::Extends { .. })
 }
 
 pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
