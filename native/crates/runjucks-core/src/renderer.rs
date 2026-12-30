@@ -295,11 +295,13 @@ impl CtxStack {
 
     /// Assigns a root-level name without deep-cloning a shared root context.
     fn set_root(&mut self, name: &str, value: Value) {
-        if !self.root_shared_cache.borrow().is_empty() {
-            self.root_shared_cache.borrow_mut().remove(name);
-        }
         if self.root_overlay.is_none() {
             if let Some(root) = Arc::get_mut(&mut self.root) {
+                // Only an in-place change of the shared root invalidates cached snapshots;
+                // overlay writes in an isolated fork leave the caller's root untouched.
+                if !self.root_shared_cache.borrow().is_empty() {
+                    self.root_shared_cache.borrow_mut().remove(name);
+                }
                 root.insert(name.to_string(), value);
                 return;
             }
