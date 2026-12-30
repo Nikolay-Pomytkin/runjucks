@@ -417,9 +417,12 @@ impl CtxStack {
     }
 
     pub fn set(&mut self, name: &str, value: Value) {
+        self.set_binding(name, Binding::Owned(Arc::new(value)));
+    }
+
+    pub(crate) fn set_binding(&mut self, name: &str, binding: Binding) {
         if !self.loop_stack.is_empty() && name == "loop" {
             if let Some(&lf) = self.loop_stack.last() {
-                let binding = Binding::Owned(Arc::new(value));
                 if let Some(idx) = (lf.frame_depth..self.frames.len())
                     .rev()
                     .find(|&idx| self.frames[idx].contains_key(name))
@@ -437,18 +440,23 @@ impl CtxStack {
             .rev()
             .find(|&idx| self.frames[idx].contains_key(name))
         {
-            Arc::make_mut(&mut self.frames[idx])
-                .insert(name.to_string(), Binding::Owned(Arc::new(value)));
+            Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
             self.bump_revision();
             return;
         }
-        if self.frames.is_empty() || self.root_contains(name) {
-            self.set_root(name, value);
+        if self.frames.is_empty() {
+            self.frames.push(Arc::new(AHashMap::with_capacity(4)));
+            Arc::make_mut(&mut self.frames[0]).insert(name.to_string(), binding);
+            self.bump_revision();
+            return;
+        }
+        if self.root_contains(name) {
+            self.set_root(name, binding.as_value().clone());
             self.bump_revision();
             return;
         }
         if let Some(inner) = self.frames.last_mut() {
-            Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
+            Arc::make_mut(inner).insert(name.to_string(), binding);
             self.bump_revision();
         }
     }
@@ -1479,9 +1487,24 @@ fn render_node_into(
             body,
         } => {
             if let Some(expr) = value {
-                let v = eval_to_value(env, state, expr, stack)?;
+                let shared_binding = if let Expr::Variable(src) = expr {
+                    if !state.macro_namespaces.contains_key(src)
+                        && !state.macro_namespace_values.contains_key(src)
+                        && !(src == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some())
+                    {
+                        stack.get_binding(src)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let binding = match shared_binding {
+                    Some(b) => b,
+                    None => Binding::Owned(Arc::new(eval_to_value(env, state, expr, stack)?)),
+                };
                 for t in targets {
-                    stack.set(t, v.clone());
+                    stack.set_binding(t, binding.clone());
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -2177,6 +2200,12 @@ fn render_for_into(
         }
     }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
+    // A stored non-global `String.prototype.match` result is an array carrying
+    // `index`/`input`/`groups`; iterate its items, not the wrapper's properties.
+    let shared = match crate::value::match_items(shared.as_ref()) {
+        Some(items) => std::sync::Arc::new(Value::Array(items.to_vec())),
+        None => shared,
+    };
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = iterable_from_value(v);
@@ -2296,17 +2325,25 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-                    keys.sort_unstable();
-                    let len = keys.len();
+                    let len = obj.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
-                    for (i, k) in keys.into_iter().enumerate() {
-                        stack.set_loop_index(i);
-                        let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                        stack.set_local(&names[0], Value::String(k.to_string()));
-                        stack.set_local(&names[1], v);
-                        render_children_into(env, state, body, stack, out)?;
+                    if !crate::render_common::object_has_js_array_index_key(obj) {
+                        for (i, (k, v)) in obj.iter().enumerate() {
+                            stack.set_loop_index(i);
+                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[1], v.clone());
+                            render_children_into(env, state, body, stack, out)?;
+                        }
+                    } else {
+                        let keys = crate::render_common::js_ordered_object_keys(obj);
+                        for (i, k) in keys.into_iter().enumerate() {
+                            stack.set_loop_index(i);
+                            let v = obj.get(k).cloned().unwrap_or(Value::Null);
+                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[1], v);
+                            render_children_into(env, state, body, stack, out)?;
+                        }
                     }
                     stack.pop_loop_frame();
                 }
@@ -3241,7 +3278,7 @@ where
 {
     let a = match left {
         Expr::Literal(v) => Cow::Borrowed(v),
-        Expr::Variable(_) | Expr::GetAttr { .. } => {
+        Expr::Variable(_) | Expr::GetAttr { .. } | Expr::GetItem { .. } => {
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
                 state.macro_namespaces.contains_key(root_name)
                     || state.macro_namespace_values.contains_key(root_name)
@@ -3255,7 +3292,7 @@ where
     };
     let b = match right {
         Expr::Literal(v) => Cow::Borrowed(v),
-        Expr::Variable(_) | Expr::GetAttr { .. } => {
+        Expr::Variable(_) | Expr::GetAttr { .. } | Expr::GetItem { .. } => {
             if let Some(v) =
                 resolve_plain_value_or_attr_chain_ref(env, stack, right, |root_name| {
                     state.macro_namespaces.contains_key(root_name)
@@ -3388,9 +3425,63 @@ pub(crate) fn eval_to_value(
                 }
                 eval_to_value(env, state, right, stack)
             }
-            BinOp::In => eval_binary_pair(env, state, stack, left, right, |k, c| {
-                Ok(Value::Bool(eval_in(k, c)?))
-            }),
+            BinOp::In => {
+                if let Expr::List(elems) = right.as_ref() {
+                    let key_owned = match resolve_plain_value_or_attr_chain_ref(
+                        env,
+                        stack,
+                        left,
+                        |root_name| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        },
+                    )? {
+                        Some(_) => None,
+                        None => Some(eval_to_value(env, state, left, stack)?),
+                    };
+                    let mut found = false;
+                    for elem_expr in elems {
+                        let skip_root = |root_name: &str| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        };
+                        if let Some(elem_cow) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, elem_expr, skip_root)?
+                        {
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
+                                {
+                                    found = crate::render_common::js_in_array_eq(
+                                        elem_cow.as_ref(),
+                                        key_cow.as_ref(),
+                                    );
+                                }
+                            }
+                        } else {
+                            let ev = eval_to_value(env, state, elem_expr, stack)?;
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(&ev, kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    })?
+                                {
+                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Bool(found));
+                }
+                eval_binary_pair(env, state, stack, left, right, |k, c| {
+                    Ok(Value::Bool(eval_in(k, c)?))
+                })
+            }
             BinOp::Is => {
                 let (test_name, arg_exprs) = is_test_parts(right).ok_or_else(|| {
                     RunjucksError::new("`is` test must be an identifier, call, string, or null")
@@ -3534,7 +3625,17 @@ pub(crate) fn eval_to_value(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) if !crate::value::is_utf16_string(&b) => {
+                    Ok(o.get(attr).cloned().unwrap_or_else(undefined_value))
+                }
+                Value::Object(o) => Ok(crate::render_common::js_member_lookup(
+                    &Value::Object(o),
+                    &Value::String(attr.clone()),
+                )),
+                Value::String(_) | Value::Array(_) => Ok(crate::render_common::js_member_lookup(
+                    &b,
+                    &Value::String(attr.clone()),
+                )),
                 _ => Ok(undefined_value()),
             }
         }
@@ -3642,6 +3743,29 @@ pub(crate) fn eval_to_value(
                     }
                 }
             }
+            // JavaScript evaluates a member-call receiver (and computed key) before the
+            // arguments, so `j().replace(j(), 'x')` runs the receiver's `j()` first.
+            let mut method_base: Option<Value> = None;
+            let mut prepared_member: Option<String> = None;
+            let member_callee = matches!(callee.as_ref(), Expr::GetAttr { .. })
+                || matches!(callee.as_ref(), Expr::GetItem { index, .. }
+                    if !matches!(index.as_ref(), Expr::Slice { .. }));
+            if member_callee {
+                if let Some((base, attr, key_expr)) =
+                    crate::js_methods::member_call_target(env, state, callee, stack)?
+                {
+                    let recv = eval_to_value(env, state, base, stack)?;
+                    let name = match attr {
+                        Some(name) => name,
+                        None => {
+                            let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                            crate::js_methods::member_key_name(&key)
+                        }
+                    };
+                    method_base = Some(recv);
+                    prepared_member = Some(name);
+                }
+            }
             let arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -3650,10 +3774,12 @@ pub(crate) fn eval_to_value(
                 .iter()
                 .map(|(k, e)| Ok((k.clone(), eval_to_value(env, state, e, stack)?)))
                 .collect::<Result<_>>()?;
-            let mut method_base: Option<Value> = None;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value(env, state, base, stack)?;
+                    let base_v = match method_base.clone() {
+                        Some(v) => v,
+                        None => eval_to_value(env, state, base, stack)?,
+                    };
                     method_base = Some(base_v.clone());
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
@@ -3670,7 +3796,10 @@ pub(crate) fn eval_to_value(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = eval_to_value(env, state, base, stack)?;
+                    let b = match method_base.clone() {
+                        Some(v) => v,
+                        None => eval_to_value(env, state, base, stack)?,
+                    };
                     method_base = Some(b.clone());
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
@@ -3746,7 +3875,6 @@ pub(crate) fn eval_to_value(
                 }
             }
 
-            let mut prepared_member: Option<String> = None;
             if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
                 // Method calls above may already have evaluated their base. Only evaluate
                 // indirect callees that have not been evaluated by those branches.

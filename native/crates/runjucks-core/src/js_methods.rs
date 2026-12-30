@@ -1547,6 +1547,115 @@ fn group_digits(int: &str, sep: &str, indian: bool) -> String {
     out
 }
 
+
+#[derive(Clone, Copy, PartialEq)]
+enum CurrencyLayout {
+    /// `$1,234.50`, negative `-$1,234.50`.
+    Prefix,
+    /// Symbol, NBSP, sign, number: nl-NL `\u{20ac}\u{a0}1.234,50`, negative `\u{20ac}\u{a0}-1.234,50`.
+    PrefixSpaced,
+    /// `1.234,50 \u{20ac}`, negative `-1.234,50 \u{20ac}`.
+    Suffix,
+    /// de-CH `EUR 1'234.50`, negative `EUR-1'234.50`.
+    PrefixSpacedSignAfter,
+}
+
+fn currency_fraction_digits(code: &str) -> usize {
+    match code {
+        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
+        | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        _ => 2,
+    }
+}
+
+fn currency_layout(tag: &str) -> CurrencyLayout {
+    let lower = tag.to_ascii_lowercase().replace('_', "-");
+    let lang = lower.split('-').next().unwrap_or("");
+    let region = lower.split('-').nth(1).unwrap_or("");
+    if lower == "de-ch" {
+        return CurrencyLayout::PrefixSpacedSignAfter;
+    }
+    if lang == "nl"
+        || lower == "pt-br"
+        || (lang == "pt" && region.is_empty())
+        || lower == "de-at"
+        || lower == "es-mx"
+        || lower == "en-au"
+    {
+        return CurrencyLayout::PrefixSpaced;
+    }
+    if matches!(
+        lang,
+        "de" | "fr" | "es" | "it" | "pt" | "ru" | "sv" | "pl" | "da" | "fi" | "cs" | "nb"
+            | "no" | "uk" | "el" | "ro" | "hu" | "vi" | "ca" | "sk" | "bg" | "hr" | "lt"
+            | "sl" | "et" | "lv" | "sr" | "is"
+    ) {
+        return CurrencyLayout::Suffix;
+    }
+    CurrencyLayout::Prefix
+}
+
+/// Currency symbol as ICU/CLDR renders it for `locale` (symbol display).
+fn currency_symbol(tag: &str, code: &str) -> String {
+    let lower = tag.to_ascii_lowercase().replace('_', "-");
+    let lang = lower.split('-').next().unwrap_or("");
+    let region = lower.split('-').nth(1).unwrap_or("");
+    let code = code.to_ascii_uppercase();
+    let s: Option<&str> = match (lang, code.as_str()) {
+        ("en", "USD") => Some(if matches!(region, "gb" | "ca") { "US$" } else if region == "au" { "USD" } else { "$" }),
+        ("en", "EUR") => Some(if region == "au" { "EUR" } else { "\u{20ac}" }),
+        ("en", "GBP") => Some(if region == "au" { "GBP" } else { "\u{a3}" }),
+        ("en", "JPY") => Some(if matches!(region, "gb" | "ca") { "JP\u{a5}" } else if region == "au" { "JPY" } else { "\u{a5}" }),
+        ("de", "EUR") => Some(if region == "ch" { "EUR" } else { "\u{20ac}" }),
+        ("de", "USD") => Some("$"),
+        ("de", "GBP") => Some("\u{a3}"),
+        ("de", "JPY") => Some("\u{a5}"),
+        ("fr", "EUR") => Some("\u{20ac}"),
+        ("fr", "USD") => Some(if region == "ca" { "$\u{a0}US" } else { "$US" }),
+        ("fr", "GBP") => Some(if region == "ca" { "\u{a3}" } else { "\u{a3}GB" }),
+        ("fr", "JPY") => Some(if region == "ca" { "\u{a5}" } else { "JPY" }),
+        ("fr", "CAD") => Some(if region == "ca" { "$" } else { "$CA" }),
+        ("es", "EUR") => Some(if region == "mx" { "EUR" } else { "\u{20ac}" }),
+        ("es", "USD") => Some(if region == "mx" { "USD" } else { "US$" }),
+        ("es", "GBP") => Some("GBP"),
+        ("es", "JPY") => Some("JPY"),
+        ("es", "MXN") => Some(if region == "mx" { "$" } else { "MXN" }),
+        ("it", "EUR") => Some("\u{20ac}"),
+        ("it", "USD") => Some("USD"),
+        ("it", "GBP") => Some("\u{a3}"),
+        ("it", "JPY") => Some("JPY"),
+        ("pt", "EUR") => Some("\u{20ac}"),
+        ("pt", "USD") => Some("US$"),
+        ("pt", "GBP") => Some("\u{a3}"),
+        ("pt", "JPY") => Some("JP\u{a5}"),
+        ("pt", "BRL") => Some("R$"),
+        ("ru", "EUR") => Some("\u{20ac}"),
+        ("ru", "USD") => Some("$"),
+        ("ru", "GBP") => Some("\u{a3}"),
+        ("ru", "JPY") => Some("\u{a5}"),
+        ("ru", "RUB") => Some("\u{20bd}"),
+        ("ja", "EUR") => Some("\u{20ac}"),
+        ("ja", "USD") => Some("$"),
+        ("ja", "GBP") => Some("\u{a3}"),
+        ("ja", "JPY") => Some("\u{ffe5}"),
+        ("nl", "EUR") => Some("\u{20ac}"),
+        ("nl", "USD") => Some("US$"),
+        ("nl", "GBP") => Some("\u{a3}"),
+        ("nl", "JPY") => Some("JP\u{a5}"),
+        (_, "EUR") => Some("\u{20ac}"),
+        (_, "USD") => Some("$"),
+        (_, "GBP") => Some("\u{a3}"),
+        (_, "JPY") => Some("\u{a5}"),
+        (_, "BRL") => Some("R$"),
+        (_, "INR") => Some("\u{20b9}"),
+        (_, "KRW") => Some("\u{20a9}"),
+        (_, "CNY") => Some("CN\u{a5}"),
+        _ => None,
+    };
+    s.map(str::to_string).unwrap_or(code)
+}
+
 fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     if !x.is_finite() {
         return Ok(number_to_locale_string(x));
@@ -1560,8 +1669,20 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         .unwrap_or("decimal");
     let percent = style == "percent";
     let currency = style == "currency";
-    let default_max = if percent { 0 } else if currency { 2 } else { 3 };
-    let default_min = if currency { 2 } else { 0 };
+    let currency_code = opts
+        .and_then(|o| o.get("currency"))
+        .map(js_str)
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let currency_digits = currency_fraction_digits(&currency_code);
+    let default_max = if percent {
+        0
+    } else if currency {
+        currency_digits
+    } else {
+        3
+    };
+    let default_min = if currency { currency_digits } else { 0 };
     let mut max_frac = option_usize(opts, "maximumFractionDigits").unwrap_or(default_max);
     let mut min_frac = option_usize(opts, "minimumFractionDigits").unwrap_or(default_min);
     if min_frac > max_frac {
@@ -1611,33 +1732,57 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     } else {
         int
     };
-    let mut out = String::new();
-    if neg {
-        out.push_str(spec.minus);
+    let mut number = String::new();
+    number.push_str(&grouped);
+    if !frac.is_empty() {
+        number.push_str(spec.decimal);
+        number.push_str(&frac);
     }
+    let sign = if neg { spec.minus } else { "" };
+    let mut out = String::new();
     if currency {
-        let code = opts
-            .and_then(|o| o.get("currency"))
-            .map(js_str)
-            .unwrap_or_default();
-        if code.is_empty() {
+        if currency_code.is_empty() {
             return Err(RunjucksError::new(
                 "TypeError: Currency code is required with currency style.",
             ));
         }
-        let symbol = match code.to_ascii_uppercase().as_str() {
-            "USD" => "$".to_string(),
-            "EUR" => "€".to_string(),
-            "GBP" => "£".to_string(),
-            "JPY" => "¥".to_string(),
-            other => format!("{other}\u{00a0}"),
+        let display = opts
+            .and_then(|o| o.get("currencyDisplay"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("symbol");
+        let symbol = if display == "code" {
+            currency_code.clone()
+        } else {
+            currency_symbol(&tag, &currency_code)
         };
-        out.push_str(&symbol);
-    }
-    out.push_str(&grouped);
-    if !frac.is_empty() {
-        out.push_str(spec.decimal);
-        out.push_str(&frac);
+        // A symbol spelled as the ISO code is separated from the amount by a space
+        // in prefix layouts that otherwise abut the symbol.
+        let code_like = symbol == currency_code;
+        match currency_layout(&tag) {
+            CurrencyLayout::Prefix => {
+                out.push_str(sign);
+                out.push_str(&symbol);
+                if code_like {
+                    out.push('\u{00a0}');
+                }
+                out.push_str(&number);
+            }
+            CurrencyLayout::PrefixSpaced | CurrencyLayout::PrefixSpacedSignAfter => {
+                out.push_str(&symbol);
+                out.push('\u{00a0}');
+                out.push_str(sign);
+                out.push_str(&number);
+            }
+            CurrencyLayout::Suffix => {
+                out.push_str(sign);
+                out.push_str(&number);
+                out.push('\u{00a0}');
+                out.push_str(&symbol);
+            }
+        }
+    } else {
+        out.push_str(sign);
+        out.push_str(&number);
     }
     if percent {
         let lang = tag.to_ascii_lowercase();
