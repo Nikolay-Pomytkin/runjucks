@@ -7,6 +7,95 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 
 /// Object key for HTML-safe output: not re-escaped when [`crate::Environment::autoescape`] is on.
+
+/// Prefix shared by every internal runtime marker key.
+pub const RJ_INTERNAL_PREFIX: &str = "__runjucks_";
+/// Stored form of a user key that starts with the internal prefix.
+///
+/// User objects may legitimately contain keys such as __runjucks_user or even
+/// __runjucks_safe. Those keys are stored escaped so they are never mistaken for
+/// internal metadata, and unescaped whenever keys are exposed to templates.
+pub const RJ_ESCAPED_USER_KEY: &str = "__runjucks_u:";
+
+/// Stored key for a user-provided object key.
+pub fn escape_user_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.starts_with(RJ_INTERNAL_PREFIX) {
+        std::borrow::Cow::Owned(format!("{RJ_ESCAPED_USER_KEY}{key}"))
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
+/// User-visible key for a stored object key.
+pub fn public_key(key: &str) -> &str {
+    key.strip_prefix(RJ_ESCAPED_USER_KEY).unwrap_or(key)
+}
+
+/// True for internal runtime metadata keys, which templates never observe.
+pub fn is_internal_key(key: &str) -> bool {
+    key.starts_with(RJ_INTERNAL_PREFIX) && !key.starts_with(RJ_ESCAPED_USER_KEY)
+}
+
+fn is_internal_marker_object(o: &Map<String, Value>) -> bool {
+    o.keys().any(|k| is_internal_key(k))
+}
+
+/// Looks up a user-visible property name on a stored object.
+pub fn user_property<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if key.starts_with(RJ_INTERNAL_PREFIX) {
+        let escaped = format!("{RJ_ESCAPED_USER_KEY}{key}");
+        if let Some(v) = o.get(&escaped) {
+            return Some(v);
+        }
+        // Raw keys only occur for objects built outside JS conversion.
+        return o.get(key).filter(|_| !is_internal_marker_object(o));
+    }
+    o.get(key)
+}
+
+/// True if a stored object has a user-visible property name.
+pub fn has_user_property(o: &Map<String, Value>, key: &str) -> bool {
+    user_property(o, key).is_some()
+}
+
+/// Escapes user keys that collide with the internal prefix, recursively.
+pub fn escape_user_keys(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(escape_user_keys),
+        Value::Object(o) => {
+            for val in o.values_mut() {
+                escape_user_keys(val);
+            }
+            if o.keys().any(|k| k.starts_with(RJ_INTERNAL_PREFIX)) {
+                let old = std::mem::take(o);
+                for (k, val) in old {
+                    o.insert(escape_user_key(&k).into_owned(), val);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Restores user keys escaped by escape_user_keys, recursively.
+pub fn unescape_user_keys(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(unescape_user_keys),
+        Value::Object(o) => {
+            for val in o.values_mut() {
+                unescape_user_keys(val);
+            }
+            if o.keys().any(|k| k.starts_with(RJ_ESCAPED_USER_KEY)) {
+                let old = std::mem::take(o);
+                for (k, val) in old {
+                    o.insert(public_key(&k).to_string(), val);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub const RJ_SAFE: &str = "__runjucks_safe";
 
 /// Sentinel for “JavaScript `undefined`” (distinct from JSON `null`). Used when a name is not bound
@@ -82,6 +171,127 @@ pub fn is_undefined_value(v: &Value) -> bool {
     )
 }
 
+/// Marker for a boxed primitive (`new String`, `new Number`, `new Boolean`) passed in the
+/// render context. Boxed primitives are objects, so they are always truthy, but they coerce
+/// to their primitive value for output, `dump`, arithmetic and comparisons.
+/// Shape: `{ "__runjucks_boxed": <primitive | non-finite marker> }`.
+pub const RJ_BOXED: &str = "__runjucks_boxed";
+
+/// The primitive value inside a boxed-primitive marker.
+/// Boxed Boolean whose own `valueOf` differs from its internal slot: the value that
+/// ordinary coercion (display) sees. dump uses the internal slot instead.
+pub const RJ_BOXED_DISPLAY: &str = "__runjucks_boxed_display";
+
+pub fn boxed_primitive(v: &Value) -> Option<&Value> {
+    if let Value::Object(o) = v {
+        if let Some(d) = o.get(RJ_BOXED_DISPLAY) {
+            return Some(d);
+        }
+    }
+    match v {
+        Value::Object(o) => o.get(RJ_BOXED),
+        _ => None,
+    }
+}
+
+/// Wraps a primitive (or non-finite marker) as a boxed-primitive marker.
+pub fn mark_boxed(inner: Value) -> Value {
+    let mut m = Map::new();
+    m.insert(RJ_BOXED.to_string(), inner);
+    Value::Object(m)
+}
+
+/// Internal marker for a JS Date passed in the render context.
+/// Shape: { "__runjucks_date": Date.prototype.toString(), "iso": toISOString() | null }.
+pub const RJ_DATE: &str = "__runjucks_date";
+/// Names of enumerable properties inherited from the prototype.
+pub const RJ_INHERITED: &str = "__runjucks_inherited";
+
+/// True when `KEY` is an inherited (not own) enumerable property of this object marker.
+pub fn is_inherited_key(v: &Value, key: &str) -> bool {
+    match v {
+        Value::Object(o) => match o.get(RJ_INHERITED) {
+            Some(Value::Array(keys)) => keys.iter().any(|k| k.as_str() == Some(key)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+/// Shape: { "__runjucks_symbol": String(symbol) }, e.g. "Symbol(s)".
+pub const RJ_SYMBOL: &str = "__runjucks_symbol";
+
+/// Display string of a symbol marker.
+pub fn symbol_display(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(o) => o.get(RJ_SYMBOL).and_then(|x| x.as_str()),
+        _ => None,
+    }
+}
+
+/// Marker for a context symbol, keeping it distinct from strings for dump.
+pub fn symbol_value(display: String) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(RJ_SYMBOL.to_string(), Value::String(display));
+    Value::Object(m)
+}
+/// Internal ISO timestamp of a Date marker (kept apart from a user iso property).
+pub const RJ_DATE_ISO: &str = "__runjucks_date_iso";
+/// Internal source/flags of a RegExp marker (kept apart from user pattern/flags).
+pub const RJ_REGEXP_PATTERN: &str = "__runjucks_regexp_pattern";
+pub const RJ_REGEXP_FLAGS: &str = "__runjucks_regexp_flags";
+
+/// Display string (Date.prototype.toString()) if `v` is a Date marker.
+pub fn date_display(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(o) => o.get(RJ_DATE).and_then(|x| x.as_str()),
+        _ => None,
+    }
+}
+
+/// Dump form of a Date marker: the ISO string, or null for an invalid date.
+pub fn date_dump_json(v: &Value) -> Option<String> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    if !o.get(RJ_DATE).is_some_and(|x| x.is_string()) {
+        return None;
+    }
+    Some(match o.get(RJ_DATE_ISO).and_then(|x| x.as_str()) {
+        Some(iso) => serde_json::to_string(iso).unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    })
+}
+
+/// Attribute lookup on a SafeString marker (.val is the inner string and .length its
+/// UTF-16 length; Nunjucks SafeString exposes both) or on a boxed `new String(..)`
+/// (.length and character index properties).
+pub fn safe_string_attr(v: &Value, attr: &str) -> Option<Value> {
+    if let Some(inner) = safe_payload(v) {
+        return match attr {
+            "val" => Some(Value::String(inner.to_string())),
+            "length" => Some(
+                v.get("length")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Number(inner.encode_utf16().count().into())),
+            ),
+            _ => None,
+        };
+    }
+    // Boxed `new String(..)`: `.length` and canonical index properties ("0", "1", ...).
+    if let Some(Value::String(s)) = boxed_primitive(v) {
+        if attr == "length" {
+            return Some(Value::Number(s.encode_utf16().count().into()));
+        }
+        let idx: usize = attr.parse().ok()?;
+        if idx.to_string() != attr {
+            return None;
+        }
+        let unit = s.encode_utf16().nth(idx)?;
+        return Some(Value::String(String::from_utf16_lossy(&[unit])));
+    }
+    None
+}
+
 /// `true` if `v` is a regex literal value (`r/…/…`).
 pub fn is_regexp_value(v: &Value) -> bool {
     matches!(
@@ -98,14 +308,26 @@ pub fn regexp_pattern_flags(v: &Value) -> Option<(String, String)> {
     if o.get(RJ_REGEXP).and_then(|x| x.as_bool()) != Some(true) {
         return None;
     }
-    let p = o.get("pattern").and_then(|x| x.as_str())?;
-    let f = o.get("flags").and_then(|x| x.as_str()).unwrap_or("");
+    let p = o.get(RJ_REGEXP_PATTERN).and_then(|x| x.as_str())?;
+    let f = o.get(RJ_REGEXP_FLAGS).and_then(|x| x.as_str()).unwrap_or("");
     Some((p.to_string(), f.to_string()))
 }
 
 /// Nunjucks `undefined`-like value for unbound names.
 pub fn undefined_value() -> Value {
     json!({ RJ_UNDEFINED: true })
+}
+
+/// Numeric subscript access to a boxed string, such as x[0] for new String("abc").
+pub fn boxed_string_numeric_index(v: &Value, n: &serde_json::Number) -> Option<Value> {
+    if !matches!(boxed_primitive(v), Some(Value::String(_))) {
+        return None;
+    }
+    let key = js_to_string(&Value::Number(n.clone()));
+    v.as_object()
+        .and_then(|o| o.get(&key))
+        .cloned()
+        .or_else(|| safe_string_attr(v, &key))
 }
 
 fn safe_payload(v: &Value) -> Option<&str> {
@@ -283,12 +505,21 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
 }
 
 fn push_js_to_string_deep(out: &mut String, v: &Value) {
+    if crate::deferred::id(v).is_some() {
+        return push_js_to_string(out, &crate::deferred::resolve_or_record(v));
+    }
+    if crate::deferred::has_deferred(v) && json_array_items(v).is_some() {
+        return push_js_to_string(out, &crate::deferred::materialize_level(v));
+    }
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&js_number_to_string(n)),
         Value::String(s) => out.push_str(s),
         Value::Array(a) => push_js_array_join(out, a),
+        Value::Object(_) if json_array_items(v).is_some() => {
+            push_js_array_join(out, json_array_items(v).unwrap());
+        }
         Value::Object(o) => {
             if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
                 out.push_str("undefined");
@@ -303,6 +534,18 @@ fn push_js_to_string_deep(out: &mut String, v: &Value) {
             }
             if let Some(safe_s) = o.get(RJ_SAFE).and_then(|x| x.as_str()) {
                 out.push_str(safe_s);
+                return;
+            }
+            if let Some(d) = date_display(v) {
+                out.push_str(d);
+                return;
+            }
+            if let Some(s) = symbol_display(v) {
+                out.push_str(s);
+                return;
+            }
+            if let Some(inner) = boxed_primitive(v) {
+                push_js_to_string(out, inner);
                 return;
             }
             if let Some((p, f)) = regexp_pattern_flags(v) {
@@ -340,6 +583,27 @@ pub fn js_output_string(v: &Value) -> String {
         return String::new();
     }
     js_to_string(v)
+}
+
+/// Elements of an array that carried a callable toJSON.
+pub fn json_array_items(v: &Value) -> Option<&Vec<Value>> {
+    match v {
+        Value::Object(o) => match o.get("__runjucks_json_array") {
+            Some(Value::Array(a)) => Some(a),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn unwrap_json_array(v: &Value) -> &Value {
+    match v {
+        Value::Object(o) => match o.get("__runjucks_json_array") {
+            Some(a @ Value::Array(_)) => a,
+            _ => v,
+        },
+        _ => v,
+    }
 }
 
 /// Maximum container nesting allowed for values constructed by list and dictionary literals.

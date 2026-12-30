@@ -522,7 +522,8 @@ test('worker callback contexts follow native JSON conversion semantics', async (
   const src = '{{ d }}|{{ o.v }}|{{ a.v }}{{ b.v }}|{{ s }}|{{ n.s }}|{{ u | dump | safe }}'
   const env = new runjucks.Environment(null)
   const sync = env.renderString(src, ctx)
-  assert.equal(sync, '2025-01-01T00:00:00.000Z|VALUE|VV|a<b|a<b|[null,1]')
+  const expected = new nunjucks.Environment(null, { autoescape: false }).renderString(src, ctx)
+  assert.equal(sync, expected)
   assert.deepEqual(await cbOutcome((cb) => env.renderString(src, ctx, cb)), { value: sync })
   env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v), 2), true)
   assert.deepEqual(await cbOutcome((cb) => env.renderString(src, ctx, cb)), { value: sync })

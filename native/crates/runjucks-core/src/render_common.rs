@@ -135,6 +135,15 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
             "Cannot use \"in\" operator to search in unexpected type",
         ));
     }
+    if let Some(a) = crate::value::json_array_items(container) {
+        return Ok(a.iter().any(|v| {
+            if crate::deferred::id(v).is_some() {
+                js_in_array_eq(&crate::deferred::resolve_or_record(v), key)
+            } else {
+                js_in_array_eq(v, key)
+            }
+        }));
+    }
     match container {
         Value::Array(a) => Ok(a.iter().any(|v| js_in_array_eq(v, key))),
         Value::String(s) => {
@@ -142,9 +151,18 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
             Ok(s.contains(&frag))
         }
         Value::Object(o) => {
-            if crate::value::is_marked_safe(container) {
+            if let Some(Value::String(s)) = crate::value::boxed_primitive(container) {
                 let frag = crate::value::js_to_string(key);
-                return Ok(crate::value::value_to_string_raw(container).contains(&frag));
+                return Ok(s.contains(&frag));
+            }
+            if crate::value::is_marked_safe(container) {
+                // SafeString is an object: membership checks property names, not substrings.
+                let k = crate::value::js_to_string(key);
+                const SAFE_PROTO: [&str; 4] = ["toString", "valueOf", "constructor", "hasOwnProperty"];
+                return Ok(k == "val"
+                    || k == "length"
+                    || crate::value::has_user_property(o, &k)
+                    || SAFE_PROTO.contains(&k.as_str()));
             }
             let k = crate::value::js_to_string(key);
             const PROTO: [&str; 12] = [
@@ -161,7 +179,7 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
                 "__lookupSetter__",
                 "__proto__",
             ];
-            Ok(o.contains_key(&k) || PROTO.contains(&k.as_str()))
+            Ok(crate::value::has_user_property(o, &k) || PROTO.contains(&k.as_str()))
         }
         _ => Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
@@ -237,7 +255,11 @@ pub fn jinja_slice_array(
             break;
         }
         if let Some(item) = obj.get(i as usize) {
-            results.push(item.clone());
+            if crate::deferred::id(item).is_some() {
+                results.push(crate::deferred::resolve_or_record(item));
+            } else {
+                results.push(item.clone());
+            }
         }
         i += step;
     }
@@ -298,16 +320,46 @@ pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Ve
 
 /// Converts a `Value` to an `Iterable`.
 pub fn iterable_from_value(v: Value) -> Iterable {
+    let v = if crate::deferred::has_deferred(&v) {
+        crate::deferred::materialize_level(&v)
+    } else {
+        v
+    };
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
+        Value::Object(_) if crate::value::json_array_items(&v).is_some() => {
+            Iterable::Rows(crate::value::json_array_items(&v).cloned().unwrap_or_default())
+        }
+        Value::Object(_)
+            if crate::value::is_undefined_value(&v)
+                || crate::value::nonfinite_kind(&v).is_some() =>
+        {
+            Iterable::Rows(vec![])
+        }
+        Value::Object(_)
+            if crate::value::is_regexp_value(&v)
+                || crate::value::is_marked_safe(&v)
+                || crate::value::date_display(&v).is_some()
+                || crate::value::boxed_primitive(&v).is_some() =>
+        {
+            marker_iterable(v)
+        }
         Value::Object(o) => {
             if !object_has_js_array_index_key(&o) {
-                Iterable::Pairs(o.into_iter().collect())
+                Iterable::Pairs(
+                    o.into_iter()
+                        .filter(|(k, _)| !crate::value::is_internal_key(k))
+                        .map(|(k, v)| (crate::value::public_key(&k).to_string(), v))
+                        .collect(),
+                )
             } else {
                 let mut int_pairs: Vec<(u32, String, Value)> = Vec::new();
                 let mut str_pairs: Vec<(String, Value)> = Vec::with_capacity(o.len());
                 for (k, val) in o {
+                    if crate::value::is_internal_key(k.as_str()) {
+                        continue;
+                    }
                     if let Some(idx) = js_array_index(&k) {
                         int_pairs.push((idx, k, val));
                     } else {
@@ -318,11 +370,70 @@ pub fn iterable_from_value(v: Value) -> Iterable {
                 let mut pairs = Vec::with_capacity(int_pairs.len() + str_pairs.len());
                 pairs.extend(int_pairs.into_iter().map(|(_, k, val)| (k, val)));
                 pairs.extend(str_pairs);
+                for (k, _) in &mut pairs {
+                    if let Some(public) = k.strip_prefix(crate::value::RJ_ESCAPED_USER_KEY) {
+                        *k = public.to_string();
+                    }
+                }
                 Iterable::Pairs(pairs)
             }
         }
         _ => Iterable::Rows(vec![]),
     }
+}
+
+/// Iteration over internal marker objects (Date, boxed primitives, RegExp, SafeString).
+/// Marker keys are hidden. A boxed `new String(..)` iterates its characters (like an array of
+/// UTF-16 units); user-defined enumerable properties stored on the marker are yielded as
+/// key/value pairs, matching Nunjucks.
+fn marker_iterable(v: Value) -> Iterable {
+    let boxed_string = matches!(crate::value::boxed_primitive(&v), Some(Value::String(_)));
+    let safe = crate::value::is_marked_safe(&v);
+    let char_text: Option<String> = if boxed_string {
+        match crate::value::boxed_primitive(&v) {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        }
+    } else if safe {
+        match &v {
+            Value::Object(o) => o
+                .get(crate::value::RJ_SAFE)
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let string_like = boxed_string || safe;
+    let chars: Vec<Value> = char_text
+        .unwrap_or_default()
+        .encode_utf16()
+        .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+        .collect();
+    let Value::Object(o) = v else {
+        return Iterable::Rows(chars);
+    };
+    let mut extras: Vec<(String, Value)> = o
+        .into_iter()
+        .filter(|(k, _)| {
+            if crate::value::is_internal_key(k.as_str()) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    // Boxed strings and SafeStrings iterate characters even when they carry extra properties.
+    if string_like || extras.is_empty() {
+        return Iterable::Rows(chars);
+    }
+    extras.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, _) in &mut extras {
+        if let Some(public) = k.strip_prefix(crate::value::RJ_ESCAPED_USER_KEY) {
+            *k = public.to_string();
+        }
+    }
+    Iterable::Pairs(extras)
 }
 
 /// Checks if an iterable is empty.
@@ -499,7 +610,7 @@ where
                 return Ok(Some(Cow::Owned(crate::value::undefined_value())));
             }
 
-            let mut cur = if let Some(v) = stack.get_ref(root_name) {
+            let cur = if let Some(v) = stack.get_ref(root_name) {
                 v
             } else if let Some(v) = env.globals.get(root_name) {
                 v
@@ -509,45 +620,96 @@ where
                 return Ok(Some(Cow::Owned(crate::value::undefined_value())));
             };
 
-            #[inline]
-            fn step<'v>(cur: &'v Value, attr: &str) -> Option<&'v Value> {
-                if is_undefined_value(cur) || cur.is_null() {
-                    return None;
-                }
-                match cur {
-                    Value::Object(obj) => obj.get(attr),
-                    _ => None,
-                }
-            }
-
             if crate::value::module_ns_index(cur).is_some() {
                 return Ok(None);
             }
 
-            let dynamic = crate::globals::has_dynamic_property;
-            if overflow_attrs.is_empty() {
-                for &attr in inline_attrs[..inline_len].iter().rev() {
-                    if dynamic(cur) {
-                        return Ok(None);
-                    }
-                    let Some(next) = step(cur, attr) else {
-                        return Ok(Some(Cow::Owned(crate::value::undefined_value())));
-                    };
-                    cur = next;
-                }
+            // Fast path: plain borrowed lookups with no allocation (unchanged from before).
+            let mut plain: &Value = cur;
+            let mut plain_ok = true;
+            let attrs_rev: &[&str] = if overflow_attrs.is_empty() {
+                &inline_attrs[..inline_len]
             } else {
-                for &attr in overflow_attrs.iter().rev() {
-                    if dynamic(cur) {
-                        return Ok(None);
+                &overflow_attrs[..]
+            };
+            for &attr in attrs_rev.iter().rev() {
+                if is_undefined_value(plain) || plain.is_null() {
+                    plain_ok = false;
+                    break;
+                }
+                if crate::globals::has_dynamic_property(plain) {
+                    return Ok(None);
+                }
+                match plain {
+                    Value::Object(obj) => match crate::value::user_property(obj, attr) {
+                        Some(v) => plain = v,
+                        None => {
+                            plain_ok = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        plain_ok = false;
+                        break;
                     }
-                    let Some(next) = step(cur, attr) else {
-                        return Ok(Some(Cow::Owned(crate::value::undefined_value())));
-                    };
-                    cur = next;
                 }
             }
+            if plain_ok {
+                return Ok(Some(Cow::Borrowed(plain)));
+            }
 
-            Ok(Some(Cow::Borrowed(cur)))
+            // Slow path: a lookup missed, which may be a SafeString `.val` / `.length`.
+            let mut cur: Cow<'a, Value> = Cow::Borrowed(cur);
+            for &attr in attrs_rev.iter().rev() {
+                cur = match cur {
+                    Cow::Borrowed(c) => {
+                        if crate::globals::has_dynamic_property(c) {
+                            return Ok(None);
+                        }
+                        if is_undefined_value(c) || c.is_null() {
+                            return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                        }
+                        match c {
+                            Value::Object(obj) => match crate::value::user_property(obj, attr) {
+                                Some(v) => Cow::Borrowed(v),
+                                None => match crate::value::safe_string_attr(c, attr) {
+                                    Some(v) => Cow::Owned(v),
+                                    None => {
+                                        return Ok(Some(Cow::Owned(
+                                            crate::value::undefined_value(),
+                                        )));
+                                    }
+                                },
+                            },
+                            _ => return Ok(Some(Cow::Owned(crate::value::undefined_value()))),
+                        }
+                    }
+                    Cow::Owned(c) => {
+                        if crate::globals::has_dynamic_property(&c) {
+                            return Ok(None);
+                        }
+                        if is_undefined_value(&c) || c.is_null() {
+                            return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                        }
+                        match &c {
+                            Value::Object(obj) => match crate::value::user_property(obj, attr) {
+                                Some(v) => Cow::Owned(v.clone()),
+                                None => match crate::value::safe_string_attr(&c, attr) {
+                                    Some(v) => Cow::Owned(v),
+                                    None => {
+                                        return Ok(Some(Cow::Owned(
+                                            crate::value::undefined_value(),
+                                        )));
+                                    }
+                                },
+                            },
+                            _ => return Ok(Some(Cow::Owned(crate::value::undefined_value()))),
+                        }
+                    }
+                };
+            }
+
+            Ok(Some(cur))
         }
         Expr::GetItem { base, index } => {
             let Some(Cow::Borrowed(base_val)) =
@@ -572,7 +734,7 @@ where
                         && crate::value::nonfinite_kind(base_val).is_none()
                         && !crate::globals::has_dynamic_property(base_val) =>
                 {
-                    Ok(obj.get(k).map(Cow::Borrowed))
+                    Ok(crate::value::user_property(obj, k).map(Cow::Borrowed))
                 }
                 _ => Ok(None),
             }
@@ -644,6 +806,16 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     mut current: Cow<'_, Value>,
     rev_names: &[&str],
 ) -> Result<Value> {
+    let unwrapped;
+    if crate::deferred::has_deferred(current.as_ref())
+        && rev_names.first().is_some_and(|name| *name != "length")
+    {
+        current = Cow::Owned(crate::deferred::materialize_level(current.as_ref()));
+    }
+    if crate::value::json_array_items(current.as_ref()).is_some() && !rev_names.contains(&"dump") {
+        unwrapped = crate::value::unwrap_json_array(current.as_ref()).clone();
+        current = Cow::Owned(unwrapped);
+    }
     for n in rev_names {
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
@@ -910,8 +1082,12 @@ pub fn js_string_to_number(s: &str) -> f64 {
 
 /// JavaScript ToNumber over template values.
 pub fn js_to_number(v: &Value) -> f64 {
+    let v = crate::value::unwrap_json_array(v);
     if is_undefined_value(v) {
         return f64::NAN;
+    }
+    if let Some(inner) = crate::value::boxed_primitive(v) {
+        return js_to_number(inner);
     }
     if let Some(k) = crate::value::nonfinite_kind(v) {
         return crate::value::nonfinite_f64(k);
@@ -931,6 +1107,8 @@ pub fn js_to_number(v: &Value) -> f64 {
         Value::Object(_) => {
             if crate::value::is_marked_safe(v) {
                 js_string_to_number(&crate::value::value_to_string_raw(v))
+            } else if crate::value::date_display(v).is_some() {
+                date_timestamp(v)
             } else {
                 // "[object Object]" / function source -> NaN
                 f64::NAN
@@ -946,6 +1124,12 @@ enum Prim<'a> {
 }
 
 fn to_primitive(v: &Value) -> Prim<'_> {
+    if let Some(inner) = crate::value::boxed_primitive(v) {
+        return match inner {
+            Value::String(s) => Prim::Str(Cow::Borrowed(s.as_str())),
+            other => Prim::Other(other),
+        };
+    }
     match v {
         Value::String(s) => Prim::Str(Cow::Borrowed(s.as_str())),
         Value::Array(_) => Prim::Str(Cow::Owned(crate::value::js_to_string(v))),
@@ -969,8 +1153,50 @@ fn prim_to_number(p: &Prim<'_>) -> f64 {
     }
 }
 
+/// Parse the UTC ISO representation stored on a Date marker into milliseconds since the epoch.
+fn date_timestamp(v: &Value) -> f64 {
+    fn parse(s: &str) -> Option<i64> {
+        // Extended years start with '+' or '-' and contain six digits.
+        let (year, rest) = if s.starts_with('+') || s.starts_with('-') {
+            (s.get(..7)?.parse::<i64>().ok()?, s.get(7..)?)
+        } else {
+            (s.get(..4)?.parse::<i64>().ok()?, s.get(4..)?)
+        };
+        let rest = rest.strip_prefix('-')?;
+        let month = rest.get(0..2)?.parse::<i64>().ok()?;
+        let day = rest.get(3..5)?.parse::<i64>().ok()?;
+        let hour = rest.get(6..8)?.parse::<i64>().ok()?;
+        let minute = rest.get(9..11)?.parse::<i64>().ok()?;
+        let second = rest.get(12..14)?.parse::<i64>().ok()?;
+        let millis = rest.get(15..18)?.parse::<i64>().ok()?;
+        let y = year - i64::from(month <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = month + if month > 2 { -3 } else { 9 };
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis)
+    }
+    v.get(crate::value::RJ_DATE_ISO)
+        .and_then(Value::as_str)
+        .and_then(parse)
+        .map_or(f64::NAN, |n| n as f64)
+}
+
 /// JavaScript abstract relational comparison: ordering, or None when undefined (NaN).
 fn js_relational(left: &Value, right: &Value) -> Option<Ordering> {
+    // Relational comparison converts Date objects with the numeric hint.
+    if crate::value::date_display(left).is_some() || crate::value::date_display(right).is_some() {
+        let num = |v: &Value| {
+            if crate::value::date_display(v).is_some() {
+                date_timestamp(v)
+            } else {
+                prim_to_number(&to_primitive(v))
+            }
+        };
+        return num(left).partial_cmp(&num(right));
+    }
     let a = to_primitive(left);
     let b = to_primitive(right);
     if let (Prim::Str(x), Prim::Str(y)) = (&a, &b) {
@@ -996,6 +1222,17 @@ fn is_undef_or_null(v: &Value) -> bool {
 /// JavaScript abstract equality. Object/array identity is approximated structurally
 /// (JS object identity is not tracked across the JSON model).
 pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
+    // Boxed primitive == primitive compares the unwrapped primitive (JS ToPrimitive).
+    match (
+        crate::value::boxed_primitive(left),
+        crate::value::boxed_primitive(right),
+    ) {
+        (Some(l), _) if !is_object_like(right) => {
+            return js_loose_eq(l, right);
+        }
+        (_, Some(r)) if !is_object_like(left) => return js_loose_eq(left, r),
+        _ => {}
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undef_or_null(left) && is_undef_or_null(right);
     }
@@ -1210,6 +1447,21 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
     if is_undefined_value(base) || base.is_null() {
         return undefined_value();
     }
+    if crate::deferred::has_deferred(base) {
+        let k = crate::value::js_to_string(key);
+        if let Some(v) = crate::deferred::property(base, &k) {
+            return v;
+        }
+    }
+    if let Some(a) = crate::value::json_array_items(base) {
+        let k = crate::value::js_to_string(key);
+        if k == "length" {
+            return json!(a.len());
+        }
+        return canonical_index(&k)
+            .and_then(|i| a.get(i).cloned())
+            .unwrap_or_else(undefined_value);
+    }
     match base {
         Value::Array(a) => {
             let k = crate::value::js_to_string(key);
@@ -1237,11 +1489,13 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
                 .unwrap_or_else(undefined_value)
         }
         Value::Object(o) => {
-            if let Some(safe_s) = o.get(crate::value::RJ_SAFE).and_then(|x| x.as_str()) {
-                return js_member_lookup(&Value::String(safe_s.to_string()), key);
-            }
             let k = crate::value::js_to_string(key);
-            o.get(&k).cloned().unwrap_or_else(undefined_value)
+            if let Some(found) = crate::value::user_property(o, &k) {
+                return found.clone();
+            }
+            // SafeString exposes .val and .length, but not character indices.
+            // Boxed strings expose .length and character indices.
+            crate::value::safe_string_attr(base, &k).unwrap_or_else(undefined_value)
         }
         _ => undefined_value(),
     }

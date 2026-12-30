@@ -173,6 +173,7 @@ pub struct Environment {
     /// Custom delimiter strings (Nunjucks `tags` key in `configure`). `None` uses default delimiters.
     pub tags: Option<Tags>,
     pub(crate) custom_filters: HashMap<String, CustomFilter>,
+    pub(crate) wrapped_array_filters: HashSet<String>,
     pub(crate) custom_tests: HashMap<String, CustomTest>,
     /// Nunjucks `addGlobal` with a callable (Node: JS function; tests: [`Environment::add_global_callable`]).
     pub(crate) custom_globals: HashMap<String, CustomGlobalFn>,
@@ -282,8 +283,12 @@ fn string_for_case_test(v: &Value) -> Option<String> {
 }
 
 fn is_test_iterable(v: &Value) -> bool {
+    if let Some(inner) = crate::value::boxed_primitive(v) {
+        return matches!(inner, Value::String(_));
+    }
     match v {
         Value::String(_) | Value::Array(_) => true,
+        Value::Object(_) if crate::value::json_array_items(v).is_some() => true,
         Value::Object(_) if is_marked_safe(v) => true,
         _ => false,
     }
@@ -298,7 +303,7 @@ fn is_test_mapping(v: &Value) -> bool {
     if crate::globals::value_is_callable(v) {
         return false;
     }
-    matches!(v, Value::Object(_))
+    matches!(v, Value::Object(_)) && crate::value::json_array_items(v).is_none()
 }
 
 /// Nunjucks `equalto` / `sameas` (`===`): same template variable binding is always true; two object
@@ -332,6 +337,7 @@ impl Default for Environment {
             lstrip_blocks: false,
             tags: None,
             custom_filters: HashMap::new(),
+            wrapped_array_filters: HashSet::new(),
             custom_tests: HashMap::new(),
             custom_globals: HashMap::new(),
             extension_tags: HashMap::new(),
@@ -639,7 +645,22 @@ impl Environment {
 
     /// Registers or replaces a custom filter (Nunjucks `addFilter`). Overrides a built-in with the same name.
     pub fn add_filter(&mut self, name: impl Into<String>, filter: CustomFilter) -> &mut Self {
-        self.custom_filters.insert(name.into(), filter);
+        let name = name.into();
+        self.wrapped_array_filters.remove(&name);
+        self.custom_filters.insert(name, filter);
+        self
+    }
+
+    /// Registers a filter that accepts array values carrying serialization metadata.
+    #[doc(hidden)]
+    pub fn add_filter_preserving_json_arrays(
+        &mut self,
+        name: impl Into<String>,
+        filter: CustomFilter,
+    ) -> &mut Self {
+        let name = name.into();
+        self.add_filter(name.clone(), filter);
+        self.wrapped_array_filters.insert(name);
         self
     }
 
@@ -791,7 +812,11 @@ impl Environment {
             "number" => Ok(value.is_number() || crate::value::nonfinite_kind(value).is_some()),
             "string" => Ok(value.is_string()),
             "lower" => {
-                if is_marked_safe(value) {
+                // Strict equality in JavaScript: objects never equal the string returned by
+                // toLowerCase() or toUpperCase().
+                if is_marked_safe(value)
+                    || matches!(crate::value::boxed_primitive(value), Some(Value::String(_)))
+                {
                     return Ok(false);
                 }
                 let Some(s) = string_for_case_test(value) else {
@@ -800,7 +825,11 @@ impl Environment {
                 Ok(s.to_lowercase() == s)
             }
             "upper" => {
-                if is_marked_safe(value) {
+                // Strict equality in JavaScript: objects never equal the string returned by
+                // toLowerCase() or toUpperCase().
+                if is_marked_safe(value)
+                    || matches!(crate::value::boxed_primitive(value), Some(Value::String(_)))
+                {
                     return Ok(false);
                 }
                 let Some(s) = string_for_case_test(value) else {

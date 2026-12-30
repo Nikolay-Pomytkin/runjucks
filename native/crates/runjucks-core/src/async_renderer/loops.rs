@@ -33,7 +33,7 @@ pub(super) async fn render_for_async_into(
         if let (false, Some(Binding::RootKey { root, key })) =
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
-            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+            if let Some(Value::Array(items)) = crate::value::user_property(root.as_ref(), key.as_ref()) {
                 let len = items.len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
@@ -63,6 +63,22 @@ pub(super) async fn render_for_async_into(
     }
 
     let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
+    let shared = if crate::deferred::has_deferred(shared.as_ref()) {
+        let materialized = crate::deferred::materialize_level(shared.as_ref());
+        if let Some(e) = crate::deferred::take_error() {
+            return Err(crate::errors::RunjucksError::new(e));
+        }
+        Arc::new(materialized)
+    } else {
+        shared
+    };
+    // The shared fast path only iterates arrays. Strings, SafeStrings, boxed strings,
+    // and objects need iterable_from_value, which the owned branch uses.
+    let shared = if matches!(shared.as_ref(), Value::Array(_)) {
+        shared
+    } else {
+        Arc::new((*shared).clone())
+    };
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = iterable_from_value(v);
@@ -103,6 +119,16 @@ pub(super) async fn render_for_async_into(
                         if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else if let Value::String(s) = row {
+                            // Nunjucks unpacks a string row into its characters.
+                            let units: Vec<Value> = s
+                                .encode_utf16()
+                                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                                .collect();
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = units.get(u).cloned().unwrap_or_else(crate::value::undefined_value);
                                 stack.set_local(name, cell);
                             }
                         } else {
@@ -191,6 +217,16 @@ pub(super) async fn render_for_async_into(
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
                             }
+                        } else if let Value::String(s) = row {
+                            // Nunjucks unpacks a string row into its characters.
+                            let units: Vec<Value> = s
+                                .encode_utf16()
+                                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                                .collect();
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = units.get(u).cloned().unwrap_or_else(crate::value::undefined_value);
+                                stack.set_local(name, cell);
+                            }
                         } else {
                             for name in names {
                                 stack.set_local(name, Value::Null);
@@ -206,18 +242,21 @@ pub(super) async fn render_for_async_into(
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
+                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !crate::value::is_internal_key(k)).enumerate() {
                             stack.set_loop_index(i);
-                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v.clone());
                             render_children_into_async(env, state, body, stack, out).await?;
                         }
                     } else {
-                        let keys = crate::render_common::js_ordered_object_keys(obj);
+                        let keys: Vec<&str> = crate::render_common::js_ordered_object_keys(obj)
+                            .into_iter()
+                            .filter(|k| !crate::value::is_internal_key(k))
+                            .collect();
                         for (i, k) in keys.into_iter().enumerate() {
                             stack.set_loop_index(i);
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v);
                             render_children_into_async(env, state, body, stack, out).await?;
                         }

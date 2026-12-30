@@ -293,7 +293,9 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
 }
 
 pub(crate) fn has_dynamic_property(v: &Value) -> bool {
-    parse_cycler_id(v).is_some() || crate::value::is_regexp_value(v)
+    parse_cycler_id(v).is_some()
+        || crate::value::is_regexp_value(v)
+        || crate::deferred::has_deferred(v)
 }
 
 /// Resolve properties whose values live in per-render state.
@@ -314,6 +316,9 @@ pub(crate) fn dynamic_property(
                 .cloned()
                 .unwrap_or_else(crate::value::undefined_value),
         });
+    }
+    if let Some(resolved) = crate::deferred::property(v, attr) {
+        return Some(resolved);
     }
     crate::js_regex::property(state, v, attr)
 }
@@ -383,7 +388,7 @@ pub(crate) fn dynamic_path(
             owned = Some(v);
         } else {
             match cur {
-                Value::Object(o) => match o.get(attr) {
+                Value::Object(o) => match crate::value::user_property(o, attr) {
                     Some(v) if owned.is_some() => owned = Some(v.clone()),
                     Some(v) => {
                         cur = v;

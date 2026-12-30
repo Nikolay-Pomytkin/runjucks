@@ -35,6 +35,10 @@ fn normalized_string_input(input: &Value) -> Cow<'_, Value> {
 /// Filters that call a string method (`toUpperCase`, `split`, `replace`, `match`) after
 /// `normalize(str, '')`: only strings, SafeStrings, `null`, `undefined` and `false` work.
 pub(crate) fn requires_string_method(input: &Value) -> bool {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        // Only `new String(..)` has string methods; `new Number` / `new Boolean` do not.
+        return !matches!(inner, Value::String(_));
+    }
     !(is_nullish(input)
         || matches!(input, Value::Bool(false) | Value::String(_))
         || is_marked_safe(input))
@@ -49,6 +53,9 @@ fn check_string_method(filter: &str, input: &Value) -> Result<()> {
 
 /// `trim` calls `str.replace` without `normalize`, and SafeString has `replace`.
 fn check_trim_input(input: &Value) -> Result<()> {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        return check_trim_input(inner).map_err(|_| type_error("trim"));
+    }
     if matches!(input, Value::String(_)) || is_marked_safe(input) {
         Ok(())
     } else {
@@ -83,6 +90,9 @@ pub(crate) fn check_chain_filter_input(name: &str, input: &Value) -> Result<()> 
 /// String used by the `upper` / `lower` filters; Nunjucks normalizes `false` to `''`.
 #[inline]
 pub(crate) fn case_filter_input(input: &Value) -> String {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        return case_filter_input(inner);
+    }
     if input == &Value::Bool(false) {
         String::new()
     } else {
@@ -102,16 +112,43 @@ pub(crate) fn str_utf16_len(s: &str) -> usize {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if crate::deferred::id(input).is_some() {
+        return value_length_nullable(&crate::deferred::resolve_or_record(input));
+    }
+    if let Some(items) = crate::value::json_array_items(input) {
+        return Some(items.len());
+    }
+    if crate::value::date_display(input).is_some()
+        || crate::value::is_regexp_value(input)
+        || crate::value::nonfinite_kind(input).is_some()
+    {
+        // Date / RegExp objects and non-finite numbers have no `length`.
+        return None;
+    }
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        // `new String(..)` has a `length`; `new Number` / `new Boolean` do not.
+        return match inner {
+            Value::String(s) => Some(s.encode_utf16().count()),
+            _ => None,
+        };
+    }
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
     if is_marked_safe(input) {
+        if let Some(len) = input.get("length").and_then(|l| l.as_u64()) {
+            return Some(len as usize);
+        }
         return Some(str_utf16_len(&value_to_string_raw(input)));
     }
     match input {
         Value::String(s) => Some(str_utf16_len(s)),
         Value::Array(a) => Some(a.len()),
-        Value::Object(o) => Some(o.len()),
+        Value::Object(o) => Some(
+            o.keys()
+                .filter(|k| !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k))
+                .count(),
+        ),
         _ => None,
     }
 }
@@ -128,6 +165,9 @@ fn copy_safeness(input: &Value, s: String) -> Value {
 
 /// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
 pub(crate) fn value_length(input: &Value) -> usize {
+    if let Some(items) = crate::value::json_array_items(input) {
+        return items.len();
+    }
     if is_undefined_value(input) {
         return 0;
     }
@@ -137,7 +177,7 @@ pub(crate) fn value_length(input: &Value) -> usize {
     match input {
         Value::String(s) => str_utf16_len(s),
         Value::Array(a) => a.len(),
-        Value::Object(o) => o.len(),
+        Value::Object(o) => o.keys().filter(|k| !crate::value::is_internal_key(k)).count(),
         _ => 0,
     }
 }
@@ -312,6 +352,15 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
+/// Attribute lookup that borrows stored properties and computes SafeString / boxed-string
+/// attributes (val, length, character indices) when they are not stored.
+fn get_attr_value_cow<'a>(v: &'a Value, attr: &str) -> std::borrow::Cow<'a, Value> {
+    if let Some(found) = get_attr_value_ref(v, attr) {
+        return std::borrow::Cow::Borrowed(found);
+    }
+    std::borrow::Cow::Owned(get_attr_value(v, attr))
+}
+
 /// Like [`get_attr_value`] without cloning; missing attributes yield `None` (treated as `null`).
 fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
     if attr.is_empty() {
@@ -320,7 +369,7 @@ fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
     let mut cur = v;
     for part in attr.split('.') {
         cur = match cur {
-            Value::Object(o) => o.get(part)?,
+            Value::Object(o) => crate::value::user_property(o, part)?,
             Value::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i))?,
 
             _ => return None,
@@ -329,7 +378,39 @@ fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-
+fn get_attr_value(v: &Value, attr: &str) -> Value {
+    if attr.is_empty() {
+        return v.clone();
+    }
+    let mut cur = v;
+    let mut parts = attr.split('.');
+    while let Some(part) = parts.next() {
+        match cur {
+            Value::Object(o) => {
+                if let Some(next) = crate::value::user_property(o, part) {
+                    cur = next;
+                } else if let Some(next) = crate::value::safe_string_attr(cur, part) {
+                    let remaining: Vec<&str> = parts.collect();
+                    if remaining.is_empty() {
+                        return next;
+                    }
+                    return get_attr_value(&next, &remaining.join("."));
+                } else {
+                    return Value::Null;
+                }
+            }
+            Value::Array(a) => {
+                cur = part
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| a.get(i))
+                    .unwrap_or(&Value::Null);
+            }
+            _ => return Value::Null,
+        }
+    }
+    cur.clone()
+}
 fn filter_default(input: &Value, args: &[Value]) -> Value {
     let def = args
         .first()
@@ -353,9 +434,11 @@ fn filter_default(input: &Value, args: &[Value]) -> Value {
 }
 
 fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
+    if let Some(s) = boxed_string(input) {
+        return filter_batch(&Value::String(s), args);
+    }
     if is_marked_safe(input) {
-        // SafeString has no `length`, so the loop never runs.
-        return Ok(Value::Array(vec![]));
+        return filter_batch(&Value::Array(safe_string_index_values(input)), args);
     }
     let owned;
     let arr: &[Value] = match input {
@@ -438,6 +521,9 @@ fn utf16_units(s: &str) -> Vec<Value> {
 }
 
 fn string_units_or_array(input: &Value) -> Option<Vec<Value>> {
+    if let Some(Value::String(s)) = crate::value::boxed_primitive(input) {
+        return Some(utf16_units(s));
+    }
     match input {
         Value::Array(a) => Some(a.clone()),
         Value::String(s) => Some(utf16_units(s)),
@@ -448,9 +534,30 @@ fn string_units_or_array(input: &Value) -> Option<Vec<Value>> {
     }
 }
 
+/// Inner string of a boxed `new String(..)`.
+fn boxed_string(input: &Value) -> Option<String> {
+    match crate::value::boxed_primitive(input) {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Exotic context objects that Nunjucks does not treat as plain enumerable dictionaries.
+fn is_exotic_context_value(input: &Value) -> bool {
+    crate::value::date_display(input).is_some()
+        || crate::value::is_regexp_value(input)
+        || crate::value::boxed_primitive(input).is_some()
+}
+
 fn filter_first(input: &Value) -> Result<Value> {
     if is_nullish(input) {
         return Err(type_error("first"));
+    }
+    if is_marked_safe(input) {
+        return Ok(safe_string_index_values(input)
+            .into_iter()
+            .next()
+            .unwrap_or_else(crate::value::undefined_value));
     }
     if let Value::String(s) = input {
         return Ok(utf16_units(s).into_iter().next().unwrap_or(Value::Null));
@@ -466,6 +573,12 @@ fn filter_last(input: &Value) -> Result<Value> {
     if is_nullish(input) {
         return Err(type_error("last"));
     }
+    if is_marked_safe(input) {
+        return Ok(safe_string_index_values(input)
+            .into_iter()
+            .last()
+            .unwrap_or_else(crate::value::undefined_value));
+    }
     if let Value::String(s) = input {
         return Ok(utf16_units(s).into_iter().last().unwrap_or(Value::Null));
     }
@@ -478,9 +591,9 @@ fn filter_last(input: &Value) -> Result<Value> {
 
 fn filter_reverse(input: &Value) -> Value {
     if is_marked_safe(input) {
-        // SafeString has numeric `length` but no indexed properties: `lib.map` yields `length` undefineds.
-        let len = str_utf16_len(&value_to_string_raw(input));
-        return Value::Array(vec![crate::value::undefined_value(); len]);
+        let mut values = safe_string_index_values(input);
+        values.reverse();
+        return Value::Array(values);
     }
     match input {
         Value::String(s) => {
@@ -622,6 +735,9 @@ fn filter_wordcount(input: &Value) -> Result<Value> {
 }
 
 fn filter_nl2br(input: &Value) -> Result<Value> {
+    if let Some(s) = boxed_string(input) {
+        return filter_nl2br(&Value::String(s));
+    }
     if is_nullish(input) {
         return Ok(Value::String(String::new()));
     }
@@ -864,6 +980,60 @@ fn striptags_preserve_linebreaks_nunjucks(s: &str) -> String {
     re_nl.replace_all(&res, "\n\n").into_owned()
 }
 
+/// Own enumerable properties of a SafeString, in Nunjucks insertion order:
+/// array indices, then val, length, then other properties.
+fn safe_string_entries(input: &Value) -> Vec<(String, Value)> {
+    let Value::Object(o) = input else {
+        return Vec::new();
+    };
+    let s = value_to_string_raw(input);
+    let index = |k: &str| -> Option<u32> {
+        k.parse::<u32>()
+            .ok()
+            .filter(|i| *i != u32::MAX && i.to_string() == k)
+    };
+    let mut indices: Vec<(u32, String, Value)> = Vec::new();
+    let mut extras: Vec<(String, Value)> = Vec::new();
+    for (k, v) in o {
+        if crate::value::is_internal_key(k) || k == "val" || k == "length" {
+            continue;
+        }
+        if let Some(i) = index(k) {
+            indices.push((i, k.clone(), v.clone()));
+        } else {
+            extras.push((k.clone(), v.clone()));
+        }
+    }
+    indices.sort_by_key(|(i, _, _)| *i);
+    let mut out: Vec<(String, Value)> = indices
+        .into_iter()
+        .map(|(_, k, v)| (k, v))
+        .collect();
+    out.push(("val".to_string(), Value::String(s.to_string())));
+    out.push((
+        "length".to_string(),
+        Value::Number(s.encode_utf16().count().into()),
+    ));
+    out.extend(
+        extras
+            .into_iter()
+            .map(|(k, v)| (crate::value::public_key(&k).to_string(), v)),
+    );
+    out
+}
+
+/// Values Nunjucks reads with obj[i] for i in 0..length on a SafeString.
+fn safe_string_index_values(input: &Value) -> Vec<Value> {
+    let len = value_to_string_raw(input).encode_utf16().count();
+    let obj = input.as_object();
+    (0..len)
+        .map(|i| {
+            obj.and_then(|o| o.get(&i.to_string()).cloned())
+                .unwrap_or_else(crate::value::undefined_value)
+        })
+        .collect()
+}
+
 /// Appends `encodeURIComponent(js_to_string(v))`, skipping the intermediate string for plain strings.
 fn push_encoded_value(out: &mut String, v: &Value) {
     match v {
@@ -882,6 +1052,7 @@ fn push_encoded_unit(out: &mut String, unit: Option<u16>) {
 
 fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
     let undef = crate::value::undefined_value();
+    let enc = |v: &Value| encode_uri_component(&crate::value::js_to_string(v));
     Ok(match input {
         Value::String(s) => Value::String(encode_uri_component(s)),
         Value::Array(pairs) => {
@@ -913,32 +1084,43 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             }
             Value::String(out)
         }
-        _ if is_undefined_value(input) => Value::String(String::new()),
-        Value::Object(o) if is_marked_safe(input) => {
-            let null = Value::Null;
-            let val = o.get(crate::value::RJ_SAFE).unwrap_or(&null);
-            let len = crate::value::js_to_string(val).encode_utf16().count();
-            let mut out = String::from("val=");
-            push_encoded_value(&mut out, val);
-            out.push_str(&format!("&length={len}"));
-            Value::String(out)
+        _ if is_undefined_value(input) || crate::value::nonfinite_kind(input).is_some() => {
+            Value::String(String::new())
+        }
+        _ if boxed_string(input).is_some() => {
+            Value::String(encode_uri_component(&boxed_string(input).unwrap_or_default()))
+        }
+        Value::Object(_) if is_marked_safe(input) => {
+            let parts: Vec<String> = safe_string_entries(input)
+                .into_iter()
+                .map(|(k, v)| format!("{}={}", enc(&Value::String(k)), enc(&v)))
+                .collect();
+            Value::String(parts.join("&"))
         }
         Value::Object(o) => {
-            let keys: Vec<&str> = if !crate::render_common::object_has_js_array_index_key(o) {
-                o.keys().map(String::as_str).collect()
+            let visible = |k: &str| {
+                !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k)
+            };
+            let keys: Vec<&String> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.keys().filter(|k| visible(k)).collect()
             } else {
                 crate::render_common::js_ordered_object_keys(o)
+                    .into_iter()
+                    .filter(|k| visible(k))
+                    .map(|k| o.get_key_value(k).unwrap().0)
+                    .collect()
             };
-            let mut out = String::new();
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push('&');
-                }
-                push_uri_component(&mut out, k);
-                out.push('=');
-                push_encoded_value(&mut out, o.get(k).unwrap_or(&Value::Null));
-            }
-            Value::String(out)
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    format!(
+                        "{}={}",
+                        encode_uri_component(crate::value::public_key(k)),
+                        enc(o.get(k).unwrap_or(&Value::Null))
+                    )
+                })
+                .collect();
+            Value::String(parts.join("&"))
         }
         _ => Value::String(String::new()),
     })
@@ -1111,7 +1293,7 @@ fn filter_int(input: &Value, args: &[Value]) -> Value {
 
 fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value> {
     if is_marked_safe(input) {
-        return Ok(Value::Array(vec![]));
+        return filter_sort(env, &Value::Array(safe_string_index_values(input)), args);
     }
     let Some(arr) = string_units_or_array(input) else {
         return Ok(Value::Array(vec![]));
@@ -1128,21 +1310,20 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     let attr = args.get(2).map(value_to_string).unwrap_or_default();
 
     // Sort indices so items and attribute keys are only borrowed until the final copy.
-    let undef = crate::value::undefined_value();
-    let keys: Vec<&Value> = arr
+    let keys: Vec<Option<std::borrow::Cow<Value>>> = arr
         .iter()
         .map(|item| {
             if attr.is_empty() {
-                item
+                Some(std::borrow::Cow::Borrowed(item))
             } else {
-                get_attr_value_ref(item, &attr).unwrap_or(&undef)
+                Some(get_attr_value_cow(item, &attr))
             }
         })
         .collect();
     if env.throw_on_undefined
         && !attr.is_empty()
         && arr.len() >= 2
-        && keys.iter().any(|k| is_undefined_value(k))
+        && keys.iter().any(|k| k.as_deref().is_none_or(|v| is_undefined_value(v)) || matches!(k, Some(std::borrow::Cow::Owned(Value::Null))))
     {
         return Err(RunjucksError::new(format!(
             "sort: attribute \"{attr}\" resolved to undefined"
@@ -1154,7 +1335,7 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     } else {
         keys.iter()
             .map(|k| match k {
-                Value::String(k) => Some(k.to_lowercase()),
+                Some(k) if matches!(k.as_ref(), Value::String(_)) => Some(k.as_ref().as_str().unwrap_or("").to_lowercase()),
                 _ => None,
             })
             .collect()
@@ -1167,7 +1348,11 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
                 // JS relational comparison of strings is by UTF-16 code units.
                 x.encode_utf16().cmp(y.encode_utf16())
             }
-            _ => compare_sort_keys(keys[i], keys[j], case_sensitive),
+            _ => compare_sort_keys(
+                keys[i].as_deref().unwrap_or(&Value::Null),
+                keys[j].as_deref().unwrap_or(&Value::Null),
+                case_sensitive,
+            ),
         };
         if reversed {
             ord.reverse()
@@ -1183,8 +1368,9 @@ fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Or
     use crate::ast::CompareOp;
     let (sa, sb);
     let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
-        sa = Value::String(crate::value::js_to_string(a).to_lowercase());
-        sb = Value::String(crate::value::js_to_string(b).to_lowercase());
+        // Nunjucks dictsort folds case with toUpperCase, which orders '_' after letters.
+        sa = Value::String(crate::value::js_to_string(a).to_uppercase());
+        sb = Value::String(crate::value::js_to_string(b).to_uppercase());
         (&sa, &sb)
     } else {
         (a, b)
@@ -1200,16 +1386,39 @@ fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Or
 
 
 fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
-    if is_undefined_value(input) {
+    if is_undefined_value(input)
+        || is_exotic_context_value(input)
+        || crate::value::nonfinite_kind(input).is_some()
+    {
         return Err(RunjucksError::new("dictsort filter: val must be an object"));
     }
     if is_marked_safe(input) {
-        // SafeString own/prototype keys in Nunjucks: length, toString, val, valueOf.
-        let raw = value_to_string_raw(input);
-        return Ok(Value::Array(vec![
-            Value::Array(vec![Value::String("length".into()), json!(raw.encode_utf16().count())]),
-            Value::Array(vec![Value::String("val".into()), Value::String(raw.into_owned())]),
-        ]));
+        let case_sensitive = args
+            .first()
+            .map(|v| v.as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        let by_value = args
+            .get(1)
+            .map(|v| value_to_string(v) == "value")
+            .unwrap_or(false);
+        let mut pairs = safe_string_entries(input);
+        pairs.sort_by(|(k1, v1), (k2, v2)| {
+            if by_value {
+                compare_sort_keys(v1, v2, case_sensitive)
+            } else {
+                let (mut a, mut b) = (k1.clone(), k2.clone());
+                if !case_sensitive {
+                    a = a.to_uppercase();
+                    b = b.to_uppercase();
+                }
+                a.cmp(&b)
+            }
+        });
+        let out = pairs
+            .into_iter()
+            .map(|(k, v)| Value::Array(vec![Value::String(k), v]))
+            .collect();
+        return Ok(Value::Array(out));
     }
     let Value::Object(o) = input else {
         return Err(RunjucksError::new("dictsort filter: val must be an object"));
@@ -1229,16 +1438,18 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
         }
     };
 
-    let mut pairs: Vec<(&String, &Value)> = o.iter().collect();
+    let mut pairs: Vec<(&String, &Value)> = o.iter().filter(|(k, _)| !crate::value::is_internal_key(k)).collect();
 
     if by_value {
         pairs.sort_by(|(_, v1), (_, v2)| compare_sort_keys(v1, v2, case_sensitive));
     } else if case_sensitive {
-        pairs.sort_by_key(|(k, _)| *k);
+        pairs.sort_by(|(k1, _), (k2, _)| {
+            crate::value::public_key(k1).cmp(crate::value::public_key(k2))
+        });
     } else {
         let mut keyed: Vec<(String, &String, &Value)> = pairs
             .into_iter()
-            .map(|(k, v)| (k.to_lowercase(), k, v))
+            .map(|(k, v)| (crate::value::public_key(k).to_uppercase(), k, v))
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         pairs = keyed.into_iter().map(|(_, k, v)| (k, v)).collect();
@@ -1246,12 +1457,22 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
 
     let out: Vec<Value> = pairs
         .into_iter()
-        .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
+        .map(|(k, v)| Value::Array(vec![Value::String(crate::value::public_key(k).to_string()), v.clone()]))
         .collect();
     Ok(Value::Array(out))
 }
 
 fn filter_center(input: &Value, args: &[Value]) -> Value {
+    if let Some(s) = boxed_string(input) {
+        let width = args
+            .first()
+            .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
+            .unwrap_or(80) as usize;
+        if s.encode_utf16().count() >= width {
+            return input.clone();
+        }
+        return filter_center(&Value::String(s), args);
+    }
     let input = normalized_string_input(input);
     let input = input.as_ref();
     if !(matches!(input, Value::String(_) | Value::Array(_)) || is_marked_safe(input)) {
@@ -1296,7 +1517,7 @@ fn filter_center(input: &Value, args: &[Value]) -> Value {
     copy_safeness(input, out)
 }
 
-fn filter_dump(input: &Value, args: &[Value]) -> Value {
+fn filter_dump(input: &Value, args: &[Value]) -> Result<Value> {
     // ES JSON.stringify(obj, null, space): number clamped to 0..=10 spaces; string truncated to 10 UTF-16 units.
     let indent: Cow<'_, str> = match args.first() {
         Some(Value::Number(n)) => {
@@ -1331,15 +1552,96 @@ fn filter_dump(input: &Value, args: &[Value]) -> Value {
         }
         _ => Cow::Borrowed(""),
     };
-    if is_undefined_value(input) {
-        // JSON.stringify(undefined) is `undefined` (not a string); keep it undefined so
-        // `throwOnUndefined` rejects it on output and it renders as empty otherwise.
-        return crate::value::undefined_value();
+    if is_undefined_value(input) || tojson_is_undefined(input) {
+        // JSON.stringify(undefined) is undefined (not a string); keep it undefined so
+        // throwOnUndefined rejects it on output and it renders as empty otherwise.
+        return Ok(crate::value::undefined_value());
+    }
+    let resolved = resolve_tojson_refs(input, "").map_err(RunjucksError::new)?;
+    let input = &resolved;
+    if is_undefined_value(input) || crate::value::symbol_display(input).is_some() {
+        return Ok(crate::value::undefined_value());
     }
     let cleaned = dump_normalize(input);
+    if is_undefined_value(&cleaned) {
+        return Ok(crate::value::undefined_value());
+    }
     let mut s = String::new();
     dump_write(&cleaned, &indent, 0, &mut s);
-    Value::String(s)
+    Ok(Value::String(s))
+}
+
+fn tojson_is_undefined(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if o.get("__runjucks_tojson_undefined") == Some(&Value::Bool(true)))
+}
+
+fn tojson_ref(v: &Value) -> Option<u64> {
+    match v {
+        Value::Object(o) => o.get("__runjucks_tojson_ref").and_then(|x| x.as_u64()),
+        _ => None,
+    }
+}
+
+type ToJsonResolver = fn(u64, &str) -> std::result::Result<Option<Value>, String>;
+
+static TOJSON_RESOLVER: OnceLock<ToJsonResolver> = OnceLock::new();
+
+pub fn set_tojson_resolver(resolver: ToJsonResolver) {
+    let _ = TOJSON_RESOLVER.set(resolver);
+}
+
+fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, String> {
+    if crate::deferred::id(v).is_some() {
+        let resolved = crate::deferred::resolve(v)?;
+        return resolve_tojson_refs(&resolved, key);
+    }
+    if let Some(id) = tojson_ref(v) {
+        let Some(resolver) = TOJSON_RESOLVER.get() else {
+            return Ok(v.clone());
+        };
+        return match resolver(id, key)? {
+            Some(json) => resolve_tojson_refs(&json, key),
+            None => Ok(crate::value::undefined_value()),
+        };
+    }
+    match v {
+        Value::Array(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for (i, el) in a.iter().enumerate() {
+                out.push(resolve_tojson_refs(el, &i.to_string())?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(o) => {
+            if let Some(Value::Array(items)) = o.get("__runjucks_json_array") {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, el) in items.iter().enumerate() {
+                    out.push(resolve_tojson_refs(el, &i.to_string())?);
+                }
+                return Ok(Value::Array(out));
+            }
+            if crate::value::boxed_primitive(v).is_some()
+                || (crate::value::date_display(v).is_some() && TOJSON_RESOLVER.get().is_none())
+            {
+                // JSON.stringify of a boxed primitive ignores extra properties,
+                // so their serialization hooks must not run.
+                // Dates with callable toJSON were resolved above. Remaining Dates with
+                // disabled toJSON serialize as objects and must resolve their properties.
+                return Ok(v.clone());
+            }
+            let mut m = serde_json::Map::new();
+            for (k, val) in o {
+                // Inherited enumerable properties are not serialized by JSON.stringify,
+                // so their toJSON hooks must not run (and must not throw).
+                if crate::value::is_inherited_key(v, k) {
+                    continue;
+                }
+                m.insert(k.clone(), resolve_tojson_refs(val, crate::value::public_key(k))?);
+            }
+            Ok(Value::Object(m))
+        }
+        _ => Ok(v.clone()),
+    }
 }
 
 /// Serialize like `JSON.stringify`, keeping SafeString key order (`val`, `length`).
@@ -1384,7 +1686,7 @@ fn dump_write_deep(v: &Value, indent: &str, depth: usize, out: &mut String) {
                     out.push(',');
                 }
                 newline_indent(out, depth + 1);
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(&serde_json::to_string(crate::value::public_key(k)).unwrap_or_default());
                 out.push(':');
                 if !indent.is_empty() {
                     out.push(' ');
@@ -1407,11 +1709,17 @@ fn dump_normalize(v: &Value) -> Value {
 }
 
 fn dump_normalize_deep(v: &Value) -> Value {
+    if tojson_is_undefined(v) {
+        return crate::value::undefined_value();
+    }
     match v {
         Value::Array(a) => Value::Array(
             a.iter()
                 .map(|el| {
-                    if is_undefined_value(el) {
+                    if is_undefined_value(el)
+                        || tojson_is_undefined(el)
+                        || crate::value::symbol_display(el).is_some()
+                    {
                         Value::Null
                     } else {
                         dump_normalize(el)
@@ -1423,22 +1731,110 @@ fn dump_normalize_deep(v: &Value) -> Value {
             if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
                 return Value::Null;
             }
+            if crate::value::symbol_display(v).is_some() {
+                // JSON.stringify(symbol) is undefined.
+                return crate::value::undefined_value();
+            }
             if is_marked_safe(v) {
                 let inner = value_to_string_raw(v);
                 let mut m = serde_json::Map::new();
                 m.insert("val".to_string(), Value::String(inner.to_string()));
-                m.insert("length".to_string(), json!(inner.encode_utf16().count()));
+                let stored_len = o.get("length").cloned();
+                m.insert(
+                    "length".to_string(),
+                    stored_len.unwrap_or_else(|| json!(inner.encode_utf16().count())),
+                );
+                for (k, val) in o {
+                    if crate::value::is_internal_key(k)
+                        || k == "val"
+                        || k == "length"
+                        || crate::value::is_inherited_key(v, k)
+                        || is_undefined_value(val)
+                        || tojson_is_undefined(val)
+                        || crate::value::symbol_display(val).is_some()
+                    {
+                        continue;
+                    }
+                    let normalized = dump_normalize(val);
+                    if is_undefined_value(&normalized) {
+                        continue;
+                    }
+                    m.insert(k.clone(), normalized);
+                }
                 return Value::Object(m);
             }
             if crate::value::is_regexp_value(v) {
-                return Value::Object(serde_json::Map::new());
+                // JSON.stringify(regexp) is {}, plus any user-defined enumerable properties.
+                let mut m = serde_json::Map::new();
+                for (k, val) in o {
+                    if crate::value::is_internal_key(k)
+                        || crate::value::is_inherited_key(v, k)
+                        || is_undefined_value(val)
+                        || tojson_is_undefined(val)
+                        || crate::value::symbol_display(val).is_some()
+                    {
+                        continue;
+                    }
+                    let normalized = dump_normalize(val);
+                    if is_undefined_value(&normalized) {
+                        continue;
+                    }
+                    m.insert(k.clone(), normalized);
+                }
+                return Value::Object(m);
+            }
+            if crate::value::boxed_primitive(v).is_some() {
+                // JSON.stringify on a boxed primitive serializes the primitive, using a
+                // boxed Boolean's internal slot rather than an overridden valueOf.
+                let inner = v
+                    .get(crate::value::RJ_BOXED)
+                    .expect("boxed primitive marker");
+                return dump_normalize(inner);
+            }
+            if crate::value::date_display(v).is_some() {
+                // A Date whose toJSON is not callable (e.g. overridden with null) is not
+                // replaced by JSON.stringify; it serializes its enumerable properties.
+                // Dates with a callable toJSON were already resolved before this point.
+                if TOJSON_RESOLVER.get().is_some() {
+                    let mut m = serde_json::Map::new();
+                    for (k, val) in o {
+                        if crate::value::is_internal_key(k)
+                            || crate::value::is_inherited_key(v, k)
+                            || is_undefined_value(val)
+                            || tojson_is_undefined(val)
+                            || crate::value::symbol_display(val).is_some()
+                        {
+                            continue;
+                        }
+                        let normalized = dump_normalize(val);
+                        if is_undefined_value(&normalized) {
+                            continue;
+                        }
+                        m.insert(k.clone(), normalized);
+                    }
+                    return Value::Object(m);
+                }
+                // JSON.stringify(date) is the ISO string, or null for an Invalid Date.
+                return match v.get(crate::value::RJ_DATE_ISO).and_then(|x| x.as_str()) {
+                    Some(iso) => Value::String(iso.to_string()),
+                    None => Value::Null,
+                };
             }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                if is_undefined_value(val) {
+                if crate::value::is_internal_key(k)
+                    || crate::value::is_inherited_key(v, k)
+                    || is_undefined_value(val)
+                    || tojson_is_undefined(val)
+                    || crate::value::symbol_display(val).is_some()
+                {
                     continue;
                 }
-                m.insert(k.clone(), dump_normalize(val));
+                let normalized = dump_normalize(val);
+                if is_undefined_value(&normalized) {
+                    continue;
+                }
+                m.insert(k.clone(), normalized);
             }
             Value::Object(m)
         }
@@ -1462,20 +1858,56 @@ fn filter_list(input: &Value) -> Result<Value> {
     match input {
         Value::String(s) => Ok(Value::Array(utf16_units(s))),
         Value::Array(a) => Ok(Value::Array(a.clone())),
-        Value::Object(_) if is_marked_safe(input) => {
-            let raw = value_to_string_raw(input);
-            let len = str_utf16_len(&raw);
-            Ok(Value::Array(vec![
-                json!({ "key": "val", "value": raw.into_owned() }),
-                json!({ "key": "length", "value": len }),
-            ]))
+        Value::Object(o) if is_marked_safe(input) => {
+            // Nunjucks treats SafeString as an object and lists its public properties.
+            let s = value_to_string_raw(input);
+            let index = |k: &str| -> Option<u32> {
+                k.parse::<u32>()
+                    .ok()
+                    .filter(|i| *i != u32::MAX && i.to_string() == k)
+            };
+            let mut indices: Vec<(u32, &String, &Value)> = Vec::new();
+            let mut extras: Vec<(&String, &Value)> = Vec::new();
+            for (k, v) in o {
+                if crate::value::is_internal_key(k) || k == "val" || k == "length" {
+                    continue;
+                }
+                if let Some(i) = index(k) {
+                    indices.push((i, k, v));
+                } else {
+                    extras.push((k, v));
+                }
+            }
+            indices.sort_by_key(|(i, _, _)| *i);
+            let mut out: Vec<Value> = indices
+                .into_iter()
+                .map(|(_, k, v)| json!({ "key": k, "value": v }))
+                .collect();
+            out.push(json!({ "key": "val", "value": s.as_ref() }));
+            let list_len = o
+                .get("length")
+                .cloned()
+                .unwrap_or_else(|| json!(s.encode_utf16().count()));
+            out.push(json!({ "key": "length", "value": list_len }));
+            out.extend(
+                extras
+                    .into_iter()
+                    .map(|(k, v)| json!({ "key": crate::value::public_key(k), "value": v })),
+            );
+            Ok(Value::Array(out))
+        }
+        Value::Object(_) if is_exotic_context_value(input) => {
+            Err(RunjucksError::new("list filter: type not iterable"))
         }
         Value::Object(o) => {
             let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.iter()
+                    .filter(|(k, _)| {
+                        !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k)
+                    })
                     .map(|(k, v)| {
                         json!({
-                            "key": k,
+                            "key": crate::value::public_key(k),
                             "value": v.clone()
                         })
                     })
@@ -1483,9 +1915,10 @@ fn filter_list(input: &Value) -> Result<Value> {
             } else {
                 crate::render_common::js_ordered_object_keys(o)
                     .into_iter()
+                    .filter(|k| !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k))
                     .map(|k| {
                         json!({
-                            "key": k,
+                            "key": crate::value::public_key(k),
                             "value": o[k].clone()
                         })
                     })
@@ -1546,6 +1979,25 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::Array(res))
 }
 
+/// Single-property attribute lookup (no dotted-path traversal), with the
+/// SafeString / boxed-string fallback for `val`, `length` and character indices.
+fn get_literal_attr_cow<'a>(v: &'a Value, attr: &str) -> std::borrow::Cow<'a, Value> {
+    if let Value::Object(o) = v {
+        if let Some(found) = crate::value::user_property(o, attr) {
+            return std::borrow::Cow::Borrowed(found);
+        }
+    }
+    if let Some(found) = crate::value::safe_string_attr(v, attr) {
+        return std::borrow::Cow::Owned(found);
+    }
+    if let (Value::Array(a), Ok(i)) = (v, attr.parse::<usize>()) {
+        if let Some(found) = a.get(i) {
+            return std::borrow::Cow::Borrowed(found);
+        }
+    }
+    std::borrow::Cow::Owned(Value::Null)
+}
+
 fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let attr: Cow<'_, str> = match args.first() {
         Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
@@ -1557,14 +2009,7 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let out: Vec<Value> = arr
         .iter()
-        .filter(|item| {
-            let v = match item {
-                Value::Object(o) => o.get(attr.as_ref()),
-                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
-                _ => None,
-            };
-            v.is_some_and(is_truthy_filter)
-        })
+        .filter(|item| is_truthy_filter(get_literal_attr_cow(item, &attr).as_ref()))
         .cloned()
         .collect();
     Ok(Value::Array(out))
@@ -1581,14 +2026,7 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     };
     let out: Vec<Value> = arr
         .iter()
-        .filter(|item| {
-            let v = match item {
-                Value::Object(o) => o.get(attr.as_ref()),
-                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
-                _ => None,
-            };
-            !v.is_some_and(is_truthy_filter)
-        })
+        .filter(|item| !is_truthy_filter(get_literal_attr_cow(item, &attr).as_ref()))
         .cloned()
         .collect();
     Ok(Value::Array(out))
@@ -1598,6 +2036,7 @@ fn is_truthy_filter(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
         && !(matches!(v, Value::String(s) if s.is_empty()))
         && !is_undefined_value(v)
+        && crate::value::nonfinite_kind(v) != Some(crate::value::NonFinite::Nan)
         && !v.as_f64().is_some_and(|x| x == 0.0 || x.is_nan())
 }
 
@@ -1614,6 +2053,10 @@ fn filter_select(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         Value::Array(a) => a,
         Value::String(st) => {
             owned_units = utf16_units(st);
+            &owned_units
+        }
+        _ if crate::value::boxed_primitive(input).is_some_and(Value::is_string) => {
+            owned_units = utf16_units(&boxed_string(input).unwrap_or_default());
             &owned_units
         }
         _ if is_nullish(input) => return Err(type_error("select")),
@@ -1641,6 +2084,10 @@ fn filter_reject(env: &Environment, input: &Value, args: &[Value]) -> Result<Val
         Value::Array(a) => a,
         Value::String(st) => {
             owned_units = utf16_units(st);
+            &owned_units
+        }
+        _ if crate::value::boxed_primitive(input).is_some_and(Value::is_string) => {
+            owned_units = utf16_units(&boxed_string(input).unwrap_or_default());
             &owned_units
         }
         _ if is_nullish(input) => return Err(type_error("reject")),
@@ -1675,9 +2122,15 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
     let undef = crate::value::undefined_value();
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
-        let resolved: Option<&Value> = match attr {
-            Some(ref a) => get_attr_value_ref(item, a).filter(|v| !is_undefined_value(v)),
-            None => Some(item),
+        let resolved: Option<std::borrow::Cow<Value>> = match attr {
+            Some(ref a) => {
+                let v = get_attr_value_cow(item, a);
+                // A missing attribute resolves to `null` in the owning fallback; treat an
+                // owned null as missing so groupby keys it as "undefined" like Nunjucks.
+                let missing = matches!(v, std::borrow::Cow::Owned(Value::Null));
+                if missing || is_undefined_value(v.as_ref()) { None } else { Some(v) }
+            }
+            None => Some(std::borrow::Cow::Borrowed(item)),
         };
         if resolved.is_none() && env.throw_on_undefined {
             let label = attr.as_deref().unwrap_or("undefined");
@@ -1685,7 +2138,8 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
                 "groupby: attribute \"{label}\" resolved to undefined"
             )));
         }
-        let key = crate::value::js_to_string(resolved.unwrap_or(&undef));
+        let key = crate::value::js_to_string(resolved.as_deref().unwrap_or(&undef));
+        let key = crate::value::escape_user_key(&key).into_owned();
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -1698,6 +2152,9 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
 }
 
 fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
+    if let Some(s) = boxed_string(input) {
+        return filter_urlize(&Value::String(s), args);
+    }
     if !(matches!(input, Value::String(_)) || is_marked_safe(input)) {
         return Err(type_error("urlize"));
     }
@@ -1808,6 +2265,7 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     let hay: Cow<str> = match input {
         Value::String(s) => Cow::Borrowed(s.as_str()),
         Value::Number(_) => Cow::Owned(value_to_string(input)),
+        _ if crate::value::nonfinite_kind(input).is_some() => Cow::Owned(value_to_string(input)),
         _ if is_marked_safe(input) => value_to_string_raw(input),
         _ => {
             return Ok(input.clone());
@@ -1864,7 +2322,71 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    let deferred_input;
+    let deferred_args;
+    let (input, args) = if crate::deferred::active()
+        && name != "dump"
+        && name != "default"
+        && name != "d"
+    {
+        let preserves_nested = !env.custom_filters.contains_key(name)
+            && matches!(name, "length" | "first" | "last" | "reverse" | "slice" | "batch");
+        let converts_to_string = !env.custom_filters.contains_key(name)
+            && (matches!(name, "string" | "escape" | "e" | "safe" | "forceescape")
+                // join stringifies its elements unless an attribute selects properties.
+                || (name == "join"
+                    && !args
+                        .get(1)
+                        .is_some_and(|a| crate::render_common::is_truthy(a))));
+        deferred_input = if preserves_nested {
+            crate::deferred::materialize_for_selection(input, name != "length")
+        } else if converts_to_string {
+            crate::deferred::materialize_for_string(input)
+        } else {
+            crate::deferred::materialize(input)
+        }
+        .map_err(RunjucksError::new)?;
+        let input = deferred_input.as_ref();
+        if args
+            .iter()
+            .any(|a| matches!(a, Value::Array(_) | Value::Object(_)))
+        {
+            deferred_args = args
+                .iter()
+                .map(|a| crate::deferred::materialize(a).map(|v| v.into_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(RunjucksError::new)?;
+            (input, deferred_args.as_slice())
+        } else {
+            (input, args)
+        }
+    } else {
+        (input, args)
+    };
+    let original_input = input;
+    let original_args = args;
+    // `default` and its alias can return their input or fallback unchanged,
+    // so keep any toJSON wrapper on those values.
+    let preserves_wrappers = matches!(name, "dump" | "default" | "d");
+    let input = if preserves_wrappers {
+        input
+    } else {
+        crate::value::unwrap_json_array(input)
+    };
+    let unwrapped_args: Vec<Value>;
+    let args = if !preserves_wrappers && args.iter().any(|a| crate::value::json_array_items(a).is_some()) {
+        unwrapped_args = args
+            .iter()
+            .map(|a| crate::value::unwrap_json_array(a).clone())
+            .collect();
+        unwrapped_args.as_slice()
+    } else {
+        args
+    };
     if let Some(f) = env.custom_filters.get(name) {
+        if !env.wrapped_array_filters.is_empty() && env.wrapped_array_filters.contains(name) {
+            return f(original_input, original_args);
+        }
         return f(input, args);
     }
     match name {
@@ -1900,9 +2422,10 @@ pub fn apply_builtin(
                     s.push_str(&sep);
                 }
                 let piece = match attr {
-                    Some(ref a) => get_attr_value_ref(it, a),
-                    None => Some(it),
+                    Some(ref a) => Some(get_attr_value_cow(it, a)),
+                    None => Some(std::borrow::Cow::Borrowed(it)),
                 };
+                let piece = piece.as_deref();
                 match piece {
                     Some(Value::String(p)) => s.push_str(p),
                     Some(p) => s.push_str(&value_to_string(p)),
@@ -1913,7 +2436,14 @@ pub fn apply_builtin(
         }
         "replace" => filter_replace_nunjucks(input, args),
         "random" => {
-            let Some(arr) = array_like_units(input) else {
+            let safe_units;
+            let arr_opt = if is_marked_safe(input) {
+                safe_units = safe_string_index_values(input);
+                Some(safe_units)
+            } else {
+                array_like_units(input)
+            };
+            let Some(arr) = arr_opt else {
                 if is_nullish(input) {
                     return Err(type_error("random"));
                 }
@@ -1968,9 +2498,18 @@ pub fn apply_builtin(
         }
         "default" | "d" => Ok(filter_default(input, args)),
         "batch" => filter_batch(input, args),
-        "first" => filter_first(input),
-        "last" => filter_last(input),
-        "reverse" => Ok(filter_reverse(input)),
+        "first" => match boxed_string(input) {
+            Some(s) => filter_first(&Value::String(s)),
+            None => filter_first(input),
+        },
+        "last" => match boxed_string(input) {
+            Some(s) => filter_last(&Value::String(s)),
+            None => filter_last(input),
+        },
+        "reverse" => Ok(match boxed_string(input) {
+            Some(s) => filter_reverse(&Value::String(s)),
+            None => filter_reverse(input),
+        }),
         "trim" => {
             check_trim_input(input)?;
             Ok(filter_trim(input))
@@ -1992,8 +2531,11 @@ pub fn apply_builtin(
         "sort" => filter_sort(env, input, args),
         "dictsort" => filter_dictsort(input, args),
         "center" => Ok(filter_center(input, args)),
-        "dump" => Ok(filter_dump(input, args)),
-        "list" => filter_list(input),
+        "dump" => filter_dump(input, args),
+        "list" => match boxed_string(input) {
+            Some(s) => filter_list(&Value::String(s)),
+            None => filter_list(input),
+        },
         "slice" => filter_slice_(input, args),
         "urlize" => filter_urlize(input, args),
         "selectattr" => filter_selectattr(input, args),

@@ -632,7 +632,8 @@ fn eval_pure_sync_deep(
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
-                                    .or_else(|| o.get(*a).cloned())
+                                    .or_else(|| crate::value::user_property(o, a).cloned())
+                                    .or_else(|| crate::value::safe_string_attr(cur.as_ref(), a))
                                     .unwrap_or_else(undefined_value);
                                 cur = Cow::Owned(next);
                             }
@@ -653,7 +654,10 @@ fn eval_pure_sync_deep(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => Ok(crate::value::user_property(o, attr)
+                    .cloned()
+                    .or_else(|| crate::value::safe_string_attr(&b, attr))
+                    .unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
         }
@@ -674,7 +678,7 @@ fn eval_pure_sync_deep(
                         other => crate::value::value_to_string(&other),
                     },
                 };
-                m.insert(key, eval_pure_sync(env, state, v, stack)?);
+                m.insert(crate::value::escape_user_key(&key).into_owned(), eval_pure_sync(env, state, v, stack)?);
             }
             crate::value::checked_literal(Value::Object(m))
         }
@@ -1133,7 +1137,7 @@ async fn eval_to_value_inner(
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
-                                    .or_else(|| o.get(*a).cloned())
+                                    .or_else(|| crate::value::user_property(o, a).cloned()).or_else(|| crate::value::safe_string_attr(cur.as_ref(), a))
                                     .unwrap_or_else(undefined_value);
                                 cur = Cow::Owned(next);
                             }
@@ -1154,7 +1158,10 @@ async fn eval_to_value_inner(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => Ok(crate::value::user_property(o, attr)
+                    .cloned()
+                    .or_else(|| crate::value::safe_string_attr(&b, attr))
+                    .unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
         }
@@ -1172,7 +1179,7 @@ async fn eval_to_value_inner(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(undefined_value());
                     }
-                    if let Value::Array(a) = base_val.as_ref() {
+                    if let Value::Array(a) = crate::value::unwrap_json_array(base_val.as_ref()) {
                         return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
                     }
                     return Ok(Value::Null);
@@ -1181,7 +1188,7 @@ async fn eval_to_value_inner(
                 if is_undefined_value(&b) || b.is_null() {
                     return Ok(undefined_value());
                 }
-                let Value::Array(a) = &b else {
+                let Value::Array(a) = crate::value::unwrap_json_array(&b) else {
                     return Ok(Value::Null);
                 };
                 Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
@@ -1613,7 +1620,7 @@ async fn eval_to_value_inner(
                         other => crate::value::value_to_string(&other),
                     },
                 };
-                m.insert(key, eval_to_value_async(env, state, v, stack).await?);
+                m.insert(crate::value::escape_user_key(&key).into_owned(), eval_to_value_async(env, state, v, stack).await?);
             }
             crate::value::checked_literal(Value::Object(m))
         }

@@ -234,14 +234,234 @@ function markSafeStrings(value, seen) {
   return out
 }
 
-// Worker contexts cross a structured-clone boundary, so normalize them with the same
-// JSON semantics as the native context converter: Date -> ISO string, toJSON hooks,
-// functions and undefined properties dropped, undefined array elements -> null,
-// shared references preserved, cycles rejected.
-function normalizeWorkerContext(value) {
-  if (value === null || typeof value !== 'object') return value
-  const json = JSON.stringify(markSafeStrings(value, new Set()))
-  return json === undefined ? {} : JSON.parse(json)
+const WORKER_ENCODED = '__rj_worker_encoded'
+
+function defineWorkerProperty(obj, key, value) {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
+  } else {
+    obj[key] = value
+  }
+}
+
+function workerBoxedType(v) {
+  const proto = Object.getPrototypeOf(v)
+  if (proto === null || proto === Object.prototype) return null
+  let c = proto === String.prototype ? String
+    : proto === Number.prototype ? Number
+    : proto === Boolean.prototype ? Boolean
+    : null
+  if (!c) {
+    switch (Object.prototype.toString.call(v)) {
+      case '[object String]': c = String; break
+      case '[object Number]': c = Number; break
+      case '[object Boolean]': c = Boolean; break
+      default: return null
+    }
+  }
+  try {
+    c.prototype.valueOf.call(v)
+    return c === String ? 'string' : c === Number ? 'number' : 'boolean'
+  } catch {
+    return null
+  }
+}
+
+function isWorkerAccessor(v, key) {
+  for (let cur = v; cur !== null && (typeof cur === 'object' || typeof cur === 'function'); cur = Object.getPrototypeOf(cur)) {
+    const d = Object.getOwnPropertyDescriptor(cur, key)
+    if (d) return d.get !== undefined || d.set !== undefined
+  }
+  return false
+}
+
+// Worker contexts cross a structured-clone boundary. Preserve Date, undefined,
+// symbols, boxed primitives, and shared identity. Serialization hooks and their
+// lazy accessors remain on the main thread and are called through RPC on demand.
+function normalizeWorkerContext(value, bridge) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'symbol')) return value
+  const seen = new Map()
+  const stack = new Set()
+  const encode = (info) => ({ [WORKER_ENCODED]: info })
+
+  function copy(v, root = false) {
+    if (typeof v === 'symbol') {
+      const globalKey = Symbol.keyFor(v)
+      return encode(globalKey !== undefined
+        ? { kind: 'symbol', registered: true, globalKey }
+        : { kind: 'symbol', description: v.description })
+    }
+    if (v === null || typeof v !== 'object') return v
+    if (stack.has(v)) {
+      throw new TypeError('Converting circular structure to JSON')
+    }
+    if (seen.has(v)) return seen.get(v)
+    stack.add(v)
+
+    const safe = isSafeStringShape(v)
+    const boxedType = safe || Array.isArray(v) ? null : workerBoxedType(v)
+    let meta = null
+    let defer = false
+    if (bridge && !root) {
+      let hook
+      let threw = false
+      try {
+        hook = v.toJSON
+      } catch {
+        threw = true
+      }
+      let defaultDate = v instanceof Date && hook === Date.prototype.toJSON
+      if (defaultDate) {
+        // Date.prototype.toJSON delegates to overridable conversion methods.
+        try {
+          defaultDate = v.toISOString === Date.prototype.toISOString &&
+            v.valueOf === Date.prototype.valueOf &&
+            v.toString === Date.prototype.toString &&
+            v[Symbol.toPrimitive] === Date.prototype[Symbol.toPrimitive]
+        } catch {
+          defaultDate = false
+        }
+      }
+      if (threw || (typeof hook === 'function' && !defaultDate)) {
+        const id = bridge.hooks.push(v) - 1
+        const d = Object.getOwnPropertyDescriptor(v, 'toJSON')
+        meta = { hook: id, hookThrew: threw, enumerableHook: Boolean(d && d.enumerable) }
+        defer = true
+      } else if (v instanceof Date && typeof hook !== 'function') {
+        const d = Object.getOwnPropertyDescriptor(v, 'toJSON')
+        meta = {
+          disabledDate: true,
+          disabledValue: hook,
+          enumerableHook: Boolean(d && d.enumerable),
+        }
+      }
+    }
+
+    let out
+    let safePayload
+    if (safe) {
+      safePayload = v.val
+      out = {}
+    } else if (v instanceof Date) {
+      out = new Date(v.getTime())
+    } else if (Array.isArray(v)) {
+      out = []
+    } else if (v instanceof RegExp) {
+      out = new RegExp(v.source, v.flags)
+    } else {
+      out = {}
+    }
+
+    if (boxedType) {
+      const C = boxedType === 'string' ? String : boxedType === 'number' ? Number : Boolean
+      const boxed = { type: boxedType, value: C.prototype.valueOf.call(v) }
+      if (Object.getPrototypeOf(v) === C.prototype) {
+        try {
+          if (boxedType === 'string' && v.toString !== String.prototype.toString) {
+            const converted = v.toString()
+            if (typeof converted === 'string') boxed.stringConversion = converted
+          } else if (boxedType === 'number' && v.valueOf !== Number.prototype.valueOf) {
+            const converted = v.valueOf()
+            if (typeof converted === 'number') boxed.numberConversion = converted
+          } else if (boxedType === 'boolean' && v.valueOf !== Boolean.prototype.valueOf) {
+            const converted = v.valueOf()
+            if (typeof converted === 'boolean') boxed.booleanDisplay = converted
+          }
+        } catch {}
+      }
+      meta = Object.assign(meta || {}, { boxed })
+    }
+
+    if (safe) {
+      // Keep the safe payload separate from all public properties.
+      meta = Object.assign(meta || {}, { safe: safePayload })
+    }
+
+    // User-owned keys matching transport markers must remain ordinary data.
+    if (!safe && !Array.isArray(v)) {
+      if (Object.prototype.hasOwnProperty.call(v, WORKER_ENCODED) ||
+          Object.prototype.hasOwnProperty.call(v, '__rj_worker_safe')) {
+        meta = Object.assign(meta || {}, { literal: true })
+      }
+    }
+
+    const inheritedKeys = []
+    if (!Array.isArray(v) && (safe || boxedType || v instanceof Date || v instanceof RegExp)) {
+      for (const key in v) {
+        if (key !== 'toJSON' && !Object.prototype.hasOwnProperty.call(v, key)) inheritedKeys.push(key)
+      }
+      if (inheritedKeys.length) meta = meta || {}
+    }
+
+    // Structured clone drops custom properties attached to Date and RegExp objects.
+    if (v instanceof RegExp && (Object.keys(v).length > 0 || inheritedKeys.length > 0)) {
+      out = {}
+      meta = Object.assign(meta || {}, { regexp: new RegExp(v.source, v.flags) })
+    } else if (v instanceof Date && (inheritedKeys.length > 0 || Object.keys(v).some((key) => key !== 'toJSON' || !meta))) {
+      out = {}
+      meta = Object.assign(meta || {}, { date: new Date(v.getTime()) })
+    }
+
+    if (meta && (meta.hook !== undefined || meta.disabledDate) && meta.enumerableHook && !Array.isArray(v)) {
+      meta.keyOrder = Object.keys(v)
+    }
+    const encoded = meta ? encode(Object.assign({ kind: 'object', value: out }, meta)) : out
+    seen.set(v, encoded)
+
+    // A disabled Date hook can itself be an object or symbol.
+    if (meta && meta.disabledDate) {
+      encoded[WORKER_ENCODED].disabledValue = copy(meta.disabledValue)
+    }
+
+    const deferred = (key) => {
+      const id = bridge.properties.push({ obj: v, key }) - 1
+      return encode({ kind: 'getter', id })
+    }
+
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        if (defer && isWorkerAccessor(v, String(i))) {
+          out[i] = deferred(String(i))
+          continue
+        }
+        const child = v[i]
+        out[i] = typeof child === 'function' ? undefined : copy(child)
+      }
+    } else {
+      for (const key of Object.keys(v)) {
+        if (safe && key === 'val') continue
+        if (boxedType === 'string') {
+          const primitive = meta.boxed.value
+          const index = Number(key)
+          if (Number.isInteger(index) && index >= 0 && index < primitive.length && String(index) === key) continue
+        }
+        if (meta && (meta.hook !== undefined || meta.disabledDate) && key === 'toJSON') continue
+        if (defer && isWorkerAccessor(v, key)) {
+          defineWorkerProperty(out, key, deferred(key))
+          continue
+        }
+        const child = v[key]
+        if (typeof child === 'function') continue
+        defineWorkerProperty(out, key, copy(child))
+      }
+    }
+    if (inheritedKeys.length) {
+      const inherited = {}
+      for (const key of inheritedKeys) {
+        if (defer && isWorkerAccessor(v, key)) {
+          defineWorkerProperty(inherited, key, deferred(key))
+          continue
+        }
+        const child = v[key]
+        if (typeof child === 'function') continue
+        defineWorkerProperty(inherited, key, copy(child))
+      }
+      encoded[WORKER_ENCODED].inherited = inherited
+    }
+    stack.delete(v)
+    return encoded
+  }
+  return copy(value, true)
 }
 
 // Contexts reach the renderer through JSON conversion, which drops the SafeString
@@ -337,6 +557,59 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   })
 }
 
+
+// Nunjucks-compatible `runtime.SafeString` / `runtime.markSafe` (drop-in for
+// `nunjucks.runtime`). Instances passed in a render context, or returned from JS
+// filters/globals, are not autoescaped. Detection in the native layer relies on
+// `SafeString.prototype` inheriting from `String.prototype` with an own string `val`.
+function SafeString(val) {
+  if (typeof val !== 'string') {
+    return val
+  }
+  this.val = val
+  this.length = val.length
+}
+SafeString.prototype = Object.create(String.prototype, {
+  length: {
+    writable: true,
+    configurable: true,
+    value: 0,
+  },
+})
+SafeString.prototype.valueOf = function valueOf() {
+  return this.val
+}
+SafeString.prototype.toString = function toString() {
+  return this.val
+}
+
+function copySafeness(dest, target) {
+  if (dest instanceof SafeString) {
+    return new SafeString(target)
+  }
+  return target.toString()
+}
+
+function markSafe(val) {
+  const type = typeof val
+  if (type === 'string') {
+    return new SafeString(val)
+  } else if (type !== 'function') {
+    return val
+  }
+  return function wrapSafe() {
+    const ret = val.apply(this, arguments)
+    if (typeof ret === 'string') {
+      return new SafeString(ret)
+    }
+    return ret
+  }
+}
+
+native.__registerSafeString(SafeString)
+delete api.__registerSafeString
+
+const runtime = { SafeString, markSafe, copySafeness }
 
 // ---- Nunjucks getTemplate / render wrappers for constructor loaders ----
 {
@@ -636,7 +909,30 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   }
 
   function decodeArgs(args) {
-    return (args || []).map((a) => (a.kind === 'undefined' ? undefined : a.value))
+    function unpack(node) {
+      if (node.t === 'primitive') return node.v
+      if (node.t === 'symbol') return node.description === undefined ? Symbol() : Symbol(node.description)
+      if (node.t === 'array') return node.items.map(unpack)
+      let out
+      switch (node.t) {
+        case 'safe': out = new api.runtime.SafeString(node.v); break
+        case 'date': out = new Date(node.v === null ? NaN : node.v); break
+        case 'regexp': out = new RegExp(node.source, node.flags); break
+        case 'string': out = new String(node.v); break
+        case 'number': out = new Number(node.v); break
+        case 'boolean': out = new Boolean(node.v); break
+        default: out = {}
+      }
+      for (const [k, child] of node.props) {
+        Object.defineProperty(out, k, { value: unpack(child), writable: true, enumerable: true, configurable: true })
+      }
+      return out
+    }
+    return (args || []).map((a) => {
+      if (a.kind === 'undefined') return undefined
+      if (a.kind === 'exotic') return unpack(a.value)
+      return a.value
+    })
   }
 
   function setupFor(env) {
@@ -742,6 +1038,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     })
     const { setup, fns } = setupFor(env)
     let finished = false
+    const contextBridge = { hooks: [], properties: [] }
 
     function respond(obj) {
       const bytes = encoder.encode(JSON.stringify(obj))
@@ -776,6 +1073,36 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
             respond({ error: e.message })
           }
         })
+        return
+      }
+      if (msg.type === 'context-tojson' || msg.type === 'context-tojson-lookup' || msg.type === 'context-property') {
+        try {
+          let result
+          if (msg.type === 'context-property') {
+            const prop = contextBridge.properties[msg.id]
+            if (!prop) throw new Error('context property not found')
+            result = prop.obj[prop.key]
+          } else {
+            const obj = contextBridge.hooks[msg.id]
+            if (!obj) throw new Error('context serialization hook not found')
+            const hook = obj.toJSON
+            if (msg.type !== 'context-tojson-lookup') {
+              if (typeof hook !== 'function') throw new Error('context serialization hook is no longer callable')
+              result = hook.call(obj, msg.key)
+            }
+          }
+          if (typeof result === 'function') result = undefined
+          // Normalize as a nested value so hooks on a returned property are retained.
+          const holder = normalizeWorkerContext({ result }, contextBridge)
+          const serialized = require('node:v8').serialize(holder.result).toString('base64')
+          const response = { serialized }
+          if (encoder.encode(JSON.stringify(response)).length > data.length) {
+            throw new Error('runjucks worker RPC payload too large')
+          }
+          respond(response)
+        } catch (e) {
+          respond({ error: e && e.message ? e.message : String(e) })
+        }
         return
       }
       if (msg.type === 'extension') {
@@ -876,7 +1203,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     let ctx = context
     if (ctx == null) ctx = {}
     try {
-      ctx = normalizeWorkerContext(ctx)
+      ctx = normalizeWorkerContext(ctx, contextBridge)
       port1.postMessage({ type: 'render', kind, source, context: ctx, setup, path: path == null ? null : path })
     } catch (err) {
       worker.terminate()
@@ -1072,29 +1399,9 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   }
 }
 
-// Preserve SafeString values in render contexts and globals.
-{
-  const P = NativeEnvironment.prototype
-  for (const method of ['render', 'renderString', 'renderTemplate', 'renderStringAsync', 'renderTemplateAsync']) {
-    const prev = P[method]
-    if (typeof prev !== 'function') continue
-    P[method] = function (first, ctx, ...rest) {
-      return prev.call(this, first, prepareRenderContext(ctx), ...rest)
-    }
-  }
-  const tp = api.Template && api.Template.prototype
-  if (tp) {
-    for (const method of ['render', 'renderAsync']) {
-      const prev = tp[method]
-      if (typeof prev !== 'function') continue
-      tp[method] = function (ctx, ...rest) {
-        return prev.call(this, prepareRenderContext(ctx), ...rest)
-      }
-    }
-  }
-}
 
 module.exports = api
+api.runtime = runtime
 // Explicit assignments keep named ESM imports (`import { Environment } from '@zneep/runjucks'`) working.
 module.exports.Environment = api.Environment
 module.exports.JsEnvironment = api.JsEnvironment
@@ -1107,5 +1414,6 @@ module.exports.renderString = api.renderString
 module.exports.renderStringFromJson = api.renderStringFromJson
 module.exports.renderStringFromJsonBuffer = api.renderStringFromJsonBuffer
 module.exports.reset = api.reset
+module.exports.runtime = runtime
 module.exports.Loader = Loader
 module.exports.FileSystemLoader = FileSystemLoader

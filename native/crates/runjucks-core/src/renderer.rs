@@ -63,8 +63,8 @@ impl Binding {
                 Value::Array(arr) => arr.get(*index as usize).unwrap_or(&NULL_VALUE),
                 _ => &NULL_VALUE,
             },
-            Binding::RootKey { root, key } => root.get(key.as_ref()).unwrap_or(&NULL_VALUE),
-            Binding::RootArrayElem { root, key, index } => match root.get(key.as_ref()) {
+            Binding::RootKey { root, key } => crate::value::user_property(root.as_ref(), key.as_ref()).unwrap_or(&NULL_VALUE),
+            Binding::RootArrayElem { root, key, index } => match crate::value::user_property(root.as_ref(), key.as_ref()) {
                 Some(Value::Array(arr)) => arr.get(*index as usize).unwrap_or(&NULL_VALUE),
                 _ => &NULL_VALUE,
             },
@@ -884,7 +884,7 @@ impl CtxStack {
                 return Some(v.as_ref());
             }
         }
-        self.root.get(name)
+        crate::value::user_property(&self.root, name)
     }
 
     #[inline]
@@ -961,7 +961,7 @@ impl CtxStack {
                 return Some(Arc::clone(v));
             }
         }
-        let value = self.root.get(name)?;
+        let value = crate::value::user_property(&self.root, name)?;
         let cache_cell = self
             .root_shared_cache
             .get_or_init(|| Arc::new(std::cell::RefCell::new(AHashMap::new())));
@@ -1165,7 +1165,7 @@ impl CtxStack {
                         },
                     );
                 }
-            } else if let Some(Value::Array(arr)) = root.get(key.as_ref()) {
+            } else if let Some(Value::Array(arr)) = crate::value::user_property(root.as_ref(), key.as_ref()) {
                 map.insert(
                     name.to_string(),
                     Binding::Owned(Arc::new(arr[index].clone())),
@@ -3930,7 +3930,7 @@ fn render_for_into(
         if let (false, Some(Binding::RootKey { root, key })) =
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
-            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+            if let Some(Value::Array(items)) = crate::value::user_property(root.as_ref(), key.as_ref()) {
                 let len = items.len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
@@ -3959,7 +3959,32 @@ fn render_for_into(
         }
     }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
-    match Arc::try_unwrap(shared) {
+    let shared = if crate::deferred::has_deferred(shared.as_ref()) {
+        let materialized = crate::deferred::materialize_level(shared.as_ref());
+        if let Some(e) = crate::deferred::take_error() {
+            return Err(RunjucksError::new(e));
+        }
+        Arc::new(materialized)
+    } else {
+        shared
+    };
+    // Internal markers (Date, boxed primitives, RegExp, SafeString) follow the same
+    // iteration rules as `iterable_from_value`, which the shared-Arc branch below skips.
+    let shared = match Arc::try_unwrap(shared) {
+        Err(arc)
+            if crate::value::date_display(&arc).is_some()
+                || crate::value::boxed_primitive(&arc).is_some()
+                || crate::value::is_regexp_value(&arc)
+                || crate::value::is_marked_safe(&arc)
+                || crate::value::json_array_items(&arc).is_some()
+                || crate::value::is_undefined_value(&arc)
+                || crate::value::nonfinite_kind(&arc).is_some() =>
+        {
+            Ok((*arc).clone())
+        }
+        other => other,
+    };
+    match shared {
         Ok(v) => {
             let it = iterable_from_value(v);
             if iterable_empty(&it) {
@@ -3999,6 +4024,16 @@ fn render_for_into(
                         if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else if let Value::String(s) = row {
+                            // Nunjucks unpacks a string row into its characters.
+                            let units: Vec<Value> = s
+                                .encode_utf16()
+                                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                                .collect();
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = units.get(u).cloned().unwrap_or_else(crate::value::undefined_value);
                                 stack.set_local(name, cell);
                             }
                         } else {
@@ -4043,7 +4078,8 @@ fn render_for_into(
         Err(arc_v) => {
             let empty = match arc_v.as_ref() {
                 Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
+                // Internal metadata (e.g. a toJSON reference) is not an enumerable entry.
+                Value::Object(o) => o.keys().all(|k| crate::value::is_internal_key(k)),
                 _ => true,
             };
             if empty {
@@ -4085,6 +4121,16 @@ fn render_for_into(
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
                             }
+                        } else if let Value::String(s) = row {
+                            // Nunjucks unpacks a string row into its characters.
+                            let units: Vec<Value> = s
+                                .encode_utf16()
+                                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                                .collect();
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = units.get(u).cloned().unwrap_or_else(crate::value::undefined_value);
+                                stack.set_local(name, cell);
+                            }
                         } else {
                             for name in names {
                                 stack.set_local(name, Value::Null);
@@ -4095,23 +4141,28 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let len = obj.len();
+                    // loop.length must count only the entries actually visited; internal
+                    // metadata keys are filtered out below.
+                    let len = obj.keys().filter(|k| !crate::value::is_internal_key(k)).count();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
+                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !crate::value::is_internal_key(k)).enumerate() {
                             stack.set_loop_index(i);
-                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v.clone());
                             render_children_into(env, state, body, stack, out)?;
                         }
                     } else {
-                        let keys = crate::render_common::js_ordered_object_keys(obj);
+                        let keys: Vec<&str> = crate::render_common::js_ordered_object_keys(obj)
+                            .into_iter()
+                            .filter(|k| !crate::value::is_internal_key(k))
+                            .collect();
                         for (i, k) in keys.into_iter().enumerate() {
                             stack.set_loop_index(i);
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v);
                             render_children_into(env, state, body, stack, out)?;
                         }
@@ -5697,7 +5748,10 @@ fn eval_to_value_deep(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => Ok(crate::value::user_property(o, attr)
+                    .cloned()
+                    .or_else(|| crate::value::safe_string_attr(&b, attr))
+                    .unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
         }
@@ -5715,7 +5769,7 @@ fn eval_to_value_deep(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(undefined_value());
                     }
-                    if let Value::Array(a) = base_val.as_ref() {
+                    if let Value::Array(a) = crate::value::unwrap_json_array(base_val.as_ref()) {
                         return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
                     }
                     return Ok(Value::Null);
@@ -5724,7 +5778,7 @@ fn eval_to_value_deep(
                 if is_undefined_value(&b) || b.is_null() {
                     return Ok(undefined_value());
                 }
-                let Value::Array(a) = &b else {
+                let Value::Array(a) = crate::value::unwrap_json_array(&b) else {
                     return Ok(Value::Null);
                 };
                 Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
@@ -6220,29 +6274,52 @@ fn eval_to_value_deep(
                 crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
             let missing;
+            let shared_path: Option<Cow<'_, Value>>;
             let input_v = if let Some(shared) = shared_input.as_ref() {
-                fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<&'v Value> {
+                fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<Cow<'v, Value>> {
                     match e {
                         Expr::GetAttr { base, attr } => {
                             let parent = get_path(v, base)?;
-                            if is_undefined_value(parent) || parent.is_null() {
-                                return None;
-                            }
+                            let missing = |p: &Value, attr: &str| {
+                                crate::value::safe_string_attr(p, attr).map(Cow::Owned)
+                            };
                             match parent {
-                                Value::Object(o) => o.get(attr),
-                                _ => None,
+                                Cow::Borrowed(p) => {
+                                    if is_undefined_value(p) || p.is_null() {
+                                        return None;
+                                    }
+                                    match p {
+                                        Value::Object(o) => match crate::value::user_property(o, attr) {
+                                            Some(found) => Some(Cow::Borrowed(found)),
+                                            None => missing(p, attr),
+                                        },
+                                        _ => None,
+                                    }
+                                }
+                                Cow::Owned(p) => {
+                                    if is_undefined_value(&p) || p.is_null() {
+                                        return None;
+                                    }
+                                    match &p {
+                                        Value::Object(o) => match crate::value::user_property(o, attr) {
+                                            Some(found) => Some(Cow::Owned(found.clone())),
+                                            None => missing(&p, attr),
+                                        },
+                                        _ => None,
+                                    }
+                                }
                             }
                         }
-                        _ => Some(v),
+                        _ => Some(Cow::Borrowed(v)),
                     }
                 }
-
-                match if dynamic.is_some() {
+                shared_path = if dynamic.is_some() {
                     None
                 } else {
                     get_path(shared.as_ref(), input)
-                } {
-                    Some(v) => v,
+                };
+                match shared_path.as_ref() {
+                    Some(v) => v.as_ref(),
                     None if dynamic.is_some() => {
                         missing = dynamic.unwrap();
                         &missing
@@ -6284,7 +6361,7 @@ fn eval_to_value_deep(
                         other => crate::value::value_to_string(&other),
                     },
                 };
-                m.insert(key, eval_to_value(env, state, v, stack)?);
+                m.insert(crate::value::escape_user_key(&key).into_owned(), eval_to_value(env, state, v, stack)?);
             }
             crate::value::checked_literal(Value::Object(m))
         }

@@ -273,34 +273,43 @@ test('invalid contexts, templates and JSON inputs retain their errors', async ()
   const e = new rj.Environment()
   const cycle = {}
   cycle.self = cycle
-  const invalid = [
-    [() => {}, /JS functions cannot be represented/],
-    [Symbol('s'), /Unknown JS variables cannot be represented/],
-    [1n, /Unknown JS variables cannot be represented/],
-  ]
+  // Nunjucks accepts these root contexts; they do not define the missing variable.
+  const supported = [() => {}, Symbol('s'), 1n]
   try {
     rj.configure({ autoescape: false }).setTemplateMap({ static: 'hi', dynamic: '{{ missing }}' })
     e.setTemplateMap({ static: 'hi', dynamic: '{{ missing }}' })
-    for (const [value, pattern] of invalid) {
+    for (const value of supported) {
       for (const [name, source] of [['static', 'hi'], ['dynamic', '{{ missing }}']]) {
+        const wanted = source === 'hi' ? 'hi' : ''
         if (typeof value === 'function') {
           // Nunjucks interprets a function in place of the context as a render callback.
           assert.equal(rj.renderString(source, value), null)
           assert.equal(e.renderString(source, value), null)
           assert.equal(rj.render(name, value), null)
           assert.equal(rj.compile(source, e).render(value), null)
+          assert.equal(e.renderTemplate(name, value), wanted)
         } else {
-          assert.throws(() => rj.renderString(source, value), pattern)
-          assert.throws(() => e.renderString(source, value), pattern)
-          assert.throws(() => rj.render(name, value), pattern)
-          assert.throws(() => rj.compile(source, e).render(value), pattern)
+          const expected = reference.renderString(source, value) ?? ''
+          assert.equal(expected, wanted)
+          assert.equal(rj.renderString(source, value), wanted)
+          assert.equal(e.renderString(source, value), wanted)
+          assert.equal(e.renderTemplate(name, value), wanted)
+          assert.equal(rj.render(name, value), wanted)
+          assert.equal(rj.compile(source, e).render(value), wanted)
         }
-        assert.throws(() => e.renderTemplate(name, value), pattern)
-        await assert.rejects(async () => e.renderStringAsync(source, value), pattern)
-        await assert.rejects(async () => e.renderTemplateAsync(name, value), pattern)
+        assert.equal(await e.renderStringAsync(source, value), wanted)
+        assert.equal(await e.renderTemplateAsync(name, value), wanted)
       }
     }
-    for (const value of [cycle, { toJSON() { return undefined } }]) {
+    // Like Nunjucks, rendering ignores custom toJSON methods.
+    const customJson = { toJSON() { return undefined } }
+    assert.equal(rj.renderString('{{ missing }}', customJson), '')
+    assert.equal(e.renderString('{{ missing }}', customJson), '')
+    assert.equal(e.renderTemplate('dynamic', customJson), '')
+    assert.equal(await e.renderStringAsync('{{ missing }}', customJson), '')
+    assert.equal(await e.renderTemplateAsync('dynamic', customJson), '')
+
+    for (const value of [cycle]) {
       assert.throws(() => rj.renderString('{{ missing }}', value))
       assert.throws(() => e.renderString('{{ missing }}', value))
       assert.throws(() => e.renderTemplate('dynamic', value))

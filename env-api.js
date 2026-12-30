@@ -174,8 +174,8 @@ function install(P, helpers) {
   // name do not capture calls through a previously retrieved builtin.
   let builtinEvalEnv = null
   function encodeGetterArg(v) {
-    if (v === undefined) return { __runjucks_undefined: true }
-    if (Array.isArray(v)) return v.map(encodeGetterArg)
+    // Native context conversion preserves undefined, including array elements.
+    // A literal { __runjucks_undefined: true } is an ordinary user object.
     return v
   }
 

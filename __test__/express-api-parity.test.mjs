@@ -813,7 +813,7 @@ test('Jinja compatibility preserves globals for existing templates and previousl
   }
 })
 
-test('Jinja compatibility invokes root context toJSON only once', () => {
+test('Jinja compatibility ignores custom toJSON on render contexts, like Nunjucks', async () => {
   const env = new runjucks.Environment()
   const uninstall = installJinjaCompat()
   try {
@@ -826,8 +826,9 @@ test('Jinja compatibility invokes root context toJSON only once', () => {
         return this
       },
     }
-    assert.equal(env.renderString('{{ x }}|{{ True }}', context), '2|true')
-    assert.equal(calls, 1)
+    assert.equal(env.renderString('{{ x }}|{{ True }}', context), '1|true')
+    assert.equal(await env.renderStringAsync('{{ x }}|{{ True }}', context), '1|true')
+    assert.equal(calls, 0)
 
     let nestedCalls = 0
     const returningHook = {
@@ -836,8 +837,9 @@ test('Jinja compatibility invokes root context toJSON only once', () => {
         return { x: 5, toJSON: () => ({ x: 9 }) }
       },
     }
-    assert.equal(env.renderString('{{ x }}|{{ False }}', returningHook), '5|false')
-    assert.equal(nestedCalls, 1)
+    assert.equal(env.renderString('{{ x }}|{{ False }}', returningHook), '|false')
+    assert.equal(await env.renderStringAsync('{{ x }}|{{ False }}', returningHook), '|false')
+    assert.equal(nestedCalls, 0)
   } finally {
     uninstall()
   }
