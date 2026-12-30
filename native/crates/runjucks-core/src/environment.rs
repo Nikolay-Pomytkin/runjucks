@@ -27,8 +27,11 @@ struct ParseSignature {
     trim_blocks: bool,
     lstrip_blocks: bool,
     tags: Option<Tags>,
-    extension_tag_keys: Vec<String>,
-    extension_closing_names: Vec<String>,
+    /// Sorted `(opening tag, owning extension, end tag)` bindings. The AST bakes in the owning
+    /// extension name and whether (and with which end tag) a tag is a block, so comparing only the
+    /// tag-name sets would reuse stale parses after a tag moves to another extension or changes
+    /// between a simple tag and a block tag.
+    extension_bindings: Vec<(String, String, Option<String>)>,
 }
 
 impl ParseSignature {
@@ -37,16 +40,12 @@ impl ParseSignature {
         self.trim_blocks == env.trim_blocks
             && self.lstrip_blocks == env.lstrip_blocks
             && self.tags == env.tags
-            && self.extension_tag_keys.len() == env.extension_tags.len()
-            && self.extension_closing_names.len() == env.extension_closing_tag_names.len()
-            && self
-                .extension_tag_keys
-                .iter()
-                .all(|k| env.extension_tags.contains_key(k))
-            && self
-                .extension_closing_names
-                .iter()
-                .all(|k| env.extension_closing_tag_names.contains(k))
+            && self.extension_bindings.len() == env.extension_tags.len()
+            && self.extension_bindings.iter().all(|(tag, owner, end)| {
+                env.extension_tags.get(tag).is_some_and(|m| {
+                    m.extension_name == *owner && m.end_tag == *end
+                })
+            })
     }
 }
 
@@ -349,16 +348,17 @@ impl Default for Environment {
 
 impl Environment {
     fn current_parse_signature(&self) -> ParseSignature {
-        let mut keys: Vec<_> = self.extension_tags.keys().cloned().collect();
-        keys.sort();
-        let mut closing: Vec<_> = self.extension_closing_tag_names.iter().cloned().collect();
-        closing.sort();
+        let mut bindings: Vec<_> = self
+            .extension_tags
+            .iter()
+            .map(|(tag, meta)| (tag.clone(), meta.extension_name.clone(), meta.end_tag.clone()))
+            .collect();
+        bindings.sort();
         ParseSignature {
             trim_blocks: self.trim_blocks,
             lstrip_blocks: self.lstrip_blocks,
             tags: self.tags.clone(),
-            extension_tag_keys: keys,
-            extension_closing_names: closing,
+            extension_bindings: bindings,
         }
     }
 

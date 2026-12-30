@@ -62,13 +62,97 @@ fn starts_with_keyword_space(s: &str, kw: &str) -> bool {
     s.len() > kw.len() && s.starts_with(kw) && s.as_bytes()[kw.len()] == b' '
 }
 
+/// Nunjucks lexer whitespace (`whitespaceChars = " \n\t\r\xA0"`).
+#[inline]
+fn is_nunjucks_ws(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\t' | '\r' | '\u{a0}')
+}
+
+/// Nunjucks lexer delimiters (`delimChars`). A custom tag name ends at whitespace or one of these,
+/// so `{% foo-bar %}`, `{% foo[1] %}`, `{% foo{a: 1} %}` and `{% foo-(1) %}` all invoke `foo`.
+#[inline]
+fn is_nunjucks_delim(c: char) -> bool {
+    matches!(
+        c,
+        '(' | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '%'
+            | '*'
+            | '-'
+            | '+'
+            | '~'
+            | '/'
+            | '#'
+            | ','
+            | ':'
+            | '|'
+            | '.'
+            | '<'
+            | '>'
+            | '='
+            | '!'
+    )
+}
+
+/// Length in bytes of the leading Nunjucks symbol (identifier-like token) of `s`.
+fn nunjucks_symbol_len(s: &str) -> usize {
+    s.char_indices()
+        .find(|&(_, c)| is_nunjucks_ws(c) || is_nunjucks_delim(c))
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+/// Resolves the registered custom extension tag (opening or closing) named by a tag body whose
+/// first whitespace-delimited word `kw` is not itself registered.
+///
+/// Nunjucks reads the tag name as a lexer symbol, which also ends at delimiter characters, so
+/// `{% foo-bar %}` names `foo`. The whole word wins when it is registered verbatim (runjucks also
+/// allows delimiter characters inside registered tag names, e.g. `foo-bar`), and a registered
+/// opening tag wins over a registered closing tag with the same name.
+fn extension_symbol_alias<'a>(
+    kw: &str,
+    ctx: &ParseCtx<'a>,
+) -> Option<(&'a str, Option<&'a ExtensionTagMeta>)> {
+    if kw.is_empty()
+        || ctx.ext_tags.contains_key(kw)
+        || ctx.ext_closing.contains(kw)
+        || is_reserved_tag_keyword(kw)
+    {
+        return None;
+    }
+    let n = nunjucks_symbol_len(kw);
+    if n == 0 || n == kw.len() {
+        return None;
+    }
+    let sym = &kw[..n];
+    if let Some((k, m)) = ctx.ext_tags.get_key_value(sym) {
+        return Some((k.as_str(), Some(m)));
+    }
+    if let Some(k) = ctx.ext_closing.get(sym) {
+        return Some((k.as_str(), None));
+    }
+    None
+}
+
 fn strip_first_tag_word<'a>(body: &'a str, tag: &str) -> Result<&'a str> {
     let s = body.trim();
     if s == tag {
         return Ok("");
     }
-    if starts_with_keyword_space(s, tag) {
-        return Ok(s[tag.len() + 1..].trim_start());
+    if let Some(rest) = s.strip_prefix(tag) {
+        // Arguments may be separated by any Nunjucks whitespace, or start directly with a
+        // delimiter (`{% foo-1 %}`, `{% foo[x] %}`).
+        if let Some(c) = rest.chars().next() {
+            if is_nunjucks_ws(c) {
+                return Ok(rest.trim_start_matches(is_nunjucks_ws));
+            }
+            if is_nunjucks_delim(c) {
+                return Ok(rest);
+            }
+        }
     }
     Err(RunjucksError::new(format!(
         "malformed extension tag: expected `{tag}` or `{tag} …`"
@@ -88,8 +172,13 @@ fn parse_extension_stmt(
     let rest = strip_first_tag_word(body, tag_kw)?;
     *i += 1;
     let body_nodes = if let Some(ref end) = meta.end_tag {
-        let nodes = parse_until_tags(tokens, i, &[end.as_str()], ctx)?;
-        expect_tag(tokens, i, &[end.as_str()])?;
+        let nodes = parse_until_extension_end(tokens, i, end, ctx)?;
+        if *i >= tokens.len() {
+            return Err(RunjucksError::new(format!(
+                "unclosed `{{% {tag_kw} %}}`: missing `{{% {end} %}}`"
+            )));
+        }
+        *i += 1;
         Some(nodes)
     } else {
         None
@@ -547,6 +636,33 @@ fn parse_macro_header(rest: &str) -> Result<(String, Vec<MacroParam>)> {
         return Err(RunjucksError::new("unexpected tokens after macro header"));
     }
     Ok((name_part.to_string(), params))
+}
+
+/// True when tag `body` closes a block extension whose end tag is `end`. Nunjucks extension
+/// parsers consume the end tag with `advanceAfterBlockEnd`, which requires the block end right
+/// after the tag name, so only `end` alone (plus ignored trailing whitespace) closes the block;
+/// `end` followed by arguments or delimiters is an error, as in Nunjucks.
+fn is_extension_end_tag(body: &str, end: &str) -> bool {
+    body.trim() == end
+}
+
+/// Parses a block-extension body until its end tag (tag not consumed).
+fn parse_until_extension_end(
+    tokens: &[Token],
+    i: &mut usize,
+    end: &str,
+    ctx: &ParseCtx<'_>,
+) -> Result<Vec<Node>> {
+    let mut out = Vec::new();
+    while *i < tokens.len() {
+        if let Some(Token::Tag(b)) = tokens.get(*i) {
+            if is_extension_end_tag(b, end) {
+                break;
+            }
+        }
+        out.push(parse_node(tokens, i, ctx)?);
+    }
+    Ok(out)
 }
 
 /// Parses a sequence of nodes until a tag whose first keyword is in `stop` (tag not consumed).
@@ -1017,6 +1133,14 @@ fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Nod
                     format!("unexpected `{{%{body}%}}` (no matching opening tag)"),
                 )),
                 _ => {
+                    if let Some((alias, meta)) = extension_symbol_alias(kw, ctx) {
+                        return match meta {
+                            Some(meta) => parse_extension_stmt(tokens, i, meta, alias, ctx),
+                            None => Err(RunjucksError::new(format!(
+                                "unexpected `{{%{body}%}}` (extension end tag `{alias}` without matching opening tag)"
+                            ))),
+                        };
+                    }
                     if ctx.ext_closing.contains(kw) {
                         return Err(RunjucksError::new(format!(
                             "unexpected `{{%{body}%}}` (extension end tag `{kw}` without matching opening tag)"

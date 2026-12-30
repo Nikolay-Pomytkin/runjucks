@@ -92,7 +92,8 @@ pub enum TagToken {
     Keyword(TagKeyword),
     /// Identifier or other unquoted word (not a keyword).
     Ident(String),
-    /// Double-quoted string (contents without quotes).
+    /// Quoted string contents without the surrounding quotes, with Nunjucks escapes decoded
+    /// (`\n`, `\t`, `\r`, and `\x` → `x` for any other character `x`).
     String(String),
     /// Any other single-byte punctuation (`,`, `(`, `)`, `=`, …).
     Punct(char),
@@ -118,6 +119,31 @@ fn take_ident(s: &str) -> Option<(&str, &str)> {
         }
     }
     Some((&s[start..end], &s[end..]))
+}
+
+/// Decodes Nunjucks string escapes: `\n`, `\t` and `\r` become the corresponding control
+/// character, and `\` followed by any other character yields that character (so `\"`, `\'` and
+/// `\\` lose the backslash). A trailing lone backslash is kept as-is.
+fn decode_string_escapes(inner: &str) -> String {
+    if !inner.contains('\\') {
+        return inner.to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn take_string(s: &str) -> Result<(&str, &str)> {
@@ -171,7 +197,7 @@ pub fn tokenize_tag_body(input: &str) -> Result<Vec<TagToken>> {
         }
         if s.starts_with('"') || s.starts_with('\'') {
             let (inner, rest) = take_string(s)?;
-            out.push(TagToken::String(inner.to_string()));
+            out.push(TagToken::String(decode_string_escapes(inner)));
             s = rest;
             continue;
         }

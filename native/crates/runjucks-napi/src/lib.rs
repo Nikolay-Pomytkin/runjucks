@@ -103,10 +103,10 @@ impl JsFnRef {
                 // rejection handler so the render error below is the only outcome.
                 Self::mark_rejection_handled(self.env, ret);
                 return Err(Error::from_reason(
-                    "async filter/global returned a Promise. Callbacks registered via \
-                     addAsyncFilter/addAsyncGlobal must be synchronous functions, not \
-                     async functions. The 'async' in the API name refers to the async \
-                     rendering mode, not the callback itself.",
+                    "async filter/global/extension callback returned a Promise. Callbacks \
+                     registered via addAsyncFilter/addAsyncGlobal/addExtension must be \
+                     synchronous functions, not async functions. The 'async' in the API name \
+                     refers to the async rendering mode, not the callback itself.",
                 ));
             }
             if let Some(v) = Self::convert_special_return(self.env, ret)? {
@@ -432,6 +432,10 @@ fn napi_extension_process(js: Arc<JsFnRef>) -> runjucks_core::extension::CustomE
         let out = js
             .call(&call_args)
             .map_err(|e: Error| RunjucksError::new(e.to_string()))?;
+        // A Nunjucks `SafeString` result is never escaped (`runtime.suppressValue`).
+        runjucks_core::extension::set_last_extension_output_safe(
+            runjucks_core::value::is_marked_safe(&out),
+        );
         Ok(value_to_string(&out))
     })
 }
