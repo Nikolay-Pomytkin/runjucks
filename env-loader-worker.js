@@ -20,8 +20,12 @@ function rpc(message) {
   Atomics.store(control, 1, bytes.length)
   Atomics.store(control, 0, 1)
   Atomics.notify(control, 0)
-  while (Atomics.load(control, 0) !== 2) {
-    Atomics.wait(control, 0, Atomics.load(control, 0))
+  for (;;) {
+    // Use one snapshot for both the check and the wait, so a response published
+    // between them cannot make this wait on the already-completed state.
+    const current = Atomics.load(control, 0)
+    if (current === 2) break
+    Atomics.wait(control, 0, current)
   }
   const len = Atomics.load(control, 1)
   const response = JSON.parse(decoder.decode(data.subarray(0, len)))

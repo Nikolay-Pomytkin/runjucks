@@ -249,6 +249,20 @@ function prepareRenderContext(ctx) {
   return markSafeStrings(ctx, new Set())
 }
 
+// setAutoescape changes the native setting without updating opts; mirror it so
+// worker renders use the effective escaping configuration.
+{
+  const proto = NativeEnvironment && NativeEnvironment.prototype
+  const origSetAutoescape = proto && proto.setAutoescape
+  if (typeof origSetAutoescape === 'function') {
+    proto.setAutoescape = function setAutoescape(enabled, ...rest) {
+      const result = origSetAutoescape.call(this, enabled, ...rest)
+      if (this.opts) this.opts.autoescape = enabled
+      return result
+    }
+  }
+}
+
 let configuredDefaultEnv = null
 const templateSources = new WeakMap()
 const api = Object.assign({}, native, { configure, Environment })
@@ -270,7 +284,9 @@ if (NativeEnvironment && NativeEnvironment.prototype) {
     NativeEnvironment.prototype[method] = function (...args) {
       const result = orig.apply(this, args)
       loaderConfigured.add(this)
-      nativeLoaders.set(this, { method, args })
+      // The native environment copies template maps at registration; keep the same snapshot.
+      const stored = method === 'setTemplateMap' && args[0] && typeof args[0] === 'object' ? [{ ...args[0] }, ...args.slice(1)] : args
+      nativeLoaders.set(this, { method, args: stored })
       return result
     }
   }

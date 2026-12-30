@@ -629,3 +629,22 @@ test('ignored-missing native templates render empty through worker callbacks', a
   env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
   assert.deepEqual(await cbOutcome((cb) => t.render({}, cb)), { value: '' })
 })
+
+test('worker callback rendering honors setAutoescape and template-map snapshots', async () => {
+  const later = (v, cb) => setTimeout(() => cb(null, v + '!'), 2)
+  for (const [initial, next] of [[false, true], [true, false]]) {
+    const env = new runjucks.Environment(null, { autoescape: initial })
+    env.setAutoescape(next)
+    const sync = env.renderString('{{ x }}', { x: '<b>' })
+    env.addFilter('later', later, true)
+    assert.deepEqual(await cbOutcome((cb) => env.renderString('{{ x }}', { x: '<b>' }, cb)), { value: sync })
+    assert.equal(sync, next ? '&lt;b&gt;' : '<b>')
+  }
+  const env = new runjucks.Environment(null)
+  const map = { main: 'OLD' }
+  env.setTemplateMap(map)
+  map.main = 'NEW'
+  assert.equal(env.render('main'), 'OLD')
+  env.addFilter('later', later, true)
+  assert.deepEqual(await cbOutcome((cb) => env.render('main', {}, cb)), { value: 'OLD' })
+})
