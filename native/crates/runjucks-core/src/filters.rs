@@ -1438,6 +1438,11 @@ fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, Strin
             }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
+                // Inherited enumerable properties are not serialized by JSON.stringify,
+                // so their toJSON hooks must not run (and must not throw).
+                if crate::value::is_inherited_key(v, k) {
+                    continue;
+                }
                 m.insert(k.clone(), resolve_tojson_refs(val, k)?);
             }
             Ok(Value::Object(m))

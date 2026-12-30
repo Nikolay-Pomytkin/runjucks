@@ -341,6 +341,9 @@ pub fn iterable_from_value(v: Value) -> Iterable {
                 let mut int_pairs: Vec<(u32, String, Value)> = Vec::new();
                 let mut str_pairs: Vec<(String, Value)> = Vec::with_capacity(o.len());
                 for (k, val) in o {
+                    if k.starts_with("__runjucks_") {
+                        continue;
+                    }
                     if let Some(idx) = js_array_index(&k) {
                         int_pairs.push((idx, k, val));
                     } else {

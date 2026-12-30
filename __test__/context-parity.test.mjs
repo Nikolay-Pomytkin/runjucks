@@ -1355,3 +1355,40 @@ test('inherited enumerable properties are not own properties for dump, length, l
     assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
   }
 })
+
+test('dump skips toJSON hooks on inherited properties', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    ['{{ x | dump }}', () => Object.assign(Object.create({ ignored: { toJSON() { throw Error('must not run') } } }), { a: 1 })],
+    ['{{ x | dump(2) }}', () => Object.assign(Object.create({ ignored: { toJSON() { return 'nope' } } }), { a: 1 })],
+    ['{{ x | dump }}', () => ({ nested: Object.assign(Object.create({ ignored: { toJSON() { throw Error('must not run') } } }), { a: 1 }) })],
+    ['{{ x | dump }}', () => [Object.assign(Object.create({ ignored: { toJSON() { throw Error('must not run') } } }), { a: 1 })]],
+    ['{{ x | dump }}', () => Object.assign(Object.create({ ignored: { toJSON() { throw Error('must not run') } } }), { a: { toJSON() { return 'own' } } })],
+  ]
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})
+
+test('loop metadata ignores internal toJSON reference keys', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  class C { constructor() { this.a = 1 } toJSON() { return { a: this.a } } }
+  class E { toJSON() { return {} } }
+  const cases = [
+    ['{% for k,v in x %}{{ k }}:{{ loop.length }}:{{ loop.last }}:{{ loop.first }}:{{ loop.index }}{% else %}empty{% endfor %}', () => new C()],
+    ['{% for k,v in x %}{{ k }}:{{ loop.revindex }}:{{ loop.revindex0 }};{% endfor %}', () => new C()],
+    ['{% for k,v in x %}{{ k }}{% else %}empty{% endfor %}', () => new E()],
+    ['{% for k,v in x %}{{ k }}:{{ loop.length }}:{{ loop.revindex }};{% endfor %}', () => { const o = new C(); o[2] = 'b'; o[1] = 'c'; return o }],
+    ['{% for k,v in x %}{{ k }}:{{ loop.length }}:{{ loop.last }};{% endfor %}', () => ({ a: new C(), b: 2 })],
+    ['{% for y in x %}{% for k,v in y %}{{ k }}:{{ loop.length }}:{{ loop.last }};{% endfor %}{% endfor %}', () => [new C()]],
+  ]
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})

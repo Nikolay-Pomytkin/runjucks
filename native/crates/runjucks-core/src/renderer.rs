@@ -2328,7 +2328,8 @@ fn render_for_into(
         Err(arc_v) => {
             let empty = match arc_v.as_ref() {
                 Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
+                // Internal metadata (e.g. a toJSON reference) is not an enumerable entry.
+                Value::Object(o) => o.keys().all(|k| k.starts_with("__runjucks_")),
                 _ => true,
             };
             if empty {
@@ -2384,7 +2385,9 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let len = obj.len();
+                    // loop.length must count only the entries actually visited; internal
+                    // metadata keys are filtered out below.
+                    let len = obj.keys().filter(|k| !k.starts_with("__runjucks_")).count();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
