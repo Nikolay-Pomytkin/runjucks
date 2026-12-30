@@ -2189,7 +2189,10 @@ fn apply_builtin_dispatch(
     {
         return apply_surrogate_filter(env, rng, name, input, args);
     }
-    if matches!(input, Value::Array(_)) && crate::value::carries_surrogates(input) {
+    // Arrays may hold encoded captures nested inside ordinary objects, which
+    // `carries_surrogates` does not descend into; detect those recursively so custom
+    // filters always receive decoded strings.
+    if matches!(input, Value::Array(_)) && crate::value::contains_internal_encoding(input) {
         if let Some(f) = env.custom_filters.get(name) {
             let decoded = crate::value::decode_custom_filter_value(input.clone());
             return f(&decoded, args);

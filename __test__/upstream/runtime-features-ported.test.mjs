@@ -1144,6 +1144,43 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     assert.equal(await renv.renderStringAsync(kw, { icon: '\uE000' }), 'decoded')
   })
 
+  test('custom filters receive decoded captures nested in input arrays', async () => {
+    const renv = new runjucks.Environment()
+    const nenv = new nunjucks.Environment(null, { dev: true })
+    const firststring = (value) => String(typeof value[0].a === 'string')
+    // Report the type of every string nested in the input (and whether any internal
+    // encoding marker leaked through) without emitting backslashes.
+    const desc = (value) => {
+      const types = []
+      const walk = (v) => {
+        if (typeof v === 'string') types.push('string')
+        else if (Array.isArray(v)) v.forEach(walk)
+        else if (v && typeof v === 'object') {
+          if (Object.keys(v).some((k) => k.startsWith('__runjucks_'))) types.push('encoded')
+          Object.values(v).forEach(walk)
+        } else types.push(typeof v)
+      }
+      walk(value)
+      return types.join(',')
+    }
+    renv.addFilter('firststring', firststring)
+    nenv.addFilter('firststring', firststring)
+    renv.addFilter('desc', desc)
+    nenv.addFilter('desc', desc)
+    for (const icon of ['\uE000', '\u0001', '\uE7FF']) {
+      for (const expr of ['[{a:x}]|firststring', '[{a:x}]|desc', '[{a:[x]}]|desc', '[[{a:x}]]|desc']) {
+        const template = '{% set x %}{{ icon }}{% endset %}{{ ' + expr + ' }}'
+        const expected = nenv.renderString(template, { icon })
+        assert.equal(renv.renderString(template, { icon }), expected, template)
+        assert.equal(await renv.renderStringAsync(template, { icon }), expected, template)
+      }
+      const loop = "{% for c in '😀' %}{{ [{a:c}]|firststring }}{% endfor %}"
+      const expectedLoop = nenv.renderString(loop, {})
+      assert.equal(renv.renderString(loop, {}), expectedLoop, loop)
+      assert.equal(await renv.renderStringAsync(loop, {}), expectedLoop, loop)
+    }
+  })
+
   test('regular expression replacement preserves UTF-16 surrogate units', async () => {
     for (const expr of [
       "c|replace(r/a/, 'z')",
