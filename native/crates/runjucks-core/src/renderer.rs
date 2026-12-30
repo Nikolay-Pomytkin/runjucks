@@ -4198,13 +4198,6 @@ fn eval_to_value(
                 if is_undefined_value(&b) || b.is_null() {
                     return Ok(undefined_value());
                 }
-                if crate::value::encoded_output_of(&b).is_some() {
-                    let i = eval_to_value(env, state, idx_e, stack)?;
-                    if let Some(n) = i.as_u64().or_else(|| i.as_f64().filter(|x| *x >= 0.0).map(|x| x as u64)) {
-                        return Ok(crate::value::encoded_index(&b, n as usize).unwrap_or_else(undefined_value));
-                    }
-                    return Ok(undefined_value());
-                }
                 let i = eval_to_value(env, state, idx_e, stack)?;
                 Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
             }

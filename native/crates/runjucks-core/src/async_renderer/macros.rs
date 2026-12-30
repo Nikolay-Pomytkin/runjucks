@@ -1,6 +1,6 @@
 //! Async macro body rendering and `{% extends %}` support.
 
-use crate::ast::{MacroDef, Node};
+use crate::ast::{Expr, MacroDef, Node};
 use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::loader::TemplateLoader;
@@ -13,7 +13,445 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::eval::eval_to_value_async;
-use super::nodes::render_children_async;
+use super::nodes::{render_children_async, render_children_into_async};
+
+fn expr_calls_caller(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            // caller() runs the call body and super() runs the parent block; either can
+            // execute assignments against the macro's context, so both may mutate it.
+            matches!(callee.as_ref(), Expr::Variable(n) if n == "caller" || n == "super")
+                || expr_calls_caller(callee)
+                || args.iter().any(expr_calls_caller)
+                || kwargs.iter().any(|(_, e)| expr_calls_caller(e))
+        }
+        Expr::Unary { expr, .. } => expr_calls_caller(expr),
+        Expr::Binary { left, right, .. } => expr_calls_caller(left) || expr_calls_caller(right),
+        Expr::Compare { head, rest } => {
+            expr_calls_caller(head) || rest.iter().any(|(_, r)| expr_calls_caller(r))
+        }
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_calls_caller(cond)
+                || expr_calls_caller(then_expr)
+                || else_expr.as_deref().is_some_and(expr_calls_caller)
+        }
+        Expr::GetAttr { base, .. } => expr_calls_caller(base),
+        Expr::GetItem { base, index } => expr_calls_caller(base) || expr_calls_caller(index),
+        Expr::Slice { start, stop, step } => {
+            start.as_deref().is_some_and(expr_calls_caller)
+                || stop.as_deref().is_some_and(expr_calls_caller)
+                || step.as_deref().is_some_and(expr_calls_caller)
+        }
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            expr_calls_caller(input)
+                || args.iter().any(expr_calls_caller)
+                || kwargs.iter().any(|(_, e)| expr_calls_caller(e))
+        }
+        Expr::List(items) => items.iter().any(expr_calls_caller),
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_calls_caller(k) || expr_calls_caller(v)),
+        Expr::Variable(_) | Expr::Literal(_) | Expr::RegexLiteral { .. } => false,
+    }
+}
+
+fn expr_contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Unary { expr, .. } => expr_contains_call(expr),
+        Expr::Binary { left, right, .. } => expr_contains_call(left) || expr_contains_call(right),
+        Expr::Compare { head, rest } => {
+            expr_contains_call(head) || rest.iter().any(|(_, r)| expr_contains_call(r))
+        }
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_call(cond)
+                || expr_contains_call(then_expr)
+                || else_expr.as_deref().is_some_and(expr_contains_call)
+        }
+        Expr::GetAttr { base, .. } => expr_contains_call(base),
+        Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Slice { start, stop, step } => {
+            start.as_deref().is_some_and(expr_contains_call)
+                || stop.as_deref().is_some_and(expr_contains_call)
+                || step.as_deref().is_some_and(expr_contains_call)
+        }
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            expr_contains_call(input)
+                || args.iter().any(expr_contains_call)
+                || kwargs.iter().any(|(_, e)| expr_contains_call(e))
+        }
+        Expr::List(items) => items.iter().any(expr_contains_call),
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_contains_call(k) || expr_contains_call(v)),
+        Expr::Variable(_) | Expr::Literal(_) | Expr::RegexLiteral { .. } => false,
+    }
+}
+
+fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Text(_) => false,
+        Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
+        // Macro definitions write bindings, so the enclosing macro needs its own scope.
+        Node::MacroDef(_)
+        | Node::Set { .. }
+        | Node::Include { .. }
+        | Node::Import { .. }
+        | Node::FromImport { .. }
+        | Node::Extends { .. }
+        | Node::CallBlock { .. }
+        | Node::ExtensionTag { .. } => true,
+        Node::If { branches } | Node::IfAsync { branches } => branches.iter().any(|br| {
+            br.cond.as_ref().is_some_and(expr_calls_caller) || nodes_may_mutate_outer(&br.body)
+        }),
+        Node::Switch {
+            expr,
+            cases,
+            default_body,
+        } => {
+            expr_calls_caller(expr)
+                || cases
+                    .iter()
+                    .any(|c| expr_calls_caller(&c.cond) || nodes_may_mutate_outer(&c.body))
+                || default_body.as_deref().is_some_and(nodes_may_mutate_outer)
+        }
+        Node::For {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncEach {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncAll {
+            iter,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_calls_caller(iter)
+                || nodes_may_mutate_outer(body)
+                || else_body.as_deref().is_some_and(nodes_may_mutate_outer)
+        }
+        // A block can be replaced by a child template's override (possibly containing
+        // assignments), so its declared body alone cannot prove the macro is read-only.
+        Node::Block { .. } => true,
+        Node::Root(body) => nodes_may_mutate_outer(body),
+        Node::FilterBlock {
+            args, kwargs, body, ..
+        } => {
+            args.iter().any(expr_calls_caller)
+                || kwargs.iter().any(|(_, e)| expr_calls_caller(e))
+                || nodes_may_mutate_outer(body)
+        }
+    })
+}
+
+fn nodes_contain_call(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Text(_) | Node::MacroDef(_) => false,
+        Node::Output(exprs) => exprs.iter().any(expr_contains_call),
+        Node::Set { .. } => true,
+        Node::If { branches } | Node::IfAsync { branches } => branches.iter().any(|br| {
+            br.cond.as_ref().is_some_and(expr_contains_call) || nodes_contain_call(&br.body)
+        }),
+        Node::Switch {
+            expr,
+            cases,
+            default_body,
+        } => {
+            expr_contains_call(expr)
+                || cases
+                    .iter()
+                    .any(|c| expr_contains_call(&c.cond) || nodes_contain_call(&c.body))
+                || default_body.as_deref().is_some_and(nodes_contain_call)
+        }
+        Node::For {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncEach {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncAll {
+            iter,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_contains_call(iter)
+                || nodes_contain_call(body)
+                || else_body.as_deref().is_some_and(nodes_contain_call)
+        }
+        Node::Block { body, .. } | Node::Root(body) => nodes_contain_call(body),
+        Node::FilterBlock {
+            args, kwargs, body, ..
+        } => {
+            args.iter().any(expr_contains_call)
+                || kwargs.iter().any(|(_, e)| expr_contains_call(e))
+                || nodes_contain_call(body)
+        }
+        Node::Include { .. }
+        | Node::Import { .. }
+        | Node::FromImport { .. }
+        | Node::Extends { .. }
+        | Node::CallBlock { .. }
+        | Node::ExtensionTag { .. } => true,
+    })
+}
+
+fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
+    let defaults_call = |defs: &HashMap<String, Arc<MacroDef>>| {
+        defs.values().any(|m| {
+            m.params
+                .iter()
+                .any(|p| p.default.as_ref().is_some_and(expr_contains_call))
+        })
+    };
+    state.macro_scopes.iter().any(|defs| defaults_call(defs))
+        || state
+            .macro_namespaces
+            .values()
+            .any(|defs| defaults_call(defs))
+}
+
+/// Same read-only analysis as the sync renderer. The sync renderer caches the
+/// body-only result on its render state, but that cache is private to that
+/// module, so the async path recomputes it (a cheap AST walk compared with the
+/// isolated context fork it avoids).
+fn macro_may_mutate_outer(state: &RenderState<'_>, body: &[Node]) -> bool {
+    let mut computed = nodes_may_mutate_outer(body);
+    if !computed && nodes_contain_call(body) && any_macro_default_contains_call(state) {
+        computed = true;
+    }
+    computed
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn populate_macro_frame_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    frame: &mut ahash::AHashMap<String, Binding>,
+) -> Result<()> {
+    if let Some(mc) = module_closure {
+        for (k, v) in mc {
+            frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
+        }
+    }
+    // Default expressions see earlier parameters, as in Nunjucks.
+    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
+    let saved_default_scope = if needs_param_scope {
+        let saved = outer.take_default_scope();
+        outer.restore_default_scope(Some(frame.clone()));
+        Some(saved)
+    } else {
+        None
+    };
+    let mut result = Ok(());
+    for (i, p) in m.params.iter().enumerate() {
+        let val = if let Some(v) = positional.get(i) {
+            v.clone()
+        } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
+            v.clone()
+        } else if let Some(ref d) = p.default {
+            match eval_to_value_async(env, state, d, outer).await {
+                Ok(v) => Binding::Owned(Arc::new(v)),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        } else {
+            Binding::Owned(Arc::new(undefined_value()))
+        };
+        if needs_param_scope {
+            if let Some(scope) = outer.default_scope_mut() {
+                scope.insert(p.name.clone(), val.clone());
+            }
+        }
+        frame.insert(p.name.clone(), val);
+    }
+    if let Some(saved) = saved_default_scope {
+        outer.restore_default_scope(saved);
+    }
+    result
+}
+
+/// Renders a macro body with relative references anchored to the template that defined the macro.
+async fn render_macro_body_with_owner_into_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let owner = state.macro_owner(m);
+    let prev_defining = if owner.is_some() {
+        Some(std::mem::replace(&mut state.defining_template, owner))
+    } else {
+        None
+    };
+    state.push_macro_scope(false);
+    let res = render_children_into_async(env, state, &m.body, stack, out).await;
+    state.pop_macro_scope();
+    if let Some(prev) = prev_defining {
+        state.defining_template = prev;
+    }
+    res
+}
+
+/// Renders a macro body directly into the output buffer.
+///
+/// Read-only macros (no assignments, includes, imports, blocks, or caller/super
+/// calls), matching the sync renderer, run on a frame pushed onto the caller's
+/// stack instead of forking an isolated context. Macros that may write outer
+/// variables keep the isolated fork so their assignments stay local.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn render_macro_body_bindings_into_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    out: &mut String,
+) -> Result<()> {
+    // A macro invoked from another macro's default argument does not see that macro's parameters.
+    let hidden_outer = outer.take_default_scope();
+    let res = render_macro_body_bindings_scoped_into_async(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        out,
+    )
+    .await;
+    outer.restore_default_scope(hidden_outer);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_macro_body_bindings_scoped_into_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    out: &mut String,
+) -> Result<()> {
+    let cap = module_closure.map_or(0, HashMap::len) + m.params.len();
+
+    // Defaults are evaluated against the caller's context and may run caller() (or another
+    // macro that does), which can assign outer variables. The isolated snapshot must be taken
+    // before that happens so the macro body does not observe those assignments.
+    let defaults_may_mutate = m
+        .params
+        .iter()
+        .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
+
+    if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
+        let mut frame = ahash::AHashMap::with_capacity(cap);
+        populate_macro_frame_async(
+            env,
+            state,
+            m,
+            positional,
+            kwargs,
+            outer,
+            module_closure,
+            &mut frame,
+        )
+        .await?;
+        outer.frames.push(Arc::new(frame));
+        outer.bump_revision();
+        let res = render_macro_body_with_owner_into_async(env, state, m, outer, out).await;
+        outer.pop_frame();
+        return res;
+    }
+
+    let mut stack = outer.fork_isolated();
+    let mut frame = ahash::AHashMap::with_capacity(cap);
+    populate_macro_frame_async(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        &mut frame,
+    )
+    .await?;
+    stack.frames.push(Arc::new(frame));
+    stack.bump_revision();
+    render_macro_body_with_owner_into_async(env, state, m, &mut stack, out).await
+}
+
+pub(super) async fn render_macro_body_bindings_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+) -> Result<String> {
+    let mut out = String::with_capacity(m.body.len().saturating_mul(32));
+    render_macro_body_bindings_into_async(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        &mut out,
+    )
+    .await?;
+    Ok(out)
+}
 
 pub(super) async fn render_macro_body_async(
     env: &Environment,
@@ -24,114 +462,17 @@ pub(super) async fn render_macro_body_async(
     outer: &mut CtxStack,
     module_closure: Option<&HashMap<String, Value>>,
 ) -> Result<String> {
-    let positional: Vec<Arc<Value>> = positional.iter().cloned().map(Arc::new).collect();
-    let kwargs: Vec<(String, Arc<Value>)> = kwargs
+    let positional: Vec<Binding> = positional
         .iter()
-        .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+        .cloned()
+        .map(|v| Binding::Owned(Arc::new(v)))
         .collect();
-    render_macro_body_shared_async(env, state, m, &positional, &kwargs, outer, module_closure).await
-}
-
-pub(super) async fn render_macro_body_shared_async(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    m: &MacroDef,
-    positional: &[Arc<Value>],
-    kwargs: &[(String, Arc<Value>)],
-    outer: &mut CtxStack,
-    module_closure: Option<&HashMap<String, Value>>,
-) -> Result<String> {
-    // A macro invoked from another macro's default argument does not see that macro's
-    // parameters (Nunjucks macro frames do not inherit the caller's scope).
-    let hidden_outer = outer.take_default_scope();
-    let res = render_macro_body_shared_scoped_async(
-        env,
-        state,
-        m,
-        positional,
-        kwargs,
-        outer,
-        module_closure,
-    )
-    .await;
-    outer.restore_default_scope(hidden_outer);
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn render_macro_body_shared_scoped_async(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    m: &MacroDef,
-    positional: &[Arc<Value>],
-    kwargs: &[(String, Arc<Value>)],
-    outer: &mut CtxStack,
-    module_closure: Option<&HashMap<String, Value>>,
-) -> Result<String> {
-    // Defaults are evaluated against the caller's context and may run caller() (or another
-    // macro that does), which can assign outer variables. The isolated snapshot must be taken
-    // before that happens so the macro body does not observe those assignments.
-    let mut stack = outer.fork_isolated();
-    let mut frame: ahash::AHashMap<String, Binding> = ahash::AHashMap::with_capacity(
-        module_closure.map_or(0, HashMap::len) + m.params.len(),
-    );
-    if let Some(mc) = module_closure {
-        for (k, v) in mc {
-            frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
-        }
-    }
-    // Nunjucks binds arguments left to right, so a default expression sees earlier
-    // parameters (and `undefined` for an omitted one without a value). The partially bound
-    // parameters are visible only to the default expressions, not to macro bodies that a
-    // default invokes.
-    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
-    let saved_default_scope = if needs_param_scope {
-        let saved = outer.take_default_scope();
-        outer.restore_default_scope(Some(frame.clone()));
-        Some(saved)
-    } else {
-        None
-    };
-    let bind_res = async {
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Binding::Owned(Arc::clone(v))
-            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| k.as_str() == p.name.as_str()) {
-                Binding::Owned(Arc::clone(v))
-            } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value_async(env, state, d, outer).await?))
-            } else {
-                Binding::Owned(Arc::new(undefined_value()))
-            };
-            if needs_param_scope {
-                if let Some(scope) = outer.default_scope_mut() {
-                    scope.insert(p.name.clone(), val.clone());
-                }
-            }
-            frame.insert(p.name.clone(), val);
-        }
-        Ok::<(), RunjucksError>(())
-    }
-    .await;
-    if let Some(saved) = saved_default_scope {
-        outer.restore_default_scope(saved);
-    }
-    bind_res?;
-    stack.frames.push(Arc::new(frame));
-    stack.bump_revision();
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
-    state.push_macro_scope(false);
-    let res = render_children_async(env, state, &m.body, &mut stack).await;
-    state.pop_macro_scope();
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
-    res
+    let kwargs: Vec<(&str, Binding)> = kwargs
+        .iter()
+        .map(|(k, v)| (k.as_str(), Binding::Owned(Arc::new(v.clone()))))
+        .collect();
+    render_macro_body_bindings_async(env, state, m, &positional, &kwargs, outer, module_closure)
+        .await
 }
 
 pub(super) async fn render_caller_invocation_async(
@@ -298,9 +639,8 @@ fn build_block_chains_async<'a>(
     env: &'a Environment,
     state: &'a mut RenderState<'_>,
     ctx_stack: &'a mut CtxStack,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<crate::renderer::BlockChains>> + 'a>,
-> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::renderer::BlockChains>> + 'a>>
+{
     Box::pin(build_block_chains_inner(
         parent_name,
         child_name,

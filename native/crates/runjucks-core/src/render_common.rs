@@ -1281,6 +1281,10 @@ fn canonical_index(k: &str) -> Option<usize> {
 /// (so `arr[-1]`, `arr[1.5]` are `undefined`) plus `length`; objects look up the string key
 /// (so `o[-1]` reads `o["-1"]`).
 pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
+    if crate::value::carries_surrogates(key) {
+        let decoded = crate::value::decoded_surrogate_string(key).unwrap_or_default();
+        return js_member_lookup(base, &Value::String(decoded));
+    }
     use crate::value::undefined_value;
     if is_undefined_value(base) || base.is_null() {
         return undefined_value();
@@ -1348,6 +1352,10 @@ pub fn js_member_lookup_in_state(
     base: &Value,
     key: &Value,
 ) -> Value {
+    if crate::value::carries_surrogates(key) {
+        let decoded = Value::String(crate::value::decoded_surrogate_string(key).unwrap_or_default());
+        return js_member_lookup_in_state(state, base, &decoded);
+    }
     if crate::globals::has_dynamic_property(base) {
         let k = crate::value::js_to_string(key);
         if let Some(v) = crate::globals::dynamic_property(state, base, &k) {

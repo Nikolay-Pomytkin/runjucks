@@ -791,6 +791,27 @@ impl Environment {
                 || crate::value::surrogate_unit_of(v).is_some()
                 || (crate::value::encoded_output_of(v).is_some() && !is_marked_safe(v))
         };
+        if self.custom_tests.contains_key(test_name)
+            && !matches!(
+                test_name,
+                "null" | "none" | "undefined" | "escaped" | "falsy" | "truthy" | "number"
+                    | "string" | "lower" | "upper" | "callable" | "defined" | "odd" | "even"
+                    | "divisibleby" | "greaterthan" | "gt" | "lessthan" | "lt" | "ge" | "le"
+                    | "iterable" | "mapping"
+            )
+            && (crate::value::contains_internal_encoding(value)
+                || arg_vals
+                    .iter()
+                    .any(crate::value::contains_internal_encoding))
+        {
+            let decoded = crate::value::decode_custom_filter_value(value.clone());
+            let args: Vec<Value> = arg_vals
+                .iter()
+                .cloned()
+                .map(crate::value::decode_custom_filter_value)
+                .collect();
+            return self.eval_user_is_test(test_name, &decoded, &args);
+        }
         let affected = internal(value) || arg_vals.iter().any(internal);
         if !affected {
             return self.apply_is_test_normalized(test_name, value, arg_vals);

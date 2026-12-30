@@ -1042,4 +1042,66 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('property lookups decode encoded strings in keys and support dynamic subscripts', async () => {
+    const context = { icon: '\uE000', obj: { '\uE000': 'YES', '\uE000z': 'ZZ' } }
+    for (const k of ['0', 'length', 0, 1, 1.5, -1, [0]]) {
+      await assertSame(
+        '{% set x %}{{ icon }}a{% endset %}{{ x[k] }}|{{ x[0] }}',
+        { ...context, k },
+      )
+    }
+    await assertSame(
+      '{% set x %}{{ icon }}{% endset %}{% set z %}{{ icon }}z{% endset %}' +
+        '{{ obj[x] }}|{{ obj[z] }}|{{ [10, 20][zero] }}|{{ x[zero] }}',
+      { ...context, zero: 0 },
+    )
+    await assertSame(
+      "{% set zero %}{{ text }}{% endset %}{{ arr[zero] }}|{{ str[zero] }}|{{ arr[[zero]] }}",
+      { text: '\uE000', arr: [10], str: 'ab' },
+    )
+    await assertSame(
+      "{% set x %}{{ icon }}{% endset %}{{ arr[x] }}",
+      { icon: '\uE000', arr: { '\uE000': 3 } },
+    )
+  })
+
+  test('custom tests receive decoded strings nested in inputs and arguments', async () => {
+    const renv = new runjucks.Environment()
+    const nenv = new nunjucks.Environment(null, { dev: true })
+    const check = (v, other) => {
+      seen.push(JSON.stringify([v, other]))
+      return Array.isArray(v) ? typeof v[0] === 'string' : typeof v === 'object' && v !== null
+    }
+    let seen = []
+    renv.addTest('inspectencoded', check)
+    nenv.addTest('inspectencoded', check)
+    for (const expr of [
+      '[x] is inspectencoded(x)',
+      "{'a': [x, m()]} is inspectencoded([x])",
+      "x is inspectencoded({'a': x})",
+      "'plain' is inspectencoded([x])",
+    ]) {
+      const template =
+        '{% set x %}{{ icon }}{% endset %}{% macro m() %}<b>{{ icon }}</b>{% endmacro %}{{ ' +
+        expr +
+        ' }}'
+      seen = []
+      const expected = nenv.renderString(template, { icon: '\uE000' })
+      const expectedSeen = seen
+      seen = []
+      assert.equal(renv.renderString(template, { icon: '\uE000' }), expected, template)
+      const syncSeen = seen
+      seen = []
+      assert.equal(await renv.renderStringAsync(template, { icon: '\uE000' }), expected, template)
+      for (const record of [...syncSeen, ...seen]) {
+        assert.equal(record.includes('__runjucks_'), false, record)
+      }
+      assert.equal(syncSeen.length, expectedSeen.length)
+    }
+    await assertSame(
+      "{% set x %}{{ icon }}{% endset %}{{ [x] is mapping }}|{{ [x] is string }}",
+      { icon: '\uE000' },
+    )
+  })
+
 })
