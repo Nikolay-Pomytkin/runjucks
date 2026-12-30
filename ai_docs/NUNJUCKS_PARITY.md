@@ -27,9 +27,9 @@
 ### P2 — Ecosystem / drop-in DX (highest ROI for “more like Nunjucks npm”)
 
 1. **HTTP(S) / URL loading** — **Done (recipe + helper):** [Limitations](docs/src/content/docs/guides/limitations.md) documents fetch → map → `setTemplateMap` / `setLoaderCallback`; **`@zneep/runjucks/fetch-template-map`** implements `fetchTemplateMap`; tests in [`__test__/loader-url-pattern.test.mjs`](__test__/loader-url-pattern.test.mjs). No native HTTP loader in Rust (by design).
-2. **`configure` / `autoescape` depth** — **Done (JS truthiness):** `configure({ autoescape })` accepts boolean / string / number / `null` and normalizes to one engine boolean (Nunjucks-style truthiness); **`setAutoescape`** stays boolean-only. Documented in [limitations](docs/src/content/docs/guides/limitations.md) and [JavaScript API](docs/src/content/docs/guides/javascript-api.md); tests in [`__test__/configure-autoescape.test.mjs`](__test__/configure-autoescape.test.mjs). **Not done:** per-filename extension autoescape (still a single global flag).
+2. **`configure` / `autoescape` depth** — **Done (JS truthiness):** `configure({ autoescape })` accepts boolean / string / number / `null` and normalizes to one engine boolean (Nunjucks-style truthiness); **`setAutoescape`** stays boolean-only. Documented in [limitations](docs/src/content/docs/guides/limitations.md) and [JavaScript API](docs/src/content/docs/guides/javascript-api.md); tests in [`__test__/configure-autoescape.test.mjs`](__test__/configure-autoescape.test.mjs). **Per-extension** `autoescape: false` opt-out is **shipped** (`addExtension(..., { autoescape: false })`); per-filename autoescape rules are not part of Nunjucks 3.2.4 and remain deferred.
 3. **`runjucks/express` vs `nunjucks.express`** — **Partial:** [`__test__/express.test.mjs`](__test__/express.test.mjs) covers missing view → 500, `configure.trimBlocks`, `view cache` off + parse invalidation, **`res.locals` JSON round-trip** (functions stripped), **error middleware** receiving render errors, and **multi-root `views`**: **`setLoaderCallback`** searches all roots; relative template names match the root Express resolved for the file. Further gaps only as reported.
-4. **`getExtension`** — **Stub by design** (`name`, `tags`, sorted `tags`, `blocks`); the Rust registry does not store **priority** / arbitrary ids — nothing to expose beyond [`ExtensionDescriptor`](native/crates/runjucks-core/src/environment.rs). Docs: [JavaScript API](docs/src/content/docs/guides/javascript-api.md). **`parse()`-style objects** remain out of scope.
+4. **`getExtension`** — **Stub by design** (`name`, `tags`, sorted `tags`, `blocks`, `autoescape`); the Rust registry does not store **priority** / arbitrary ids — nothing to expose beyond [`ExtensionDescriptor`](native/crates/runjucks-core/src/environment.rs). Docs: [JavaScript API](docs/src/content/docs/guides/javascript-api.md). **`parse()`-style objects** remain out of scope.
 
 ### P3 — Large effort or different product shape
 
@@ -205,9 +205,9 @@ How Runjucks compares to the [documented Nunjucks API](https://mozilla.github.io
 | `render` / `renderString` (sync + **callback**) | **Sync** `renderString` / `render` / `renderTemplate`; **async** via **`renderStringAsync`**, **`renderTemplateAsync`** (return Promises). Optional JS **`renderWithCallback`** / **`renderWithCallbackAsync`** ([`render-with-callback.js`](render-with-callback.js)) for **`(err, html)`**; no callback-only core API. |
 | `compile` / `Template` / `getTemplate(name, eagerCompile?, …)` | **Shipped** — Rust **AST** is cached (per `Template` for inline source; per environment for named templates from the map). No Nunjucks-style **JavaScript** bytecode cache. |
 | `addFilter` / `addTest` / `addGlobal` | **Shipped** — `addGlobal` JSON values + **P1: JS functions** (see **Roadmap → P1 spec**). **`addAsyncFilter` / `addAsyncGlobal`** for async templates (Promise callables). |
-| `addExtension` — JS object with **`parse`** | **Shipped** — different model: tag names + optional block ends + **`process(context, args, body)`**. |
+| `addExtension` — JS object with **`parse`** | **Shipped** — declarative model: tag names + optional block ends + **`process(context, args, body)`** + optional **`{ autoescape: false }`** opt-out (matches Nunjucks `ext.autoescape = false` in sync & async renderers). |
 | `hasExtension` / `removeExtension` | **Shipped** (Rust: [`Environment::has_extension`](native/crates/runjucks-core/src/environment.rs) / [`remove_extension`](native/crates/runjucks-core/src/environment.rs); NAPI: [`hasExtension`](native/crates/runjucks-napi/src/lib.rs) / [`removeExtension`](native/crates/runjucks-napi/src/lib.rs)). |
-| `getExtension` | **Shipped as a stub descriptor** — NAPI returns `{ name, tags, blocks }` for introspection (or `null` when missing); it does not expose the Rust-side handler object. |
+| `getExtension` | **Shipped as a stub descriptor** — NAPI returns `{ name, tags, blocks, autoescape }` for introspection (or `null` when missing); it does not expose the Rust-side handler object. |
 | `express(app)` | **Optional** — `require('runjucks/express').expressEngine(app, opts?)` registers a sync view engine (see docs); not identical to upstream’s `nunjucks.express`. |
 | `invalidateCache` | **`invalidateCache()`** clears **named** and **inline** parse caches (NAPI). **`setTemplateMap`** / **`setLoaderRoot`** / **`setLoaderCallback`** still clear the named cache when replacing the loader. |
 | `precompile` / precompiled loader | **Not implemented**. |
@@ -315,7 +315,7 @@ Do **not** batch these into a single parity sprint; each needs its own design no
 
 | Item | Defer reason | Spike / proof |
 |------|----------------|---------------|
-| **Per-template / extension autoescape** | `RenderState` must track **current template** and apply rules in [`renderer.rs`](native/crates/runjucks-core/src/renderer.rs) (sync + async). | [`PER_TEMPLATE_AUTOESCAPE.md`](PER_TEMPLATE_AUTOESCAPE.md) + spike tests in [`__test__/per-template-autoescape-spike.test.mjs`](__test__/per-template-autoescape-spike.test.mjs) |
+| **Per-template filename autoescape** | **Per-extension `autoescape: false` is shipped** (`addExtension(..., { autoescape: false })` + Rust `register_extension_with_autoescape`, sync + async). Only per-filename rules (not in Nunjucks 3.2.4 runtime) remain deferred — would require tracking current template in `RenderState`. | [`PER_TEMPLATE_AUTOESCAPE.md`](PER_TEMPLATE_AUTOESCAPE.md) + parity tests in [`__test__/per-template-autoescape-spike.test.mjs`](__test__/per-template-autoescape-spike.test.mjs) |
 | **`precompile` / `PrecompiledLoader`** | Rust AST ≠ Nunjucks JS bytecode. | Codegen or WASM story; see **P3_ROADMAP** |
 | **Browser bundle** | Native addon is Node-first. | Distribution plan |
 | **`parse(parser, nodes)` extensions** | Conflicts with Rust lexer/parser. | Document “won’t implement” |
@@ -360,7 +360,7 @@ Do **not** batch these into a single parity sprint; each needs its own design no
 
 ## References
 
-- **Per-template / extension autoescape spike:** [`PER_TEMPLATE_AUTOESCAPE.md`](PER_TEMPLATE_AUTOESCAPE.md)
+- **Per-extension autoescape (shipped) & per-template note:** [`PER_TEMPLATE_AUTOESCAPE.md`](PER_TEMPLATE_AUTOESCAPE.md)
 - **P3 deferred tracks (precompile, browser, callback-async):** [`P3_ROADMAP.md`](P3_ROADMAP.md)
 - **User docs (this repo):** [`docs/src/content/docs/guides/`](docs/src/content/docs/guides/)
 - **Upstream Nunjucks sources:** [nunjucks/src on GitHub](https://github.com/mozilla/nunjucks/tree/master/nunjucks/src) — not checked into this repo; use the npm package, GitHub, or an optional sibling checkout ([`__test__/upstream/README.md`](__test__/upstream/README.md)).
