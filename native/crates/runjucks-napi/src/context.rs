@@ -43,7 +43,7 @@ impl FromNapiValue for JsContext {
             number_proto: ptr::null_mut(),
             boolean_proto: ptr::null_mut(),
             callback_return: false,
-            skip_root_tojson: false,
+            skip_tojson_root: ptr::null_mut(),
             object_to_string: ptr::null_mut(),
         };
         let v = unsafe { c.convert(napi_val, true) };
@@ -65,7 +65,8 @@ struct Converter {
     number_proto: sys::napi_value,
     boolean_proto: sys::napi_value,
     callback_return: bool,
-    skip_root_tojson: bool,
+    /// Replacement root whose own toJSON must not be captured again (dump only).
+    skip_tojson_root: sys::napi_value,
     object_to_string: sys::napi_value,
 }
 
@@ -85,7 +86,7 @@ pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> 
         number_proto: ptr::null_mut(),
         boolean_proto: ptr::null_mut(),
         callback_return: true,
-        skip_root_tojson: false,
+        skip_tojson_root: ptr::null_mut(),
         object_to_string: ptr::null_mut(),
     };
     unsafe { c.convert(v, false) }
@@ -666,8 +667,7 @@ impl Converter {
         if unsafe { typeof_(env, tj) }.ok() != Some(7) {
             return Ok(converted);
         }
-        if self.skip_root_tojson {
-            self.skip_root_tojson = false;
+        if !self.skip_tojson_root.is_null() && unsafe { strict_eq(env, obj, self.skip_tojson_root) } {
             return Ok(converted);
         }
         let id = remember_tojson_object(env, obj);
@@ -988,7 +988,7 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
         number_proto: ptr::null_mut(),
         boolean_proto: ptr::null_mut(),
         callback_return: false,
-        skip_root_tojson: true,
+        skip_tojson_root: replaced,
         object_to_string: ptr::null_mut(),
     };
     let converted = unsafe { c.convert(replaced, false) }.map_err(|e| e.to_string())?;

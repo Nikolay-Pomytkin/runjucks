@@ -1239,3 +1239,22 @@ test('dump serializes frozen toJSON replacements', async () => {
     assert.equal(await actual.renderStringAsync('{{ x | dump }}', { x: make() }), want)
   }
 })
+
+test('dump keeps nested toJSON hooks inside a toJSON replacement', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    ['{{ x | dump }}', () => ({ toJSON() { return { child: { a: 1, toJSON() { return 7 } } } } })],
+    ['{{ x | dump }}', () => ({ toJSON() { return [{ a: 1, toJSON() { return 7 } }] } })],
+    ['{{ x | dump }}', () => ({ toJSON() { return { a: { b: { toJSON(k) { return 'k=' + k } } } } } })],
+    ['{{ x | dump(2) }}', () => ({ toJSON() { return { child: { a: 1, toJSON() { return 7 } } } } })],
+    ['{{ x | dump }}', () => ({ a: 1, toJSON() { this.a++; return this } })],
+    ['{{ x | dump }}', () => ({ toJSON() { return { toJSON() { return 'inner' }, b: 1 } } })],
+    ['{{ x | dump }}', () => ({ wrap: { toJSON() { return [{ toJSON() { return 'deep' } }] } } })],
+  ]
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})
