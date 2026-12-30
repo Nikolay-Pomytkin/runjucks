@@ -206,17 +206,25 @@ pub(super) async fn render_for_async_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-                    keys.sort_unstable();
-                    let len = keys.len();
+                    let len = obj.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
-                    for (i, k) in keys.into_iter().enumerate() {
-                        stack.set_loop_index(i);
-                        let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                        stack.set_local(&names[0], Value::String(k.to_string()));
-                        stack.set_local(&names[1], v);
-                        render_children_into_async(env, state, body, stack, out).await?;
+                    if !crate::render_common::object_has_js_array_index_key(obj) {
+                        for (i, (k, v)) in obj.iter().enumerate() {
+                            stack.set_loop_index(i);
+                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[1], v.clone());
+                            render_children_into_async(env, state, body, stack, out).await?;
+                        }
+                    } else {
+                        let keys = crate::render_common::js_ordered_object_keys(obj);
+                        for (i, k) in keys.into_iter().enumerate() {
+                            stack.set_loop_index(i);
+                            let v = obj.get(k).cloned().unwrap_or(Value::Null);
+                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[1], v);
+                            render_children_into_async(env, state, body, stack, out).await?;
+                        }
                     }
                     stack.pop_loop_frame();
                 }

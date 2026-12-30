@@ -98,7 +98,10 @@
     "fix_negative_subscript_object_and_string",
     "fix_whole_number_float_literal_prints_as_int",
     "fix_whole_number_float_literal_dump_and_string",
-    "fix_concat_tilde_mixed_add_sub_chain"
+    "fix_concat_tilde_mixed_add_sub_chain",
+    "fix_in_operator_reference_equality_arrays_objects",
+    "fix_in_operator_primitives_and_nonfinite",
+    "fix_in_operator_safe_string_array_membership"
   ],
   "filter_cases": [
     "filters_join_simple",
@@ -174,7 +177,8 @@
     "filters_float_nan_fallback_and_infinity",
     "filters_int_kwargs",
     "filters_sort_kwargs",
-    "edge_expr_chained_filters_kwargs"
+    "edge_expr_chained_filters_kwargs",
+    "fix_object_insertion_order_list_dump_dictsort"
   ],
   "tag_parity_cases": [
     "tag_switch_basic",
@@ -307,6 +311,11 @@
     "fix_macro_default_references_earlier_param",
     "fix_macro_default_kwargs_and_chained",
     "fix_macro_default_param_shadows_outer_and_missing_is_undefined",
-    "fix_macro_default_scope_not_visible_to_nested_macro"
+    "fix_macro_default_scope_not_visible_to_nested_macro",
+    "fix_object_insertion_order_for_loop",
+    "fix_set_block_trim_tags",
+    "fix_set_block_trim_multiline",
+    "fix_object_integer_index_key_order",
+    "fix_in_operator_shared_reference_identity"
   ]
 }

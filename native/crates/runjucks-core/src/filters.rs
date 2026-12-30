@@ -821,18 +821,23 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             let is_date = crate::value::date_display(input).is_some();
             let is_regexp = crate::value::is_regexp_value(input);
             let is_boxed = crate::value::boxed_primitive(input).is_some();
-            let mut keys: Vec<&String> = o
-                .keys()
-                .filter(|k| {
-                    if !(is_date || is_regexp || is_boxed) {
-                        return true;
-                    }
-                    !k.starts_with("__runjucks_")
-                        && !(is_date && k.as_str() == "iso")
-                        && !(is_regexp && (k.as_str() == "pattern" || k.as_str() == "flags"))
-                })
-                .collect();
-            keys.sort();
+            let visible = |k: &str| {
+                if !(is_date || is_regexp || is_boxed) {
+                    return !k.starts_with("__runjucks_");
+                }
+                !k.starts_with("__runjucks_")
+                    && !(is_date && k == "iso")
+                    && !(is_regexp && (k == "pattern" || k == "flags"))
+            };
+            let keys: Vec<&String> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.keys().filter(|k| visible(k)).collect()
+            } else {
+                crate::render_common::js_ordered_object_keys(o)
+                    .into_iter()
+                    .filter(|k| visible(k))
+                    .map(|k| o.get_key_value(k).unwrap().0)
+                    .collect()
+            };
             let parts: Vec<String> = keys
                 .into_iter()
                 .map(|k| {
@@ -1284,10 +1289,13 @@ fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
         Value::Object(o) if !o.is_empty() => {
             out.push('{');
             let safe = o.contains_key("val") && o.contains_key("length") && o.len() == 2;
-            let mut keys: Vec<&String> = o.keys().collect();
-            if safe {
-                keys.sort_by_key(|k| if k.as_str() == "val" { 0 } else { 1 });
-            }
+            let keys: Vec<&str> = if safe {
+                vec!["val", "length"]
+            } else if crate::render_common::object_has_js_array_index_key(o) {
+                crate::render_common::js_ordered_object_keys(o)
+            } else {
+                o.keys().map(String::as_str).collect()
+            };
             for (i, k) in keys.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -1435,17 +1443,26 @@ fn filter_list(input: &Value) -> Result<Value> {
             Err(RunjucksError::new("list filter: type not iterable"))
         }
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
-            let out: Vec<Value> = keys
-                .into_iter()
-                .map(|k| {
-                    json!({
-                        "key": k,
-                        "value": o.get(k).cloned().unwrap_or(Value::Null)
+            let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.iter()
+                    .map(|(k, v)| {
+                        json!({
+                            "key": k,
+                            "value": v.clone()
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                crate::render_common::js_ordered_object_keys(o)
+                    .into_iter()
+                    .map(|k| {
+                        json!({
+                            "key": k,
+                            "value": o[k].clone()
+                        })
+                    })
+                    .collect()
+            };
             Ok(Value::Array(out))
         }
         _ => Err(RunjucksError::new(
