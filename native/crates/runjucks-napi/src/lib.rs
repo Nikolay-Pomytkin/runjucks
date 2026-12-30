@@ -871,6 +871,149 @@ fn js_value_via_json_stringify(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
 ) -> napi::Result<serde_json::Value> {
+    match js_value_via_json_stringify_optional(raw_env, raw_val)? {
+        Some(v) => Ok(v),
+        None => Err(Error::from_reason(
+            "undefined cannot be represented as a serde_json::Value",
+        )),
+    }
+}
+
+/// Parses a JSON hex escape (`\uXXXX`) at `digits`; returns None if it is not four hex digits.
+#[inline]
+fn parse_hex4(digits: &[u8]) -> Option<u16> {
+    if digits.len() < 4 {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for &b in &digits[..4] {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        v = (v << 4) | u16::from(d);
+    }
+    Some(v)
+}
+
+/// Rewrites `\uXXXX` escapes for unpaired UTF-16 surrogates in JSON text to `\ufffd` in place.
+///
+/// `JSON.stringify` (well-formed, ES2019+) emits unpaired surrogates as `\uXXXX` escapes and
+/// writes paired surrogates as literal UTF-8, so in its output every surrogate escape is unpaired.
+/// `simd-json` otherwise turns a lone high surrogate into U+0000 and rejects a lone low
+/// surrogate, whereas reading the same JS string through `napi_get_value_string_utf8` yields
+/// U+FFFD. Normalizing keeps both conversion paths consistent. Paired escapes are left untouched.
+fn replace_lone_surrogate_escapes(buf: &mut [u8]) {
+    if !buf.contains(&b'\\') {
+        return;
+    }
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if buf[i + 1] == b'\\' {
+            // Escaped backslash: the following characters are literal text.
+            i += 2;
+            continue;
+        }
+        if buf[i + 1] != b'u' {
+            i += 2;
+            continue;
+        }
+        let Some(unit) = parse_hex4(buf.get(i + 2..).unwrap_or(&[])) else {
+            i += 2;
+            continue;
+        };
+        if (0xD800..=0xDBFF).contains(&unit) {
+            let paired = buf.get(i + 6) == Some(&b'\\')
+                && buf.get(i + 7) == Some(&b'u')
+                && parse_hex4(buf.get(i + 8..).unwrap_or(&[]))
+                    .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+            if paired {
+                i += 12;
+                continue;
+            }
+            buf[i + 2..i + 6].copy_from_slice(b"fffd");
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            buf[i + 2..i + 6].copy_from_slice(b"fffd");
+        }
+        i += 6;
+    }
+}
+
+/// Like [`js_value_via_json_stringify`], but returns `Ok(None)` when `JSON.stringify` yields
+/// `undefined` (e.g. a `toJSON` hook returning `undefined`), which means the value is omitted
+/// when it is a property of an enclosing object.
+fn js_value_via_json_stringify_optional(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+) -> napi::Result<Option<serde_json::Value>> {
+    js_value_via_json_stringify_inner(raw_env, raw_val, None)
+}
+
+/// Removes the enclosing single-property object from JSON emitted by `JSON.stringify`.
+fn unwrap_json_property(buf: &mut Vec<u8>) -> napi::Result<bool> {
+    if buf.as_slice() == b"{}" {
+        return Ok(false);
+    }
+    let invalid = || Error::from_reason("failed to unwrap serialized JS context property");
+    if !buf.starts_with(b"{\"") || buf.last() != Some(&b'}') {
+        return Err(invalid());
+    }
+    let mut i = 2;
+    while i < buf.len() {
+        match buf[i] {
+            b'\\' => i += 2,
+            b'"' => break,
+            _ => i += 1,
+        }
+    }
+    if buf.get(i + 1) != Some(&b':') || i + 2 >= buf.len() {
+        return Err(invalid());
+    }
+    buf.pop();
+    buf.drain(..i + 2);
+    Ok(true)
+}
+
+fn js_value_via_json_stringify_inner(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    property_key: Option<napi::sys::napi_value>,
+) -> napi::Result<Option<serde_json::Value>> {
+    // Serialize an already-read property inside a wrapper so that its toJSON hook receives
+    // the original property name, exactly as it would when stringifying the whole context.
+    let raw_val = if let Some(key) = property_key {
+        let mut wrapper = std::ptr::null_mut();
+        check_napi(
+            unsafe { napi::sys::napi_create_object(raw_env, &mut wrapper) },
+            "failed to create JS context property wrapper",
+        )?;
+        let descriptor = napi::sys::napi_property_descriptor {
+            utf8name: std::ptr::null(),
+            name: key,
+            method: None,
+            getter: None,
+            setter: None,
+            value: raw_val,
+            attributes: napi::sys::PropertyAttributes::writable
+                | napi::sys::PropertyAttributes::enumerable
+                | napi::sys::PropertyAttributes::configurable,
+            data: std::ptr::null_mut(),
+        };
+        // Define an own data property, including for keys such as "__proto__".
+        check_napi(
+            unsafe { napi::sys::napi_define_properties(raw_env, wrapper, 1, &descriptor) },
+            "failed to set JS context property wrapper",
+        )?;
+        wrapper
+    } else {
+        raw_val
+    };
     let mut global = std::ptr::null_mut();
     check_napi(
         unsafe { napi::sys::napi_get_global(raw_env, &mut global) },
@@ -929,9 +1072,7 @@ fn js_value_via_json_stringify(
         "failed to inspect JSON.stringify result",
     )?;
     if ty != napi::sys::ValueType::napi_string {
-        return Err(Error::from_reason(
-            "undefined cannot be represented as a serde_json::Value",
-        ));
+        return Ok(None);
     }
     let mut full_len: usize = 0;
     check_napi(
@@ -961,7 +1102,11 @@ fn js_value_via_json_stringify(
         "failed to read JSON string",
     )?;
     buf.truncate(copied);
-    parse_json_context_bytes(buf)
+    if property_key.is_some() && !unwrap_json_property(&mut buf)? {
+        return Ok(None);
+    }
+    replace_lone_surrogate_escapes(&mut buf);
+    parse_json_context_bytes(buf).map(Some)
 }
 
 #[inline]
@@ -1011,11 +1156,15 @@ fn js_primitive_to_serde(
 }
 
 /// Converts a JS context value to `serde_json::Value` with consistent `JSON.stringify` semantics:
-/// - Fast direct `napi::sys` path for primitives and small flat plain objects (`< 16` keys,
-///   `Object.prototype` or `null` prototype, no `toJSON`, all primitive property values).
-/// - `JSON.stringify` + Rust JSON parse (`simd-json` / `serde_json`) for nested objects/arrays,
-///   custom prototypes, `toJSON` hooks, or larger objects — ensuring identical semantics regardless
+/// - Fast direct `napi::sys` path for primitives and small plain objects (`< 16` keys,
+///   `Object.prototype` or `null` prototype, no `toJSON`). Each own enumerable property is read
+///   exactly once; primitive values are converted directly and nested objects/arrays are converted
+///   individually through `JSON.stringify` under their original keys, so getters are never re-read
+///   by a restarted conversion and `toJSON` hooks receive the correct property name.
+/// - `JSON.stringify` + Rust JSON parse (`simd-json` / `serde_json`) for custom prototypes, `toJSON` hooks, or larger objects — ensuring identical semantics regardless
 ///   of object size.
+/// - Unpaired surrogates in the `JSON.stringify` path are normalized to U+FFFD, matching N-API
+///   UTF-8 string conversion.
 fn js_value_to_serde(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
@@ -1056,7 +1205,6 @@ fn js_value_to_serde(
             }
             if len < 16 {
                 let mut map = serde_json::Map::new();
-                let mut all_primitive = true;
                 for i in 0..len {
                     let mut key_val = std::ptr::null_mut();
                     check_napi(
@@ -1085,13 +1233,18 @@ fn js_value_to_serde(
                         let key_str = js_string_to_owned(raw_env, key_val)?;
                         map.insert(key_str, v);
                     } else {
-                        all_primitive = false;
-                        break;
+                        // Nested object/array (or BigInt): convert just this value with
+                        // JSON.stringify semantics, keeping the properties already read above
+                        // instead of restarting the whole object and invoking getters twice.
+                        if let Some(v) =
+                            js_value_via_json_stringify_inner(raw_env, prop_val, Some(key_val))?
+                        {
+                            let key_str = js_string_to_owned(raw_env, key_val)?;
+                            map.insert(key_str, v);
+                        }
                     }
                 }
-                if all_primitive {
-                    return Ok(serde_json::Value::Object(map));
-                }
+                return Ok(serde_json::Value::Object(map));
             }
         }
         return js_value_via_json_stringify(raw_env, raw_val);

@@ -75,3 +75,144 @@ test('context conversion semantics stay consistent across object sizes (prototyp
   assert.equal(env.renderString('{{ msg }}', smallToJson), 'from-toJSON')
   assert.equal(env.renderString('{{ msg }}', largeToJson), 'from-toJSON')
 })
+
+test('context getters are read once when a nested object forces JSON conversion', () => {
+  const env = new Environment()
+  let n = 0
+  const ctx = {
+    get x() {
+      return ++n
+    },
+    nested: {},
+  }
+  assert.equal(env.renderString('{{ x }}', ctx), '1')
+  assert.equal(n, 1)
+
+  const log = []
+  const ordered = {
+    get a() {
+      log.push('a')
+      return 1
+    },
+    get b() {
+      log.push('b')
+      return { v: 2 }
+    },
+    get c() {
+      log.push('c')
+      return undefined
+    },
+    get d() {
+      log.push('d')
+      return 4
+    },
+  }
+  assert.equal(env.renderString('{{ a }}{{ b.v }}{{ d }}', ordered), '124')
+  assert.deepEqual(log, ['a', 'b', 'c', 'd'])
+
+  let m = 0
+  env.setTemplateMap({ 'g.njk': '{{ x }}' })
+  assert.equal(
+    env.renderTemplate('g.njk', {
+      get x() {
+        return ++m
+      },
+      nested: [],
+    }),
+    '1',
+  )
+  assert.equal(m, 1)
+})
+
+test('nested property whose toJSON returns undefined is omitted, matching JSON.stringify', () => {
+  const env = new Environment()
+  const ctx = { n: { toJSON() { return undefined } }, q: 'q' }
+  assert.equal(env.renderString('[{{ n }}]{{ q }}', ctx), '[]q')
+  assert.equal(JSON.stringify(ctx), '{"q":"q"}')
+})
+
+test('lone UTF-16 surrogates in context strings render as U+FFFD on every conversion path', () => {
+  const env = new Environment()
+  const big = (s) => {
+    const c = { s }
+    for (let i = 0; i < 20; i++) c[`k${i}`] = i
+    return c
+  }
+  for (const s of ['\ud800', '\udc00', 'a\ud800b\udc00c']) {
+    const expected = s.replace(/[\ud800-\udfff]/g, '\ufffd')
+    const cases = {
+      flat: { s },
+      nestedObject: { s, extra: {} },
+      nestedArray: { s, extra: [] },
+      insideNested: { extra: { s } },
+      large: big(s),
+      proto: Object.assign(Object.create({ inherited: 1 }), { s }),
+    }
+    for (const [label, ctx] of Object.entries(cases)) {
+      const tpl = label === 'insideNested' ? '{{ extra.s }}' : '{{ s }}'
+      assert.equal(env.renderString(tpl, ctx), expected, `${label} ${JSON.stringify(s)}`)
+    }
+  }
+  // Valid surrogate pairs are preserved.
+  assert.equal(env.renderString('{{ s }}', { s: '😀', extra: {} }), '😀')
+  // A literal backslash followed by "ud800" is text, not an escape.
+  assert.equal(env.renderString('{{ s }}', { s: '\\ud800', extra: {} }), '\\ud800')
+  // Lone surrogate in a property key.
+  const keyed = { ['\ud800']: 'v', extra: {} }
+  assert.equal(env.renderString("{{ '\ufffd' in ctx }}", { ctx: keyed }), 'true')
+})
+
+test('nested toJSON receives the original property name on every conversion path', () => {
+  const env = new Environment()
+  env.setAutoescape(false)
+  for (const size of [2, 20]) {
+    const fill = (ctx) => {
+      for (let i = Object.keys(ctx).length; i < size; i++) ctx['extra' + i] = i
+      return ctx
+    }
+    const calls = []
+    let reads = 0
+    const arr = []
+    arr.toJSON = (k) => {
+      calls.push(k)
+      return [k]
+    }
+    const ctx = fill({
+      get named() {
+        reads++
+        return {
+          toJSON(k) {
+            calls.push(k)
+            return k
+          },
+        }
+      },
+      list: arr,
+    })
+    assert.equal(env.renderString('{{ named }}|{{ list[0] }}', ctx), 'named|list')
+    assert.equal(reads, 1)
+    assert.deepEqual(calls, ['named', 'list'])
+
+    for (const key of ['', '__proto__', 'quote"slash\\', '\ud800']) {
+      const special = Object.create(null)
+      const seen = []
+      Object.defineProperty(special, key, {
+        enumerable: true,
+        value: {
+          toJSON(k) {
+            seen.push(k)
+            return { serialized: k === key }
+          },
+        },
+      })
+      special.marker = 'present'
+      fill(special)
+      const tpl = key === '__proto__' ? '{{ __proto__.serialized }}' : '{{ marker }}'
+      assert.equal(
+        env.renderString(tpl, special),
+        key === '__proto__' ? 'true' : 'present',
+      )
+      assert.deepEqual(seen, [key])
+    }
+  }
+})
