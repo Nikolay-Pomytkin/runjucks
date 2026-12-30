@@ -404,7 +404,7 @@ function install(P, helpers) {
           name,
           tags,
           ext.blocks || null,
-          ext.process,
+          ext.process.bind(ext),
           ext.autoescape === false ? { autoescape: false } : undefined,
         )
       }
