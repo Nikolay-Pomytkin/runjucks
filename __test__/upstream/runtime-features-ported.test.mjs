@@ -194,4 +194,12 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     await assertSame("{% set c=cycler('a','b','c') %}{{ c.next().current }}|{{ c.current }}")
     await assertSame("{% set o={'current':'z'} %}{{ o.current }}")
   })
+
+  test('encoded captures behave as strings and surrogate units survive fallback filters', async () => {
+    const pua = '\uE000'
+    await assertSame('{% set x %}{{ icon }}{% endset %}{{ x == icon }}|{{ x[0] }}|{{ x|string }}|{{ x in icon }}|{{ icon in x }}', { icon: pua })
+    await assertSame('{% set x %}{{ emo }}{% endset %}{{ x == emo }}|{{ x[0] == emo[0] }}|{{ x[1] == emo[1] }}', { emo: '\uD83D\uDE00' })
+    await assertSame("{% for c in emo %}{% for d in emo %}{{ c == d }}{% endfor %}|{{ (c | replace('x','y')) == c }}|{{ (c | reverse) == c }}{% endfor %}", { emo: '\uD83D\uDE00' })
+    await assertSame("{% macro m() %}{{ icon }}<b>{% endmacro %}{{ m() | trim }}|{{ m() | replace('q','r') }}", { icon: pua }, { autoescape: true })
+  })
 })

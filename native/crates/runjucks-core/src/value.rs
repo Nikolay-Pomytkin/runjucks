@@ -278,6 +278,94 @@ pub fn dump_surrogate_unit(v: &Value) -> Value {
     Value::String(format!("\"\\u{:04x}\"", unit))
 }
 
+/// UTF-16 unit at idx of an encoded capture, as a loop-style unit value.
+pub fn encoded_index(v: &Value, idx: usize) -> Option<Value> {
+    let enc = encoded_output_of(v)?;
+    let chars: Vec<char> = enc.chars().collect();
+    let mut units: Vec<u16> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == OUT_ESC && i + 2 < chars.len() {
+            if chars[i + 1] == OUT_GENUINE {
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(chars[i + 2].encode_utf16(&mut buf));
+                i += 3;
+                continue;
+            }
+            if chars[i + 1] == OUT_SURROGATE {
+                if let Some(u) = unit_from_marker(chars[i + 2]) {
+                    units.push(u);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(chars[i].encode_utf16(&mut buf));
+        i += 1;
+    }
+    units.get(idx).copied().map(utf16_unit_value)
+}
+
+/// Comparison/string form of an encoded capture or surrogate unit, as UTF-16 units mapped to
+/// chars where possible. Lone surrogate units are mapped to distinct private-use markers so two
+/// different units never compare equal.
+pub fn comparable_surrogate_string(v: &Value) -> Option<String> {
+    if let Some(u) = surrogate_unit_of(v) {
+        return Some(marker_for_unit(u).to_string());
+    }
+    let enc = encoded_output_of(v)?;
+    // Decode encoded text but keep unpaired surrogate units as their marker chars.
+    let chars: Vec<char> = enc.chars().collect();
+    let mut units: Vec<Result<char, u16>> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == OUT_ESC && i + 2 < chars.len() {
+            if chars[i + 1] == OUT_GENUINE {
+                units.push(Ok(chars[i + 2]));
+                i += 3;
+                continue;
+            }
+            if chars[i + 1] == OUT_SURROGATE {
+                if let Some(u) = unit_from_marker(chars[i + 2]) {
+                    units.push(Err(u));
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        units.push(Ok(chars[i]));
+        i += 1;
+    }
+    let mut out = String::new();
+    let mut j = 0;
+    while j < units.len() {
+        match units[j] {
+            Ok(c) => out.push(c),
+            Err(u) => {
+                if (0xD800..=0xDBFF).contains(&u) {
+                    if let Some(Err(n)) = units.get(j + 1) {
+                        if (0xDC00..=0xDFFF).contains(n) {
+                            let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (*n as u32 - 0xDC00));
+                            out.push(char::from_u32(cp).unwrap());
+                            j += 2;
+                            continue;
+                        }
+                    }
+                }
+                out.push(marker_for_unit(u));
+            }
+        }
+        j += 1;
+    }
+    Some(out)
+}
+
+/// Returns a string-like view for comparisons: encoded captures and surrogate units become strings.
+pub fn normalize_surrogate_compare(v: &Value) -> Option<Value> {
+    comparable_surrogate_string(v).map(Value::String)
+}
+
 /// Decoded text of a value that carries surrogate units (for filters and string conversion).
 pub fn decoded_surrogate_string(v: &Value) -> Option<String> {
     encoded_form(v).map(decode_surrogate_markers)

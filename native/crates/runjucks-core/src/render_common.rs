@@ -43,6 +43,15 @@ pub fn is_truthy(v: &Value) -> bool {
 
 /// Comparison operators with JavaScript semantics (Nunjucks compiles them to JS operators).
 pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
+    if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
+        let l = crate::value::normalize_surrogate_compare(left);
+        let r = crate::value::normalize_surrogate_compare(right);
+        if l.is_some() || r.is_some() {
+            let l = l.as_ref().unwrap_or(left);
+            let r = r.as_ref().unwrap_or(right);
+            return compare_values(l, op, r);
+        }
+    }
     match op {
         CompareOp::Eq => js_loose_eq(left, right),
         CompareOp::StrictEq => js_strict_eq(left, right),
@@ -100,6 +109,13 @@ pub fn json_num(x: f64) -> Value {
 /// Implements membership test: array element (strict equality), string substring
 /// (needle coerced with ToString), object key (coerced with ToString, plus `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
+        let k = crate::value::normalize_surrogate_compare(key);
+        let c = crate::value::normalize_surrogate_compare(container);
+        if k.is_some() || c.is_some() {
+            return eval_in(k.as_ref().unwrap_or(key), c.as_ref().unwrap_or(container));
+        }
+    }
     if is_undefined_value(container) {
         return Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",

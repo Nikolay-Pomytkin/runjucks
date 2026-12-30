@@ -1557,13 +1557,23 @@ fn apply_surrogate_filter(
             "dump" => return Ok(crate::value::dump_surrogate_unit(input)),
             _ => {}
         }
-        let decoded = Value::String(crate::value::decoded_surrogate_string(input).unwrap_or_default());
-        return apply_builtin(env, rng, name, &decoded, args);
+        let decoded_text = crate::value::decoded_surrogate_string(input).unwrap_or_default();
+        let result = apply_builtin(env, rng, name, &Value::String(decoded_text.clone()), args)?;
+        // If the filter left the unit unchanged, keep the surrogate representation.
+        if matches!(&result, Value::String(r) if *r == decoded_text) {
+            return Ok(input.clone());
+        }
+        return Ok(result);
     }
     if let Some(decoded) = crate::value::encoded_output_of(input)
         .map(|e| crate::value::decode_surrogate_markers(e.to_string()))
     {
-        return apply_builtin(env, rng, name, &Value::String(decoded), args);
+        let decoded = if is_marked_safe(input) {
+            crate::value::mark_safe(decoded)
+        } else {
+            Value::String(decoded)
+        };
+        return apply_builtin(env, rng, name, &decoded, args);
     }
     apply_builtin(env, rng, name, input, args)
 }

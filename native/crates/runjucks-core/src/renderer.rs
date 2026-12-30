@@ -2754,6 +2754,19 @@ fn eval_for_output_into(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(());
                     }
+                    if let (true, Expr::Literal(Value::Number(n))) = (
+                        crate::value::encoded_output_of(base_val.as_ref()).is_some(),
+                        index.as_ref(),
+                    ) {
+                        let idx = n
+                            .as_u64()
+                            .or_else(|| n.as_f64().map(|x| x as u64))
+                            .unwrap_or(0) as usize;
+                        if let Some(u) = crate::value::encoded_index(base_val.as_ref(), idx) {
+                            push_value_for_output(out, &u, env.autoescape);
+                        }
+                        return Ok(());
+                    }
                     match (base_val.as_ref(), index.as_ref()) {
                         (Value::Array(a), Expr::Literal(Value::Number(n))) => {
                             let idx = n
@@ -3933,6 +3946,9 @@ fn eval_to_value(
                                 .as_u64()
                                 .or_else(|| n.as_f64().map(|x| x as u64))
                                 .unwrap_or(0) as usize;
+                            if let Some(u) = crate::value::encoded_index(base_val.as_ref(), idx) {
+                                return Ok(u);
+                            }
                             match base_val.as_ref() {
                                 Value::Array(a) => {
                                     return Ok(a.get(idx).cloned().unwrap_or_else(undefined_value));
@@ -3951,6 +3967,13 @@ fn eval_to_value(
                 }
                 let b = eval_to_value(env, state, base, stack)?;
                 if is_undefined_value(&b) || b.is_null() {
+                    return Ok(undefined_value());
+                }
+                if crate::value::encoded_output_of(&b).is_some() {
+                    let i = eval_to_value(env, state, idx_e, stack)?;
+                    if let Some(n) = i.as_u64().or_else(|| i.as_f64().filter(|x| *x >= 0.0).map(|x| x as u64)) {
+                        return Ok(crate::value::encoded_index(&b, n as usize).unwrap_or_else(undefined_value));
+                    }
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
