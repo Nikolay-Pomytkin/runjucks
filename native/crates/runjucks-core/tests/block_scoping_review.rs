@@ -255,3 +255,26 @@ fn caller_body_macro_calls_resolve_at_the_call_site() {
         "macro"
     );
 }
+
+#[test]
+fn caller_body_macros_and_imports_shadow_captured_locals() {
+    let env = env_with(&[
+        ("lib", "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}"),
+        ("inc", "inc={{ x }}"),
+    ]);
+    // Expected values verified against Nunjucks 3.2.4.
+    let cases = [
+        ("{% macro w() %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{{ x() }}{% endcall %}{{ x }}{% endfor %}", "CO"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}|{% macro x() %}C{% endmacro %}{{ x() }}{% endcall %}|{{ x }}{% endmacro %}{{ m('O') }}", "O|C|O"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{{ x }}|{% from 'lib' import x %}{{ x() }}{% endcall %}|{{ x }}{% endfor %}", "O|I|O"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}|{% from 'lib' import v as x %}{{ x }}|{% include 'inc' %}{% endcall %}|{{ x }}{% endmacro %}{{ m('O') }}", "O|V|inc=V|O"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% import 'lib' as x %}{{ x.x() }}{% endcall %}|{{ x }}{% endfor %}", "I|O"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% for i in [1,2] %}{% macro x() %}C{% endmacro %}{{ x() }}{% endfor %}|{{ x }}|{% for i in [1] %}{% from 'lib' import x %}{{ x() }}{% endfor %}|{{ x }}{% endcall %}{% endfor %}", "CC|O|I|O"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% call w() %}{{ x() }}{% from 'lib' import x %}{{ x() }}{% endcall %}|{{ x() }}{% endcall %}|{{ x }}{% endfor %}", "CI|C|O"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% for x in ['L'] %}{{ x }}{% endfor %}{{ x() }}{% endcall %}{% endfor %}", "LC"),
+        ("{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% set x='S' %}{{ x }}{% endcall %}|{{ x }}{% endfor %}", "S|O"),
+    ];
+    for (tpl, expected) in cases {
+        assert_eq!(render(&env, tpl), expected, "{tpl}");
+    }
+}

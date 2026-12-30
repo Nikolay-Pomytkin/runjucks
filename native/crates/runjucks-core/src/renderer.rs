@@ -107,6 +107,8 @@ pub(crate) struct DetachedFrames {
     roles: Vec<FrameRole>,
     locals: Vec<Vec<String>>,
     loops: Vec<LoopFrame>,
+    /// Caller shadows belonging to detached frames: (caller sync index, name, frame index).
+    shadows: Vec<(usize, String, usize)>,
 }
 
 /// Compile-time locals of the call site visible to a caller body.
@@ -119,6 +121,9 @@ pub(crate) struct CallerSync {
     /// Wrapper macro/block barriers active when this caller body started.
     /// The caller body is not lexically inside the wrapper that invokes `caller()`.
     saved_barriers: usize,
+    /// Macro declarations and imports inside this caller body that shadow a captured local:
+    /// (name, frame index), in declaration order.
+    shadows: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +362,17 @@ impl CtxStack {
             }
         }
         self.loop_stack = kept;
+        let mut shadows = Vec::new();
+        for (i, sync) in self.caller_syncs.iter_mut().enumerate() {
+            sync.shadows.retain(|(name, idx)| {
+                if *idx >= depth {
+                    shadows.push((i, name.clone(), *idx));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.bump_revision();
         DetachedFrames {
             frames,
@@ -365,6 +381,7 @@ impl CtxStack {
             roles,
             locals,
             loops,
+            shadows,
         }
     }
 
@@ -375,6 +392,11 @@ impl CtxStack {
         self.frame_roles.extend(detached.roles);
         self.frame_locals.extend(detached.locals);
         self.loop_stack.extend(detached.loops);
+        for (i, name, idx) in detached.shadows {
+            if let Some(sync) = self.caller_syncs.get_mut(i) {
+                sync.shadows.push((name, idx));
+            }
+        }
         self.bump_revision();
     }
 
@@ -410,6 +432,7 @@ impl CtxStack {
             caller_depth,
             locals,
             saved_barriers,
+            shadows: Vec::new(),
         });
     }
 
@@ -527,6 +550,14 @@ impl CtxStack {
                         out.push((n.clone(), *idx));
                     }
                 }
+                // Nested caller bodies close over macros and imports declared in this body.
+                for (n, idx) in &mut out {
+                    if let Some(shadow) = Self::active_caller_shadow(sync, n) {
+                        if shadow >= *idx {
+                            *idx = shadow;
+                        }
+                    }
+                }
                 return out;
             }
         }
@@ -625,6 +656,12 @@ impl CtxStack {
     pub fn pop_frame(&mut self) {
         if !self.frames.is_empty() {
             self.frames.pop();
+            let remaining = self.frames.len();
+            for sync in &mut self.caller_syncs {
+                if !sync.shadows.is_empty() {
+                    sync.shadows.retain(|(_, idx)| *idx < remaining);
+                }
+            }
             self.frame_kinds.pop();
             self.frame_owners.pop();
             self.frame_roles.pop();
@@ -769,6 +806,41 @@ impl CtxStack {
         self.root_lookup(name)
     }
 
+    fn active_caller_shadow(sync: &CallerSync, name: &str) -> Option<usize> {
+        sync.shadows
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, idx)| *idx)
+            .max()
+    }
+
+    /// Records a macro declaration or import in the current frame of a caller body.
+    /// Nunjucks binds these in the compile-time frame, shadowing earlier loop variables
+    /// and parameters until that frame exits.
+    pub(crate) fn shadow_caller_local(&mut self, name: &str) {
+        if self.caller_syncs.is_empty() || self.caller_fn_barriers > 0 {
+            return;
+        }
+        let Some(idx) = self.frames.len().checked_sub(1) else {
+            return;
+        };
+        if !self.frames[idx].contains_key(name) {
+            return;
+        }
+        let sync = self.caller_syncs.last_mut().expect("caller sync");
+        if idx < sync.caller_depth {
+            return;
+        }
+        let captured = sync.locals.iter().any(|(n, _)| n == name)
+            || self.frame_locals[sync.caller_depth..]
+                .iter()
+                .any(|l| l.iter().any(|n| n == name));
+        if captured && !sync.shadows.iter().any(|(n, i)| n == name && *i == idx) {
+            sync.shadows.push((name.to_string(), idx));
+            self.bump_revision();
+        }
+    }
+
     /// Inside a `caller()` body, a compile-time local of the call site (loop variable, macro
     /// parameter, outer caller parameter) is a JS local, so expressions read the defining
     /// frame even when a wrapper macro frame in between holds a runtime binding of that name.
@@ -778,8 +850,12 @@ impl CtxStack {
         }
         let sync = self.caller_syncs.last()?;
         let &(_, target) = sync.locals.iter().find(|(n, _)| n == name)?;
+        let (target, start) = match Self::active_caller_shadow(sync, name) {
+            Some(shadow) => (shadow, shadow + 1),
+            None => (target, sync.caller_depth),
+        };
         // A loop or nested caller inside this body declaring the same name shadows it.
-        for idx in sync.caller_depth..self.frames.len() {
+        for idx in start..self.frames.len() {
             if self.frame_locals.get(idx).is_some_and(|l| l.iter().any(|n| n == name)) {
                 return None;
             }
@@ -922,6 +998,18 @@ impl CtxStack {
         let Some(&(_, target)) = sync.locals.iter().find(|(n, _)| n == name) else {
             return;
         };
+        if let Some(shadow) = Self::active_caller_shadow(sync, name) {
+            // A macro or import replaced the compile-time binding; assign that binding
+            // without changing the outer loop variable or parameter.
+            for idx in shadow + 1..self.frames.len() {
+                if self.frame_locals[idx].iter().any(|n| n == name) {
+                    return;
+                }
+            }
+            Arc::make_mut(&mut self.frames[shadow]).insert(name.to_string(), binding);
+            self.bump_revision();
+            return;
+        }
         // A loop or nested caller inside this body declaring the same name shadows it.
         for idx in caller_depth..self.frames.len() {
             if self.frame_locals[idx].iter().any(|n| n == name) {
@@ -5980,6 +6068,7 @@ pub(crate) fn bind_macro_definition(
         // Macros defined inside a loop or another macro body belong to that frame, so a
         // nested definition shadows rather than replaces an outer binding of the same name.
         stack.set_local(&def.name, value);
+        stack.shadow_caller_local(&def.name);
     } else {
         stack.set(&def.name, value);
     }
@@ -6236,6 +6325,7 @@ pub(crate) fn bind_import_alias(
     // available after the macro or block ends.
     if stack.import_binds_in_frame() {
         stack.set_local(alias, value);
+        stack.shadow_caller_local(alias);
     } else {
         publish_context_binding(_state, stack, alias, value);
     }

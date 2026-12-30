@@ -85,6 +85,51 @@ const cases = [
     name: 'caller body macro calls resolve at the call site',
     t: "{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}",
   },
+  {
+    name: "caller body macro shadows captured loop variable",
+    t: "{% macro w() %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{{ x() }}{% endcall %}{{ x }}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "caller body macro shadows captured macro parameter",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}|{% macro x() %}C{% endmacro %}{{ x() }}{% endcall %}|{{ x }}{% endmacro %}{{ m('O') }}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "caller body from import shadows captured loop variable",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{{ x }}|{% from 'lib' import x %}{{ x() }}{% endcall %}|{{ x }}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "caller body aliased value import shadows captured macro parameter",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}|{% from 'lib' import v as x %}{{ x }}|{% include 'inc' %}{% endcall %}|{{ x }}{% endmacro %}{{ m('O') }}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "caller body namespace import shadows captured loop variable",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% import 'lib' as x %}{{ x.x() }}{% endcall %}|{{ x }}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "loop inside caller body limits macro and import shadowing",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% for i in [1,2] %}{% macro x() %}C{% endmacro %}{{ x() }}{% endfor %}|{{ x }}|{% for i in [1] %}{% from 'lib' import x %}{{ x() }}{% endfor %}|{{ x }}{% endcall %}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "nested caller body sees shadowing macro and import",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% call w() %}{{ x() }}{% from 'lib' import x %}{{ x() }}{% endcall %}|{{ x() }}{% endcall %}|{{ x }}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "inner loop variable shadows caller body macro",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% for x in ['L'] %}{{ x }}{% endfor %}{{ x() }}{% endcall %}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
+  {
+    name: "assignment after caller body macro preserves outer local",
+    t: "{% macro w() %}{% set x='W' %}{{ caller() }}{% endmacro %}{% for x in ['O'] %}{% call w() %}{% macro x() %}C{% endmacro %}{% set x='S' %}{{ x }}{% endcall %}|{{ x }}{% endfor %}",
+    m: { lib: "{% macro x() %}I{% endmacro %}{% set v %}V{% endset %}", inc: "inc={{ x }}" },
+  },
 ];
 
 describe('block scoping review regressions', () => {
