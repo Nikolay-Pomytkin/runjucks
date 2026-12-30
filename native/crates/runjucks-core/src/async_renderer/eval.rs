@@ -910,22 +910,23 @@ async fn eval_to_value_inner(
     }
 }
 
-pub(super) async fn eval_for_output_async(
+/// Evaluates `e` for output, appending directly into `out` (no intermediate `String`).
+pub(super) async fn eval_for_output_into_async(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
     stack: &mut CtxStack,
-) -> Result<String> {
+    out: &mut String,
+) -> Result<()> {
     match e {
-        Expr::Literal(v) => Ok(crate::value::value_to_string(v)),
+        Expr::Literal(v) => {
+            crate::value::push_value_for_output(out, v, false);
+            Ok(())
+        }
         Expr::Variable(name) => {
             let v = env.resolve_variable_ref(stack, name)?;
-            let s = crate::value::value_to_string(v.as_ref());
-            if env.autoescape && !crate::value::is_marked_safe(v.as_ref()) {
-                Ok(crate::filters::escape_html(&s))
-            } else {
-                Ok(s)
-            }
+            crate::value::push_value_for_output(out, v.as_ref(), env.autoescape);
+            Ok(())
         }
         Expr::Filter {
             name,
@@ -946,12 +947,8 @@ pub(super) async fn eval_for_output_async(
                     {
                         match apply_builtin_filter_chain_on_cow_value(v, &rev_names) {
                             Ok(val) => {
-                                let s = crate::value::value_to_string(&val);
-                                let escape = env.autoescape && !crate::value::is_marked_safe(&val);
-                                if escape {
-                                    return Ok(crate::filters::escape_html(&s));
-                                }
-                                return Ok(s);
+                                crate::value::push_value_for_output(out, &val, env.autoescape);
+                                return Ok(());
                             }
                             Err(e) => return Err(e),
                         }
@@ -981,31 +978,27 @@ pub(super) async fn eval_for_output_async(
                                     }
                                     "length" => {
                                         let s = current.chars().count().to_string();
-                                        let escape = env.autoescape;
-                                        return Ok(if escape {
-                                            crate::filters::escape_html(&s)
+                                        if env.autoescape {
+                                            crate::filters::push_escaped_html(out, &s);
                                         } else {
-                                            s
-                                        });
+                                            out.push_str(&s);
+                                        }
+                                        return Ok(());
                                     }
                                     _ => unreachable!(),
                                 }
                             }
-                            let escape = env.autoescape;
-                            return Ok(if escape {
-                                crate::filters::escape_html(&current)
+                            if env.autoescape {
+                                crate::filters::push_escaped_html(out, &current);
                             } else {
-                                current
-                            });
+                                out.push_str(&current);
+                            }
+                            return Ok(());
                         }
                         Expr::Literal(Value::Array(a)) if rev_names == ["length"] => {
-                            let s = a.len().to_string();
-                            let escape = env.autoescape;
-                            return Ok(if escape {
-                                crate::filters::escape_html(&s)
-                            } else {
-                                s
-                            });
+                            use std::fmt::Write;
+                            let _ = write!(out, "{}", a.len());
+                            return Ok(());
                         }
                         _ => {}
                     }
@@ -1019,53 +1012,44 @@ pub(super) async fn eval_for_output_async(
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
                     match name.as_str() {
                         "upper" => {
-                            let out =
+                            let s =
                                 crate::filters::case_filter_input(input_v.as_ref()).to_uppercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
+                            if env.autoescape {
+                                crate::filters::push_escaped_html(out, &s);
                             } else {
-                                Ok(out)
-                            };
+                                out.push_str(&s);
+                            }
+                            return Ok(());
                         }
                         "lower" => {
-                            let out =
+                            let s =
                                 crate::filters::case_filter_input(input_v.as_ref()).to_lowercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
+                            if env.autoescape {
+                                crate::filters::push_escaped_html(out, &s);
                             } else {
-                                Ok(out)
-                            };
+                                out.push_str(&s);
+                            }
+                            return Ok(());
                         }
                         "length" => {
-                            return Ok(crate::filters::value_length(input_v.as_ref()).to_string());
+                            use std::fmt::Write;
+                            let _ = write!(out, "{}", crate::filters::value_length(input_v.as_ref()));
+                            return Ok(());
                         }
                         "capitalize" => {
-                            let out =
-                                crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
-                            let s = crate::value::value_to_string(&out);
-                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
-                                Ok(crate::filters::escape_html(&s))
-                            } else {
-                                Ok(s)
-                            };
+                            let v = crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
+                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            return Ok(());
                         }
                         "trim" => {
-                            let out = crate::filters::chain_trim_like_builtin(input_v.as_ref());
-                            let s = crate::value::value_to_string(&out);
-                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
-                                Ok(crate::filters::escape_html(&s))
-                            } else {
-                                Ok(s)
-                            };
+                            let v = crate::filters::chain_trim_like_builtin(input_v.as_ref());
+                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            return Ok(());
                         }
                         "title" => {
-                            let out = crate::filters::filter_title(input_v.as_ref());
-                            let s = crate::value::value_to_string(&out);
-                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
-                                Ok(crate::filters::escape_html(&s))
-                            } else {
-                                Ok(s)
-                            };
+                            let v = crate::filters::filter_title(input_v.as_ref());
+                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            return Ok(());
                         }
                         _ => {}
                     }
@@ -1073,76 +1057,68 @@ pub(super) async fn eval_for_output_async(
                 if let Expr::Literal(Value::String(s)) = input.as_ref() {
                     match name.as_str() {
                         "upper" => {
-                            let out = s.to_uppercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
+                            let r = s.to_uppercase();
+                            if env.autoescape {
+                                crate::filters::push_escaped_html(out, &r);
                             } else {
-                                Ok(out)
-                            };
+                                out.push_str(&r);
+                            }
+                            return Ok(());
                         }
                         "lower" => {
-                            let out = s.to_lowercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
+                            let r = s.to_lowercase();
+                            if env.autoescape {
+                                crate::filters::push_escaped_html(out, &r);
                             } else {
-                                Ok(out)
-                            };
+                                out.push_str(&r);
+                            }
+                            return Ok(());
                         }
                         "length" => {
-                            return Ok(s.chars().count().to_string());
+                            use std::fmt::Write;
+                            let _ = write!(out, "{}", s.chars().count());
+                            return Ok(());
                         }
                         "capitalize" => {
-                            let out = crate::filters::capitalize_string_slice(s);
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
+                            let r = crate::filters::capitalize_string_slice(s);
+                            if env.autoescape {
+                                crate::filters::push_escaped_html(out, &r);
                             } else {
-                                Ok(out)
-                            };
+                                out.push_str(&r);
+                            }
+                            return Ok(());
                         }
                         "trim" => {
-                            let out =
+                            let v =
                                 crate::filters::chain_trim_like_builtin(&Value::String(s.clone()));
-                            let t = crate::value::value_to_string(&out);
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&t))
-                            } else {
-                                Ok(t)
-                            };
+                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            return Ok(());
                         }
                         "title" => {
-                            let out = crate::filters::filter_title(&Value::String(s.clone()));
-                            let t = crate::value::value_to_string(&out);
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&t))
-                            } else {
-                                Ok(t)
-                            };
+                            let v =
+                                crate::filters::filter_title(&Value::String(s.clone()));
+                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            return Ok(());
                         }
                         _ => {}
                     }
                 }
                 if let Expr::Literal(Value::Array(a)) = input.as_ref() {
                     if name == "length" {
-                        return Ok(a.len().to_string());
+                        use std::fmt::Write;
+                        let _ = write!(out, "{}", a.len());
+                        return Ok(());
                     }
                 }
             }
             let v = eval_to_value_async(env, state, e, stack).await?;
-            let s = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                Ok(crate::filters::escape_html(&s))
-            } else {
-                Ok(s)
-            }
+            crate::value::push_value_for_output(out, &v, env.autoescape);
+            Ok(())
         }
         _ => {
             let v = eval_to_value_async(env, state, e, stack).await?;
-            let s = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                Ok(crate::filters::escape_html(&s))
-            } else {
-                Ok(s)
-            }
+            crate::value::push_value_for_output(out, &v, env.autoescape);
+            Ok(())
         }
     }
 }

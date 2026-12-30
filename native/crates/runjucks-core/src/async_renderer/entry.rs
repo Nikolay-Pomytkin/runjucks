@@ -7,7 +7,7 @@ use crate::renderer::{extract_layout_if_any, CtxStack, RenderState};
 use serde_json::{Map, Value};
 
 use super::macros::render_extends_async;
-use super::nodes::render_node_async;
+use super::nodes::{render_node_async, render_node_into_async};
 
 /// Main async entry point: parses context, creates state, renders.
 pub async fn render_async(env: &Environment, root: &Node, context: Value) -> Result<String> {
@@ -58,5 +58,24 @@ pub async fn render_entry_async(
         result
     } else {
         render_node_async(env, state, root, ctx_stack).await
+    }
+}
+
+/// Like [render_entry_async], but appends into `out` so `include` avoids an
+/// intermediate `String`. Included output is appended verbatim (already escaped
+/// or marked safe by the included template), matching the previous behavior.
+pub(super) async fn render_entry_into_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    root: &Node,
+    ctx_stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    if extract_layout_if_any(root)?.is_some() {
+        let rendered = render_entry_async(env, state, root, ctx_stack).await?;
+        out.push_str(&rendered);
+        Ok(())
+    } else {
+        render_node_into_async(env, state, root, ctx_stack, out).await
     }
 }

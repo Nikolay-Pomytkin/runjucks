@@ -348,6 +348,131 @@ mod tests {
         assert_eq!(sync_out, "old|changed");
         assert_eq!(async_out, "old|changed");
     }
+
+    /// Async output streaming matches sync rendering across output expression kinds.
+    #[tokio::test]
+    async fn async_output_streaming_matches_sync() {
+        let cases: Vec<(&str, serde_json::Value, bool)> = vec![
+            ("{{ \"<b>\" }} {{ x }} {{ n }} {{ t }} {{ missing }}", serde_json::json!({ "x": "<i>", "n": 1.5, "t": true }), true),
+            ("{{ o.a.b }}|{{ o.missing }}|{{ arr[1] }}|{{ arr[9] }}|{{ o['k'] }}", serde_json::json!({ "o": { "a": { "b": "<x>" }, "k": "&" }, "arr": ["<", ">"] }), true),
+            ("{{ x | upper }}{{ x | upper | trim | lower }}{{ \" a \" | trim | upper }}{{ arr | length }}{{ x | capitalize | title }}", serde_json::json!({ "x": " q<z ", "arr": [1, 2] }), true),
+            ("{{ \"<b>\" if c else y }}{{ y if c }}{{ x | safe }}{{ arr }}{{ o }}", serde_json::json!({ "c": false, "y": "<y>", "x": "<s>", "arr": [1, "<"], "o": { "a": 1 } }), true),
+            ("{% for i in xs %}{{ loop.index }}:{{ i | upper }};{% else %}E{% endfor %}", serde_json::json!({ "xs": ["a", "b"] }), true),
+            ("{% macro m(v) %}<{{ v }}>{% endmacro %}{{ m(1) }}{% call m(2) %}c{% endcall %}", serde_json::json!({}), true),
+        ];
+        for (tpl, ctx, autoescape) in cases {
+            let mut env = Environment::default();
+            env.autoescape = autoescape;
+            let sync_out = env.render_string(tpl.to_string(), ctx.clone()).unwrap();
+            let async_out = env.render_string_async(tpl.to_string(), ctx.clone()).await.unwrap();
+            assert_eq!(sync_out, async_out, "template: {tpl}");
+        }
+    }
+
+    /// `include` (with and without context, ignore missing) streams the same output as sync.
+    #[tokio::test]
+    async fn async_include_streaming_matches_sync() {
+        let mut m = HashMap::new();
+        m.insert("part.njk".to_string(), "[{{ v }}]".to_string());
+        m.insert(
+            "main.njk".to_string(),
+            "A{% include \"part.njk\" %}B{% include \"part.njk\" without context %}C{% include \"nope.njk\" ignore missing %}D{% include \"main2.njk\" %}".to_string(),
+        );
+        m.insert("main2.njk".to_string(), "{% extends \"base.njk\" %}{% block b %}child{% endblock %}".to_string());
+        m.insert("base.njk".to_string(), "({% block b %}base{% endblock %})".to_string());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(m));
+        let sync_out = env.render_template("main.njk", serde_json::json!({ "v": 7 })).unwrap();
+        let async_out = env.render_template_async("main.njk", serde_json::json!({ "v": 7 })).await.unwrap();
+        assert_eq!(sync_out, "A[7]B[]CD(child)");
+        assert_eq!(async_out, sync_out);
+    }
+
+    /// `asyncEach` / `asyncAll` / `ifAsync` with `loop.*`, `else`, and nesting.
+    #[tokio::test]
+    async fn async_loop_tags_loop_vars_else_and_nesting() {
+        let env = Environment::default();
+        let out = env
+            .render_string_async(
+                "{% asyncEach x in xs %}{{ loop.index }}{{ loop.first }}{{ loop.last }};{% else %}E{% endeach %}".into(),
+                serde_json::json!({ "xs": [1, 2] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "1truefalse;2falsetrue;");
+        let out = env
+            .render_string_async(
+                "{% asyncAll x in xs %}{{ x }}{% else %}empty{% endall %}".into(),
+                serde_json::json!({ "xs": [] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "empty");
+        let out = env
+            .render_string_async(
+                "{% asyncEach x in xs %}{% asyncAll y in ys %}{{ loop.index }}{% endall %}{{ loop.index }}{% endeach %}".into(),
+                serde_json::json!({ "xs": [1, 2], "ys": ["a", "b"] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "121122");
+        let out = env
+            .render_string_async(
+                "{% ifAsync a %}A{% elif b %}B{% else %}C{% endif %}".into(),
+                serde_json::json!({ "a": false, "b": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "B");
+    }
+
+    /// Async filters work in `filter` blocks and their errors propagate.
+    #[tokio::test]
+    async fn async_filter_block_and_error_propagation() {
+        let mut env = Environment::default();
+        env.add_async_filter(
+            "shout".to_string(),
+            Arc::new(|input: &serde_json::Value, _args: &[serde_json::Value]| {
+                let s = input.as_str().unwrap_or("").to_uppercase();
+                Box::pin(async move { Ok(serde_json::Value::String(s)) })
+                    as Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = runjucks_core::errors::Result<serde_json::Value>,
+                                > + Send,
+                        >,
+                    >
+            }),
+        );
+        env.add_async_filter(
+            "boom".to_string(),
+            Arc::new(|_input: &serde_json::Value, _args: &[serde_json::Value]| {
+                Box::pin(async move { Err(runjucks_core::errors::RunjucksError::new("kaboom")) })
+                    as Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = runjucks_core::errors::Result<serde_json::Value>,
+                                > + Send,
+                        >,
+                    >
+            }),
+        );
+        let out = env
+            .render_string_async("{% filter shout %}hi {{ n }}{% endfilter %}!".into(), serde_json::json!({ "n": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(out, "HI 2!");
+        let err = env
+            .render_string_async("{{ \"a\" | boom }}".into(), serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("kaboom"));
+        let err = env
+            .render_string_async("{% filter boom %}a{% endfilter %}".into(), serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("kaboom"));
+    }
 }
 
 #[cfg(feature = "async")]

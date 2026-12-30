@@ -15,23 +15,6 @@ use super::nodes::render_children_into_async;
 
 
 
-pub(super) async fn render_for_async(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    vars: &ForVars,
-    iter_expr: &Expr,
-    body: &[Node],
-    else_body: Option<&[Node]>,
-    stack: &mut CtxStack,
-) -> Result<String> {
-    let mut out = String::new();
-    render_for_async_into(
-        env, state, vars, iter_expr, body, else_body, stack, &mut out,
-    )
-    .await?;
-    Ok(out)
-}
-
 pub(super) async fn render_for_async_into(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -176,31 +159,4 @@ pub(super) async fn render_switch_async_into(
         render_children_into_async(env, state, db, stack, out).await?;
     }
     Ok(())
-}
-
-/// `{% asyncEach %}` — sequential async iteration (same as `for` in async mode).
-pub(super) async fn render_async_each(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    vars: &ForVars,
-    iter_expr: &Expr,
-    body: &[Node],
-    else_body: Option<&[Node]>,
-    stack: &mut CtxStack,
-) -> Result<String> {
-    render_for_async(env, state, vars, iter_expr, body, else_body, stack).await
-}
-
-/// `{% asyncAll %}` — in Nunjucks this signals parallel intent, but since we hold `&mut RenderState`
-/// we execute sequentially (same observable result for deterministic templates).
-pub(super) async fn render_async_all(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    vars: &ForVars,
-    iter_expr: &Expr,
-    body: &[Node],
-    else_body: Option<&[Node]>,
-    stack: &mut CtxStack,
-) -> Result<String> {
-    render_for_async(env, state, vars, iter_expr, body, else_body, stack).await
 }
