@@ -11,7 +11,7 @@ use crate::render_common::{
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
-use crate::value::{is_undefined_value, mark_safe, push_value_for_output, undefined_value};
+use crate::value::{is_undefined_value, mark_safe, undefined_value};
 use ahash::AHashMap;
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -121,6 +121,10 @@ pub struct CtxStack {
     /// not see them (Nunjucks macro frames do not inherit the caller's scope).
     default_scope: Option<AHashMap<String, Binding>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
+    /// Wrapper frames temporarily detached while a `caller()` body renders.
+    pub(crate) hidden_wrapper_frames: Vec<(Vec<Arc<AHashMap<String, Binding>>>, usize)>,
+    /// Depth of active caller bodies, for compile-time-style assignment of defining macro locals.
+    pub(crate) caller_body_depth: usize,
     stack_id: u64,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
@@ -143,6 +147,8 @@ impl CtxStack {
             root_frame_names: HashSet::new(),
             default_scope: None,
             loop_stack: Vec::new(),
+            hidden_wrapper_frames: Vec::new(),
+            caller_body_depth: 0,
             stack_id: Self::next_stack_id(),
             revision: 0,
         }
@@ -159,6 +165,8 @@ impl CtxStack {
             root_frame_names: self.root_frame_names.clone(),
             default_scope: self.default_scope.clone(),
             loop_stack: self.loop_stack.clone(),
+            hidden_wrapper_frames: self.hidden_wrapper_frames.clone(),
+            caller_body_depth: self.caller_body_depth,
             stack_id: Self::next_stack_id(),
             revision: self.revision,
         }
@@ -194,6 +202,54 @@ impl CtxStack {
     /// through to outer frames (Nunjucks `frame.push(true)`).
     pub(crate) fn push_isolated_frame(&mut self) {
         self.push_frame_kind(0, FrameKind::Isolated);
+    }
+
+    /// Removes frames pushed after `depth` (wrapper macro frames) so a `caller()` body
+    /// resolves runtime bindings against the `{% call %}` site. Returns the detached frames.
+    pub(crate) fn detach_frames_above(
+        &mut self,
+        depth: usize,
+    ) -> (Vec<Arc<AHashMap<String, Binding>>>, Vec<FrameKind>, Vec<LoopFrame>) {
+        if depth >= self.frames.len() {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let frames = self.frames.split_off(depth);
+        let kinds = self.frame_kinds.split_off(depth);
+        let mut loops = Vec::new();
+        let mut kept = Vec::new();
+        for lf in self.loop_stack.drain(..) {
+            if lf.frame_depth >= depth {
+                loops.push(lf);
+            } else {
+                kept.push(lf);
+            }
+        }
+        self.loop_stack = kept;
+        self.bump_revision();
+        (frames, kinds, loops)
+    }
+
+    pub(crate) fn reattach_frames(
+        &mut self,
+        detached: (Vec<Arc<AHashMap<String, Binding>>>, Vec<FrameKind>, Vec<LoopFrame>),
+    ) {
+        let (frames, kinds, loops) = detached;
+        self.frames.extend(frames);
+        self.frame_kinds.extend(kinds);
+        self.loop_stack.extend(loops);
+        self.bump_revision();
+    }
+
+    /// While a caller body runs, wrapper frames detached from the stack.
+    /// Loop writes inside the caller body also update wrapper locals of the same name.
+    pub(crate) fn update_hidden_wrapper_binding(&mut self, name: &str, binding: &Binding) {
+        for (frames, _) in self.hidden_wrapper_frames.iter_mut() {
+            for frame in frames.iter_mut() {
+                if frame.contains_key(name) {
+                    Arc::make_mut(frame).insert(name.to_string(), binding.clone());
+                }
+            }
+        }
     }
 
     /// Pushes a macro frame. Nunjucks macros run on a fresh `Frame` with no parent, so writes
@@ -506,6 +562,29 @@ impl CtxStack {
     }
 
     pub(crate) fn set_binding(&mut self, name: &str, binding: Binding) {
+        let from_nested = !matches!(self.frame_kinds.last().copied(), Some(FrameKind::Isolated));
+        self.set_binding_inner(name, binding.clone());
+        if self.caller_body_depth == 0 || name == "loop" {
+            return;
+        }
+        // Nunjucks assigns compile-time locals of the defining scope (`l_x = ...`) and, for
+        // writes from a nested non-isolating frame, also updates wrapper locals found upward.
+        if from_nested {
+            self.update_hidden_wrapper_binding(name, &binding);
+        }
+        // Direct or nested writes of a defining macro local update that macro frame.
+        for idx in (0..self.frames.len()).rev() {
+            if self.frame_kinds[idx] == FrameKind::Macro {
+                if self.frames[idx].contains_key(name) {
+                    Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
+                    self.bump_revision();
+                }
+                break;
+            }
+        }
+    }
+
+    fn set_binding_inner(&mut self, name: &str, binding: Binding) {
         if !self.loop_stack.is_empty() && name == "loop" {
             if let Some(&lf) = self.loop_stack.last() {
                 if let Some(idx) = (lf.frame_depth..self.frames.len())
@@ -719,6 +798,8 @@ pub struct CallerFrame {
     /// Lexical macro scopes at the `{% call %}` site. The caller body closes over that
     /// scope, not over macros declared inside the wrapper macro.
     pub lex_macros: Vec<LexMacroFrame>,
+    /// Runtime frame depth at the `{% call %}` site, before the wrapper macro frame.
+    pub frame_depth: usize,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -812,6 +893,8 @@ pub(crate) struct LexMacroFrame {
     pub(crate) names: HashMap<String, Arc<MacroDef>>,
     /// Whether this scope is nested in another function scope (`for` loops, caller bodies).
     pub(crate) has_parent: bool,
+    /// Context macro bindings overwritten or introduced by imports in this nested scope.
+    pub(crate) context_restores: Vec<(String, Option<Arc<MacroDef>>)>,
 }
 
 impl<'a> RenderState<'a> {
@@ -1029,11 +1112,23 @@ impl<'a> RenderState<'a> {
         self.lex_macros.push(LexMacroFrame {
             names: HashMap::new(),
             has_parent,
+            context_restores: Vec::new(),
         });
     }
 
     pub(crate) fn pop_lex_macros(&mut self) {
-        self.lex_macros.pop();
+        if let Some(frame) = self.lex_macros.pop() {
+            for (name, prev) in frame.context_restores.into_iter().rev() {
+                match prev {
+                    Some(m) => {
+                        self.context_macros.insert(name, m);
+                    }
+                    None => {
+                        self.context_macros.remove(&name);
+                    }
+                }
+            }
+        }
     }
 
     /// Registers a `{% macro %}` executed at render time.
@@ -2438,6 +2533,7 @@ fn render_node_into(
                         params: Arc::clone(caller_params),
                         super_visible: state.super_visible.last().copied(),
                         lex_macros: state.lex_macros.clone(),
+                        frame_depth: stack.frames.len(),
                     };
                     let module_closure_owned =
                         if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -3235,12 +3331,12 @@ fn eval_for_output_into(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            push_value_for_output(out, v, false);
+            crate::render_common::push_output_value(env, out, v, false)?;
             Ok(())
         }
         Expr::Variable(name) => {
             let v = env.resolve_variable_ref(stack, name)?;
-            push_value_for_output(out, v.as_ref(), env.autoescape);
+            crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
             Ok(())
         }
         Expr::GetAttr { base, attr } => {
@@ -3275,7 +3371,10 @@ fn eval_for_output_into(
                                     let _ =
                                         write!(out, "{}", len.saturating_sub(1).saturating_sub(i));
                                 }
-                                _ => {}
+                                // Unknown `loop` attributes are `undefined` in Nunjucks.
+                                _ => {
+                                    crate::render_common::check_output_defined(env, &undefined_value())?
+                                }
                             }
                             return Ok(());
                         }
@@ -3287,11 +3386,11 @@ fn eval_for_output_into(
                     || state.macro_namespace_values.contains_key(root_name)
             };
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
-                push_value_for_output(out, v.as_ref(), env.autoescape);
+                crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
                 return Ok(());
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::GetItem { base, index } => {
@@ -3307,18 +3406,19 @@ fn eval_for_output_into(
                     resolve_plain_value_or_attr_chain_ref(env, stack, base, skip_root)?
                 {
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
+                        crate::render_common::check_output_defined(env, base_val.as_ref())?;
                         return Ok(());
                     }
                     if let Expr::Literal(k @ (Value::Number(_) | Value::String(_))) = index.as_ref()
                     {
                         let item = crate::render_common::js_member_lookup_in_state(state, base_val.as_ref(), k);
-                        push_value_for_output(out, &item, env.autoescape);
+                        crate::render_common::push_output_value(env, out, &item, env.autoescape)?;
                     }
                     return Ok(());
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::InlineIf {
@@ -3350,7 +3450,7 @@ fn eval_for_output_into(
             if let Expr::Literal(v) = selected {
                 // Only a directly rendered literal skips escaping; a conditional
                 // renders the selected value with the environment's autoescape.
-                push_value_for_output(out, v, env.autoescape);
+                crate::render_common::push_output_value(env, out, v, env.autoescape)?;
                 Ok(())
             } else {
                 eval_for_output_into(env, state, selected, stack, out)
@@ -3453,7 +3553,7 @@ fn eval_for_output_into(
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::Filter {
@@ -3511,12 +3611,12 @@ fn eval_for_output_into(
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         _ => {
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
     }
@@ -3664,7 +3764,7 @@ fn render_macro_body_shared_scoped_into(
         .iter()
         .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
 
-    if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
+    if has_caller || (!defaults_may_mutate && !macro_may_mutate_outer(state, &m.body)) {
         let mut frame = AHashMap::with_capacity(cap);
         populate_macro_frame(
             env,
@@ -4054,8 +4154,6 @@ fn eval_to_binding(
                 Ok(Binding::Owned(Arc::new(v.clone())))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Binding::Owned(Arc::new(v.clone())))
-            } else if env.throw_on_undefined {
-                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
                 Ok(Binding::Owned(Arc::new(undefined_value())))
             }
@@ -4086,8 +4184,6 @@ fn eval_to_shared_value(
                 Ok(Arc::new(v.clone()))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
-            } else if env.throw_on_undefined {
-                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
                 Ok(Arc::new(undefined_value()))
             }

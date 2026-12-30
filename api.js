@@ -128,35 +128,53 @@ function configure(templatesPath, opts) {
   return env
 }
 
-const api = Object.assign({}, native, { configure })
+// Nunjucks `new Environment(loaders?, opts?)`: apply `opts` at construction time.
+// Loader arguments are not wired here (loaders are configured with setLoaderRoot /
+// setTemplateMap / setLoaderCallback), matching the previous constructor behavior.
+const NativeEnvironment = native.Environment
+class Environment extends NativeEnvironment {
+  constructor(loaders, opts) {
+    super()
+    if (opts !== undefined && opts !== null && typeof this.configure === 'function') {
+      this.configure(opts)
+    }
+  }
+}
+Object.defineProperty(Environment, 'name', { value: 'Environment' })
+// `configure()` returns native instances, so keep `instanceof Environment` true for them.
+Object.defineProperty(Environment, Symbol.hasInstance, {
+  value: (inst) => inst instanceof NativeEnvironment,
+})
 
-const Environment = native.Environment
+const api = Object.assign({}, native, { configure, Environment })
+
+// (Environment is the Nunjucks-compatible subclass declared above.)
 // Track whether a loader was configured so `env.express(app)` only falls back to the
 // Express `views` directory when the environment has no loader yet.
 const loaderConfigured = new WeakSet()
-if (Environment && Environment.prototype) {
+if (NativeEnvironment && NativeEnvironment.prototype) {
   for (const method of ['setLoaderRoot', 'setTemplateMap', 'setLoaderCallback']) {
-    const orig = Environment.prototype[method]
+    const orig = NativeEnvironment.prototype[method]
     if (typeof orig !== 'function') continue
-    Environment.prototype[method] = function (...args) {
+    NativeEnvironment.prototype[method] = function (...args) {
       const result = orig.apply(this, args)
       loaderConfigured.add(this)
       return result
     }
   }
-  Object.defineProperty(Environment.prototype, '__runjucksHasLoader', {
+  Object.defineProperty(NativeEnvironment.prototype, '__runjucksHasLoader', {
     configurable: true,
     get() {
       return loaderConfigured.has(this)
     },
   })
 }
-if (Environment && Environment.prototype && typeof Environment.prototype.express !== 'function') {
+if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment.prototype.express !== 'function') {
   /**
    * Nunjucks `Environment.express(app)`: use this environment as the Express view engine.
    * Returns the environment.
    */
-  Object.defineProperty(Environment.prototype, 'express', {
+  Object.defineProperty(NativeEnvironment.prototype, 'express', {
     configurable: true,
     writable: true,
     value: function express(app) {

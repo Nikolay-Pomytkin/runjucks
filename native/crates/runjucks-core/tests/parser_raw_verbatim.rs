@@ -138,9 +138,10 @@ fn render_multiple_raw_blocks() {
 }
 
 #[test]
-fn tokenize_unclosed_raw_errors() {
-    let msg = tokenize("{% raw %}no close").unwrap_err().to_string();
-    assert!(msg.contains("endraw") || msg.contains("%}"), "{msg}");
+fn tokenize_unclosed_raw_keeps_remainder_like_nunjucks() {
+    // Nunjucks does not treat a missing `{% endraw %}` as a lexer error.
+    let tokens = tokenize("{% raw %}no close").unwrap();
+    assert!(tokens.iter().any(|t| matches!(t, runjucks_core::lexer::Token::Text(s) if s == "no close")), "{tokens:?}");
 }
 
 #[test]

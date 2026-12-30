@@ -89,10 +89,10 @@ test('configure: sets autoescape and dev', () => {
   assert.equal(env.renderString('{{ "<b>" }}', {}), '<b>')
 })
 
-test('configure: throwOnUndefined rejects missing variables', () => {
+test('configure: throwOnUndefined rejects outputting missing variables', () => {
   const env = new Environment()
   env.configure({ throwOnUndefined: true })
-  assert.throws(() => env.renderString('{{ nope }}', {}), /undefined variable/)
+  assert.throws(() => env.renderString('{{ nope }}', {}), /attempted to output null or undefined value/)
 })
 
 test('addTest: custom is test', () => {
