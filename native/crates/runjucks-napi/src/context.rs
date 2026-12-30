@@ -43,6 +43,7 @@ impl FromNapiValue for JsContext {
             number_proto: ptr::null_mut(),
             boolean_proto: ptr::null_mut(),
             callback_return: false,
+            skip_root_tojson: false,
             object_to_string: ptr::null_mut(),
         };
         let v = unsafe { c.convert(napi_val, true) };
@@ -64,6 +65,7 @@ struct Converter {
     number_proto: sys::napi_value,
     boolean_proto: sys::napi_value,
     callback_return: bool,
+    skip_root_tojson: bool,
     object_to_string: sys::napi_value,
 }
 
@@ -83,6 +85,7 @@ pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> 
         number_proto: ptr::null_mut(),
         boolean_proto: ptr::null_mut(),
         callback_return: true,
+        skip_root_tojson: false,
         object_to_string: ptr::null_mut(),
     };
     unsafe { c.convert(v, false) }
@@ -663,6 +666,10 @@ impl Converter {
         if unsafe { typeof_(env, tj) }.ok() != Some(7) {
             return Ok(converted);
         }
+        if self.skip_root_tojson {
+            self.skip_root_tojson = false;
+            return Ok(converted);
+        }
         let id = remember_tojson_object(env, obj);
         Ok(attach_tojson_ref(converted, id))
     }
@@ -968,26 +975,28 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
             return Err(unsafe { take_exception_message(env) });
         }
     }
-    let mut ret = ptr::null_mut();
-    let helper = stringify_replacement_helper(env);
-    let status = if helper.is_null() {
-        unsafe { sys::napi_call_function(env, json_obj, stringify, 1, &replaced, &mut ret) }
-    } else {
-        let mut undef = ptr::null_mut();
-        unsafe { sys::napi_get_undefined(env, &mut undef) };
-        unsafe { sys::napi_call_function(env, undef, helper, 1, &replaced, &mut ret) }
+    if replaced.is_null() || unsafe { typeof_(env, replaced) }.ok() == Some(0) {
+        return Ok(None);
+    }
+    let mut c = Converter {
+        env,
+        stack: Vec::new(),
+        string_proto: ptr::null_mut(),
+        regexp_proto: ptr::null_mut(),
+        date_proto: ptr::null_mut(),
+        object_proto: ptr::null_mut(),
+        number_proto: ptr::null_mut(),
+        boolean_proto: ptr::null_mut(),
+        callback_return: false,
+        skip_root_tojson: true,
+        object_to_string: ptr::null_mut(),
     };
-    if status != sys::Status::napi_ok {
-        return Err(unsafe { take_exception_message(env) });
-    }
-    if ret.is_null() || unsafe { typeof_(env, ret) }.ok() == Some(0) {
+    let converted = unsafe { c.convert(replaced, false) }.map_err(|e| e.to_string())?;
+    if runjucks_core::value::is_undefined_value(&converted) {
         return Ok(None);
     }
-    if unsafe { typeof_(env, ret) }.ok() != Some(4) {
-        return Ok(None);
-    }
-    let text = unsafe { read_js_string(env, ret) }.map_err(|e| e.to_string())?;
-    serde_json::from_str::<Value>(&text).map(Some).map_err(|e| e.to_string())
+    Ok(Some(converted))
+
 }
 
 pub(crate) fn install_tojson_hook() {
@@ -1010,7 +1019,7 @@ fn stringify_replacement_helper(env: sys::napi_env) -> sys::napi_value {
             return value;
         }
     }
-    let source = c"(function(value){ if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return JSON.stringify(value); var had = Object.prototype.hasOwnProperty.call(value, 'toJSON'); var desc = had ? Object.getOwnPropertyDescriptor(value, 'toJSON') : null; try { Object.defineProperty(value, 'toJSON', { value: undefined, configurable: true, writable: true }); return JSON.stringify(value); } finally { if (had && desc) Object.defineProperty(value, 'toJSON', desc); else delete value.toJSON; } })";
+    let source = c"(function(value){ if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return JSON.stringify(value); var proxy = new Proxy(value, { get: function(target, prop, receiver) { if (prop === 'toJSON') return undefined; return Reflect.get(target, prop, receiver); }, getOwnPropertyDescriptor: function(target, prop) { if (prop === 'toJSON') return undefined; return Reflect.getOwnPropertyDescriptor(target, prop); } }); return JSON.stringify(proxy); })";
     let mut script = ptr::null_mut();
     if unsafe { sys::napi_create_string_utf8(env, source.as_ptr(), source.to_bytes().len() as isize, &mut script) } != sys::Status::napi_ok {
         return ptr::null_mut();

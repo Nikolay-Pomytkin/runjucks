@@ -1246,7 +1246,7 @@ fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, Strin
             return Ok(v.clone());
         };
         return match resolver(id, key)? {
-            Some(json) => Ok(json),
+            Some(json) => resolve_tojson_refs(&json, key),
             None => Ok(crate::value::undefined_value()),
         };
     }

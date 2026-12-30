@@ -1225,3 +1225,17 @@ test('toJSON metadata stays hidden and replacement serialization is not repeated
   assert.equal(actual.renderString(types, { x: arr() }), 'true|false')
   assert.equal(await actual.renderStringAsync(types, { x: arr() }), 'true|false')
 })
+
+test('dump serializes frozen toJSON replacements', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    () => ({ toJSON() { return Object.freeze({ a: 1 }) } }),
+    () => { const o = Object.freeze({ a: 1, toJSON() { return o } }); return { toJSON() { return o } } },
+  ]
+  for (const make of cases) {
+    const want = expected.renderString('{{ x | dump }}', { x: make() })
+    assert.equal(actual.renderString('{{ x | dump }}', { x: make() }), want)
+    assert.equal(await actual.renderStringAsync('{{ x | dump }}', { x: make() }), want)
+  }
+})
