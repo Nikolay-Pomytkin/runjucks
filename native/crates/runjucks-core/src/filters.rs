@@ -112,8 +112,8 @@ pub(crate) fn str_utf16_len(s: &str) -> usize {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
-    if crate::deferred::has_deferred(input) {
-        return value_length_nullable(&crate::deferred::materialize_level(input));
+    if crate::deferred::id(input).is_some() {
+        return value_length_nullable(&crate::deferred::resolve_or_record(input));
     }
     if let Some(items) = crate::value::json_array_items(input) {
         return Some(items.len());
@@ -2313,7 +2313,14 @@ pub fn apply_builtin(
         && name != "default"
         && name != "d"
     {
-        deferred_input = crate::deferred::materialize(input).map_err(RunjucksError::new)?;
+        let preserves_nested = !env.custom_filters.contains_key(name)
+            && matches!(name, "length" | "first" | "last" | "reverse" | "slice" | "batch");
+        deferred_input = if preserves_nested {
+            crate::deferred::materialize_for_selection(input, name != "length")
+        } else {
+            crate::deferred::materialize(input)
+        }
+        .map_err(RunjucksError::new)?;
         let input = deferred_input.as_ref();
         if args
             .iter()

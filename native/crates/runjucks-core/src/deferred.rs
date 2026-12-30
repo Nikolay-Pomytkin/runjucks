@@ -209,3 +209,48 @@ pub fn materialize_level(v: &Value) -> Value {
         _ => v.clone(),
     }
 }
+
+/// Preserve nested objects when a filter only counts keys or selects elements.
+pub fn materialize_for_selection(
+    v: &Value,
+    resolve_level: bool,
+) -> Result<Cow<'_, Value>, String> {
+    if id(v).is_some() {
+        let resolved = resolve(v)?;
+        return Ok(Cow::Owned(
+            materialize_for_selection(&resolved, resolve_level)?.into_owned(),
+        ));
+    }
+    if !resolve_level {
+        return Ok(Cow::Borrowed(v));
+    }
+    match v {
+        Value::Object(o) if has_deferred(v) => {
+            let mut out = Map::new();
+            for (k, val) in o {
+                if k == RJ_DEFERRED_PARENT {
+                    continue;
+                }
+                if k == "__runjucks_json_array" {
+                    if let Value::Array(items) = val {
+                        out.insert(
+                            k.clone(),
+                            Value::Array(items.iter().map(resolve).collect::<Result<_, _>>()?),
+                        );
+                        continue;
+                    }
+                }
+                let resolved = resolve(val)?;
+                if id(val).is_some() && crate::value::is_undefined_value(&resolved) {
+                    continue;
+                }
+                out.insert(k.clone(), resolved);
+            }
+            Ok(Cow::Owned(Value::Object(out)))
+        }
+        Value::Array(items) if items.iter().any(|item| id(item).is_some()) => Ok(Cow::Owned(
+            Value::Array(items.iter().map(resolve).collect::<Result<_, _>>()?),
+        )),
+        _ => Ok(Cow::Borrowed(v)),
+    }
+}

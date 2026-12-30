@@ -780,7 +780,9 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     rev_names: &[&str],
 ) -> Result<Value> {
     let unwrapped;
-    if crate::deferred::has_deferred(current.as_ref()) {
+    if crate::deferred::has_deferred(current.as_ref())
+        && rev_names.first().is_some_and(|name| *name != "length")
+    {
         current = Cow::Owned(crate::deferred::materialize_level(current.as_ref()));
     }
     if crate::value::json_array_items(current.as_ref()).is_some() && !rev_names.contains(&"dump") {

@@ -1842,3 +1842,38 @@ test('serialization-aware objects defer accessor properties until they are used'
   assert.throws(() => actual.renderString('{{ x.bad }}', throwing()))
   await assert.rejects(async () => actual.renderStringAsync('{{ x.bad }}', throwing()))
 })
+
+test('length and selection filters preserve unread deferred properties', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const make = (calls) => Object.defineProperty(
+    { get a() { calls.push('a'); throw new Error('unused') }, b: 2 },
+    'toJSON',
+    { value() { return 7 } },
+  )
+  const templates = [
+    '{{ x | length }}',
+    '{{ x | length | dump }}',
+    '{{ [x] | length }}',
+    '{{ [x] | first | dump }}',
+    '{{ [x] | last | dump }}',
+    '{{ [x] | reverse | dump }}',
+    '{{ [x] | slice(1) | dump }}',
+    '{{ arr | length }}',
+  ]
+  for (const t of templates) {
+    const run = async (e, asyncMode) => {
+      const calls = []
+      const x = make(calls)
+      const arr = [x]
+      arr.toJSON = () => 1
+      Object.defineProperty(arr, '1', { get() { calls.push('index'); return 3 }, enumerable: true })
+      const ctx = { x, arr }
+      const value = asyncMode ? await e.renderStringAsync(t, ctx) : e.renderString(t, ctx)
+      return { value, calls }
+    }
+    const want = await run(expected, false)
+    assert.deepEqual(await run(actual, false), want, t)
+    assert.deepEqual(await run(actual, true), want, t + ' (async)')
+  }
+})
