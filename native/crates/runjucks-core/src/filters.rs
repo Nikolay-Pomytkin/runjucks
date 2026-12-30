@@ -1123,17 +1123,22 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     let attr = args.get(2).map(value_to_string).unwrap_or_default();
 
     // Sort indices so items and attribute keys are only borrowed until the final copy.
-    let keys: Vec<Option<&Value>> = arr
+    let undef = crate::value::undefined_value();
+    let keys: Vec<&Value> = arr
         .iter()
         .map(|item| {
             if attr.is_empty() {
-                Some(item)
+                item
             } else {
-                get_attr_value_ref(item, &attr).filter(|v| !is_undefined_value(v))
+                get_attr_value_ref(item, &attr).unwrap_or(&undef)
             }
         })
         .collect();
-    if env.throw_on_undefined && !attr.is_empty() && arr.len() >= 2 && keys.iter().any(Option::is_none) {
+    if env.throw_on_undefined
+        && !attr.is_empty()
+        && arr.len() >= 2
+        && keys.iter().any(|k| is_undefined_value(k))
+    {
         return Err(RunjucksError::new(format!(
             "sort: attribute \"{attr}\" resolved to undefined"
         )));
@@ -1144,7 +1149,7 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     } else {
         keys.iter()
             .map(|k| match k {
-                Some(Value::String(k)) => Some(k.to_lowercase()),
+                Value::String(k) => Some(k.to_lowercase()),
                 _ => None,
             })
             .collect()
@@ -1157,11 +1162,7 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
                 // JS relational comparison of strings is by UTF-16 code units.
                 x.encode_utf16().cmp(y.encode_utf16())
             }
-            _ => compare_sort_keys(
-                keys[i].unwrap_or(&Value::Null),
-                keys[j].unwrap_or(&Value::Null),
-                case_sensitive,
-            ),
+            _ => compare_sort_keys(keys[i], keys[j], case_sensitive),
         };
         if reversed {
             ord.reverse()
@@ -1499,7 +1500,7 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     }
     let slices_count = (slices_f.ceil() as usize).min(1_000_000);
     let n = arr.len();
-    let slice_length = ((n as f64) / slices_f).floor() as usize;
+    let slice_length = (((n as f64) / slices_f).floor().min(n as f64)) as usize;
     let extra_f = (n as f64) % slices_f;
     let fill = args.get(1).filter(|f| crate::render_common::is_truthy(f));
 
@@ -1507,12 +1508,12 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     let mut res: Vec<Value> = Vec::with_capacity(slices_count.min(n.saturating_add(16)));
     let mut offset = 0_usize;
     for i in 0..slices_count {
-        let start = offset + i * slice_length;
+        let start = offset.saturating_add(i.saturating_mul(slice_length));
         let less_than_extra = (i as f64) < extra_f;
         if less_than_extra {
-            offset += 1;
+            offset = offset.saturating_add(1);
         }
-        let end = offset + (i + 1) * slice_length;
+        let end = offset.saturating_add(i.saturating_add(1).saturating_mul(slice_length));
         let mut cur: Vec<Value> = arr
             .get(start.min(n)..end.min(n))
             .unwrap_or(&[])

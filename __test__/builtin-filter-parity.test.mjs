@@ -122,6 +122,8 @@ describe('Built-in filter parity with Nunjucks 3.2.4 (sync + async)', () => {
       '{{ [1,2,3,4,5] | slice | dump }}',
       '{{ [1,2,3,4,5] | slice(-1) | dump }}',
       '{{ [1,2,3,4,5] | slice(2.5) | dump }}',
+      '{{ [1,2,3] | slice(0.00000000000000000001) | dump }}',
+      '{{ [{a:1},{a:missing}] | sort(false, false, "a") | dump }}',
       '{{ ["a","b"] | sum }}',
       '{{ [1,2] | sum(null, "x") }}',
       '{{ [{a:1},{b:2}] | sum("a") }}',
