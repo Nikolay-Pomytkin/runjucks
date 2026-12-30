@@ -18,6 +18,7 @@ ahash = "0.8"
 nom = "8.0.0"
 rand = { version = "0.8", features = ["small_rng"] }
 regex = "1"
+regress = { version = "0.12", features = ["utf16"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

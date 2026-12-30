@@ -723,5 +723,57 @@
       }
     },
     "expected": "br|co|both"
+  },
+  {
+    "id": "edge_expr_and_or_short_circuit_values",
+    "source": "nunjucks 3.2.4 edge-case vector (render)",
+    "template": "{{ 0 or 'a' }}|{{ 1 and 'b' }}|{{ '' or 0 or null or 'last' }}|{{ 'x' and '' }}|{{ missing or 'd' }}|{{ null and 'never' }}",
+    "context": {},
+    "expected": "a|b|last||d|"
+  },
+  {
+    "id": "edge_expr_not_precedence",
+    "source": "nunjucks 3.2.4 edge-case vector (render)",
+    "template": "{{ not 1 == 2 }}|{{ not 0 }}|{{ not '' }}|{{ not [] }}|{{ not {} }}|{{ not not 'x' }}|{{ not 1 in [1] }}|{{ 1 not in [1] }}",
+    "context": {},
+    "expected": "false|true|true|false|false|true|false|false"
+  },
+  {
+    "id": "edge_expr_is_tests_with_args_filters",
+    "source": "nunjucks 3.2.4 edge-case vector (render)",
+    "template": "{{ 9 is divisibleby(3) }}|{{ 'abc' is divisibleby(3) }}|{{ (items | length) is even }}|{{ 'foobar' is odd }}",
+    "context": {
+      "items": [
+        1,
+        2
+      ]
+    },
+    "expected": "true|false|true|false"
+  },
+  {
+    "id": "edge_expr_power_unary_precedence",
+    "source": "nunjucks 3.2.4 edge-case vector (render)",
+    "template": "{{ 2 ** 3 ** 2 }}|{{ -2 ** 2 }}|{{ (-2) ** 2 }}|{{ 2 ** -1 }}",
+    "context": {},
+    "expected": "64|4|4|0.5"
+  },
+  {
+    "id": "edge_expr_ternary_without_else",
+    "source": "nunjucks 3.2.4 edge-case vector (render)",
+    "template": "[{{ 'a' if false }}][{{ 'a' if true }}]",
+    "context": {},
+    "expected": "[][a]"
+  },
+  {
+    "id": "edge_expr_ternary_with_filters_and_tests",
+    "source": "nunjucks 3.2.4 edge-case vector (render)",
+    "template": "{{ x | upper if x else 'none' }}|{{ 'even' if n is even else 'odd' }}|{{ (a if a else b) | length }}|{{ y if y is defined else 'undef' }}",
+    "context": {
+      "x": "ab",
+      "n": 3,
+      "a": "",
+      "b": "bee"
+    },
+    "expected": "AB|odd|3|undef"
   }
 ]

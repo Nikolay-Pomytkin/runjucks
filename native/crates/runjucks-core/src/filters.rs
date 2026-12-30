@@ -2,9 +2,8 @@
 
 use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
-use crate::js_regex::compile_js_regex;
 use crate::value::{
-    is_marked_safe, is_undefined_value, mark_safe, regexp_pattern_flags, value_to_string,
+    is_marked_safe, is_undefined_value, mark_safe, value_to_string,
     value_to_string_raw,
 };
 use rand::Rng;
@@ -1508,20 +1507,15 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
         .ok_or_else(|| RunjucksError::new("replace filter needs from string"))?;
     enum ReplaceNeedle {
         Literal(String),
-        Regex { re: Regex, global: bool },
     }
-    let needle = if let Some((pattern, flags)) = regexp_pattern_flags(from_v) {
-        ReplaceNeedle::Regex {
-            re: compile_js_regex(&pattern, &flags)?,
-            global: flags.contains('g'),
-        }
-    } else {
-        match from_v {
-            Value::String(s) => ReplaceNeedle::Literal(s.clone()),
-            Value::Number(_) => ReplaceNeedle::Literal(value_to_string(from_v)),
-            _ => {
-                return Ok(input.clone());
-            }
+    if let Some(result) = crate::js_regex::replace_value(None, input, args) {
+        return result;
+    }
+    let needle = match from_v {
+        Value::String(s) => ReplaceNeedle::Literal(s.clone()),
+        Value::Number(_) => ReplaceNeedle::Literal(value_to_string(from_v)),
+        _ => {
+            return Ok(input.clone());
         }
     };
     let to = args.get(1).map(value_to_string).unwrap_or_default();
@@ -1586,33 +1580,6 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
                 out.push_str(&hay[pos..]);
             }
             Ok(copy_safeness(input, out))
-        }
-        ReplaceNeedle::Regex { re, global } => {
-            // Matches Nunjucks `filters.js` `replace`: `if (old instanceof RegExp) return str.replace(old, new_);`
-            // which returns a plain (non-SafeString) string.
-            let limit = if global { max_rep } else { max_rep.min(1) };
-            if limit == 0 {
-                return Ok(Value::String(hay));
-            }
-            let mut out = String::new();
-            let mut last = 0usize;
-            let mut count = 0usize;
-            for m in re.find_iter(&hay) {
-                if count >= limit {
-                    break;
-                }
-                out.push_str(&hay[last..m.start()]);
-                out.push_str(&to);
-                last = m.end();
-                count += 1;
-            }
-            if count == 0 {
-                return Ok(Value::String(hay));
-            }
-            if last < hay.len() {
-                out.push_str(&hay[last..]);
-            }
-            Ok(Value::String(out))
         }
     }
 }

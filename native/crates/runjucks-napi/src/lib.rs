@@ -105,10 +105,10 @@ impl JsFnRef {
                 // rejection handler so the render error below is the only outcome.
                 Self::mark_rejection_handled(self.env, ret);
                 return Err(Error::from_reason(
-                    "async filter/global returned a Promise. Callbacks registered via \
-                     addAsyncFilter/addAsyncGlobal must be synchronous functions, not \
-                     async functions. The 'async' in the API name refers to the async \
-                     rendering mode, not the callback itself.",
+                    "async filter/global/extension callback returned a Promise. Callbacks \
+                     registered via addAsyncFilter/addAsyncGlobal/addExtension must be \
+                     synchronous functions, not async functions. The 'async' in the API name \
+                     refers to the async rendering mode, not the callback itself.",
                 ));
             }
             // Preserve restored special values when a callback returns them to the renderer.
@@ -313,41 +313,60 @@ struct JsTemplateLoader {
     paths: Mutex<HashMap<String, String>>,
 }
 
+impl JsTemplateLoader {
+    fn clear_path(&self, name: &str) {
+        self.paths.lock().unwrap().remove(name);
+    }
+}
+
 impl TemplateLoader for JsTemplateLoader {
     fn load(&self, name: &str) -> runjucks_core::errors::Result<String> {
-        let v = self
-            .get_source
-            .call(&[serde_json::json!(name)])
-            .map_err(|e| RunjucksError::new(e.to_string()))?;
+        let v = match self.get_source.call(&[serde_json::json!(name)]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.clear_path(name);
+                return Err(RunjucksError::new(e.to_string()));
+            }
+        };
+        let v = if runjucks_core::value::is_undefined_value(&v) {
+            serde_json::Value::Null
+        } else {
+            v
+        };
         match v {
             serde_json::Value::Null => {
+                self.clear_path(name);
                 Err(RunjucksError::new(format!("template not found: {name}")))
             }
             serde_json::Value::String(s) => {
-                self.paths.lock().unwrap().remove(name);
+                self.clear_path(name);
                 Ok(s)
             }
             serde_json::Value::Object(o) => {
+                let Some(serde_json::Value::String(src)) = o.get("src") else {
+                    self.clear_path(name);
+                    return Err(RunjucksError::new(
+                        "loader callback must return a string, null, or { src: string }",
+                    ));
+                };
                 let mut paths = self.paths.lock().unwrap();
                 match o.get("path") {
-                    Some(serde_json::Value::String(p)) if Path::new(p).is_absolute() => {
+                    // Nunjucks permits both absolute and logical relative path metadata.
+                    Some(serde_json::Value::String(p)) if !p.is_empty() => {
                         paths.insert(name.to_string(), p.clone());
                     }
                     _ => {
                         paths.remove(name);
                     }
                 }
-                drop(paths);
-                match o.get("src") {
-                Some(serde_json::Value::String(s)) => Ok(s.clone()),
-                _ => Err(RunjucksError::new(
-                    "loader callback must return a string, null, or { src: string }",
-                )),
+                Ok(src.clone())
             }
-            },
-            _ => Err(RunjucksError::new(
-                "loader callback must return a string, null, or { src: string }",
-            )),
+            _ => {
+                self.clear_path(name);
+                Err(RunjucksError::new(
+                    "loader callback must return a string, null, or { src: string }",
+                ))
+            }
         }
     }
 
@@ -422,6 +441,10 @@ fn napi_extension_process(js: Arc<JsFnRef>) -> runjucks_core::extension::CustomE
         let out = js
             .call(&call_args)
             .map_err(|e: Error| RunjucksError::new(e.to_string()))?;
+        // A Nunjucks `SafeString` result is never escaped (`runtime.suppressValue`).
+        runjucks_core::extension::set_last_extension_output_safe(
+            runjucks_core::value::is_marked_safe(&out),
+        );
         Ok(value_to_string(&out))
     })
 }

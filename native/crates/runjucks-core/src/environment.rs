@@ -27,8 +27,11 @@ struct ParseSignature {
     trim_blocks: bool,
     lstrip_blocks: bool,
     tags: Option<Tags>,
-    extension_tag_keys: Vec<String>,
-    extension_closing_names: Vec<String>,
+    /// Sorted `(opening tag, owning extension, end tag)` bindings. The AST bakes in the owning
+    /// extension name and whether (and with which end tag) a tag is a block, so comparing only the
+    /// tag-name sets would reuse stale parses after a tag moves to another extension or changes
+    /// between a simple tag and a block tag.
+    extension_bindings: Vec<(String, String, Option<String>)>,
 }
 
 impl ParseSignature {
@@ -37,16 +40,12 @@ impl ParseSignature {
         self.trim_blocks == env.trim_blocks
             && self.lstrip_blocks == env.lstrip_blocks
             && self.tags == env.tags
-            && self.extension_tag_keys.len() == env.extension_tags.len()
-            && self.extension_closing_names.len() == env.extension_closing_tag_names.len()
-            && self
-                .extension_tag_keys
-                .iter()
-                .all(|k| env.extension_tags.contains_key(k))
-            && self
-                .extension_closing_names
-                .iter()
-                .all(|k| env.extension_closing_tag_names.contains(k))
+            && self.extension_bindings.len() == env.extension_tags.len()
+            && self.extension_bindings.iter().all(|(tag, owner, end)| {
+                env.extension_tags.get(tag).is_some_and(|m| {
+                    m.extension_name == *owner && m.end_tag == *end
+                })
+            })
     }
 }
 
@@ -58,6 +57,18 @@ struct CachedParse {
     loader_id: Option<usize>,
     /// Full source at parse time (validates hash collisions for inline cache; detects loader changes for named cache).
     source: Option<String>,
+    /// Prevents address reuse from making a replaced loader appear identical to a cached one.
+    loader_owner: Option<std::sync::Weak<dyn TemplateLoader + Send + Sync>>,
+}
+
+impl CachedParse {
+    fn loader_matches(&self, id: usize) -> bool {
+        self.loader_id == Some(id)
+            && self
+                .loader_owner
+                .as_ref()
+                .is_none_or(|owner| owner.strong_count() > 0)
+    }
 }
 
 fn loader_identity(loader: &(dyn TemplateLoader + Send + Sync)) -> usize {
@@ -340,16 +351,17 @@ impl Default for Environment {
 
 impl Environment {
     fn current_parse_signature(&self) -> ParseSignature {
-        let mut keys: Vec<_> = self.extension_tags.keys().cloned().collect();
-        keys.sort();
-        let mut closing: Vec<_> = self.extension_closing_tag_names.iter().cloned().collect();
-        closing.sort();
+        let mut bindings: Vec<_> = self
+            .extension_tags
+            .iter()
+            .map(|(tag, meta)| (tag.clone(), meta.extension_name.clone(), meta.end_tag.clone()))
+            .collect();
+        bindings.sort();
         ParseSignature {
             trim_blocks: self.trim_blocks,
             lstrip_blocks: self.lstrip_blocks,
             tags: self.tags.clone(),
-            extension_tag_keys: keys,
-            extension_closing_names: closing,
+            extension_bindings: bindings,
         }
     }
 
@@ -360,6 +372,7 @@ impl Environment {
             &self.extension_tags,
             &self.extension_closing_tag_names,
         )
+        .map_err(|e| locate_in_source(e, src, &tokens, self.lexer_options()))
     }
 
     /// If `ast` is a pure static template (empty or a single `Node::Text`), returns its literal text.
@@ -397,6 +410,7 @@ impl Environment {
                 ast: Arc::clone(&arc),
                 loader_id: None,
                 source: Some(src.to_string()),
+                loader_owner: None,
             },
         );
         Ok(arc)
@@ -431,7 +445,7 @@ impl Environment {
             if let Some(key) = loader.cache_key_cow(name) {
                 let cache = self.named_parse_cache.lock().unwrap();
                 if let Some(c) = cache.get(key.as_ref()) {
-                    if c.loader_id == Some(loader_id) && c.sig.matches_env(self) {
+                    if c.loader_matches(loader_id) && c.sig.matches_env(self) {
                         return Ok(Arc::clone(&c.ast));
                     }
                 }
@@ -475,7 +489,7 @@ impl Environment {
                 let cache = self.named_parse_cache.lock().unwrap();
                 if let Some(c) = cache.get(key.as_str()) {
                     if c.sig == sig
-                        && c.loader_id == Some(loader_id)
+                        && c.loader_matches(loader_id)
                         && c.source.as_deref() == Some(src)
                     {
                         return Ok(Arc::clone(&c.ast));
@@ -492,6 +506,11 @@ impl Environment {
                     ast: Arc::clone(&arc),
                     loader_id: Some(loader_id),
                     source: Some(src.to_string()),
+                    loader_owner: self
+                        .loader
+                        .as_ref()
+                        .filter(|l| loader_identity(l.as_ref()) == loader_id)
+                        .map(Arc::downgrade),
                 },
             );
             return Ok(arc);
@@ -658,12 +677,14 @@ impl Environment {
 
     /// Lexes and parses `src` with this environment’s extension tags (for eager-compile validation).
     pub fn validate_lex_parse(&self, src: &str) -> Result<()> {
-        let tokens = lexer::tokenize_with_options(src, self.lexer_options())?;
+        let tokens = lexer::tokenize_with_options(src, self.lexer_options())
+            .map_err(|e| locate_in_source(e, src, &[], self.lexer_options()))?;
         let _ = parser::parse_with_env(
             &tokens,
             &self.extension_tags,
             &self.extension_closing_tag_names,
-        )?;
+        )
+        .map_err(|e| locate_in_source(e, src, &tokens, self.lexer_options()))?;
         Ok(())
     }
 
@@ -909,15 +930,51 @@ impl Environment {
     }
 }
 
-/// Prefixes a load/parse error with the template name (`(name) message`) unless the message
-/// already mentions that name (e.g. `template not found: name`) or already carries a template
-/// prefix from a nested include/extends.
+/// Attaches the template name to a load/parse error (displayed as `(name) …`) unless the message
+/// already mentions that name (e.g. `template not found: name`) or the error already carries a
+/// template name / prefix from a nested include/extends.
 fn with_template_name(name: &str, err: RunjucksError) -> RunjucksError {
-    let msg = err.to_string();
-    if name.is_empty() || msg.contains(name) || msg.starts_with('(') {
+    let msg = err.raw_message();
+    if name.is_empty()
+        || msg.contains(name)
+        || msg.starts_with('(')
+        || err.template_name().is_some()
+    {
         return err;
     }
-    RunjucksError::new(format!("({name}) {msg}"))
+    err.with_template_name(name)
+}
+
+/// Resolves the line/column of a lex or parse error raised for `src`.
+///
+/// Error path only: lexer errors carry a byte offset; parser errors carry a token index, which is
+/// mapped to a byte offset by re-tokenizing `src` with token start positions recorded.
+#[cold]
+#[inline(never)]
+fn locate_in_source(
+    err: RunjucksError,
+    src: &str,
+    tokens: &[lexer::Token],
+    opts: lexer::LexerOptions,
+) -> RunjucksError {
+    if err.line().is_some() {
+        return err;
+    }
+    if let Some(offset) = err.offset() {
+        let (line, column) = crate::errors::line_col_at(src, offset);
+        return err.with_location(line, column);
+    }
+    if err.token_index().is_some() {
+        if let Ok((located_tokens, starts)) = lexer::tokenize_with_starts(src, opts) {
+            let tokens = if tokens.is_empty() {
+                located_tokens.as_slice()
+            } else {
+                tokens
+            };
+            return parser::locate_parse_error(err, src, tokens, &starts);
+        }
+    }
+    err
 }
 
 /// Prefixes a runtime render error with the template it occurred in (the innermost template on

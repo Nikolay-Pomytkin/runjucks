@@ -393,20 +393,8 @@ pub fn try_dispatch_builtin(
             Some(Ok(cycler_handle_value(id)))
         }
         "joiner" => {
-            let sep = match arg_vals.len() {
-                0 => ",".to_string(),
-                1 => {
-                    let s = crate::value::value_to_string(&arg_vals[0]);
-                    if s.is_empty() {
-                        ",".to_string()
-                    } else {
-                        s
-                    }
-                }
-                _ => return Some(Err(RunjucksError::new("`joiner` expects 0 or 1 arguments"))),
-            };
             let id = joiners.len();
-            joiners.push(JoinerState::new(sep));
+            joiners.push(JoinerState::from_args(arg_vals));
             Some(Ok(joiner_handle_value(id)))
         }
         _ => None,
@@ -513,6 +501,9 @@ where
                     plain_ok = false;
                     break;
                 }
+                if crate::globals::has_dynamic_property(plain) {
+                    return Ok(None);
+                }
                 match plain {
                     Value::Object(obj) => match obj.get(attr) {
                         Some(v) => plain = v,
@@ -536,6 +527,9 @@ where
             for &attr in attrs_rev.iter().rev() {
                 cur = match cur {
                     Cow::Borrowed(c) => {
+                        if crate::globals::has_dynamic_property(c) {
+                            return Ok(None);
+                        }
                         if is_undefined_value(c) || c.is_null() {
                             return Ok(Some(Cow::Owned(crate::value::undefined_value())));
                         }
@@ -555,6 +549,9 @@ where
                         }
                     }
                     Cow::Owned(c) => {
+                        if crate::globals::has_dynamic_property(&c) {
+                            return Ok(None);
+                        }
                         if is_undefined_value(&c) || c.is_null() {
                             return Ok(Some(Cow::Owned(crate::value::undefined_value())));
                         }

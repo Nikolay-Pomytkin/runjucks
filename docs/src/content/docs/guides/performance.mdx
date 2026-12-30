@@ -5,14 +5,38 @@ description: How to get fast renders from Runjucks in Node.js — caching, build
 
 import PerfReport from '../../../components/PerfReport.astro';
 
-Runjucks moves lexing, parsing, and rendering into **Rust**, then passes the result back to JavaScript. You still pay for **JSON serialization of the context** on each call and for the **N-API** boundary, so the wins show up most on **CPU-heavy templates** (large loops, many interpolations, deep attribute paths), not on tiny one-line snippets.
+Runjucks moves lexing, parsing, and rendering into **Rust**, then passes the result back to JavaScript. You still pay for **converting the context** and for the **N-API** boundary, so the wins show up most on **CPU-heavy templates** (large loops, many interpolations, deep attribute paths), not on tiny one-line snippets.
 
 ## What the engine already does for you
 
 - **Parsed template caching** — When you call `renderString` with the **same source string** and compatible environment settings (delimiters, `trimBlocks`, registered extensions, etc.), the engine reuses the parsed AST instead of lexing and parsing again.
-- **Named template caching** — With `setTemplateMap`, templates are cached by name when the map and parse settings are stable; repeated `renderTemplate` / `getTemplate` work benefits.
+- **Named template caching** — With `setTemplateMap`, templates are cached by name when the map and parse settings are stable; repeated `renderTemplate` / `getTemplate` work benefits. Filesystem loaders re-read the source and reuse the parsed template when it has not changed. See [Template caching](../javascript-api/#template-caching).
+- **Direct output and lazy work** — Synchronous and asynchronous renderers write common expressions directly into the output buffer. Loop metadata and the random number generator are created only when needed, and templates containing only static text skip unnecessary rendering work.
+- **Context conversion** — The Node binding converts JavaScript objects directly and uses `JSON.stringify` followed by `simd-json` in Rust for larger arrays and objects in the default build.
 - **`Template` instances** — `compile()` / `new Template()` parse **once** per instance; reuse the instance across many `.render(context)` calls for the same file.
 - **Rust-side hot paths** — The core avoids unnecessary work where it can (for example, fast paths for common expression shapes and efficient context lookups). You do not need to configure these; they apply automatically.
+
+## Recent optimization results on `main`
+
+These before/after measurements were recorded while developing individual changes on `main`. Each group has its own baseline; do not combine them into a single speedup. The published snapshot below reflects a released npm version.
+
+**Lexing and cold parsing** ([#26](https://github.com/Nikolay-Pomytkin/runjucks/pull/26), commit `8c3ea6c`): Criterion `parse_hotspots` medians from a short run, compared with `2b3131b` on the same machine.
+
+| Benchmark | Before | After | Speedup |
+|---|---:|---:|---:|
+| `tokenize_large_plain_400_lines` | 329.52 µs | 21.47 µs | 15.35× |
+| `tokenize_many_interpolations_80` | 9.54 µs | 2.10 µs | 4.53× |
+| `parse_cold_large_plain` | 326.56 µs | 20.92 µs | 15.61× |
+| `parse_cold_many_interpolations` | 9.74 µs | 2.30 µs | 4.23× |
+| `parse_cold_heavy_nested_for` | 193.38 µs | 14.83 µs | 13.04× |
+
+**Rendering** ([#16](https://github.com/Nikolay-Pomytkin/runjucks/pull/16) and [#18](https://github.com/Nikolay-Pomytkin/runjucks/pull/18)): streaming expressions directly to output and borrowing values reduced `call_block_with_args_in_loop` from **221.64 µs to 106.93 µs** (−51.8%). The following loop and scope optimizations reduced `for_200_loop_index_and_item` from **67.39 µs to 19.44 µs** (−71.1%).
+
+**Named templates and context conversion** ([#24](https://github.com/Nikolay-Pomytkin/runjucks/pull/24), commit `87fb509`): across 245 active Node benchmark cases, the average `nj / rj` ratio rose from **9.47× to 10.91×** compared with `6e4aded`. `synth_named_template_static` went from **1.90 µs to 1.00 µs**, and `synth_named_template_interp` from **2.92 µs to 2.35 µs**. Two cases, including those two small named templates, were still slower than Nunjucks in that run (**0.93×** and **0.70×**).
+
+**Async rendering** ([#22](https://github.com/Nikolay-Pomytkin/runjucks/pull/22), commit `2d2d31a`): `async_synth_asyncEach_200` went from **0.0874 ms to 0.0797 ms** (−9%), and `async_synth_asyncAll_200` from **0.0855 ms to 0.0753 ms** (−12%), compared with `c6f33d5`. The async/sync ratio for the same 200-item loop dropped from **1.45× to 1.31×**.
+
+More measurements are in [`ai_docs/RUNJUCKS_PERF.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/ai_docs/RUNJUCKS_PERF.md).
 
 ## Published vs Nunjucks snapshot
 
@@ -25,9 +49,9 @@ The table below is generated from a **committed** JSON report ([`docs/src/data/p
 ## Recommendations
 
 1. **Reuse environments and templates** — Prefer keeping a long-lived `Environment` and reusing `Template` objects instead of parsing the same string on every request.
-2. **Ship a release native addon in production** — Build with `npm run build` (release). Debug builds are much slower; see [Development](./development/).
+2. **Ship a release native addon in production** — Build with `npm run build` (release). Debug builds are much slower; see [Development](../development/).
 3. **Keep contexts JSON-friendly** — The context is converted to JSON-compatible values for the engine. Very large or deeply nested objects cost more to cross the boundary and to look up; structure data to match what templates actually read.
-4. **JSON-string or Buffer ingress** — For large contexts, prefer **`renderStringFromJson`** (JSON text) or **`renderStringFromJsonBuffer`** (UTF-8 bytes) so Rust parses once instead of walking a live JS object over N-API. The default native build uses **`simd-json`** for that parse; maintainers can use `--no-default-features` on `runjucks-napi` for `serde_json` only. See [`RUNJUCKS_PERF.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/RUNJUCKS_PERF.md).
+4. **JSON-string or Buffer ingress** — For large contexts, prefer **`renderStringFromJson`** (JSON text) or **`renderStringFromJsonBuffer`** (UTF-8 bytes) so Rust parses once instead of walking a live JS object over N-API. The default native build uses **`simd-json`** for that parse; maintainers can use `--no-default-features` on `runjucks-napi` for `serde_json` only. See [`RUNJUCKS_PERF.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/ai_docs/RUNJUCKS_PERF.md).
 5. **Compare fairly vs Nunjucks** — Microbenchmarks differ by workload; Runjucks aims to improve worst-case CPU-heavy rows. Treat numbers from `npm run perf` as directional, not a universal speedup factor.
 
 ## Measuring
@@ -37,4 +61,4 @@ The table below is generated from a **committed** JSON report ([`docs/src/data/p
 - **Rust-only render cost** — `cargo bench -p runjucks_core --bench render_hotspots` from the `native/` directory (or `npm run bench:rust` from the package root). Steady-state runs mostly measure **evaluation** after the parse cache is warm.
 - **Rust-only parse cost** — `cargo bench -p runjucks_core --bench parse_hotspots` (or `npm run bench:rust:parse`) measures **lex + parse** (cold compilation) and includes a pair comparing **full render** vs **render-only** on a pre-parsed AST. See [`perf/README.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/perf/README.md).
 
-Maintainers and contributors: engineering notes, regression list, and backlog live in [`RUNJUCKS_PERF.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/RUNJUCKS_PERF.md) in the repository.
+Maintainers and contributors: engineering notes, regression list, and backlog live in [`RUNJUCKS_PERF.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/ai_docs/RUNJUCKS_PERF.md) in the repository.

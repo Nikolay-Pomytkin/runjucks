@@ -324,9 +324,9 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
             }
             if let Some((p, f)) = regexp_pattern_flags(v) {
                 out.push('/');
-                out.push_str(&p);
+                out.push_str(&crate::js_regex::source(&p));
                 out.push('/');
-                out.push_str(&f);
+                out.push_str(&crate::js_regex::canonical_flags(&f));
                 return;
             }
             if is_function_marker(o) {

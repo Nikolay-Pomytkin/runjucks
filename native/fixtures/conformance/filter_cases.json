@@ -579,5 +579,27 @@
       ]
     },
     "expected": "3,2,1|A,a,b|b,a,A|[{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;a&quot;},{&quot;name&quot;:&quot;b&quot;}]|[{&quot;name&quot;:&quot;b&quot;},{&quot;name&quot;:&quot;a&quot;},{&quot;name&quot;:&quot;A&quot;}]|[{&quot;name&quot;:&quot;b&quot;},{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;a&quot;}]|[{&quot;nested&quot;:{&quot;v&quot;:3}},{&quot;nested&quot;:{&quot;v&quot;:2}},{&quot;nested&quot;:{&quot;v&quot;:1}}]"
+  },
+  {
+    "id": "edge_expr_chained_filters_kwargs",
+    "source": "nunjucks 3.2.4 edge-case vector (filter)",
+    "template": "{{ objs | sort(attribute='n', reverse=true) | join(', ', attribute='name') }}|{{ 'a,b,,c' | replace(',', '|') | upper }}",
+    "context": {
+      "objs": [
+        {
+          "n": 1,
+          "name": "a"
+        },
+        {
+          "n": 3,
+          "name": "c"
+        },
+        {
+          "n": 2,
+          "name": "b"
+        }
+      ]
+    },
+    "expected": ", , |A|B||C"
   }
 ]

@@ -1,5 +1,7 @@
 # FFI overhead profile and follow-on ideas (2026-04-11)
 
+> **Historical note:** This profile was recorded on 2026-04-11. See [RUNJUCKS_PERF.md](RUNJUCKS_PERF.md#recent-shipped-optimizations) for the later direct N-API context conversion and named-template optimizations (#24).
+
 ## Scope
 
 This note tracks a focused pass on Node↔Rust boundary overhead affecting `npm run perf`, plus the immediate low-risk optimization shipped in this change set. For the full perf backlog, tiered priorities (P0–P3), and harness commands, see [`RUNJUCKS_PERF.md`](RUNJUCKS_PERF.md).
