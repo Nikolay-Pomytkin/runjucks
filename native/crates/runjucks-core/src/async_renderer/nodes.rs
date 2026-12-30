@@ -299,14 +299,8 @@ async fn render_node_into_inner(
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
                 let v = af(&Value::String(captured), &arg_vals).await?;
-                let rendered = crate::value::value_to_string(&v);
-                return if env.autoescape && !crate::value::is_marked_safe(&v) {
-                    out.push_str(&crate::filters::escape_html(&rendered));
-                    Ok(())
-                } else {
-                    out.push_str(&rendered);
-                    Ok(())
-                };
+                crate::value::push_value_for_output(out, &v, env.autoescape);
+                return Ok(());
             }
             let v = crate::filters::apply_builtin(
                 env,
@@ -315,12 +309,7 @@ async fn render_node_into_inner(
                 &Value::String(captured),
                 &arg_vals,
             )?;
-            let rendered = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                out.push_str(&crate::filters::escape_html(&rendered));
-            } else {
-                out.push_str(&rendered);
-            }
+            crate::value::push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
         Node::CallBlock {
@@ -360,6 +349,7 @@ async fn render_node_into_inner(
                 (resolve_macro_target(state, macro_target)?, None)
             };
             let frame = crate::renderer::CallerFrame {
+                saved_caller_index: module_id.map(|_| state.saved_caller_stacks.len()),
                 defining: state.current_template_name(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),

@@ -711,6 +711,9 @@ pub struct CallerFrame {
     /// Defining-template override in effect where the `{% call %}` block was written, restored
     /// while `caller()` renders the body.
     pub defining: Option<String>,
+    /// Saved caller context associated with an imported macro's call block.
+    /// Local call blocks already render in the context where they were written.
+    pub saved_caller_index: Option<usize>,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -1743,12 +1746,7 @@ fn render_node_into(
                 &Value::String(captured),
                 &arg_vals,
             )?;
-            let rendered = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                out.push_str(&crate::filters::escape_html(&rendered));
-            } else {
-                out.push_str(&rendered);
-            }
+            crate::value::push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
         Node::CallBlock {
@@ -1804,6 +1802,7 @@ fn render_node_into(
                         ));
                     };
                     let frame = CallerFrame {
+                        saved_caller_index: module_snapshot.map(|_| state.saved_caller_stacks.len()),
                         defining: state.current_template_name(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
@@ -3509,16 +3508,16 @@ fn render_caller_invocation_shared_into(
         let _ = (&positional, &kwargs);
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         state.push_macro_scope(true);
-        let swapped = swap_to_caller_stack(state, stack);
+        let swapped = swap_to_caller_stack(state, stack, frame);
         let res = render_children_into(env, state, &frame.body, stack, out);
         if swapped {
-            swap_to_caller_stack(state, stack);
+            swap_to_caller_stack(state, stack, frame);
         }
         state.pop_macro_scope();
         state.defining_template = prev_defining;
         return res;
     }
-    let swapped = swap_to_caller_stack(state, stack);
+    let swapped = swap_to_caller_stack(state, stack, frame);
     stack.push_frame_with_capacity(frame.params.len());
     for (i, p) in frame.params.iter().enumerate() {
         let val = if let Some(v) = positional.get(i) {
@@ -3539,13 +3538,20 @@ fn render_caller_invocation_shared_into(
     state.defining_template = prev_defining;
     stack.pop_frame();
     if swapped {
-        swap_to_caller_stack(state, stack);
+        swap_to_caller_stack(state, stack, frame);
     }
     res
 }
 
-pub(crate) fn swap_to_caller_stack(state: &mut RenderState<'_>, stack: &mut CtxStack) -> bool {
-    if let Some(saved) = state.saved_caller_stacks.last_mut() {
+pub(crate) fn swap_to_caller_stack(
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    frame: &CallerFrame,
+) -> bool {
+    if let Some(saved) = frame
+        .saved_caller_index
+        .and_then(|i| state.saved_caller_stacks.get_mut(i))
+    {
         std::mem::swap(stack, saved);
         true
     } else {

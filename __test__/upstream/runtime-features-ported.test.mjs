@@ -425,4 +425,60 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
       }
     }
   })
+
+  test('nested callers preserve the context where their call blocks were written', async () => {
+    const prefix = "{% import 'lib.njk' as l %}{% macro wrap() %}{{ caller() }}{% endmacro %}{% set x='LOCAL' %}"
+    const bodies = [
+      '{% call l.wrap() %}{% call wrap() %}{{ x }}{% endcall %}{% endcall %}',
+      "{% call (a) l.p() %}{% call (b) wrap() %}{{ x }}{% endcall %}{% endcall %}",
+      "{% macro chain() %}{% call l.wrap() %}{{ x }}{% endcall %}{% endmacro %}{{ chain() }}",
+      '{% call l.wrap() %}{% call l.wrap() %}{{ x }}{% endcall %}{% endcall %}',
+    ]
+    const map = {
+      'lib.njk': "{% set x='MODULE' %}{% macro wrap() %}[{{ caller() }}]{% endmacro %}{% macro p(a) %}[{{ caller('P') }}]{% endmacro %}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: false }
+      },
+    })
+    const ne = new nunjucks.Environment(new L())
+    const env = new runjucks.Environment()
+    bodies.forEach((body, i) => { map['main' + i] = prefix + body })
+    env.setTemplateMap(map)
+    for (let i = 0; i < bodies.length; i++) {
+      const name = 'main' + i
+      const expected = ne.getTemplate(name).render({})
+      assert.equal(env.renderTemplate(name, {}), expected, map[name])
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, 'async ' + map[name])
+    }
+  })
+
+  test('filter blocks re-encode genuine output characters', async () => {
+    const env = new runjucks.Environment()
+    env.addAsyncFilter('asyncSafe', (v) => v)
+    for (const autoescape of [false, true]) {
+      env.configure({ autoescape })
+      for (const text of ['A\u0001\u0002BB', 'A\u0001\u0003\uE000B', '<b>\uE000</b>', 'plain']) {
+        await assertSame('{% filter upper %}{{ text }}{% endfilter %}', { text }, { autoescape })
+        for (const filter of ['upper', 'safe']) {
+          const t = '{% filter ' + filter + ' %}{{ text }}{% endfilter %}'
+          let expected = filter === 'upper' ? text.toUpperCase() : text
+          if (autoescape) {
+            const escaped = text.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+            expected = filter === 'upper'
+              ? escaped.toUpperCase().replaceAll('&', '&amp;')
+              : escaped
+          }
+          assert.equal(env.renderString(t, { text }), expected, t)
+          assert.equal(await env.renderStringAsync(t, { text }), expected, 'async ' + t)
+        }
+        const t = '{% filter asyncSafe %}{{ text }}{% endfilter %}'
+        let expected = autoescape ? text.replaceAll('<', '&lt;').replaceAll('>', '&gt;') : text
+        if (autoescape) expected = expected.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        assert.equal(await env.renderStringAsync(t, { text }), expected, t)
+      }
+    }
+  })
 })
