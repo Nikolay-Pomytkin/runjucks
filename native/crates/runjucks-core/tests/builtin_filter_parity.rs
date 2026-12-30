@@ -180,6 +180,7 @@ b" | indent(2.9) }}"#, "a
     }
 
     assert!(render_sync(r#"{{ {b: 2, a: 1} | dictsort(false, "invalid") }}"#, json!({})).is_err());
+    assert!(render_sync(r#"{{ [1] | batch(1 / 0, "x") }}"#, json!({})).is_err());
     assert!(
         render_sync_throw_undef(r#"{{ [{a:1},{b:2}] | groupby("a") | dump }}"#, json!({})).is_err()
     );

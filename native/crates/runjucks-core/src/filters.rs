@@ -413,6 +413,11 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
     }
     if !tmp.is_empty() {
         if let Some(fill) = fill_with {
+            if lc_f.is_infinite() && lc_f.is_sign_positive() {
+                return Err(RunjucksError::new(
+                    "`batch` chunk size must be finite when padding",
+                ));
+            }
             let mut j = tmp.len() as f64;
             while j < lc_f {
                 tmp.push(fill.clone());
