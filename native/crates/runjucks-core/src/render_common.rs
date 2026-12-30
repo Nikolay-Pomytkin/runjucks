@@ -41,8 +41,107 @@ pub fn is_truthy(v: &Value) -> bool {
     }
 }
 
+fn comparison_string_like(v: &Value) -> bool {
+    v.is_string()
+        || crate::value::surrogate_unit_of(v).is_some()
+        || crate::value::encoded_output_of(v).is_some()
+        || crate::value::is_marked_safe(v)
+}
+
+fn comparison_container(v: &Value) -> bool {
+    is_object_like(v) && !comparison_string_like(v)
+}
+
+fn comparison_utf16(v: &Value) -> Vec<u16> {
+    if let Value::Array(items) = v {
+        let mut out = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(b',' as u16);
+            }
+            if !item.is_null() && !is_undefined_value(item) {
+                out.extend(comparison_utf16(item));
+            }
+        }
+        out
+    } else {
+        crate::value::filter_utf16(v)
+    }
+}
+
+fn surrogate_strict_eq(left: &Value, right: &Value) -> bool {
+    let primitive = |v: &Value| {
+        v.is_string()
+            || crate::value::surrogate_unit_of(v).is_some()
+            || crate::value::encoded_output_of(v).is_some()
+    };
+    if primitive(left) || primitive(right) {
+        return primitive(left)
+            && primitive(right)
+            && comparison_utf16(left) == comparison_utf16(right);
+    }
+    match (left, right) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| surrogate_strict_eq(x, y))
+        }
+        (Value::Object(a), Value::Object(b))
+            if comparison_container(left) && comparison_container(right) =>
+        {
+            a.len() == b.len()
+                && a.iter().all(|(k, x)| {
+                    b.get(k).is_some_and(|y| surrogate_strict_eq(x, y))
+                })
+        }
+        _ => js_strict_eq(left, right),
+    }
+}
+
+fn surrogate_loose_eq(left: &Value, right: &Value) -> bool {
+    if is_undef_or_null(left) || is_undef_or_null(right) {
+        return is_undef_or_null(left) && is_undef_or_null(right);
+    }
+    let lc = comparison_container(left);
+    let rc = comparison_container(right);
+    if lc && rc {
+        return surrogate_strict_eq(left, right);
+    }
+    let textual = |v: &Value| comparison_string_like(v) || comparison_container(v);
+    if textual(left) && textual(right) {
+        return comparison_utf16(left) == comparison_utf16(right);
+    }
+    false
+}
+
+fn contains_utf16(haystack: &[u16], needle: &[u16]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Comparison operators with JavaScript semantics (Nunjucks compiles them to JS operators).
 pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
+    // Unpaired UTF-16 units must be compared directly: mapping them to private-use
+    // characters would make them indistinguishable from genuine private-use text.
+    if crate::value::has_unpaired_surrogates(left) || crate::value::has_unpaired_surrogates(right)
+    {
+        let relational = || {
+            let textual = |v: &Value| comparison_string_like(v) || comparison_container(v);
+            if textual(left) && textual(right) {
+                Some(comparison_utf16(left).cmp(&comparison_utf16(right)))
+            } else {
+                // A string containing an unpaired surrogate cannot be converted to a number.
+                None
+            }
+        };
+        return match op {
+            CompareOp::Eq => surrogate_loose_eq(left, right),
+            CompareOp::StrictEq => surrogate_strict_eq(left, right),
+            CompareOp::Ne => !surrogate_loose_eq(left, right),
+            CompareOp::StrictNe => !surrogate_strict_eq(left, right),
+            CompareOp::Lt => relational() == Some(Ordering::Less),
+            CompareOp::Gt => relational() == Some(Ordering::Greater),
+            CompareOp::Le => matches!(relational(), Some(Ordering::Less | Ordering::Equal)),
+            CompareOp::Ge => matches!(relational(), Some(Ordering::Greater | Ordering::Equal)),
+        };
+    }
     if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
         let l = crate::value::normalize_surrogate_compare(left);
         let r = crate::value::normalize_surrogate_compare(right);
@@ -109,6 +208,28 @@ pub fn json_num(x: f64) -> Value {
 /// Implements membership test: array element (strict equality), string substring
 /// (needle coerced with ToString), object key (coerced with ToString, plus `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
+        if let Value::Array(items) = container {
+            return Ok(items
+                .iter()
+                .any(|item| surrogate_strict_eq(item, key)));
+        }
+        if crate::value::has_unpaired_surrogates(key)
+            || crate::value::has_unpaired_surrogates(container)
+            || matches!(key, Value::Array(a) if a.iter().any(crate::value::has_unpaired_surrogates))
+        {
+            if comparison_string_like(container) {
+                return Ok(contains_utf16(
+                    &comparison_utf16(container),
+                    &comparison_utf16(key),
+                ));
+            }
+            if container.is_object() && !is_undefined_value(container) {
+                // Ordinary object keys are valid Unicode and cannot contain unpaired surrogates.
+                return Ok(false);
+            }
+        }
+    }
     if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
         let k = crate::value::normalize_surrogate_compare(key);
         let c = crate::value::normalize_surrogate_compare(container);

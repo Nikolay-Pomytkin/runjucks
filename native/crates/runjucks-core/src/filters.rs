@@ -189,7 +189,7 @@ fn push_escaped_html_raw(out: &mut String, s: &str) {
 /// Escapes a string for safe insertion into HTML text.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    push_escaped_html(&mut out, s);
+    push_escaped_html_raw(&mut out, s);
     out
 }
 

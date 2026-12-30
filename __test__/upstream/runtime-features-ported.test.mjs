@@ -610,4 +610,39 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('surrogate comparisons and membership distinguish genuine private-use characters', async () => {
+    for (const icon of ['\uE03D', '\uE400', '\u0001', 'x']) {
+      for (const expr of [
+        'c == icon',
+        'icon == c',
+        'c != icon',
+        'c < icon',
+        'c > icon',
+        'c <= icon',
+        'c >= icon',
+        'c == c',
+        'c < \'😀\'',
+        '\'😀\' > c',
+        'c in icon',
+        'icon in c',
+        'c in [icon]',
+        'c in [c]',
+        'icon in [c]',
+        'c in \'😀\'',
+        'c in obj',
+        'x == c',
+        'c in x',
+        'x in \'😀\'',
+        'c == 1',
+        'c == none',
+        'c == [icon]',
+      ]) {
+        await assertSame(
+          '{% set x %}{{ icon }}{% endset %}{% for c in \'😀\' %}{{ ' + expr + ' }}|{% endfor %}',
+          { icon, obj: { [icon]: 1 } },
+        )
+      }
+    }
+  })
+
 })
