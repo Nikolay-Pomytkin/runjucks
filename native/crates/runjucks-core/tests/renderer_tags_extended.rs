@@ -36,7 +36,7 @@ fn switch_matches_first_case() {
 }
 
 #[test]
-fn for_loop_object_sorted_keys_kv() {
+fn for_loop_object_insertion_order_kv() {
     let env = Environment::default();
     let out = env
         .render_string(
@@ -44,7 +44,7 @@ fn for_loop_object_sorted_keys_kv() {
             json!({ "o": { "b": 2, "a": 1 } }),
         )
         .unwrap();
-    assert_eq!(out, "a=1;b=2;");
+    assert_eq!(out, "b=2;a=1;");
 }
 
 #[test]

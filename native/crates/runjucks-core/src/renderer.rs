@@ -453,9 +453,12 @@ impl CtxStack {
     }
 
     pub fn set(&mut self, name: &str, value: Value) {
+        self.set_binding(name, Binding::Owned(Arc::new(value)));
+    }
+
+    pub(crate) fn set_binding(&mut self, name: &str, binding: Binding) {
         if let Some(&iso) = self.isolated_write_frames.last() {
             if self.loop_stack.is_empty() || name != "loop" {
-                let binding = Binding::Owned(Arc::new(value));
                 if let Some(idx) = (iso..self.frames.len())
                     .rev()
                     .find(|&idx| self.frames[idx].contains_key(name))
@@ -487,7 +490,6 @@ impl CtxStack {
         }
         if !self.loop_stack.is_empty() && name == "loop" {
             if let Some(&lf) = self.loop_stack.last() {
-                let binding = Binding::Owned(Arc::new(value));
                 if let Some(idx) = (lf.frame_depth..self.frames.len())
                     .rev()
                     .find(|&idx| self.frames[idx].contains_key(name))
@@ -505,18 +507,23 @@ impl CtxStack {
             .rev()
             .find(|&idx| self.frames[idx].contains_key(name))
         {
-            Arc::make_mut(&mut self.frames[idx])
-                .insert(name.to_string(), Binding::Owned(Arc::new(value)));
+            Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
             self.bump_revision();
             return;
         }
-        if self.frames.is_empty() || self.root_contains(name) {
-            self.set_root(name, value);
+        if self.frames.is_empty() {
+            self.frames.push(Arc::new(AHashMap::with_capacity(4)));
+            Arc::make_mut(&mut self.frames[0]).insert(name.to_string(), binding);
+            self.bump_revision();
+            return;
+        }
+        if self.root_contains(name) {
+            self.set_root(name, binding.as_value().clone());
             self.bump_revision();
             return;
         }
         if let Some(inner) = self.frames.last_mut() {
-            Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
+            Arc::make_mut(inner).insert(name.to_string(), binding);
             self.bump_revision();
         }
     }
@@ -1543,9 +1550,24 @@ fn render_node_into(
         } => {
             state.note_set_export(stack, targets);
             if let Some(expr) = value {
-                let v = eval_to_value(env, state, expr, stack)?;
+                let shared_binding = if let Expr::Variable(src) = expr {
+                    if !state.macro_namespaces.contains_key(src)
+                        && !state.macro_namespace_values.contains_key(src)
+                        && !(src == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some())
+                    {
+                        stack.get_binding(src)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let binding = match shared_binding {
+                    Some(b) => b,
+                    None => Binding::Owned(Arc::new(eval_to_value(env, state, expr, stack)?)),
+                };
                 for t in targets {
-                    stack.set(t, v.clone());
+                    stack.set_binding(t, binding.clone());
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -2404,17 +2426,25 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-                    keys.sort_unstable();
-                    let len = keys.len();
+                    let len = obj.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
-                    for (i, k) in keys.into_iter().enumerate() {
-                        stack.set_loop_index(i);
-                        let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                        stack.set_local(&names[0], Value::String(k.to_string()));
-                        stack.set_local(&names[1], v);
-                        render_children_into(env, state, body, stack, out)?;
+                    if !crate::render_common::object_has_js_array_index_key(obj) {
+                        for (i, (k, v)) in obj.iter().enumerate() {
+                            stack.set_loop_index(i);
+                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[1], v.clone());
+                            render_children_into(env, state, body, stack, out)?;
+                        }
+                    } else {
+                        let keys = crate::render_common::js_ordered_object_keys(obj);
+                        for (i, k) in keys.into_iter().enumerate() {
+                            stack.set_loop_index(i);
+                            let v = obj.get(k).cloned().unwrap_or(Value::Null);
+                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[1], v);
+                            render_children_into(env, state, body, stack, out)?;
+                        }
                     }
                     stack.pop_loop_frame();
                 }
@@ -3449,7 +3479,7 @@ where
 {
     let a = match left {
         Expr::Literal(v) => Cow::Borrowed(v),
-        Expr::Variable(_) | Expr::GetAttr { .. } => {
+        Expr::Variable(_) | Expr::GetAttr { .. } | Expr::GetItem { .. } => {
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
                 state.macro_namespaces.contains_key(root_name)
                     || state.macro_namespace_values.contains_key(root_name)
@@ -3463,7 +3493,7 @@ where
     };
     let b = match right {
         Expr::Literal(v) => Cow::Borrowed(v),
-        Expr::Variable(_) | Expr::GetAttr { .. } => {
+        Expr::Variable(_) | Expr::GetAttr { .. } | Expr::GetItem { .. } => {
             if let Some(v) =
                 resolve_plain_value_or_attr_chain_ref(env, stack, right, |root_name| {
                     state.macro_namespaces.contains_key(root_name)
@@ -3596,9 +3626,63 @@ fn eval_to_value(
                 }
                 eval_to_value(env, state, right, stack)
             }
-            BinOp::In => eval_binary_pair(env, state, stack, left, right, |k, c| {
-                Ok(Value::Bool(eval_in(k, c)?))
-            }),
+            BinOp::In => {
+                if let Expr::List(elems) = right.as_ref() {
+                    let key_owned = match resolve_plain_value_or_attr_chain_ref(
+                        env,
+                        stack,
+                        left,
+                        |root_name| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        },
+                    )? {
+                        Some(_) => None,
+                        None => Some(eval_to_value(env, state, left, stack)?),
+                    };
+                    let mut found = false;
+                    for elem_expr in elems {
+                        let skip_root = |root_name: &str| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        };
+                        if let Some(elem_cow) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, elem_expr, skip_root)?
+                        {
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
+                                {
+                                    found = crate::render_common::js_in_array_eq(
+                                        elem_cow.as_ref(),
+                                        key_cow.as_ref(),
+                                    );
+                                }
+                            }
+                        } else {
+                            let ev = eval_to_value(env, state, elem_expr, stack)?;
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(&ev, kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    })?
+                                {
+                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Bool(found));
+                }
+                eval_binary_pair(env, state, stack, left, right, |k, c| {
+                    Ok(Value::Bool(eval_in(k, c)?))
+                })
+            }
             BinOp::Is => {
                 let (test_name, arg_exprs) = is_test_parts(right).ok_or_else(|| {
                     RunjucksError::new("`is` test must be an identifier, call, string, or null")

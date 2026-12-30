@@ -152,7 +152,7 @@
     },
     "expected": "",
     "compareWithNunjucks": false,
-    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags \u2192 Partial."
+    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags → Partial."
   },
   {
     "id": "tag_extends_layout_map",
@@ -1422,6 +1422,56 @@
     "template": "{% set a=9 %}{% macro n() %}{{a}}{% endmacro %}{% macro m(a=3,b=n()) %}{{b}}{% endmacro %}{{m()}}|{% macro q(x, y=x) %}{{y}}{% endmacro %}{% macro r(a=3,b=q(a)) %}{{b}}{% endmacro %}{{r()}}",
     "context": {},
     "expected": "9|3"
+  },
+  {
+    "id": "fix_object_insertion_order_for_loop",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% for k, v in obj %}{{ k }}={{ v }},{% endfor %}|{% for k, v in { z: 9, m: 5, a: 1 } %}{{ k }}={{ v }},{% endfor %}",
+    "context": {
+      "obj": {
+        "b": 1,
+        "a": 2,
+        "c": 3
+      }
+    },
+    "expected": "b=1,a=2,c=3,|z=9,m=5,a=1,"
+  },
+  {
+    "id": "fix_set_block_trim_tags",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set a -%}  hi  {%- endset %}[{{ a }}]|{% set b %}  hi  {%- endset %}[{{ b }}]|{% set c -%}  hi  {% endset %}[{{ c }}]|{% set d %}  hi  {% endset %}[{{ d }}]|before  {%- set e -%}  hi  {%- endset -%}  after[{{ e }}]|{% set f = 'x' -%}  after[{{ f }}]",
+    "context": {},
+    "expected": "[  hi]|[  hi]|[  hi  ]|[  hi  ]|beforeafter[  hi]|after[x]"
+  },
+  {
+    "id": "fix_set_block_trim_multiline",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set a -%}\n  hi\n{%- endset %}[{{ a }}]",
+    "context": {},
+    "expected": "[\n  hi]"
+  },
+  {
+    "id": "fix_object_integer_index_key_order",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% for k, v in {'10': 'c', '2': 'b', '1': 'a', 'z': 0, '01': 'lead', '-1': 'neg'} %}{{ k }}={{ v }},{% endfor %}|{{ {'2': 'b', '1': 'a', 'z': 0} | dump }}|{{ {'2': 'b', '1': 'a', 'z': 0} | list | dump }}|{{ {'2': 'b', '1': 'a', 'z': 0} | urlencode }}",
+    "context": {},
+    "expected": "1=a,2=b,10=c,z=0,01=lead,-1=neg,|{&quot;1&quot;:&quot;a&quot;,&quot;2&quot;:&quot;b&quot;,&quot;z&quot;:0}|[{&quot;key&quot;:&quot;1&quot;,&quot;value&quot;:&quot;a&quot;},{&quot;key&quot;:&quot;2&quot;,&quot;value&quot;:&quot;b&quot;},{&quot;key&quot;:&quot;z&quot;,&quot;value&quot;:0}]|1=a&amp;2=b&amp;z=0"
+  },
+  {
+    "id": "fix_in_operator_shared_reference_identity",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set x = {a: 1} %}{% set y = x %}{{ x in [x] }}|{{ x not in [x] }}|{{ y in [x] }}|{% set s = 'a' | safe %}{{ s in [s] }}|{% set n = 0/0 %}{{ n in [n] }}|{% for item in items %}{{ item in items }},{% endfor %}|{{ items[0] in items }}",
+    "context": {
+      "items": [
+        {
+          "a": 1
+        },
+        [
+          2
+        ]
+      ]
+    },
+    "expected": "true|false|true|true|false|true,true,|true"
   },
   {
     "id": "scope_macro_alias_call",
