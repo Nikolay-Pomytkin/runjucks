@@ -2695,7 +2695,7 @@ fn eval_for_output_into(
                                     let _ =
                                         write!(out, "{}", len.saturating_sub(1).saturating_sub(i));
                                 }
-                                // Unknown \`loop\` attributes are \`undefined\` in Nunjucks.
+                                // Unknown `loop` attributes are `undefined` in Nunjucks.
                                 _ => {
                                     crate::render_common::check_output_defined(env, &undefined_value())?
                                 }
@@ -4567,6 +4567,9 @@ pub(crate) struct SavedModuleExec {
     block_depth: usize,
     block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
     block_chain_owners: Option<HashMap<String, Vec<String>>>,
+    /// Parent-frame names copied into a `with context` module for initialization reads, with
+    /// the root value each one shadowed (`None` if it had none).
+    parent_frame_reads: HashMap<String, Option<Value>>,
 }
 
 pub(crate) fn begin_module_execution(
@@ -4584,9 +4587,28 @@ pub(crate) fn begin_module_execution(
         // overrides, even when the import runs inside an inherited block.
         block_chains: state.block_chains.take(),
         block_chain_owners: state.block_chain_owners.take(),
+        parent_frame_reads: HashMap::new(),
     };
+    let mut saved = saved;
     let root = if matches!(with_context, Some(true)) {
-        context_snapshot_for_import(stack)
+        let mut root = context_snapshot_for_import(stack);
+        // Module initialization can also read the importer's current loop, macro, and block
+        // frames (Nunjucks passes the parent frame to `getExported`). These reads are removed
+        // again before the module scope is captured for its macros.
+        let start = usize::from(stack.top_level_frame);
+        for frame in stack.frames.iter().skip(start) {
+            for (k, v) in frame.as_ref() {
+                if k == "loop" {
+                    continue;
+                }
+                saved
+                    .parent_frame_reads
+                    .entry(k.clone())
+                    .or_insert_with(|| root.get(k).cloned());
+                root.insert(k.clone(), v.as_value().clone());
+            }
+        }
+        root
     } else {
         Map::new()
     };
@@ -4614,9 +4636,24 @@ pub(crate) fn finish_module_execution(
     state.block_chains = saved.block_chains;
     state.block_chain_owners = saved.block_chain_owners;
     let mut exports = Map::new();
-    for name in exports_set {
-        if let Some(v) = values.get(&name) {
-            exports.insert(name, v.clone());
+    for name in exports_set.iter() {
+        if let Some(v) = values.get(name) {
+            exports.insert(name.clone(), v.clone());
+        }
+    }
+    // Drop parent-frame reads the module did not assign, restoring any root value they shadowed.
+    let mut values = values;
+    for (name, previous) in saved.parent_frame_reads {
+        if exports_set.contains(&name) {
+            continue;
+        }
+        match previous {
+            Some(v) => {
+                values.insert(name, v);
+            }
+            None => {
+                values.remove(&name);
+            }
         }
     }
     (
@@ -4719,7 +4756,18 @@ pub(crate) fn bind_import_alias(
 ) {
     // Imports declare the alias in the current frame (like Nunjucks `scope.setVariable`),
     // so an import inside a loop does not overwrite an outer variable of the same name.
-    stack.set_local(alias, value);
+    // Directly inside a `{% block %}`, Nunjucks block frames write through to the root context,
+    // so the alias stays available after the block ends.
+    let block_only = stack
+        .isolated_write_frames
+        .last()
+        .is_some_and(|&iso| iso + 1 == stack.frames.len())
+        && stack.loop_stack.is_empty();
+    if block_only {
+        stack.set_root_binding(alias, value);
+    } else {
+        stack.set_local(alias, value);
+    }
 }
 
 /// Enters an imported macro's module scope.

@@ -1022,9 +1022,60 @@ fn with_context_import_keeps_caller_macro_scope_sync() {
     );
 }
 
+#[test]
+fn with_context_import_reads_parent_frames_sync() {
+    let lib = [("lib.njk", "{% set x = i %}{% macro m() %}M{{ x }}|{{ i }}{% endmacro %}{{ i }}")];
+    assert_eq!(
+        render_with_templates(&lib, "{% for i in ['LOOP'] %}{% import 'lib.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}", json!({})),
+        "LOOP|MLOOP|"
+    );
+    let libb = [("libb.njk", "{% set x = q %}{% macro m() %}{{ x }}|{{ q }}{% endmacro %}")];
+    assert_eq!(
+        render_with_templates(&libb, "{% block b %}{% set q = 'Q' %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endblock %}|{% macro outer(q) %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endmacro %}{{ outer('P') }}", json!({})),
+        "Q|Q||P|P|"
+    );
+    assert_eq!(
+        render_with_templates(&libb, "{% set q='ROOT' %}{% for q in ['LOOP'] %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}", json!({})),
+        "LOOP|LOOP|ROOT"
+    );
+    assert_eq!(
+        render_with_templates(&[("liba.njk", "{% set i = 'MOD' %}{% set x = i %}{% macro m() %}{{ i }}|{{ x }}{% endmacro %}")], "{% for i in ['LOOP'] %}{% import 'liba.njk' as l with context %}{{ l.m() }}|{{ l.i }}|{{ l.x }}{% endfor %}", json!({})),
+        "MOD|MOD|MOD|MOD"
+    );
+}
+
+#[test]
+fn block_level_import_alias_survives_block_sync() {
+    let libm = [("libm.njk", "{% macro m() %}M{% endmacro %}")];
+    assert_eq!(
+        render_with_templates(&libm, "{% block b %}{% import 'libm.njk' as l %}{% endblock %}{{ l.m() }}", json!({})),
+        "M"
+    );
+    assert_eq!(
+        render_named(&[("libm.njk", "{% macro m() %}M{% endmacro %}"), ("base.njk", "{% block b %}{% endblock %}{{ l.m() }}"), ("main_ext.njk", "{% extends 'base.njk' %}{% block b %}{% import 'libm.njk' as l %}{% endblock %}")], "main_ext.njk"),
+        "M"
+    );
+    // Imports inside a loop that sits in a block stay loop-local.
+    assert_eq!(
+        render_with_templates(&libm, "{% block b %}{% for i in [1] %}{% import 'libm.njk' as l %}{% endfor %}{% endblock %}{{ l is defined }}", json!({})),
+        "false"
+    );
+}
+
 #[cfg(feature = "async")]
 mod async_codex_order_followups {
     use super::*;
+
+    async fn render_named_async(templates: &[(&str, &str)], name: &str) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_template_async(name, json!({}))
+            .await
+            .unwrap()
+    }
 
     async fn render_async(templates: &[(&str, &str)], src: &str) -> String {
         let mut m = HashMap::new();
@@ -1070,6 +1121,36 @@ mod async_codex_order_followups {
             )
             .await,
             "MAIN"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_context_import_reads_parent_frames_async() {
+        let lib = [("lib.njk", "{% set x = i %}{% macro m() %}M{{ x }}|{{ i }}{% endmacro %}{{ i }}")];
+        assert_eq!(
+            render_async(&lib, "{% for i in ['LOOP'] %}{% import 'lib.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}").await,
+            "LOOP|MLOOP|"
+        );
+        let libb = [("libb.njk", "{% set x = q %}{% macro m() %}{{ x }}|{{ q }}{% endmacro %}")];
+        assert_eq!(
+            render_async(&libb, "{% block b %}{% set q = 'Q' %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endblock %}|{% macro outer(q) %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endmacro %}{{ outer('P') }}").await,
+            "Q|Q||P|P|"
+        );
+        assert_eq!(
+            render_async(&libb, "{% set q='ROOT' %}{% for q in ['LOOP'] %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}").await,
+            "LOOP|LOOP|ROOT"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_level_import_alias_survives_block_async() {
+        assert_eq!(
+            render_async(&[("libm.njk", "{% macro m() %}M{% endmacro %}")], "{% block b %}{% import 'libm.njk' as l %}{% endblock %}{{ l.m() }}").await,
+            "M"
+        );
+        assert_eq!(
+            render_named_async(&[("libm.njk", "{% macro m() %}M{% endmacro %}"), ("base.njk", "{% block b %}{% endblock %}{{ l.m() }}"), ("main_ext.njk", "{% extends 'base.njk' %}{% block b %}{% import 'libm.njk' as l %}{% endblock %}")], "main_ext.njk").await,
+            "M"
         );
     }
 }

@@ -1938,5 +1938,78 @@
       }
     },
     "expected": "MAIN"
+  },
+  {
+    "id": "scope_with_context_import_reads_loop_var",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% for i in ['LOOP'] %}{% import 'lib.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = i %}{% macro m() %}M{{ x }}|{{ i }}{% endmacro %}{{ i }}"
+      }
+    },
+    "expected": "LOOP|MLOOP|"
+  },
+  {
+    "id": "scope_with_context_import_reads_block_and_macro_locals",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% block b %}{% set q = 'Q' %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endblock %}|{% macro outer(q) %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endmacro %}{{ outer('P') }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libb.njk": "{% set x = q %}{% macro m() %}{{ x }}|{{ q }}{% endmacro %}"
+      }
+    },
+    "expected": "Q|Q||P|P|"
+  },
+  {
+    "id": "scope_with_context_import_restores_root_shadowed_by_loop",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set q='ROOT' %}{% for q in ['LOOP'] %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libb.njk": "{% set x = q %}{% macro m() %}{{ x }}|{{ q }}{% endmacro %}"
+      }
+    },
+    "expected": "LOOP|LOOP|ROOT"
+  },
+  {
+    "id": "scope_with_context_import_keeps_module_assignment_over_parent_frame",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% for i in ['LOOP'] %}{% import 'liba.njk' as l with context %}{{ l.m() }}|{{ l.i }}|{{ l.x }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "liba.njk": "{% set i = 'MOD' %}{% set x = i %}{% macro m() %}{{ i }}|{{ x }}{% endmacro %}"
+      }
+    },
+    "expected": "MOD|MOD|MOD|MOD"
+  },
+  {
+    "id": "scope_block_level_import_alias_survives_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% block b %}{% import 'libm.njk' as l %}{% endblock %}{{ l.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libm.njk": "{% macro m() %}M{% endmacro %}{% set v = 'V' %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_inherited_block_import_alias_survives_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% extends 'base.njk' %}{% block b %}{% import 'libm.njk' as l %}{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libm.njk": "{% macro m() %}M{% endmacro %}",
+        "base.njk": "{% block b %}{% endblock %}{{ l.m() }}"
+      }
+    },
+    "expected": "M"
   }
 ]

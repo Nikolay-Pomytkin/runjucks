@@ -357,6 +357,12 @@
     "scope_module_macros_inside_containers",
     "scope_nested_macro_definition_shadows_outer",
     "scope_indirect_macro_callee_before_arguments",
-    "scope_with_context_import_keeps_caller_macro_scope"
+    "scope_with_context_import_keeps_caller_macro_scope",
+    "scope_with_context_import_reads_loop_var",
+    "scope_with_context_import_reads_block_and_macro_locals",
+    "scope_with_context_import_restores_root_shadowed_by_loop",
+    "scope_with_context_import_keeps_module_assignment_over_parent_frame",
+    "scope_block_level_import_alias_survives_block",
+    "scope_inherited_block_import_alias_survives_block"
   ]
 }
