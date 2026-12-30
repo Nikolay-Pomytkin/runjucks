@@ -15,7 +15,7 @@ use crate::value::{
     is_marked_safe, is_undefined_value, undefined_value,
 };
 use crate::{lexer, parser, renderer};
-use ahash::AHasher;
+use ahash::{AHashMap, AHasher};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,25 @@ struct ParseSignature {
     tags: Option<Tags>,
     extension_tag_keys: Vec<String>,
     extension_closing_names: Vec<String>,
+}
+
+impl ParseSignature {
+    #[inline]
+    fn matches_env(&self, env: &Environment) -> bool {
+        self.trim_blocks == env.trim_blocks
+            && self.lstrip_blocks == env.lstrip_blocks
+            && self.tags == env.tags
+            && self.extension_tag_keys.len() == env.extension_tags.len()
+            && self.extension_closing_names.len() == env.extension_closing_tag_names.len()
+            && self
+                .extension_tag_keys
+                .iter()
+                .all(|k| env.extension_tags.contains_key(k))
+            && self
+                .extension_closing_names
+                .iter()
+                .all(|k| env.extension_closing_tag_names.contains(k))
+    }
 }
 
 struct CachedParse {
@@ -154,8 +173,8 @@ pub struct Environment {
     pub(crate) custom_extensions: HashMap<String, CustomExtensionHandler>,
     /// Extension name → per-extension autoescape flag. Missing entries mean `true` (Nunjucks default).
     pub(crate) extension_autoescape: HashMap<String, bool>,
-    inline_parse_cache: Arc<Mutex<HashMap<u64, CachedParse>>>,
-    named_parse_cache: Arc<Mutex<HashMap<String, CachedParse>>>,
+    inline_parse_cache: Arc<Mutex<AHashMap<u64, CachedParse>>>,
+    named_parse_cache: Arc<Mutex<AHashMap<String, CachedParse>>>,
     #[cfg(feature = "async")]
     pub(crate) async_custom_filters: HashMap<String, AsyncCustomFilter>,
     #[cfg(feature = "async")]
@@ -306,8 +325,8 @@ impl Default for Environment {
             extension_closing_tag_names: HashSet::new(),
             custom_extensions: HashMap::new(),
             extension_autoescape: HashMap::new(),
-            inline_parse_cache: Arc::new(Mutex::new(HashMap::new())),
-            named_parse_cache: Arc::new(Mutex::new(HashMap::new())),
+            inline_parse_cache: Arc::new(Mutex::new(AHashMap::new())),
+            named_parse_cache: Arc::new(Mutex::new(AHashMap::new())),
             #[cfg(feature = "async")]
             async_custom_filters: HashMap::new(),
             #[cfg(feature = "async")]
@@ -340,18 +359,31 @@ impl Environment {
         )
     }
 
+    /// If `ast` is a pure static template (empty or a single `Node::Text`), returns its literal text.
+    #[inline]
+    pub fn static_template_text(ast: &Node) -> Option<&str> {
+        match ast {
+            Node::Root(nodes) if nodes.is_empty() => Some(""),
+            Node::Root(nodes) if nodes.len() == 1 => match &nodes[0] {
+                Node::Text(s) => Some(s.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Parses template source using the inline parse cache (hash of source + parse signature).
     pub fn parse_or_cached_inline(&self, src: &str) -> Result<Arc<Node>> {
-        let sig = self.current_parse_signature();
         let key = hash_source(src);
         {
             let cache = self.inline_parse_cache.lock().unwrap();
             if let Some(c) = cache.get(&key) {
-                if c.sig == sig && c.source.as_deref() == Some(src) {
+                if c.sig.matches_env(self) && c.source.as_deref() == Some(src) {
                     return Ok(Arc::clone(&c.ast));
                 }
             }
         }
+        let sig = self.current_parse_signature();
         let node = self.parse_source_to_ast(src)?;
         let arc = Arc::new(node);
         let mut cache = self.inline_parse_cache.lock().unwrap();
@@ -365,6 +397,15 @@ impl Environment {
             },
         );
         Ok(arc)
+    }
+
+    /// Loads and parses a named template using the configured loader and named parse cache.
+    pub fn load_named_ast(&self, name: &str) -> Result<Arc<Node>> {
+        let loader = self
+            .loader
+            .as_ref()
+            .ok_or_else(|| RunjucksError::new("no template loader configured"))?;
+        self.load_and_parse_named(name, loader.as_ref())
     }
 
     /// Loads a template by name and returns a parsed AST, using the named parse cache when the loader supplies a [`TemplateLoader::cache_key`].
@@ -383,17 +424,17 @@ impl Environment {
         loader: &(dyn TemplateLoader + Send + Sync),
     ) -> Result<Arc<Node>> {
         if loader.cache_keys_are_stable() {
-            let sig = self.current_parse_signature();
             let loader_id = loader_identity(loader);
             if let Some(key) = loader.cache_key_cow(name) {
                 let cache = self.named_parse_cache.lock().unwrap();
                 if let Some(c) = cache.get(key.as_ref()) {
-                    if c.sig == sig && c.loader_id == Some(loader_id) {
+                    if c.loader_id == Some(loader_id) && c.sig.matches_env(self) {
                         return Ok(Arc::clone(&c.ast));
                     }
                 }
                 drop(cache);
                 let src = loader.load(name)?;
+                let sig = self.current_parse_signature();
                 let key_after_load = loader.cache_key_cow(name).map(Cow::into_owned);
                 return self.parse_with_named_cache_precomputed(
                     key_after_load,
@@ -470,6 +511,9 @@ impl Environment {
 
     /// Renders a parsed AST without lexing/parsing (caller must use the same environment configuration as when the AST was produced).
     pub fn render_parsed(&self, ast: &Node, context: Value) -> Result<String> {
+        if let Some(text) = Self::static_template_text(ast) {
+            return Ok(text.to_owned());
+        }
         let root = match context {
             Value::Object(m) => m,
             _ => Map::new(),
@@ -780,25 +824,33 @@ impl Environment {
     /// Renders a named template using the configured [`TemplateLoader`].
     ///
     /// Supports `{% extends %}`, `{% include %}`, `{% import %}`, `{% from %}`, and `{% macro %}` across files.
-    pub fn render_template(&self, name: &str, context: Value) -> Result<String> {
+    /// Renders a pre-loaded named template AST using the configured [`TemplateLoader`].
+    pub fn render_loaded_template(&self, name: &str, ast: &Node, context: Value) -> Result<String> {
+        if let Some(text) = Self::static_template_text(ast) {
+            return Ok(text.to_owned());
+        }
         let loader = self
             .loader
             .as_ref()
             .ok_or_else(|| RunjucksError::new("no template loader configured"))?;
-        let ast = self.load_and_parse_named(name, loader.as_ref())?;
         let root = match context {
             Value::Object(m) => m,
             _ => Map::new(),
         };
         let mut stack = renderer::CtxStack::from_root(root);
         let mut state = renderer::RenderState::new(Some(loader.as_ref()), self.random_seed);
-        state.push_template(name)?;
+        state.set_root_template(name);
         state.note_loaded_template(name);
-        let out = renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())
-            .and_then(|()| renderer::render_entry(self, &mut state, ast.as_ref(), &mut stack))
+        let out = renderer::scan_literal_extends_graph(self, &mut state, ast, loader.as_ref())
+            .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
             .map_err(|e| with_render_template_name(&state.stack, name, e));
-        state.pop_template();
+        state.clear_root_template();
         out
+    }
+
+    pub fn render_template(&self, name: &str, context: Value) -> Result<String> {
+        let ast = self.load_named_ast(name)?;
+        self.render_loaded_template(name, ast.as_ref(), context)
     }
 
     /// Registers an async filter. Called as `(input, args…) → Promise<Value>`.

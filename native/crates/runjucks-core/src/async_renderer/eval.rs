@@ -881,7 +881,7 @@ async fn eval_to_value_inner(
                 }
                 crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
-            crate::filters::apply_builtin(env, &mut state.rng, name, &input_v, &arg_vals)
+            crate::filters::apply_builtin(env, state.rng(), name, &input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
