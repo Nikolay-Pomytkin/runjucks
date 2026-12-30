@@ -335,16 +335,34 @@ fn store_index(state: &mut RenderState<'_>, v: &Value, index: usize) {
     }
 }
 
+fn regex_utf16(v: &Value) -> Vec<u16> {
+    if let Value::Array(items) = v {
+        let mut out = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(b',' as u16);
+            }
+            if !item.is_null() && !crate::value::is_undefined_value(item) {
+                out.extend(regex_utf16(item));
+            }
+        }
+        out
+    } else {
+        crate::value::filter_utf16(v)
+    }
+}
+
 pub(crate) fn test_value(state: &mut RenderState<'_>, v: &Value, args: &[Value]) -> Result<Value> {
     let (pattern, flags) = crate::value::regexp_pattern_flags(v)
         .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
     let re = compiled(&pattern, &flags)?;
-    let s = args
-        .first()
-        .map(crate::value::js_to_string)
-        .unwrap_or_else(|| "undefined".to_string());
+    let text = match args.first() {
+        Some(v) if crate::value::carries_surrogates(v) => regex_utf16(v),
+        Some(v) => utf16(&crate::value::js_to_string(v)),
+        None => utf16("undefined"),
+    };
     let mut index = take_index(state, v);
-    let matched = re.exec(&utf16(&s), &mut index).is_some();
+    let matched = re.exec(&text, &mut index).is_some();
     store_index(state, v, index);
     Ok(Value::Bool(matched))
 }
@@ -379,6 +397,11 @@ pub(crate) fn replace_value(
         let re = compiled(&pattern, &flags)?;
         let hay = match input {
             Value::String(s) => s.clone(),
+            _ if crate::value::encoded_output_of(input).is_some()
+                || crate::value::surrogate_unit_of(input).is_some() =>
+            {
+                crate::value::decoded_surrogate_string(input).unwrap_or_default()
+            }
             _ if crate::value::is_marked_safe(input) => {
                 crate::value::value_to_string_raw(input).into_owned()
             }
@@ -390,7 +413,15 @@ pub(crate) fn replace_value(
         };
         let replacement = args
             .get(1)
-            .map(crate::value::js_to_string)
+            .map(|v| {
+                if crate::value::encoded_output_of(v).is_some()
+                    || crate::value::surrogate_unit_of(v).is_some()
+                {
+                    crate::value::decoded_surrogate_string(v).unwrap_or_default()
+                } else {
+                    crate::value::js_to_string(v)
+                }
+            })
             .unwrap_or_else(|| "undefined".to_string());
         let mut index = state.as_deref().map(|s| take_index(s, from)).unwrap_or(0);
         let out = re.replace(&hay, &replacement, &mut index);

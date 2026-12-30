@@ -704,6 +704,88 @@ impl Environment {
         value: &Value,
         arg_vals: &[Value],
     ) -> Result<bool> {
+        use serde_json::Value;
+        fn internal(v: &Value) -> bool {
+            crate::value::encoded_output_of(v).is_some()
+                || crate::value::surrogate_unit_of(v).is_some()
+        }
+        fn normalize(v: &Value) -> Value {
+            if internal(v) {
+                let decoded = crate::value::decoded_surrogate_string(v).unwrap_or_default();
+                if is_marked_safe(v) {
+                    crate::value::mark_safe(decoded)
+                } else {
+                    Value::String(decoded)
+                }
+            } else {
+                v.clone()
+            }
+        }
+        let is_primitive = |v: &Value| {
+            v.is_string()
+                || crate::value::surrogate_unit_of(v).is_some()
+                || (crate::value::encoded_output_of(v).is_some() && !is_marked_safe(v))
+        };
+        let affected = internal(value) || arg_vals.iter().any(internal);
+        if !affected {
+            return self.apply_is_test_normalized(test_name, value, arg_vals);
+        }
+        match test_name {
+            "equalto" | "eq" | "sameas" => {
+                return Ok(match arg_vals.first() {
+                    Some(a) if is_primitive(value) || (is_primitive(a) && internal(a)) => {
+                        is_primitive(value)
+                            && is_primitive(a)
+                            && crate::value::filter_utf16(value) == crate::value::filter_utf16(a)
+                    }
+                    Some(a) => equalto_sameas_pair(&normalize(value), &normalize(a), false),
+                    None => false,
+                });
+            }
+            "ne" => {
+                return Ok(match arg_vals.first() {
+                    Some(a)
+                        if crate::value::has_unpaired_surrogates(value)
+                            || crate::value::has_unpaired_surrogates(a) =>
+                    {
+                        !(is_primitive(value)
+                            && is_primitive(a)
+                            && crate::value::filter_utf16(value) == crate::value::filter_utf16(a))
+                    }
+                    Some(a) => !crate::render_common::js_strict_eq(&normalize(value), &normalize(a)),
+                    None => !is_undefined_value(value),
+                });
+            }
+            _ => {}
+        }
+        if self.custom_tests.contains_key(test_name)
+            && !matches!(
+                test_name,
+                "null" | "none" | "undefined" | "escaped" | "falsy" | "truthy" | "number"
+                    | "string" | "lower" | "upper" | "callable" | "defined" | "odd" | "even"
+                    | "divisibleby" | "greaterthan" | "gt" | "lessthan" | "lt" | "ge" | "le"
+                    | "iterable" | "mapping"
+            )
+        {
+            let decoded = crate::value::decode_custom_filter_value(value.clone());
+            let args: Vec<Value> = arg_vals
+                .iter()
+                .cloned()
+                .map(crate::value::decode_custom_filter_value)
+                .collect();
+            return self.eval_user_is_test(test_name, &decoded, &args);
+        }
+        let value = normalize(value);
+        let args: Vec<Value> = arg_vals.iter().map(normalize).collect();
+        self.apply_is_test_normalized(test_name, &value, &args)
+    }
+
+    fn apply_is_test_normalized(
+        &self,
+        test_name: &str,
+        value: &serde_json::Value,
+        arg_vals: &[serde_json::Value],
+    ) -> Result<bool> {
         match test_name {
             "equalto" | "eq" | "sameas" => Ok(match arg_vals.first() {
                 Some(a) => equalto_sameas_pair(value, a, false),

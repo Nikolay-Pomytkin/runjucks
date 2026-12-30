@@ -756,4 +756,41 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('is tests and regexes treat encoded captures as strings', async () => {
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const pre = '{% set x %}{{ icon }}{% endset %}{% set y %}{{ icon }}{% endset %}'
+      for (const expr of [
+        'x is string',
+        'x is iterable',
+        'x is mapping',
+        'x is upper',
+        'x is lower',
+        'x is defined',
+        'x is equalto(icon)',
+        'icon is equalto(x)',
+        'x is equalto(y)',
+        'x is ne(icon)',
+        'x is ne(' + "'z'" + ')',
+        'x is gt(' + "'a'" + ')',
+        'x is lt(' + "'a'" + ')',
+        '[x, icon, 1]|select(' + "'string'" + ')|join(' + "'|'" + ')',
+        '[x]|reject(' + "'mapping'" + ')|length',
+      ]) {
+        await assertSame(pre + '{{ ' + expr + ' }}', { icon })
+      }
+      const pattern = '\\u' + icon.charCodeAt(0).toString(16).padStart(4, '0')
+      for (const expr of [
+        'r/' + pattern + '/.test(x)',
+        'r/^' + pattern + '$/.test([x])',
+        "'abc'|replace(r/b/, x)",
+        'x|replace(r/' + pattern + '/, ' + "'z'" + ')',
+      ]) {
+        await assertSame(pre + '{{ ' + expr + ' }}', { icon })
+      }
+    }
+    await assertSame(
+      "{% for c in '😀' %}{{ c is string }}:{{ c is equalto(c) }}:{{ r/\\uD83D/.test(c) }}|{{ c is equalto('\\uE03D') }};{% endfor %}",
+    )
+  })
+
 })
