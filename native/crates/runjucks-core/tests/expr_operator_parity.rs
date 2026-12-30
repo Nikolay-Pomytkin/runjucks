@@ -777,3 +777,121 @@ async fn module_snapshot_identity_parity_async() {
         assert_eq!(got, *expected, "{}", module);
     }
 }
+
+const SORTED_GROUPED_IDENTITY_CASES: &[(&str, &str)] = &[
+    (r###"{% set a={k:arr} %}{{ (a|dictsort)[0][1]==arr }}"###, r###"true"###),
+    (r###"{% set a={k:arr} %}{{ (a|dictsort)[0][1]==arr2 }}"###, r###"false"###),
+    (r###"{{ ({z:o,a:arr}|dictsort)[0][1]==arr }}|{{ ({z:o,a:arr}|dictsort(false,'value'))|length }}"###, r###"true|2"###),
+    (r###"{{ ({k:arr,k:o}|dictsort)[0][1]==o }}|{{ ({k:arr,k:o}|dictsort)[0][1]==arr }}"###, r###"true|false"###),
+    (r###"{% set a={k:arr} %}{% set p=a|dictsort %}{{ p[0][1]==arr }}"###, r###"true"###),
+    (r###"{% set a={k:arr,j:items} %}{% for pair in a|dictsort %}{{ pair[0] }}:{{ pair[1]==a[pair[0]] }};{% endfor %}"###, r###"j:true;k:true;"###),
+    (r###"{{ ({k:items}|dictsort)[0][1][0]==items[0] }}"###, r###"true"###),
+    (r###"{% set c=cycler(arr) %}{{ ({k:c.next()}|dictsort)[0][1]==arr }}"###, r###"true"###),
+    (r###"{% set data=[{k:1},{k:2}] %}{{ (data|groupby('k'))['1'][0]==data[0] }}"###, r###"true"###),
+    (r###"{% set data=[o,o2,o] %}{{ (data|groupby('k'))['1'][0]==o }}|{{ (data|groupby('k'))['1'][1]==o2 }}|{{ (data|groupby('k'))['1'][2]==o }}"###, r###"true|true|true"###),
+    (r###"{{ ([o,o2]|groupby('k'))[1][1]==o2 }}"###, r###"true"###),
+    (r###"{% set data=[o,o2] %}{% set g=data|groupby('k') %}{{ g[1][0]==o }}|{{ g[1][1]==o }}|{{ g[1][1]==o2 }}"###, r###"true|false|true"###),
+    (r###"{% set data=[arr,arr2] %}{{ (data|groupby)['1,2'][0]==arr }}|{{ (data|groupby)['1,2'][1]==arr }}"###, r###"true|false"###),
+    (r###"{% set data=[[{k:1}],[{k:1}]] %}{{ (data|groupby('0.k'))[1][0]==data[0] }}"###, r###"true"###),
+    (r###"{% set c=cycler(o,o2) %}{{ ([c.next(),c.next()]|groupby('k'))[1][0]==o }}"###, r###"true"###),
+    (r###"{{ (nested|dictsort)[0][1].x }}|{{ ({k:o}|dictsort(true,'key'))[0][1]==o }}"###, r###"1|true"###),
+];
+
+#[test]
+fn dictsort_groupby_identity_parity_sync() {
+    let env = Environment::default();
+    for (template, expected) in SORTED_GROUPED_IDENTITY_CASES {
+        assert_eq!(
+            env.render_string((*template).to_string(), context()).unwrap(),
+            *expected,
+            "{}",
+            template
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn dictsort_groupby_identity_parity_async() {
+    let env = Environment::default();
+    for (template, expected) in SORTED_GROUPED_IDENTITY_CASES {
+        assert_eq!(
+            env.render_string_async((*template).to_string(), context())
+                .await
+                .unwrap(),
+            *expected,
+            "{}",
+            template
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn interleaved_async_renders_isolate_identities() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        std::pin::Pin::new(future).poll(&mut cx)
+    }
+
+    let released = Arc::new(AtomicBool::new(false));
+    let mut env = Environment::default();
+    let release = released.clone();
+    env.add_async_filter(
+        "pause".to_string(),
+        Arc::new(move |input, _args| {
+            let input = input.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                std::future::poll_fn(|_| {
+                    if input == json!(1) && !release.load(Ordering::SeqCst) {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                Ok(input)
+            })
+        }),
+    );
+    let template = "{{ (arr) == (arr if id|pause else o) }}";
+    let mut first_ctx = context();
+    first_ctx["id"] = json!(1);
+    let mut second_ctx = context();
+    second_ctx["id"] = json!(2);
+
+    let mut first = Box::pin(env.render_string_async(template.to_string(), first_ctx.clone()));
+    assert!(poll_once(&mut first).is_pending());
+    // A cancelled independent render must not affect the suspended one.
+    let mut cancelled = Box::pin(env.render_string_async(template.to_string(), first_ctx.clone()));
+    assert!(poll_once(&mut cancelled).is_pending());
+    drop(cancelled);
+
+    assert_eq!(
+        env.render_string("{{ arr == arr2 }}".to_string(), context()).unwrap(),
+        "false"
+    );
+    let other = env
+        .render_string_async(
+            "{{ (arr if (id|pause) == 1 else o) == o }}|{{ arr == arr2 }}".to_string(),
+            second_ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other, "true|false");
+    assert_eq!(
+        env.render_string_async(template.to_string(), second_ctx)
+            .await
+            .unwrap(),
+        "true"
+    );
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(first.await.unwrap(), "true");
+}

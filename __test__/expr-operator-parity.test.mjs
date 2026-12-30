@@ -395,3 +395,64 @@ test('expression parity: array slices and random preserve element identities', a
     uninstallNj()
   }
 })
+
+test('expression parity: dictsort and groupby preserve retained member identities', async () => {
+  const cases = [
+  "{% set a={k:arr} %}{{ (a|dictsort)[0][1]==arr }}",
+  "{% set a={k:arr} %}{{ (a|dictsort)[0][1]==arr2 }}",
+  "{{ ({z:o,a:arr}|dictsort)[0][1]==arr }}|{{ ({z:o,a:arr}|dictsort(false,'value'))|length }}",
+  "{{ ({k:arr,k:o}|dictsort)[0][1]==o }}|{{ ({k:arr,k:o}|dictsort)[0][1]==arr }}",
+  "{% set a={k:arr} %}{% set p=a|dictsort %}{{ p[0][1]==arr }}",
+  "{% set a={k:arr,j:items} %}{% for pair in a|dictsort %}{{ pair[0] }}:{{ pair[1]==a[pair[0]] }};{% endfor %}",
+  "{{ ({k:items}|dictsort)[0][1][0]==items[0] }}",
+  "{% set c=cycler(arr) %}{{ ({k:c.next()}|dictsort)[0][1]==arr }}",
+  "{% set data=[{k:1},{k:2}] %}{{ (data|groupby('k'))['1'][0]==data[0] }}",
+  "{% set data=[o,o2,o] %}{{ (data|groupby('k'))['1'][0]==o }}|{{ (data|groupby('k'))['1'][1]==o2 }}|{{ (data|groupby('k'))['1'][2]==o }}",
+  "{{ ([o,o2]|groupby('k'))[1][1]==o2 }}",
+  "{% set data=[o,o2] %}{% set g=data|groupby('k') %}{{ g[1][0]==o }}|{{ g[1][1]==o }}|{{ g[1][1]==o2 }}",
+  "{% set data=[arr,arr2] %}{{ (data|groupby)['1,2'][0]==arr }}|{{ (data|groupby)['1,2'][1]==arr }}",
+  "{% set data=[[{k:1}],[{k:1}]] %}{{ (data|groupby('0.k'))[1][0]==data[0] }}",
+  "{% set c=cycler(o,o2) %}{{ ([c.next(),c.next()]|groupby('k'))[1][0]==o }}",
+  "{{ (nested|dictsort)[0][1].x }}|{{ ({k:o}|dictsort(true,'key'))[0][1]==o }}"
+];
+  const nj = new nunjucks.Environment(null, { autoescape: false })
+  const rj = new runjucks.Environment(null, { autoescape: false })
+  for (const template of cases) {
+    const expected = nj.renderString(template, context())
+    assert.equal(rj.renderString(template, context()), expected, 'sync: ' + template)
+    assert.equal(await rj.renderStringAsync(template, context()), expected, 'async: ' + template)
+  }
+})
+
+test('expression parity: interleaved async renders isolate identity records', async () => {
+  const template = '{{ (arr) == (arr if id|pause else o) }}|{{ (arr if (id == 1) else []) == arr }}'
+  const nj = new nunjucks.Environment(null, { autoescape: false })
+  nj.addFilter('pause', (value, cb) => cb(null, value), true)
+  const renderNj = ctx => new Promise((resolve, reject) => {
+    nj.renderString(template, ctx, (err, out) => err ? reject(err) : resolve(out))
+  })
+  const expected = await renderNj({ ...context(), id: 1 })
+  assert.equal(expected, 'true|true')
+
+  const rj = new runjucks.Environment(null, { autoescape: false })
+  let release
+  let notify
+  const gate = new Promise(resolve => { release = resolve })
+  const started = new Promise(resolve => { notify = resolve })
+  rj.addFilter('pause', async value => {
+    if (value === 1) {
+      notify()
+      await gate
+    }
+    return value
+  }, true)
+  const first = rj.renderStringAsync(template, { ...context(), id: 1 })
+  await started
+  try {
+    assert.equal(rj.renderString('{{ arr == arr2 }}', context()), 'false')
+    assert.equal(await rj.renderStringAsync(template, { ...context(), id: 2 }), await renderNj({ ...context(), id: 2 }))
+  } finally {
+    release()
+  }
+  assert.equal(await first, expected)
+})

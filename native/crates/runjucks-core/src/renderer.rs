@@ -1776,6 +1776,124 @@ pub fn render(
     render_entry(env, &mut state, root, ctx_stack)
 }
 
+#[cfg(feature = "async")]
+#[derive(Default)]
+struct RenderIdentityState {
+    obj_id_map: AHashMap<usize, ObjId>,
+    obj_id_depth: u32,
+    last_sort_order: Option<Vec<usize>>,
+    last_kept: Option<Vec<usize>>,
+    random_index: Option<usize>,
+    random_results: AHashMap<usize, ObjId>,
+    last_groupby: Option<HashMap<String, Vec<usize>>>,
+    groupby_results: AHashMap<usize, HashMap<String, Vec<usize>>>,
+    branch_taken: AHashMap<usize, bool>,
+    index_keys: AHashMap<usize, String>,
+    heap_ids: AHashMap<usize, ObjId>,
+    pending_cycler_id: Option<ObjId>,
+    expr_ids: AHashMap<usize, ObjId>,
+    result_meta: AHashMap<usize, ResultMeta>,
+    logical_members: AHashMap<(ObjId, String), ObjId>,
+}
+
+#[cfg(feature = "async")]
+impl RenderIdentityState {
+    fn swap(&mut self) {
+        let _ = OBJ_ID_MAP.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.obj_id_map));
+        let _ = OBJ_ID_DEPTH.try_with(|v| { let old = v.replace(self.obj_id_depth); self.obj_id_depth = old; });
+        let _ = LAST_SORT_ORDER.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_sort_order));
+        let _ = LAST_KEPT.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_kept));
+        let _ = RANDOM_INDEX.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.random_index));
+        let _ = RANDOM_RESULTS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.random_results));
+        let _ = LAST_GROUPBY.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.last_groupby));
+        let _ = GROUPBY_RESULTS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.groupby_results));
+        let _ = BRANCH_TAKEN.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.branch_taken));
+        let _ = INDEX_KEYS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.index_keys));
+        let _ = HEAP_IDS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.heap_ids));
+        let _ = PENDING_CYCLER_ID.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.pending_cycler_id));
+        let _ = EXPR_IDS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.expr_ids));
+        let _ = RESULT_META.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.result_meta));
+        let _ = LOGICAL_MEMBERS.try_with(|v| std::mem::swap(&mut *v.borrow_mut(), &mut self.logical_members));
+    }
+}
+
+#[cfg(feature = "async")]
+struct IdentityPollGuard<'a> {
+    state: &'a mut RenderIdentityState,
+}
+
+#[cfg(feature = "async")]
+impl Drop for IdentityPollGuard<'_> {
+    fn drop(&mut self) {
+        self.state.swap();
+    }
+}
+
+#[cfg(feature = "async")]
+#[derive(PartialEq, Eq)]
+enum IdentityFutureMode {
+    New,
+    Isolated,
+    Shared,
+}
+
+#[cfg(feature = "async")]
+struct IsolatedIdentityFuture<F> {
+    inner: Option<std::pin::Pin<Box<F>>>,
+    state: RenderIdentityState,
+    mode: IdentityFutureMode,
+}
+
+#[cfg(feature = "async")]
+impl<F: std::future::Future> std::future::Future for IsolatedIdentityFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = &mut *self;
+        if this.mode == IdentityFutureMode::New {
+            this.mode = if OBJ_ID_DEPTH.with(|d| d.get() == 0) {
+                IdentityFutureMode::Isolated
+            } else {
+                IdentityFutureMode::Shared
+            };
+        }
+        let inner = this.inner.as_mut().expect("render future must exist").as_mut();
+        if this.mode == IdentityFutureMode::Shared {
+            return inner.poll(cx);
+        }
+        this.state.swap();
+        let _guard = IdentityPollGuard { state: &mut this.state };
+        inner.poll(cx)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<F> Drop for IsolatedIdentityFuture<F> {
+    fn drop(&mut self) {
+        if self.mode == IdentityFutureMode::Isolated {
+            self.state.swap();
+            let _guard = IdentityPollGuard { state: &mut self.state };
+            drop(self.inner.take());
+        } else {
+            drop(self.inner.take());
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn isolate_async_identities<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    IsolatedIdentityFuture {
+        inner: Some(Box::pin(future)),
+        state: RenderIdentityState::default(),
+        mode: IdentityFutureMode::New,
+    }
+}
+
 /// Entry: handle `{% extends %}` child templates, otherwise normal render.
 pub fn render_entry(
     env: &Environment,
@@ -6572,6 +6690,8 @@ impl ObjIdScope {
                 EXPR_IDS.with(|m| m.borrow_mut().clear());
                 RANDOM_INDEX.with(|m| *m.borrow_mut() = None);
                 RANDOM_RESULTS.with(|m| m.borrow_mut().clear());
+                LAST_GROUPBY.with(|m| *m.borrow_mut() = None);
+                GROUPBY_RESULTS.with(|m| m.borrow_mut().clear());
                 RESULT_META.with(|m| m.borrow_mut().clear());
                 LOGICAL_MEMBERS.with(|m| m.borrow_mut().clear());
                 PENDING_CYCLER_ID.with(|p| *p.borrow_mut() = None);
@@ -7101,6 +7221,134 @@ pub(crate) fn record_random_index(index: usize) {
     RANDOM_INDEX.with(|m| *m.borrow_mut() = Some(index));
 }
 
+thread_local! {
+    /// Input indices of the most recent groupby result, grouped by output key.
+    static LAST_GROUPBY: std::cell::RefCell<Option<HashMap<String, Vec<usize>>>> =
+        std::cell::RefCell::new(None);
+    /// Group mappings retained for surrounding grouped expressions.
+    static GROUPBY_RESULTS: std::cell::RefCell<AHashMap<usize, HashMap<String, Vec<usize>>>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+pub(crate) fn record_groupby_indices(indices: HashMap<String, Vec<usize>>) {
+    LAST_GROUPBY.with(|m| *m.borrow_mut() = Some(indices));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_retained_filter_member(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    container: &Value,
+    container_key: &str,
+    y: &Value,
+    source_key: &str,
+) {
+    if !is_ref_object(y) {
+        return;
+    }
+    OBJ_ID_MAP.with(|m| {
+        m.borrow_mut().remove(&(y as *const Value as usize));
+    });
+    let src = stored_expr_ref(env, stack, input).and_then(|c| stored_member(c, source_key));
+    let id = src
+        .and_then(mapped_ptr_id)
+        .or_else(|| filter_input_member_identity(env, state, stack, input, source_key));
+    if let Some(id) = id {
+        let src = stored_expr_ref(env, stack, input).and_then(|c| stored_member(c, source_key));
+        attach_identity(y, id.clone(), src);
+        record_logical_members(y, &id);
+        record_logical_member(ptr_obj_id(container), container_key, id);
+    }
+}
+
+fn is_custom_filter_override(env: &Environment, name: &str) -> bool {
+    #[cfg(feature = "async")]
+    if env.async_custom_filters.contains_key(name) {
+        return true;
+    }
+    env.custom_filters.contains_key(name)
+}
+
+fn fresh_filter_container(container: &Value, grouped: bool) {
+    // A surrounding group moves the same result; retain its nested container identities.
+    if grouped {
+        if let Some(id) = heap_obj_id(container) {
+            remember_obj_id(container, id);
+            return;
+        }
+    }
+    let id = fresh_obj_id();
+    remember_obj_id(container, id.clone());
+    remember_heap_id(container, id);
+}
+
+fn propagate_dictsort_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    input: &Expr,
+    result: &Value,
+    grouped: bool,
+) {
+    let Value::Array(out) = result else {
+        return;
+    };
+    for pair in out {
+        let Value::Array(items) = pair else {
+            continue;
+        };
+        if let (Some(Value::String(key)), Some(y)) = (items.first(), items.get(1)) {
+            fresh_filter_container(pair, grouped);
+            attach_retained_filter_member(env, state, stack, input, pair, "1", y, key);
+        }
+    }
+}
+
+fn propagate_groupby_filter(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    input: &Expr,
+    result: &Value,
+) {
+    let Value::Object(out) = result else {
+        return;
+    };
+    let key = expr_key(unwrap_group(e));
+    let grouped = matches!(e, Expr::Unary { op: UnaryOp::Group, .. });
+    let groups = if grouped {
+        GROUPBY_RESULTS.with(|m| m.borrow().get(&key).cloned())
+    } else {
+        let groups = LAST_GROUPBY.with(|m| m.borrow_mut().take());
+        GROUPBY_RESULTS.with(|m| {
+            let mut m = m.borrow_mut();
+            if let Some(groups) = &groups {
+                m.insert(key, groups.clone());
+            } else {
+                m.remove(&key);
+            }
+        });
+        groups
+    };
+    let Some(groups) = groups else {
+        return;
+    };
+    for (name, group) in out {
+        let (Value::Array(items), Some(indices)) = (group, groups.get(name)) else {
+            continue;
+        };
+        fresh_filter_container(group, grouped);
+        for (j, (y, &i)) in items.iter().zip(indices.iter()).enumerate() {
+            attach_retained_filter_member(
+                env, state, stack, input, group, &j.to_string(), y, &i.to_string(),
+            );
+        }
+    }
+}
+
 /// After a container-producing filter runs, give copied elements the identity of the
 /// input element they came from, so `(items | sort)[0] == items[0]` holds.
 pub(crate) fn propagate_filter_member_identities(
@@ -7184,6 +7432,16 @@ pub(crate) fn propagate_filter_member_identities(
             propagate_slice_filter(env, state, stack, input, args, result);
         }
         "batch" => propagate_batch_filter(env, state, stack, input, args, result),
+        "dictsort" | "groupby" if is_custom_filter_override(env, name) => {}
+        "dictsort" => propagate_dictsort_filter(
+            env,
+            state,
+            stack,
+            input,
+            result,
+            matches!(e, Expr::Unary { op: UnaryOp::Group, .. }),
+        ),
+        "groupby" => propagate_groupby_filter(env, state, stack, e, input, result),
         "random" => {
             // The inner filter already recorded this result; a surrounding group
             // forwards the same result and must keep its identity.
