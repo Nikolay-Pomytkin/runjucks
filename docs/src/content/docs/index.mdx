@@ -43,7 +43,7 @@ For the full language and Node API, see the guides below.
 
 <CardGrid stagger>
 	<Card title="Leaving Nunjucks npm?" icon="rocket">
-		Same patterns: `renderString`, `Environment`, `configure`, `compile`, loaders via `setTemplateMap` / `setLoaderRoot`, optional Express helper. Follow the [migration guide](guides/migrating-from-nunjucks/) for a precise “drop-in” boundary (sync Node only — no async tags or precompile yet).
+		Same patterns: `renderString`, `Environment`, `configure`, `compile`, loaders via `setTemplateMap` / `setLoaderRoot`, optional Express helper. Follow the [migration guide](guides/migrating-from-nunjucks/) for a precise “drop-in” boundary (synchronous and Promise-based async Node rendering; no precompile or browser bundle yet).
 	</Card>
 	<Card title="Jinja2-shaped & fast" icon="star">
 		Familiar filters, inheritance, and macros — see [Jinja2 background](guides/jinja2-background/). The core is **Rust** with parse caching; [Performance](guides/performance/) includes a **versioned** vs-Nunjucks snapshot for the published npm package.
@@ -66,4 +66,4 @@ For the full language and Node API, see the guides below.
 
 **Template language:** control flow (`if`, `for`, `switch`), `set`, `include`, `extends`, `block`, `import` / `from`, `macro`, `call` / `caller`, `filter` blocks, `raw` / `verbatim`, and rich `{{ }}` expressions with filters and `is` tests — see [Template language](guides/syntax/).
 
-**Node API:** environment options (autoescape, `throwOnUndefined`, `trimBlocks`, `lstripBlocks`, custom delimiters), in-memory template maps, custom filters, tests, tag extensions, and globals — see [JavaScript API](guides/javascript-api/) and [Limitations](guides/limitations/).
+**Node API:** environment options (autoescape, `throwOnUndefined`, `trimBlocks`, `lstripBlocks`, custom delimiters), in-memory template maps, single- and multi-root filesystem loaders, Express integration, custom filters, tests, tag extensions, and globals — see [JavaScript API](guides/javascript-api/) and [Limitations](guides/limitations/).
