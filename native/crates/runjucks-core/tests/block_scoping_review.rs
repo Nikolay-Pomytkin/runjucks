@@ -103,3 +103,34 @@ fn explicit_caller_parameter_keeps_argument_in_call_block() {
         "x"
     );
 }
+
+#[test]
+fn nested_caller_body_updates_defining_macro_parameter() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro v() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{% call v() %}{% set x='new' %}{% endcall %}{% endcall %}{{ x }}{% endmacro %}{{ m('old') }}"
+        ),
+        "new"
+    );
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro v() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{% call v() %}{% for i in [1] %}{% set x='new' %}{% endfor %}{{ x }}{% endcall %}{% endcall %}{% endmacro %}{{ m('old') }}"
+        ),
+        "new"
+    );
+}
+
+#[test]
+fn caller_body_updates_macro_parameter_named_loop() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(loop) %}{% call w() %}{% for i in [1] %}{% set loop='new' %}{% endfor %}{{ loop }}{% endcall %}{% endmacro %}{{ m('old') }}"
+        ),
+        "new"
+    );
+}

@@ -116,6 +116,9 @@ pub(crate) struct CallerSync {
     caller_depth: usize,
     /// (name, frame index holding the local).
     locals: Vec<(String, usize)>,
+    /// Wrapper macro/block barriers active when this caller body started.
+    /// The caller body is not lexically inside the wrapper that invokes `caller()`.
+    saved_barriers: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,14 +326,19 @@ impl CtxStack {
                 locals.push((name.clone(), *idx));
             }
         }
+        let saved_barriers = self.caller_fn_barriers;
+        self.caller_fn_barriers = 0;
         self.caller_syncs.push(CallerSync {
             caller_depth,
             locals,
+            saved_barriers,
         });
     }
 
     pub(crate) fn end_caller_sync(&mut self) {
-        self.caller_syncs.pop();
+        if let Some(sync) = self.caller_syncs.pop() {
+            self.caller_fn_barriers = sync.saved_barriers;
+        }
     }
 
     /// Starts a new compiled template function (a template root). Returns the previous owner.
@@ -408,6 +416,37 @@ impl CtxStack {
     /// Compile-time locals visible at the current point, innermost first.
     pub(crate) fn defining_locals(&self) -> Vec<(String, usize)> {
         let mut out: Vec<(String, usize)> = Vec::new();
+        // A {% call %} inside a caller body is compiled inside that caller body, which
+        // closes over the same compile-time locals. Wrapper macros invoked from the caller
+        // body sit between the caller frame and the call site, so do not stop at them.
+        if let Some(sync) = self.caller_syncs.last() {
+            for idx in (sync.caller_depth + 1..self.frames.len()).rev() {
+                let role = self.frame_roles[idx];
+                if matches!(role, FrameRole::Loop | FrameRole::Caller) {
+                    for n in &self.frame_locals[idx] {
+                        if !out.iter().any(|(m, _)| m == n) {
+                            out.push((n.clone(), idx));
+                        }
+                    }
+                }
+                if matches!(role, FrameRole::Block) {
+                    return out;
+                }
+            }
+            if sync.caller_depth < self.frame_locals.len() {
+                for n in &self.frame_locals[sync.caller_depth] {
+                    if !out.iter().any(|(m, _)| m == n) {
+                        out.push((n.clone(), sync.caller_depth));
+                    }
+                }
+            }
+            for (n, idx) in &sync.locals {
+                if !out.iter().any(|(m, _)| m == n) {
+                    out.push((n.clone(), *idx));
+                }
+            }
+            return out;
+        }
         for idx in (0..self.frames.len()).rev() {
             let role = self.frame_roles[idx];
             if matches!(role, FrameRole::Loop | FrameRole::Caller | FrameRole::Macro) {
@@ -756,7 +795,7 @@ impl CtxStack {
 
     pub(crate) fn set_binding(&mut self, name: &str, binding: Binding) {
         self.set_binding_inner(name, binding.clone());
-        if self.caller_syncs.is_empty() || self.caller_fn_barriers > 0 || name == "loop" {
+        if self.caller_syncs.is_empty() || self.caller_fn_barriers > 0 {
             return;
         }
         // Nunjucks compiles the caller body inside the call site's function, so a set of a
@@ -2503,8 +2542,9 @@ fn render_node_into(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
-                if let Some(t) = targets.first() {
-                    stack.set(t, Value::String(captured));
+                let binding = Binding::Owned(Arc::new(Value::String(captured)));
+                for t in targets {
+                    stack.set_binding(t, binding.clone());
                 }
             }
             Ok(())
@@ -2517,11 +2557,26 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
-            let name = state.resolve_template_ref(&name);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            // Nunjucks 'getTemplate': only strings are template names (checked before loading,
+            // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
+            let Value::String(name) = &name_val else {
+                return Err(RunjucksError::new(format!(
+                    "template names must be a string: {}",
+                    crate::value::value_to_string(&name_val)
+                )));
+            };
+            let name = state.resolve_template_ref(name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
-                Err(_) if *ignore_missing => return Ok(()),
+                // 'ignore missing' only ignores templates that were not found; loader errors
+                // (e.g. reading a directory) still propagate, like Nunjucks.
+                Err(e)
+                    if *ignore_missing
+                        && e.raw_message().starts_with("template not found") =>
+                {
+                    return Ok(())
+                }
                 Err(e) => return Err(e),
             };
             state.note_loaded_template(&name);
@@ -3600,7 +3655,7 @@ fn eval_for_output_into(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::render_common::push_output_value(env, out, v, false)?;
+            crate::render_common::push_output_value(env, out, v, env.autoescape)?;
             Ok(())
         }
         Expr::Variable(name) => {
@@ -4532,6 +4587,13 @@ where
     f(a.as_ref(), b.as_ref())
 }
 
+/// Marker standing in for a template macro used as a value (a JavaScript function in Nunjucks).
+pub(crate) fn macro_function_marker() -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(crate::globals::RJ_CALLABLE.to_string(), Value::Bool(true));
+    Value::Object(m)
+}
+
 fn eval_to_value(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -4569,10 +4631,9 @@ fn eval_to_value(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc =
-                        Value::String(crate::value::js_to_string(&eval_to_value(
-                            env, state, left, stack,
-                        )?));
+                    let mut acc = Value::String(crate::value::js_to_string(&eval_to_value(
+                        env, state, left, stack,
+                    )?));
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -4667,10 +4728,11 @@ fn eval_to_value(
                         {
                             if !found {
                                 if let Some(ref kv) = key_owned {
-                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
-                                {
+                                    found =
+                                        crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env, stack, left, skip_root,
+                                )? {
                                     found = crate::render_common::js_in_array_eq(
                                         elem_cow.as_ref(),
                                         key_cow.as_ref(),
@@ -4682,13 +4744,17 @@ fn eval_to_value(
                             if !found {
                                 if let Some(ref kv) = key_owned {
                                     found = crate::render_common::js_in_array_eq(&ev, kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
                                         state.macro_namespaces.contains_key(root_name)
                                             || state.macro_namespace_values.contains_key(root_name)
-                                    })?
-                                {
-                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                    },
+                                )? {
+                                    found =
+                                        crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
                                 }
                             }
                         }
@@ -4707,14 +4773,16 @@ fn eval_to_value(
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
                             || state.lookup_defined_macro(n)
-                            || (!env.globals.contains_key(n)
-                                && crate::globals::jinja_compat_value(n).is_some());
+                            || env.globals.contains_key(n)
+                            || crate::globals::jinja_compat_value(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
                     if let Expr::Variable(n) = &**left {
-                        if state.lookup_macro(n).is_some() {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -4723,18 +4791,48 @@ fn eval_to_value(
                     let v = match left.as_ref() {
                         Expr::Literal(lit) => Cow::Borrowed(lit),
                         Expr::Variable(_) | Expr::GetAttr { .. } => {
-                            if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                                env,
-                                stack,
-                                left,
-                                |root_name| {
-                                    state.macro_namespaces.contains_key(root_name)
-                                        || state.macro_namespace_values.contains_key(root_name)
-                                },
-                            )? {
-                                b
+                            if let Expr::Variable(n) = &**left {
+                                if stack.get_ref(n.as_str()).is_none()
+                                    && state.lookup_macro(n.as_str()).is_some()
+                                {
+                                    Cow::Owned(macro_function_marker())
+                                } else {
+                                    {
+                                        if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                            env,
+                                            stack,
+                                            left,
+                                            |root_name| {
+                                                state.macro_namespaces.contains_key(root_name)
+                                                    || state
+                                                        .macro_namespace_values
+                                                        .contains_key(root_name)
+                                            },
+                                        )? {
+                                            b
+                                        } else {
+                                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                        }
+                                    }
+                                }
                             } else {
-                                Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                {
+                                    if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                        env,
+                                        stack,
+                                        left,
+                                        |root_name| {
+                                            state.macro_namespaces.contains_key(root_name)
+                                                || state
+                                                    .macro_namespace_values
+                                                    .contains_key(root_name)
+                                        },
+                                    )? {
+                                        b
+                                    } else {
+                                        Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                    }
+                                }
                             }
                         }
                         _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
@@ -4752,15 +4850,46 @@ fn eval_to_value(
                 let v = match left.as_ref() {
                     Expr::Literal(lit) => Cow::Borrowed(lit),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Some(b) =
-                            resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
-                                state.macro_namespaces.contains_key(root_name)
-                                    || state.macro_namespace_values.contains_key(root_name)
-                            })?
-                        {
-                            b
+                        if let Expr::Variable(n) = &**left {
+                            if stack.get_ref(n.as_str()).is_none()
+                                && state.lookup_macro(n.as_str()).is_some()
+                            {
+                                Cow::Owned(macro_function_marker())
+                            } else {
+                                {
+                                    if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                        env,
+                                        stack,
+                                        left,
+                                        |root_name| {
+                                            state.macro_namespaces.contains_key(root_name)
+                                                || state
+                                                    .macro_namespace_values
+                                                    .contains_key(root_name)
+                                        },
+                                    )? {
+                                        b
+                                    } else {
+                                        Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                    }
+                                }
+                            }
                         } else {
-                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                            {
+                                if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    },
+                                )? {
+                                    b
+                                } else {
+                                    Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                }
+                            }
                         }
                     }
                     _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
@@ -4894,7 +5023,9 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
-                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
+                Ok(crate::render_common::js_member_lookup_in_state(
+                    state, &b, &i,
+                ))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(
