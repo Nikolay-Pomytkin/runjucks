@@ -47,6 +47,10 @@ const FACTORY: &str = r#"
       return restore(v.__runjucks_json_array);
     }
     if (has(v, '__runjucks_undefined') && v.__runjucks_undefined === true) return undefined;
+    if (has(v, '__runjucks_symbol') && typeof v.__runjucks_symbol === 'string') {
+      const d = v.__runjucks_symbol;
+      return Symbol(d.startsWith('Symbol(') && d.endsWith(')') ? d.slice(7, -1) : d);
+    }
     if (has(v, '__runjucks_nonfinite')) {
       switch (v.__runjucks_nonfinite) {
         case 'nan': return NaN;
@@ -188,7 +192,7 @@ pub(crate) fn contains_markers(v: &Value) -> bool {
         Value::Object(o) => o.iter().any(|(k, child)| {
             matches!(
                 k.as_str(),
-                RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE | "__runjucks_json_array" | "__runjucks_tojson_ref"
+                RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE | "__runjucks_symbol" | "__runjucks_json_array" | "__runjucks_tojson_ref"
             ) || contains_markers(child)
         }),
         _ => false,

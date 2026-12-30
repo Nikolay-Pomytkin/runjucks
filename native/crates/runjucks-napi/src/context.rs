@@ -565,8 +565,9 @@ impl Converter {
             5 if self.callback_return => Value::from_napi_value(env, v),
             5 => {
                 // Symbol: `ToString` throws, but JS `String(sym)` yields `Symbol(desc)`.
+                // Keep a marker so dump can apply JSON.stringify symbol semantics.
                 Ok(unsafe { symbol_to_string(env, v) }
-                    .map(Value::String)
+                    .map(runjucks_core::value::symbol_value)
                     .unwrap_or_else(undefined_value))
             }
             9 => {

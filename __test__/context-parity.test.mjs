@@ -1304,3 +1304,26 @@ test('slices unwrap arrays that define toJSON', async () => {
     assert.equal(await actual.renderStringAsync(t, w2), want, t + ' (async)')
   }
 })
+
+test('dump applies JSON symbol semantics and skips boxed-primitive extras', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    ['{{ x | dump }}', () => ({ a: Symbol('s') })],
+    ['{{ x | dump }}', () => [Symbol('s'), 1]],
+    ['{{ x | dump }}', () => Symbol('s')],
+    ['[{{ x | dump }}]', () => Symbol('s')],
+    ['{{ x | dump }}', () => ({ a: Symbol('s'), b: 1, c: [Symbol('t')] })],
+    ['{{ x | dump(2) }}', () => ({ a: [Symbol('s')], b: { c: Symbol('u') } })],
+    ['{{ x | string }}|{{ x | id }}', () => ({ s: Symbol('s') })],
+    ['{{ x | dump }}', () => Object.assign(new Number(5), { a: { toJSON() { throw Error('must not run') } } })],
+    ['{{ x | dump }}', () => Object.assign(new String('s'), { a: { toJSON() { throw Error('must not run') } } })],
+    ['{{ x | dump }}', () => Object.assign(new Boolean(true), { a: { toJSON() { throw Error('no') } } })],
+  ]
+  for (const e of [actual, expected]) e.addFilter('id', (x) => (x && typeof x === 'object' && 's' in x ? typeof x.s : typeof x))
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})

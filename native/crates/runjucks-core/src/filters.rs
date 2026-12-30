@@ -1203,10 +1203,13 @@ fn filter_dump(input: &Value, args: &[Value]) -> Result<Value> {
     }
     let resolved = resolve_tojson_refs(input, "").map_err(RunjucksError::new)?;
     let input = &resolved;
-    if is_undefined_value(input) {
+    if is_undefined_value(input) || crate::value::symbol_display(input).is_some() {
         return Ok(crate::value::undefined_value());
     }
     let cleaned = dump_normalize(input);
+    if is_undefined_value(&cleaned) {
+        return Ok(crate::value::undefined_value());
+    }
     let mut s = String::new();
     dump_write(&cleaned, spaces, 0, &mut s);
     Ok(Value::String(s))
@@ -1256,6 +1259,13 @@ fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, Strin
                     out.push(resolve_tojson_refs(el, &i.to_string())?);
                 }
                 return Ok(Value::Array(out));
+            }
+            if crate::value::boxed_primitive(v).is_some()
+                || crate::value::date_display(v).is_some()
+            {
+                // JSON.stringify of a boxed primitive or Date ignores extra properties,
+                // so their serialization hooks must not run.
+                return Ok(v.clone());
             }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
@@ -1331,7 +1341,10 @@ fn dump_normalize(v: &Value) -> Value {
         Value::Array(a) => Value::Array(
             a.iter()
                 .map(|el| {
-                    if is_undefined_value(el) || tojson_is_undefined(el) {
+                    if is_undefined_value(el)
+                        || tojson_is_undefined(el)
+                        || crate::value::symbol_display(el).is_some()
+                    {
                         Value::Null
                     } else {
                         dump_normalize(el)
@@ -1342,6 +1355,10 @@ fn dump_normalize(v: &Value) -> Value {
         Value::Object(o) => {
             if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
                 return Value::Null;
+            }
+            if crate::value::symbol_display(v).is_some() {
+                // JSON.stringify(symbol) is undefined.
+                return crate::value::undefined_value();
             }
             if is_marked_safe(v) {
                 let inner = value_to_string_raw(v);
@@ -1382,10 +1399,18 @@ fn dump_normalize(v: &Value) -> Value {
             }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                if k.starts_with("__runjucks_") || is_undefined_value(val) || tojson_is_undefined(val) {
+                if k.starts_with("__runjucks_")
+                    || is_undefined_value(val)
+                    || tojson_is_undefined(val)
+                    || crate::value::symbol_display(val).is_some()
+                {
                     continue;
                 }
-                m.insert(k.clone(), dump_normalize(val));
+                let normalized = dump_normalize(val);
+                if is_undefined_value(&normalized) {
+                    continue;
+                }
+                m.insert(k.clone(), normalized);
             }
             Value::Object(m)
         }

@@ -60,6 +60,23 @@ pub fn mark_boxed(inner: Value) -> Value {
 /// Internal marker for a JS Date passed in the render context.
 /// Shape: { "__runjucks_date": Date.prototype.toString(), "iso": toISOString() | null }.
 pub const RJ_DATE: &str = "__runjucks_date";
+/// Shape: { "__runjucks_symbol": String(symbol) }, e.g. "Symbol(s)".
+pub const RJ_SYMBOL: &str = "__runjucks_symbol";
+
+/// Display string of a symbol marker.
+pub fn symbol_display(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(o) => o.get(RJ_SYMBOL).and_then(|x| x.as_str()),
+        _ => None,
+    }
+}
+
+/// Marker for a context symbol, keeping it distinct from strings for dump.
+pub fn symbol_value(display: String) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(RJ_SYMBOL.to_string(), Value::String(display));
+    Value::Object(m)
+}
 /// Internal ISO timestamp of a Date marker (kept apart from a user iso property).
 pub const RJ_DATE_ISO: &str = "__runjucks_date_iso";
 /// Internal source/flags of a RegExp marker (kept apart from user pattern/flags).
@@ -347,6 +364,10 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
             }
             if let Some(d) = date_display(v) {
                 out.push_str(d);
+                return;
+            }
+            if let Some(s) = symbol_display(v) {
+                out.push_str(s);
                 return;
             }
             if let Some(inner) = boxed_primitive(v) {
