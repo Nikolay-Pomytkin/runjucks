@@ -545,7 +545,7 @@ pub(super) async fn render_inheritance_setup_node_async(
         return Ok(());
     }
     if let Node::MacroDef(def) = node {
-        crate::renderer::register_inheritance_macro(state, def);
+        crate::renderer::register_inheritance_macro(state, def, ctx_stack);
         return Ok(());
     }
     let prev = std::mem::replace(&mut state.inheritance_setup, true);

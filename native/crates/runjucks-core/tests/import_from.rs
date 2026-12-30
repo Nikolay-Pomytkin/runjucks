@@ -353,3 +353,226 @@ fn import_with_context_modifier_parses_like_without_for_macros_only() {
         "X"
     );
 }
+
+// ---- Import / macro scoping parity with Nunjucks 3.2.4 ------------------------------------
+
+fn render_with_templates(templates: &[(&str, &str)], src: &str, ctx: serde_json::Value) -> String {
+    let mut m = HashMap::new();
+    for (k, v) in templates {
+        m.insert((*k).to_string(), (*v).to_string());
+    }
+    let env = env_with_map(m);
+    env.render_string(src.to_string(), ctx).unwrap()
+}
+
+const LIB_NAME: (&str, &str) = ("lib.njk", "{% macro m() %}[{{ name }}]{% endmacro %}");
+
+#[test]
+fn macro_alias_is_callable_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% macro m(x) %}M{{ x }}{% endmacro %}{% set s = m %}{{ s('b') }}|{% set t = s %}{{ t('c') }}",
+            json!({}),
+        ),
+        "Mb|Mc"
+    );
+}
+
+#[test]
+fn import_without_context_hides_caller_context_sync() {
+    let libs = &[LIB_NAME];
+    assert_eq!(
+        render_with_templates(
+            libs,
+            "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% import 'lib.njk' as l2 without context %}{{ l2.m() }}|{% from 'lib.njk' import m %}{{ m() }}",
+            json!({ "name": "CALLER" }),
+        ),
+        "[]|[]|[]"
+    );
+    assert_eq!(
+        render_with_templates(
+            libs,
+            "{% import 'lib.njk' as lib with context %}{{ lib.m() }}|{% from 'lib.njk' import m with context %}{{ m() }}",
+            json!({ "name": "CALLER" }),
+        ),
+        "[CALLER]|[CALLER]"
+    );
+}
+
+#[test]
+fn from_import_macro_sees_module_set_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[(
+                "lib.njk",
+                "{% set v = 'MOD' %}{% macro m() %}[{{ v }}]{% endmacro %}"
+            )],
+            "{% from 'lib.njk' import m %}{{ m() }}",
+            json!({}),
+        ),
+        "[MOD]"
+    );
+}
+
+#[test]
+fn nested_import_visible_inside_imported_macro_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[
+                (
+                    "a.njk",
+                    "{% import 'b.njk' as b %}{% macro m() %}[{{ b.x() }}]{% endmacro %}"
+                ),
+                ("b.njk", "{% macro x() %}X{% endmacro %}"),
+            ],
+            "{% import 'a.njk' as a %}{{ a.m() }}|{% from 'a.njk' import m %}{{ m() }}",
+            json!({}),
+        ),
+        "[X]|[X]"
+    );
+}
+
+#[test]
+fn imported_macro_default_uses_module_scope_sync() {
+    let libs = &[("lib.njk", "{% macro m(n=name) %}[{{ n }}]{% endmacro %}")];
+    assert_eq!(
+        render_with_templates(
+            libs,
+            "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% from 'lib.njk' import m %}{{ m() }}",
+            json!({ "name": "CALLER" }),
+        ),
+        "[]|[]"
+    );
+    assert_eq!(
+        render_with_templates(
+            libs,
+            "{% import 'lib.njk' as lib with context %}{{ lib.m() }}",
+            json!({ "name": "CALLER" }),
+        ),
+        "[CALLER]"
+    );
+    assert_eq!(
+        render_with_templates(
+            &[(
+                "lib.njk",
+                "{% set name = 'MOD' %}{% macro m(n=name) %}[{{ n }}]{% endmacro %}"
+            )],
+            "{% import 'lib.njk' as lib %}{{ lib.m() }}",
+            json!({ "name": "CALLER" }),
+        ),
+        "[MOD]"
+    );
+}
+
+#[cfg(feature = "async")]
+mod async_scoping {
+    use super::*;
+
+    async fn render_with_templates_async(
+        templates: &[(&str, &str)],
+        src: &str,
+        ctx: serde_json::Value,
+    ) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        let env = env_with_map(m);
+        env.render_string_async(src.to_string(), ctx).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn macro_alias_is_callable_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[],
+                "{% macro m(x) %}M{{ x }}{% endmacro %}{% set s = m %}{{ s('b') }}|{% set t = s %}{{ t('c') }}",
+                json!({}),
+            )
+            .await,
+            "Mb|Mc"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_without_context_hides_caller_context_async() {
+        let libs = &[LIB_NAME];
+        assert_eq!(
+            render_with_templates_async(
+                libs,
+                "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% import 'lib.njk' as l2 without context %}{{ l2.m() }}|{% from 'lib.njk' import m %}{{ m() }}",
+                json!({ "name": "CALLER" }),
+            )
+            .await,
+            "[]|[]|[]"
+        );
+        assert_eq!(
+            render_with_templates_async(
+                libs,
+                "{% import 'lib.njk' as lib with context %}{{ lib.m() }}|{% from 'lib.njk' import m with context %}{{ m() }}",
+                json!({ "name": "CALLER" }),
+            )
+            .await,
+            "[CALLER]|[CALLER]"
+        );
+    }
+
+    #[tokio::test]
+    async fn from_import_macro_sees_module_set_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[(
+                    "lib.njk",
+                    "{% set v = 'MOD' %}{% macro m() %}[{{ v }}]{% endmacro %}"
+                )],
+                "{% from 'lib.njk' import m %}{{ m() }}",
+                json!({}),
+            )
+            .await,
+            "[MOD]"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_import_visible_inside_imported_macro_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[
+                    (
+                        "a.njk",
+                        "{% import 'b.njk' as b %}{% macro m() %}[{{ b.x() }}]{% endmacro %}"
+                    ),
+                    ("b.njk", "{% macro x() %}X{% endmacro %}"),
+                ],
+                "{% import 'a.njk' as a %}{{ a.m() }}|{% from 'a.njk' import m %}{{ m() }}",
+                json!({}),
+            )
+            .await,
+            "[X]|[X]"
+        );
+    }
+
+    #[tokio::test]
+    async fn imported_macro_default_uses_module_scope_async() {
+        let libs = &[("lib.njk", "{% macro m(n=name) %}[{{ n }}]{% endmacro %}")];
+        assert_eq!(
+            render_with_templates_async(
+                libs,
+                "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% from 'lib.njk' import m %}{{ m() }}",
+                json!({ "name": "CALLER" }),
+            )
+            .await,
+            "[]|[]"
+        );
+        assert_eq!(
+            render_with_templates_async(
+                libs,
+                "{% import 'lib.njk' as lib with context %}{{ lib.m() }}",
+                json!({ "name": "CALLER" }),
+            )
+            .await,
+            "[CALLER]"
+        );
+    }
+}
