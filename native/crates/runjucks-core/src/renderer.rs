@@ -5523,16 +5523,18 @@ fn eval_to_value_inner(
             if rest.len() == 1 {
                 let (op, rhs_e) = &rest[0];
                 let l = eval_to_value(env, state, head, stack)?;
+                let captured = capture_comparison_identity(env, state, stack, head, &l, *op);
                 let r = eval_to_value(env, state, rhs_e, stack)?;
-                return Ok(Value::Bool(compare_exprs(
-                    env, state, stack, head, *op, rhs_e, &l, &r,
+                return Ok(Value::Bool(compare_exprs_captured(
+                    env, state, stack, head, *op, rhs_e, &l, &r, captured,
                 )?));
             }
             let mut acc = eval_to_value(env, state, head, stack)?;
             let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
+                let captured = capture_comparison_identity(env, state, stack, acc_e, &acc, *op);
                 let r = eval_to_value(env, state, rhs_e, stack)?;
-                let ok = compare_exprs(env, state, stack, acc_e, *op, rhs_e, &acc, &r)?;
+                let ok = compare_exprs_captured(env, state, stack, acc_e, *op, rhs_e, &acc, &r, captured)?;
                 acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }
@@ -6443,6 +6445,9 @@ pub(crate) fn object_identity(
                         if let Some(i) = literal_index(&idx_v) {
                             if i < len {
                                 let orig = len - 1 - i;
+                                if let Some(id) = filter_input_member_identity(env, state, stack, input, &orig.to_string()) {
+                                    return Ok(id);
+                                }
                                 return member_identity_or_slot(env, state, stack, input, &orig.to_string());
                             }
                         }
@@ -6638,6 +6643,54 @@ fn member_identity_or_slot(
         return Ok(id);
     }
     Ok(ObjId::Slot(Box::new(base_id), key.to_string()))
+}
+
+/// Capture the left operand before evaluating the right operand, which may
+/// recursively evaluate the same expression and overwrite its identity record.
+pub(crate) fn capture_comparison_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    e: &Expr,
+    v: &Value,
+    op: CompareOp,
+) -> Option<ObjId> {
+    if is_ref_object(v)
+        && matches!(
+            op,
+            CompareOp::Eq | CompareOp::Ne | CompareOp::StrictEq | CompareOp::StrictNe
+        )
+    {
+        result_identity(env, state, stack, e, v).ok()
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_exprs_captured(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    left_e: &Expr,
+    op: CompareOp,
+    right_e: &Expr,
+    left: &Value,
+    right: &Value,
+    captured: Option<ObjId>,
+) -> Result<bool> {
+    if let Some(left_id) = captured {
+        if is_ref_object(left) && is_ref_object(right) {
+            let right_id = result_identity(env, state, stack, right_e, right)?;
+            let eq = left_id == right_id;
+            return Ok(if matches!(op, CompareOp::Eq | CompareOp::StrictEq) {
+                eq
+            } else {
+                !eq
+            });
+        }
+    }
+    compare_exprs(env, state, stack, left_e, op, right_e, left, right)
 }
 
 /// Equality / inequality with JavaScript reference semantics for objects and arrays.
@@ -7144,6 +7197,14 @@ fn filter_input_member_identity(
             }
         }
     }
+    if let Expr::Filter { name, input: inner, .. } = unwrap_group(input) {
+        if name == "list"
+            && !is_custom_filter_override(env, name)
+            && array_kind_without_eval(env, state, stack, inner).ok().flatten() == Some(true)
+        {
+            return filter_input_member_identity(env, state, stack, inner, key);
+        }
+    }
     member_identity_or_slot(env, state, stack, input, key).ok()
 }
 
@@ -7398,7 +7459,9 @@ pub(crate) fn propagate_filter_member_identities(
                         attach_identity(y, id, x);
                     }
                 }
-            } else if list_literal_of(input).is_some() {
+            } else if list_literal_of(input).is_some()
+                || matches!(unwrap_group(input), Expr::Filter { .. })
+            {
                 for (i, y) in out.iter().enumerate() {
                     if !is_ref_object(y) {
                         continue;
@@ -7535,10 +7598,13 @@ fn propagate_batch_filter(
         _ => match unwrap_group(input) {
             Expr::List(items) => items.len(),
             Expr::Literal(Value::String(s)) => s.encode_utf16().count(),
-            _ => {
-                propagate_positional_filter(env, state, stack, "batch", input, result);
-                return;
-            }
+            _ => match recorded_meta(input) {
+                Some(meta) if meta.is_array => meta.array_len,
+                _ => {
+                    propagate_positional_filter(env, state, stack, "batch", input, result);
+                    return;
+                }
+            },
         },
     };
     let mut next = 0usize;

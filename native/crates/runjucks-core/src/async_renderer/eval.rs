@@ -564,25 +564,25 @@ fn eval_pure_sync_inner(
         Expr::Compare { head, rest } => {
             if rest.len() == 1 {
                 let (op, rhs_e) = &rest[0];
-                if let Expr::Variable(n) = head.as_ref() {
-                    let r = eval_pure_sync(env, state, rhs_e, stack)?;
-                    let left = env.resolve_variable_ref(stack, n)?.into_owned();
-                    return Ok(Value::Bool(crate::renderer::compare_exprs(
-                        env, state, stack, head, *op, rhs_e, &left, &r,
-                    )?));
-                }
-                let left = eval_pure_sync(env, state, head, stack)?;
+                let left = if let Expr::Variable(n) = head.as_ref() {
+                    env.resolve_variable_ref(stack, n)?.into_owned()
+                } else {
+                    eval_pure_sync(env, state, head, stack)?
+                };
+                let captured =
+                    crate::renderer::capture_comparison_identity(env, state, stack, head, &left, *op);
                 let r = eval_pure_sync(env, state, rhs_e, stack)?;
-                return Ok(Value::Bool(crate::renderer::compare_exprs(
-                    env, state, stack, head, *op, rhs_e, &left, &r,
+                return Ok(Value::Bool(crate::renderer::compare_exprs_captured(
+                    env, state, stack, head, *op, rhs_e, &left, &r, captured,
                 )?));
             }
             let mut acc = eval_pure_sync(env, state, head, stack)?;
             let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
+                let captured =
+                    crate::renderer::capture_comparison_identity(env, state, stack, acc_e, &acc, *op);
                 let r = eval_pure_sync(env, state, rhs_e, stack)?;
-                let ok =
-                    crate::renderer::compare_exprs(env, state, stack, acc_e, *op, rhs_e, &acc, &r)?;
+                let ok = crate::renderer::compare_exprs_captured(env, state, stack, acc_e, *op, rhs_e, &acc, &r, captured)?;
                 acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }
@@ -1100,29 +1100,24 @@ async fn eval_to_value_inner(
         Expr::Compare { head, rest } => {
             if rest.len() == 1 {
                 let (op, rhs_e) = &rest[0];
-                match head.as_ref() {
-                    Expr::Variable(n) => {
-                        let r = eval_to_value_async(env, state, rhs_e, stack).await?;
-                        let left = env.resolve_variable_ref(stack, n)?.into_owned();
-                        return Ok(Value::Bool(crate::renderer::compare_exprs(
-                            env, state, stack, head, *op, rhs_e, &left, &r,
-                        )?));
-                    }
-                    _ => {
-                        let left = eval_to_value_async(env, state, head, stack).await?;
-                        let r = eval_to_value_async(env, state, rhs_e, stack).await?;
-                        return Ok(Value::Bool(crate::renderer::compare_exprs(
-                            env, state, stack, head, *op, rhs_e, &left, &r,
-                        )?));
-                    }
-                }
+                let left = match head.as_ref() {
+                    Expr::Variable(n) => env.resolve_variable_ref(stack, n)?.into_owned(),
+                    _ => eval_to_value_async(env, state, head, stack).await?,
+                };
+                let captured =
+                    crate::renderer::capture_comparison_identity(env, state, stack, head, &left, *op);
+                let r = eval_to_value_async(env, state, rhs_e, stack).await?;
+                return Ok(Value::Bool(crate::renderer::compare_exprs_captured(
+                    env, state, stack, head, *op, rhs_e, &left, &r, captured,
+                )?));
             }
             let mut acc = eval_to_value_async(env, state, head, stack).await?;
             let mut acc_e: &Expr = head;
             for (op, rhs_e) in rest.iter() {
+                let captured =
+                    crate::renderer::capture_comparison_identity(env, state, stack, acc_e, &acc, *op);
                 let r = eval_to_value_async(env, state, rhs_e, stack).await?;
-                let ok =
-                    crate::renderer::compare_exprs(env, state, stack, acc_e, *op, rhs_e, &acc, &r)?;
+                let ok = crate::renderer::compare_exprs_captured(env, state, stack, acc_e, *op, rhs_e, &acc, &r, captured)?;
                 acc_e = rhs_e;
                 acc = Value::Bool(ok);
             }

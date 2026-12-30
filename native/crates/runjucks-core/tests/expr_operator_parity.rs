@@ -895,3 +895,49 @@ async fn interleaved_async_renders_isolate_identities() {
     released.store(true, Ordering::SeqCst);
     assert_eq!(first.await.unwrap(), "true");
 }
+
+const RECURSIVE_REVERSE_IDENTITY_CASES: &[(&str, &str)] = &[
+    (r###"{% macro m(p,n) %}{{ (p) == (p if n==0 or m(o,0) else o) }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro m(p,n) %}{{ p == (p if n==0 or m(o,0) else o) }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro m(p,n) %}{{ (p) != (arr2 if n==0 or m(o,0) else o) }}{% endmacro %}{{ m(arr,1) }}"###, r###"true"###),
+    (r###"{% macro m(p,n) %}{{ (p) === (p if n==0 or m(p,0) else o) }};{% endmacro %}{{ m(arr,2) }}"###, r###"true;"###),
+    (r###"{{ (items|reverse|reverse)[0]==items[0] }}"###, r###"true"###),
+    (r###"{{ ([arr,o]|reverse|list)[0]==o }}"###, r###"true"###),
+    (r###"{{ ([arr,o]|reverse|list)[1]==arr }}|{{ ([arr,o]|reverse|list)[1]==arr2 }}"###, r###"true|false"###),
+    (r###"{% set p=items|reverse|reverse|reverse %}{{ p[0]==items[2] }}|{{ p[2]==items[0] }}"###, r###"true|true"###),
+    (r###"{{ (items|reverse|list)[0]==items[2] }}|{{ (items|list|reverse)[0]==items[2] }}"###, r###"true|true"###),
+    (r###"{{ (items|reverse|batch(2))[1][0]==items[0] }}"###, r###"true"###),
+    (r###"{% for x in items|reverse|reverse %}{{ x==items[loop.index0] }},{% endfor %}"###, r###"true,true,true,"###),
+    (r###"{% set c=cycler(arr) %}{{ ([c.next(),o]|reverse|reverse)[0]==arr }}"###, r###"true"###),
+    (r###"{{ ('abc'|reverse) }}|{{ ([]|reverse)|length }}|{{ ([1,2,3]|reverse)|dump }}"###, r###"cba|0|[3,2,1]"###),
+    (r###"{{ (items|reverse|reverse)[0][0] }}|{{ ((items|reverse)|reverse)[1]==items[1] }}"###, r###"1|true"###),
+];
+
+#[test]
+fn recursive_comparison_and_reverse_chain_parity_sync() {
+    let env = Environment::default();
+    for (template, expected) in RECURSIVE_REVERSE_IDENTITY_CASES {
+        assert_eq!(
+            env.render_string((*template).to_string(), context()).unwrap(),
+            *expected,
+            "{}",
+            template
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn recursive_comparison_and_reverse_chain_parity_async() {
+    let env = Environment::default();
+    for (template, expected) in RECURSIVE_REVERSE_IDENTITY_CASES {
+        assert_eq!(
+            env.render_string_async((*template).to_string(), context())
+                .await
+                .unwrap(),
+            *expected,
+            "{}",
+            template
+        );
+    }
+}

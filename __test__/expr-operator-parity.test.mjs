@@ -423,3 +423,37 @@ test('expression parity: dictsort and groupby preserve retained member identitie
     assert.equal(await rj.renderStringAsync(template, context()), expected, 'async: ' + template)
   }
 })
+
+test('expression parity: recursive comparisons and reverse chains preserve identities', async () => {
+  const { installJinjaCompat } = await import('../install-jinja-compat.js')
+  const uninstallNj = nunjucks.installJinjaCompat()
+  const uninstallRj = installJinjaCompat()
+  try {
+    const cases = [
+  "{% macro m(p,n) %}{{ (p) == (p if n==0 or m(o,0) else o) }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro m(p,n) %}{{ p == (p if n==0 or m(o,0) else o) }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro m(p,n) %}{{ (p) != (arr2 if n==0 or m(o,0) else o) }}{% endmacro %}{{ m(arr,1) }}",
+  "{% macro m(p,n) %}{{ (p) === (p if n==0 or m(p,0) else o) }};{% endmacro %}{{ m(arr,2) }}",
+  "{{ (items|reverse|reverse)[0]==items[0] }}",
+  "{{ ([arr,o]|reverse|list)[0]==o }}",
+  "{{ ([arr,o]|reverse|list)[1]==arr }}|{{ ([arr,o]|reverse|list)[1]==arr2 }}",
+  "{% set p=items|reverse|reverse|reverse %}{{ p[0]==items[2] }}|{{ p[2]==items[0] }}",
+  "{{ (items|reverse|list)[0]==items[2] }}|{{ (items|list|reverse)[0]==items[2] }}",
+  "{{ (items|reverse|batch(2))[1][0]==items[0] }}",
+  "{% for x in items|reverse|reverse %}{{ x==items[loop.index0] }},{% endfor %}",
+  "{% set c=cycler(arr) %}{{ ([c.next(),o]|reverse|reverse)[0]==arr }}",
+  "{{ ('abc'|reverse) }}|{{ ([]|reverse)|length }}|{{ ([1,2,3]|reverse)|dump }}",
+  "{{ (items|reverse|reverse)[0][0] }}|{{ ((items|reverse)|reverse)[1]==items[1] }}"
+]
+    const nj = new nunjucks.Environment(null, { autoescape: false })
+    const rj = new runjucks.Environment(null, { autoescape: false })
+    for (const template of cases) {
+      const expected = nj.renderString(template, context())
+      assert.equal(rj.renderString(template, context()), expected, 'sync: ' + template)
+      assert.equal(await rj.renderStringAsync(template, context()), expected, 'async: ' + template)
+    }
+  } finally {
+    uninstallRj()
+    uninstallNj()
+  }
+})
