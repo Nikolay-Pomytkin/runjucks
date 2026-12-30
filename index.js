@@ -575,11 +575,15 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
+require('./template-compat.js').install(nativeBinding)
+
 module.exports = nativeBinding
 module.exports.Environment = nativeBinding.Environment
 module.exports.JsEnvironment = nativeBinding.JsEnvironment
 module.exports.Template = nativeBinding.Template
 module.exports.JsTemplate = nativeBinding.JsTemplate
+module.exports.__defaultEnvironment = nativeBinding.__defaultEnvironment
+module.exports.__setJinjaCompat = nativeBinding.__setJinjaCompat
 module.exports.compile = nativeBinding.compile
 module.exports.configure = nativeBinding.configure
 module.exports.render = nativeBinding.render

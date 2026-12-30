@@ -1,2 +1,6 @@
-/** No-op: slice syntax works without calling this (unlike stock Nunjucks). */
-export function installJinjaCompat(): void
+/**
+ * Enable Jinja constants (True, False, None) for Runjucks rendering.
+ * Array slice syntax works without calling this function (unlike stock Nunjucks).
+ * Returns an idempotent function that disables this installation.
+ */
+export function installJinjaCompat(): () => void

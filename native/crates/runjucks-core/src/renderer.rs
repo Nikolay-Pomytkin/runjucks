@@ -669,6 +669,7 @@ pub struct CallerFrame {
 pub struct RenderState<'a> {
     pub loader: Option<&'a (dyn TemplateLoader + Send + Sync)>,
     pub root_template: Option<&'a str>,
+    pub(crate) inline_root: bool,
     pub stack: Vec<String>,
     pub macro_scopes: Vec<Arc<MacroScopeMap>>,
     /// `{% import "x" as ns %}` — macros callable as `ns.macro_name()`.
@@ -762,6 +763,7 @@ impl<'a> RenderState<'a> {
         Self {
             loader,
             root_template: None,
+            inline_root: false,
             stack: Vec::new(),
             macro_scopes: Vec::new(),
             macro_namespaces: HashMap::new(),
@@ -822,7 +824,9 @@ impl<'a> RenderState<'a> {
     }
 
     pub fn push_template(&mut self, name: &str) -> Result<()> {
-        if self.root_template == Some(name) || self.stack.iter().any(|s| s == name) {
+        if (!self.inline_root && self.root_template == Some(name))
+            || self.stack.iter().any(|s| s == name)
+        {
             return Err(RunjucksError::new(format!(
                 "circular template reference: {name}"
             )));
@@ -838,7 +842,9 @@ impl<'a> RenderState<'a> {
     /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
     /// extends visitor). Returns whether a frame was pushed.
     pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if self.root_template == Some(name) || self.stack.iter().any(|s| s == name) {
+        if (!self.inline_root && self.root_template == Some(name))
+            || self.stack.iter().any(|s| s == name)
+        {
             return false;
         }
         self.stack.push(name.to_string());
@@ -3758,6 +3764,8 @@ fn eval_to_binding(
                 Ok(b)
             } else if let Some(v) = env.globals.get(name) {
                 Ok(Binding::Owned(Arc::new(v.clone())))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
+                Ok(Binding::Owned(Arc::new(v.clone())))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
@@ -3787,6 +3795,8 @@ fn eval_to_shared_value(
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
             } else if let Some(v) = env.globals.get(name) {
+                Ok(Arc::new(v.clone()))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
@@ -3943,9 +3953,11 @@ fn eval_to_value(
                 })?;
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
-                        return Ok(Value::Bool(
-                            stack.defined(n) || state.lookup_macro(n).is_some(),
-                        ));
+                        let defined = stack.defined(n)
+                            || state.lookup_macro(n).is_some()
+                            || (!env.globals.contains_key(n)
+                                && crate::globals::jinja_compat_value(n).is_some());
+                        return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {

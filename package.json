@@ -10,7 +10,10 @@
       "types": "./api.d.ts",
       "default": "./api.js"
     },
-    "./express": "./express.js",
+    "./express": {
+      "types": "./express.d.ts",
+      "default": "./express.js"
+    },
     "./serialize-context": {
       "types": "./serialize-context.d.ts",
       "default": "./serialize-context.js"
@@ -26,7 +29,8 @@
     "./render-with-callback": {
       "types": "./render-with-callback.d.ts",
       "default": "./render-with-callback.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "repository": {
     "type": "git",
@@ -41,11 +45,13 @@
   ],
   "files": [
     "api.js",
+    "template-compat.js",
     "api.d.ts",
     "index.js",
     "index.d.ts",
     "browser.js",
     "express.js",
+    "express.d.ts",
     "serialize-context.js",
     "serialize-context.d.ts",
     "fetch-template-map.js",
@@ -75,9 +81,9 @@
     "node": ">= 18"
   },
   "scripts": {
-    "build": "napi build --platform --release --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir .",
+    "build": "napi build --platform --release --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir . && node scripts/sync-template-api.mjs",
     "build:binding": "napi build --platform --release --no-js --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir .",
-    "build:debug": "napi build --platform --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir .",
+    "build:debug": "napi build --platform --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir . && node scripts/sync-template-api.mjs",
     "napi:artifacts": "napi artifacts --output-dir artifacts --npm-dir npm",
     "napi:prepublish": "napi pre-publish -p npm --tag-style npm --no-gh-release",
     "test": "node --test __test__/*.test.mjs __test__/conformance/run.mjs",
