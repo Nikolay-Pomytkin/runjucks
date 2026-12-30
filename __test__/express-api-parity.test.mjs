@@ -764,3 +764,51 @@ test('all public subpaths load through CommonJS and ESM and publish matching dec
   }
   assert.equal(require.resolve('@zneep/runjucks/package.json'), path.join(root, 'package.json'))
 })
+
+test('Jinja compatibility preserves globals for existing templates and previously configured defaults', (t) => {
+  const f = fixture(t, { 'p.njk': '{{ True }}|{{ False }}|{{ None }}' })
+  const rj = runjucks.configure(f.dir)
+  rj.addGlobal('True', 'custom-true')
+  rj.addGlobal('False', 'custom-false')
+
+  const nj = nunjucks.configure(f.dir)
+  nj.addGlobal('True', 'custom-true')
+  nj.addGlobal('False', 'custom-false')
+
+  const source = '{{ True }}|{{ False }}|{{ None }}'
+  const existing = rj.getTemplate('p.njk')
+  const constructedBefore = new runjucks.Template(source, rj)
+
+  const custom = new runjucks.Environment()
+  custom.addGlobal('True', 'custom-true')
+  custom.configure({
+    tags: {
+      variableStart: '[[',
+      variableEnd: ']]',
+      blockStart: '[%',
+      blockEnd: '%]',
+    },
+  })
+
+  const uninstallRj = installJinjaCompat()
+  const uninstallNj = nunjucks.installJinjaCompat()
+  try {
+    const expected = nunjucks.render('p.njk', {})
+    assert.equal(expected, 'custom-true|custom-false|')
+    assert.equal(runjucks.render('p.njk', {}), expected)
+    assert.equal(new runjucks.Template(source, rj).render({}), expected)
+    assert.equal(existing.render({}), expected)
+    assert.equal(constructedBefore.render({}), expected)
+    assert.equal(runjucks.compile(source, rj).render({ True: 'context' }), 'context|custom-false|')
+    assert.equal(custom.renderString('[[ True ]]|[[ False ]]', {}), 'custom-true|false')
+
+    runjucks.reset()
+    const fresh = runjucks.configure(f.dir)
+    assert.equal(runjucks.render('p.njk', {}), 'true|false|')
+    fresh.addGlobal('None', 'later')
+    assert.equal(runjucks.render('p.njk', {}), 'true|false|later')
+  } finally {
+    uninstallRj()
+    uninstallNj()
+  }
+})

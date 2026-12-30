@@ -5,48 +5,12 @@ const CONSTANTS = [
   ['False', false],
   ['None', null],
 ]
-const CONSTANT_NAMES = new Set(CONSTANTS.map(([name]) => name))
-const customGlobals = new WeakMap()
-const customTags = new WeakMap()
-const templateEnvironments = new WeakMap()
-
 let activeInstallations = 0
 let restore = []
-let originalRenderString = null
-let defaultEnvironment = null
-
-function probeGlobals(render) {
-  const overrides = new Set()
-  try {
-    const result = render()
-    if (typeof result === 'string' && /^[01],[01],[01]$/.test(result)) {
-      result.split(',').forEach((value, i) => {
-        if (value === '1') overrides.add(CONSTANTS[i][0])
-      })
-      return overrides
-    }
-  } catch {
-    // Fall back to globals recorded while compatibility mode is active.
-  }
-  return null
-}
-
-// The probe below produces three comma-separated bits without escaped output.
-function buildProbe(env) {
-  const tags = (env && customTags.get(env)) || {}
-  const bs = tags.blockStart || '{%'
-  const be = tags.blockEnd || '%}'
-  return CONSTANTS.map(
-    ([name]) =>
-      bs + ' if ' + name + ' is undefined ' + be +
-      '0' + bs + ' else ' + be + '1' + bs + ' endif ' + be,
-  ).join(',')
-}
 
 function environmentOverrides(env) {
-  if (!env || typeof env !== 'object') return new Set()
-  const found = probeGlobals(() => originalRenderString.call(env, buildProbe(env), {}))
-  return found || customGlobals.get(env) || new Set()
+  if (!env || typeof env.__jinjaGlobalNames !== 'function') return new Set()
+  return new Set(env.__jinjaGlobalNames())
 }
 
 function define(target, key, value) {
@@ -155,6 +119,10 @@ function jsonWrapper(original, enabled, buffer, overridesFor) {
   }
 }
 
+function defaultOverrides() {
+  return new Set(require('./index.js').__defaultJinjaGlobalNames())
+}
+
 /**
  * Enable Nunjucks-compatible Jinja constants (True, False and None).
  * Array slice syntax is supported by Runjucks even without calling this function.
@@ -169,32 +137,6 @@ function installJinjaCompat() {
     const native = require('./index.js')
     const api = require('./api.js')
     const proto = native.Environment.prototype
-    originalRenderString = proto.renderString
-
-    for (const method of ['addGlobal', 'addAsyncGlobal']) {
-      patch(proto, method, (original) => {
-        return function (name, ...rest) {
-          const result = original.call(this, name, ...rest)
-          if (CONSTANT_NAMES.has(name)) {
-            let names = customGlobals.get(this)
-            if (!names) {
-              names = new Set()
-              customGlobals.set(this, names)
-            }
-            names.add(name)
-          }
-          return result
-        }
-      })
-    }
-
-    patch(proto, 'configure', (original) => {
-      return function (opts, ...rest) {
-        const result = original.call(this, opts, ...rest)
-        if (opts && opts.tags) customTags.set(this, { ...opts.tags })
-        return result
-      }
-    })
 
     for (const method of [
       'renderString',
@@ -213,19 +155,11 @@ function installJinjaCompat() {
       })
     }
 
-    patch(proto, 'getTemplate', (original) => {
-      return function (...args) {
-        const template = original.apply(this, args)
-        if (template && typeof template === 'object') templateEnvironments.set(template, this)
-        return template
-      }
-    })
-
     patch(native.Template.prototype, 'render', (original, enabled) => {
       return function (...args) {
         if (enabled()) {
-          const env = templateEnvironments.get(this)
-          args[0] = addConstants(args[0], () => environmentOverrides(env))
+          const template = this
+          args[0] = addConstants(args[0], () => environmentOverrides(template))
         }
         return original.apply(this, args)
       }
@@ -239,41 +173,12 @@ function installJinjaCompat() {
     )
 
     for (const target of new Set([native, api])) {
-      patch(target, 'configure', (original) => {
-        return function (...args) {
-          const env = original.apply(this, args)
-          defaultEnvironment = env
-          const opts =
-            args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
-              ? args[0]
-              : args[1]
-          if (env && opts && opts.tags) customTags.set(env, { ...opts.tags })
-          return env
-        }
-      })
-
-      patch(target, 'compile', (original) => {
-        return function (...args) {
-          const template = original.apply(this, args)
-          if (template && args[1]) templateEnvironments.set(template, args[1])
-          return template
-        }
-      })
-
-      patch(target, 'reset', (original) => {
-        return function (...args) {
-          const result = original.apply(this, args)
-          defaultEnvironment = null
-          return result
-        }
-      })
-
       for (const method of ['render', 'renderString']) {
         patch(target, method, (original, enabled) => {
           return function (...args) {
             if (enabled() && args.length > 0) {
               args[1] = addConstants(args[1], () =>
-                method === 'render' ? environmentOverrides(defaultEnvironment) : new Set(),
+                method === 'render' ? defaultOverrides() : new Set(),
               )
             }
             return original.apply(this, args)
