@@ -216,3 +216,42 @@ test('nested toJSON receives the original property name on every conversion path
     }
   }
 })
+
+test('numbers have the same representation and values on every context conversion path', async () => {
+  const env = new Environment()
+  env.setAutoescape(false)
+  env.addFilter('numberProbe', (v) => typeof v + ':' + String(v))
+  const values = [
+    0, 1, -1, 1.5, 2147483647, 2147483648, 4294967295, 4294967296,
+    -2147483648, -2147483649, 1735600000000, Number.MAX_SAFE_INTEGER,
+    9223372036854775807, 1e19, -9223372036854775808, -9223372036854776000,
+    -1e19, 18446744073709552000, 1e20, -1e20, 1e21, -1e100,
+  ]
+  env.setTemplateMap({
+    'numbers.njk': '{{ x is equalto(nested.x) }}|{{ nested.x | numberProbe }}|{{ list[0] | numberProbe }}',
+  })
+  for (const x of values) {
+    const direct = env.renderString('{{ x | numberProbe }}', { x })
+    const small = { x, nested: { x }, list: [x] }
+    const large = { ...small }
+    for (let i = 0; i < 20; i++) large['k' + i] = i
+    const proto = Object.assign(Object.create({ inherited: true }), small)
+    for (const ctx of [small, large, proto]) {
+      const expected = 'true|' + direct + '|' + direct
+      assert.equal(
+        env.renderString('{{ x is equalto(nested.x) }}|{{ nested.x | numberProbe }}|{{ list[0] | numberProbe }}', ctx),
+        expected,
+        String(x),
+      )
+      assert.equal(env.renderTemplate('numbers.njk', ctx), expected, String(x))
+      assert.equal(await env.renderTemplateAsync('numbers.njk', ctx), expected, String(x))
+    }
+  }
+  const text = 'quote" -100000000000000000000 \\\\'
+  assert.equal(
+    env.renderString('{{ obj.text }}|{{ obj.x | numberProbe }}', {
+      obj: { text, x: -1e19 },
+    }),
+    text + '|number:-10000000000000000000',
+  )
+})

@@ -1106,7 +1106,7 @@ fn js_value_via_json_stringify_inner(
         return Ok(None);
     }
     replace_lone_surrogate_escapes(&mut buf);
-    parse_json_context_bytes(buf).map(Some)
+    parse_js_context_json(buf).map(Some)
 }
 
 #[inline]
@@ -1131,22 +1131,7 @@ fn js_primitive_to_serde(
                 unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut d) },
                 "failed to read JS number",
             )?;
-            if !d.is_finite() {
-                // JSON.stringify serializes NaN/Infinity as null.
-                return Ok(Some(serde_json::Value::Null));
-            }
-            if d == 0.0 {
-                return Ok(Some(serde_json::Value::Number(0i32.into())));
-            }
-            if d.fract() == 0.0 {
-                if d >= i32::MIN as f64 && d <= i32::MAX as f64 {
-                    return Ok(Some(serde_json::Value::Number((d as i32).into())));
-                }
-                if d >= 0.0 && d <= u32::MAX as f64 {
-                    return Ok(Some(serde_json::Value::Number((d as u32).into())));
-                }
-            }
-            Ok(serde_json::Number::from_f64(d).map(serde_json::Value::Number))
+            Ok(Some(js_number_value(d)))
         }
         napi::sys::ValueType::napi_string => Ok(Some(serde_json::Value::String(
             js_string_to_owned(raw_env, raw_val)?,
@@ -1288,6 +1273,179 @@ fn render_with_env(
 ) -> napi::Result<String> {
     env.render_string(template, context)
         .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+}
+
+/// Converts a JavaScript number to the representation used by the original N-API converter.
+#[inline]
+fn js_number_value(d: f64) -> serde_json::Value {
+    if !d.is_finite() {
+        // JSON.stringify serializes NaN/Infinity as null.
+        return serde_json::Value::Null;
+    }
+    if d == 0.0 {
+        return serde_json::Value::Number(0i32.into());
+    }
+    if d.fract() == 0.0 {
+        if d >= i32::MIN as f64 && d <= i32::MAX as f64 {
+            return serde_json::Value::Number((d as i32).into());
+        }
+        if d >= 0.0 && d <= u32::MAX as f64 {
+            return serde_json::Value::Number((d as u32).into());
+        }
+    }
+    serde_json::Number::from_f64(d)
+        .map(serde_json::Value::Number)
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// JSON produced from a JS value. Numbers are normalized during parsing so they have the same
+/// representation as numbers converted directly from JavaScript.
+struct JsJsonValue(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for JsJsonValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct JsJsonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for JsJsonVisitor {
+            type Value = JsJsonValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(JsJsonValue(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                if (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&v) {
+                    Ok(JsJsonValue(serde_json::Value::Number(v.into())))
+                } else {
+                    Ok(JsJsonValue(js_number_value(v as f64)))
+                }
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                if v <= u64::from(u32::MAX) {
+                    Ok(JsJsonValue(serde_json::Value::Number(v.into())))
+                } else {
+                    Ok(JsJsonValue(js_number_value(v as f64)))
+                }
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(JsJsonValue(js_number_value(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(JsJsonValue(serde_json::Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(JsJsonValue(serde_json::Value::String(v)))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(JsJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(JsJsonValue(v)) = seq.next_element()? {
+                    values.push(v);
+                }
+                Ok(JsJsonValue(serde_json::Value::Array(values)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut values = serde_json::Map::new();
+                while let Some((key, JsJsonValue(v))) = map.next_entry::<String, JsJsonValue>()? {
+                    values.insert(key, v);
+                }
+                Ok(JsJsonValue(serde_json::Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(JsJsonVisitor)
+    }
+}
+
+/// Detects integer literals outside the 64-bit range.
+/// JSON.stringify emits such literals for JavaScript numbers between 10^19 and 10^21.
+#[cfg(feature = "fast-json")]
+fn has_out_of_range_js_integer(buf: &[u8]) -> bool {
+    let mut i = 0;
+    while i < buf.len() {
+        match buf[i] {
+            b'"' => {
+                i += 1;
+                while i < buf.len() && buf[i] != b'"' {
+                    if buf[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < buf.len()
+                    && matches!(buf[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    i += 1;
+                }
+                let token = &buf[start..i];
+                let digits = token.strip_prefix(b"-").unwrap_or(token);
+                if digits.len() >= 19 && digits.iter().all(u8::is_ascii_digit) {
+                    let text = std::str::from_utf8(token).unwrap_or("");
+                    let fits = if token[0] == b'-' {
+                        text.parse::<i64>().is_ok()
+                    } else {
+                        text.parse::<u64>().is_ok()
+                    };
+                    if !fits {
+                        return true;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn parse_js_context_json(bytes: Vec<u8>) -> napi::Result<serde_json::Value> {
+    #[cfg(feature = "fast-json")]
+    {
+        if has_out_of_range_js_integer(&bytes) {
+            // Use serde_json for rare integers outside the 64-bit range: simd-json can
+            // reject these literals or misread very long floating-point literals.
+            return serde_json::from_slice::<JsJsonValue>(&bytes)
+                .map(|v| v.0)
+                .map_err(|e| Error::from_reason(format!("JSON parse: {e}")));
+        }
+        let mut bytes = bytes;
+        simd_json::serde::from_slice::<JsJsonValue>(&mut bytes)
+            .map(|v| v.0)
+            .map_err(|e| Error::from_reason(format!("JSON parse: {e}")))
+    }
+    #[cfg(not(feature = "fast-json"))]
+    {
+        serde_json::from_slice::<JsJsonValue>(&bytes)
+            .map(|v| v.0)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
 }
 
 /// Parses JSON bytes to [`serde_json::Value`]. By default the **`fast-json`** crate feature is enabled
