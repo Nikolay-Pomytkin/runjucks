@@ -126,6 +126,7 @@ fn lstrip_blocks_does_not_affect_variable_tags() {
 
 #[test]
 fn lstrip_blocks_does_not_strip_before_comment() {
+    // Nunjucks `lstripBlocks` only applies before block start tags, not comments.
     let tokens = tokenize_with_options("  {# comment #}text", opts_lstrip()).unwrap();
     assert_eq!(tokens, vec![Token::Text("  ".into()), Token::Text("text".into())]);
 }

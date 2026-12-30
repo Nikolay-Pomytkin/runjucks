@@ -113,8 +113,9 @@ fn throw_on_undefined_errors_for_missing_name() {
         .render_string("{{ missing }}".into(), json!({}))
         .unwrap_err();
     assert!(
-        err.to_string().contains("undefined variable"),
-        "expected undefined variable error, got {}",
+        err.to_string()
+            .contains("attempted to output null or undefined value"),
+        "expected undefined output error, got {}",
         err
     );
 }

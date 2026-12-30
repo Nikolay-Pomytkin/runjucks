@@ -187,60 +187,6 @@ fn parse_tag_prefix(rest: &str, d: &Delims) -> Result<(String, usize, bool)> {
     let total = open_len + body_end + close_len;
     Ok((body, total, trim_close))
 }
-
-/// Finds the byte index of the `{%` that starts the **matching** closing tag, balancing nested
-/// `{% raw %}` / `{% endraw %}` (or `verbatim` / `endverbatim`) like Nunjucks `parseRaw`.
-///
-/// `rest` is the template suffix **after** the opening `{% raw %}` / `{% verbatim %}` tag was consumed.
-/// Nesting level starts at 1 (inside the outer block).
-fn find_matching_block_close(
-    rest: &str,
-    open_name: &str,
-    end_name: &str,
-    d: &Delims,
-) -> Result<usize> {
-    let bs = &d.block_start;
-    let open_prefix = format!("{open_name} ");
-    let end_prefix = format!("{end_name} ");
-    let mut pos = 0usize;
-    let mut level = 1usize;
-    while pos < rest.len() {
-        let slice = &rest[pos..];
-        if !slice.starts_with(bs.as_str()) && !slice.starts_with(d.block_start_trim.as_str()) {
-            let adv = slice.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            pos += adv;
-            continue;
-        }
-        let tag_start = pos;
-        let (body, total, _) = match parse_tag_prefix(slice, d) {
-            Ok(t) => t,
-            Err(_) => {
-                pos += slice.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                continue;
-            }
-        };
-        if body.contains(bs.as_str()) {
-            pos += slice.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            continue;
-        }
-        let is_open = body == open_name || body.starts_with(&open_prefix);
-        let is_close = body == end_name || body.starts_with(&end_prefix);
-        if is_open {
-            level += 1;
-        } else if is_close {
-            level = level.saturating_sub(1);
-            if level == 0 {
-                return Ok(tag_start);
-            }
-        }
-        pos = tag_start + total;
-    }
-    Err(RunjucksError::new(format!(
-        "unclosed {end_name} block: expected matching `{}` tag",
-        d.block_end
-    )))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StringScan {
     Code,
@@ -428,6 +374,15 @@ fn apply_var_trim(body: &str, trim_open: bool, trim_close: bool) -> String {
     s.to_string()
 }
 
+/// JavaScript `/\s/` character class (WhiteSpace + LineTerminator).
+fn is_js_whitespace(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' ')
+        || matches!(c, '\u{000B}' | '\u{000C}' | '\u{00A0}' | '\u{1680}')
+        || matches!(c, '\u{2000}'..='\u{200A}')
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}')
+        || matches!(c, '\u{3000}' | '\u{FEFF}')
+}
+
 /// One lexical unit from a template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
@@ -487,7 +442,12 @@ struct LexerInner<'a, const RECORD: bool> {
     delims: Delims,
     /// After a `{% … %}` tag when `trim_blocks` is on, strip the first newline from the next text.
     trim_block_newline: bool,
+    /// `-` close marker on the `{% raw %}` / `{% verbatim %}` tag that entered raw mode.
     raw_open_trim_close: bool,
+    /// Set with strip_leading_next_text when the '-' came from a raw/verbatim opening tag.
+    /// Nunjucks applies that strip only to text directly after the raw end tag, so any
+    /// intervening tag, variable, or comment cancels it.
+    strip_only_adjacent_text: bool,
     /// Source byte offset where the `{% raw %}` / `{% verbatim %}` tag that entered the current
     /// raw/verbatim mode began (used only to locate unclosed-block errors).
     block_open_start: usize,
@@ -516,6 +476,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             tags,
             trim_block_newline: false,
             raw_open_trim_close: false,
+            strip_only_adjacent_text: false,
             block_open_start: 0,
             record_starts: None,
             pending_start: 0,
@@ -609,7 +570,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         !rest.contains('=')
     }
 
-    fn consume_tag_at_position(&mut self) -> Result<String> {
+    fn consume_tag_at_position(&mut self) -> Result<(String, bool)> {
         let start = self.position;
         let rest = self.rest();
         let (body, total, trim_close) = match parse_tag_prefix(rest, &self.delims) {
@@ -617,21 +578,15 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             Err(e) => return Err(locate_lexer_error(e, self.input, start)),
         };
         self.position += total;
-        let is_raw_open = body == "raw"
-            || body.starts_with("raw ")
-            || body == "verbatim"
-            || body.starts_with("verbatim ");
-        if trim_close && is_raw_open && self.mode == LexerMode::Normal {
-            self.raw_open_trim_close = true;
-            self.strip_leading_next_text = false;
-        } else if trim_close && Self::is_block_set_tag(&body) {
-            self.trim_block_newline = self.opts.trim_blocks;
-        } else if trim_close {
+        if trim_close && !Self::is_block_set_tag(&body) {
             self.strip_leading_next_text = true;
-        } else if self.opts.trim_blocks {
+        }
+        // Nunjucks skips the newline after every block end when `trimBlocks` is on, even for `-%}`
+        // (for `-%}` the later leading-whitespace strip subsumes it, except inside raw bodies).
+        if self.opts.trim_blocks {
             self.trim_block_newline = true;
         }
-        Ok(body)
+        Ok((body, trim_close))
     }
 
     fn end_tag_name(mode: LexerMode) -> &'static str {
@@ -650,47 +605,156 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         }
     }
 
+    /// Nunjucks `parseRaw`: raw/verbatim bodies end at `{% endraw %}` / `{% endverbatim %}` using the
+    /// **default** `{%` ... `%}` delimiters regardless of custom `tags`, and the closing tag may not
+    /// carry `-` whitespace markers. Nested `{% raw %}` pairs are balanced. Returns
+    /// `(literal_end, close_end)` byte offsets relative to `rest`, or `None` when no matching end tag
+    /// exists (Nunjucks then parses the remainder as a normal template).
+    fn find_nunjucks_raw_close(
+        rest: &str,
+        open_name: &str,
+        end_name: &str,
+    ) -> std::result::Result<(usize, usize), usize> {
+        let bytes = rest.as_bytes();
+        let mut pos = 0usize;
+        // End of the last raw/endraw tag consumed while still inside the block.
+        let mut consumed = 0usize;
+        let mut level = 1usize;
+        while pos < bytes.len() {
+            let Some(rel) = rest[pos..].find("{%") else {
+                return Err(consumed);
+            };
+            let tag_start = pos + rel;
+            let mut i = tag_start + 2;
+            while let Some(c) = rest[i..].chars().next() {
+                if !is_js_whitespace(c) {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            let name_start = i;
+            let mut matched: Option<bool> = None;
+            for (name, is_open) in [(open_name, true), (end_name, false)] {
+                if rest[name_start..].starts_with(name) {
+                    matched = Some(is_open);
+                    i = name_start + name.len();
+                    break;
+                }
+            }
+            let Some(is_open) = matched else {
+                pos = tag_start + 2;
+                continue;
+            };
+            while let Some(c) = rest[i..].chars().next() {
+                if !is_js_whitespace(c) {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            if !rest[i..].starts_with("%}") {
+                pos = tag_start + 2;
+                continue;
+            }
+            let tag_end = i + 2;
+            if is_open {
+                level += 1;
+                consumed = tag_end;
+            } else {
+                level -= 1;
+                if level == 0 {
+                    return Ok((tag_start, tag_end));
+                }
+                consumed = tag_end;
+            }
+            pos = tag_end;
+        }
+        Err(consumed)
+    }
+
     fn next_token_block_mode(&mut self) -> Result<Option<Token>> {
         let mode = self.mode;
         let open_name = Self::open_tag_name(mode);
         let end_name = Self::end_tag_name(mode);
         let rest = self.rest();
-        let idx = match find_matching_block_close(rest, open_name, end_name, &self.delims) {
-            Ok(v) => v,
-            // Unclosed raw/verbatim: point at the opening `{% raw %}` / `{% verbatim %}` tag.
-            Err(e) => return Err(locate_lexer_error(e, self.input, self.block_open_start)),
-        };
         let literal_start = self.position;
-        let mut literal = rest[..idx].to_string();
-        // Consume `trimBlocks` from the opening `{% raw %}` / `{% verbatim %}` tag so it does not
-        // apply to text that follows `{% endraw %}` / `{% endverbatim %}` (matches Nunjucks).
-        self.strip_leading_next_text = false;
-        self.apply_leading_strip(&mut literal);
-        self.position += idx;
-        let rest2 = self.rest();
-        let close_left_trim = rest2.starts_with(self.delims.block_start_trim.as_str());
-        let close_start = self.position;
-        let (body, total, trim_close) = match parse_tag_prefix(rest2, &self.delims) {
+        let found = Self::find_nunjucks_raw_close(rest, open_name, end_name);
+        // `-` on the opening raw/verbatim close tag strips whitespace after the end tag, not the body.
+        let open_trim_close = self.raw_open_trim_close;
+        self.raw_open_trim_close = false;
+        let (lit_end, close_end) = match found {
             Ok(v) => v,
-            Err(e) => return Err(locate_lexer_error(e, self.input, close_start)),
+            Err(consumed) => {
+                // No matching end tag: Nunjucks emits the raw body collected so far (empty unless nested
+                // raw tags were consumed) and parses the rest normally. Emit a synthetic end tag so the
+                // parser closes the raw block, and resume normal lexing after the consumed portion.
+                let mut literal = rest[..consumed].to_string();
+                self.position += consumed;
+                if consumed > 0 {
+                    self.apply_trim_blocks_newline(&mut literal);
+                } else if self.trim_block_newline {
+                    // Nothing consumed: trimBlocks removes one newline only when the remainder
+                    // starts with it. It must not carry across a following tag or expression.
+                    let rest = self.rest();
+                    if rest.starts_with('\n') {
+                        self.position += 1;
+                    } else if rest.starts_with("\r\n") {
+                        self.position += 2;
+                    }
+                    self.trim_block_newline = false;
+                }
+                self.mode = LexerMode::Normal;
+                if open_trim_close {
+                    self.strip_leading_next_text = true;
+                    self.strip_only_adjacent_text = true;
+                }
+                self.pending = Some(Token::Tag(end_name.to_string()));
+                self.pending_start = literal_start;
+                self.record_start(literal_start);
+                return Ok(Some(Token::Text(literal)));
+            }
         };
-        if close_left_trim || trim_close {
-            return Err(RunjucksError::new(format!("unknown block tag: {end_name}")));
-        }
-        self.position += total;
-        if self.raw_open_trim_close {
+        let mut literal = rest[..lit_end].to_string();
+        // `trimBlocks` after the opening `{% raw %}` / `{% verbatim %}` removes one leading newline
+        // from the body.
+        self.apply_trim_blocks_newline(&mut literal);
+        self.position += close_end;
+        // Nunjucks consumes the end tag with a regex, so `trimBlocks` never applies after it.
+        self.trim_block_newline = false;
+        if open_trim_close {
             self.strip_leading_next_text = true;
-            self.raw_open_trim_close = false;
+            self.strip_only_adjacent_text = true;
         }
         self.mode = LexerMode::Normal;
         if !literal.is_empty() {
-            self.pending = Some(Token::Tag(body));
-            self.pending_start = close_start;
+            self.pending = Some(Token::Tag(end_name.to_string()));
+            self.pending_start = literal_start + lit_end;
             self.record_start(literal_start);
             return Ok(Some(Token::Text(literal)));
         }
-        self.record_start(close_start);
-        Ok(Some(Token::Tag(body)))
+        self.record_start(literal_start + lit_end);
+        Ok(Some(Token::Tag(end_name.to_string())))
+    }
+
+    /// A raw/verbatim opening '-' strip only affects text directly after the raw end tag.
+    /// A `-` strip only affects text directly after the tag that requested it; any intervening
+    /// tag, variable, or comment cancels it (Nunjucks applies it to the next token only when
+    /// that token is data).
+    fn cancel_nonadjacent_strip(&mut self) {
+        self.strip_only_adjacent_text = false;
+        self.strip_leading_next_text = false;
+    }
+
+
+    /// Apply only the `trimBlocks` newline removal (not `-%}` leading-whitespace stripping).
+    fn apply_trim_blocks_newline(&mut self, text: &mut String) {
+        if self.trim_block_newline {
+            if text.starts_with('\n') {
+                text.remove(0);
+            } else if text.starts_with("\r\n") {
+                text.drain(..2);
+            }
+            self.trim_block_newline = false;
+        }
     }
 
     /// Apply `trim_blocks` (strip leading `\n`) and `strip_leading_next_text` (`-%}` / `-}}`) to a text fragment.
@@ -699,6 +763,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             let keep_from = text.len() - text.trim_start().len();
             text.drain(..keep_from);
             self.strip_leading_next_text = false;
+            self.strip_only_adjacent_text = false;
             self.trim_block_newline = false;
         } else if self.trim_block_newline {
             if text.starts_with('\n') {
@@ -710,27 +775,45 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         }
     }
 
-    /// When `lstrip_blocks` is enabled, strip trailing spaces/tabs that sit on the same line before a block tag or comment opener.
+    /// Nunjucks `lstripBlocks`: when the data token before a block start tag ends with the
+    /// whitespace-only tail of the current line, drop that tail.
     ///
-    /// Only strips when the opener is the first non-whitespace content on its line (i.e. only
-    /// horizontal whitespace appears between the preceding newline (or start of text) and the opener).
-    fn apply_lstrip_trailing(&self, text: &mut String, kind: OpenKind, tag_start: usize) {
-        if !self.opts.lstrip_blocks {
+    /// Mirrors `Tokenizer.nextToken`: only block start tags (not comments or variables) trigger it,
+    /// and only when `colno > 0 && colno <= tok.length`, where `colno` counts UTF-16 units since the
+    /// last `\n` and `tok` is the data since the previous token. `\s` is JavaScript whitespace.
+    fn apply_lstrip_trailing(&self, text: &mut String, kind: OpenKind, opener_pos: usize) {
+        if !self.opts.lstrip_blocks || !matches!(kind, OpenKind::Tag { .. }) {
             return;
         }
-        if !matches!(kind, OpenKind::Tag { .. }) {
+        // `colno` is the number of UTF-16 units between the last `\n` and the opener. Only the
+        // last `tok.length` units of the line can matter (`colno <= tok.length`), so scan backward
+        // from the opener for at most that many units instead of rescanning the whole line.
+        let limit: usize = text.chars().map(char::len_utf16).sum();
+        if limit == 0 {
             return;
         }
-        let before = &self.input[..tag_start];
-        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let prefix = &before[line_start..];
-        if prefix.is_empty() || !prefix.chars().all(|c| c == ' ' || c == '\t') {
+        let before = &self.input[..opener_pos];
+        let mut colno = 0usize;
+        for c in before.chars().rev() {
+            if c == '\n' {
+                break;
+            }
+            colno += c.len_utf16();
+            if colno > limit {
+                break;
+            }
+        }
+        if colno == 0 || colno > limit {
             return;
         }
-        let stripped = text.trim_end_matches([' ', '\t']);
-        let trim_len = text.len() - stripped.len();
-        if trim_len >= prefix.len() {
-            text.truncate(text.len() - prefix.len());
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let tail = &units[units.len() - colno..];
+        if tail
+            .iter()
+            .all(|&u| char::from_u32(u as u32).is_some_and(is_js_whitespace))
+        {
+            let kept = String::from_utf16_lossy(&units[..units.len() - colno]);
+            *text = kept;
         }
     }
 
@@ -752,26 +835,34 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     return Ok(Some(Token::Text(text)));
                 }
                 Some((0, OpenKind::Comment { .. })) => {
-                    self.strip_leading_next_text = false;
+                    self.cancel_nonadjacent_strip();
                     self.skip_comment()?;
                     continue;
                 }
                 Some((0, OpenKind::Tag { .. })) => {
-                    self.strip_leading_next_text = false;
+                    self.cancel_nonadjacent_strip();
                     let tag_start = self.position;
-                    let body = self.consume_tag_at_position()?;
+                    let (body, own_trim_close) = self.consume_tag_at_position()?;
                     self.record_start(tag_start);
                     if body == "raw" || body.starts_with("raw ") {
                         self.block_open_start = tag_start;
                         self.mode = LexerMode::Raw;
+                        // Only this opener's own close marker counts; a '-' inherited from a
+                        // preceding trimming tag does not strip after the raw end tag.
+                        self.raw_open_trim_close = own_trim_close;
+                        self.strip_leading_next_text = false;
+                        self.strip_only_adjacent_text = false;
                     } else if body == "verbatim" || body.starts_with("verbatim ") {
                         self.mode = LexerMode::Verbatim;
                         self.block_open_start = tag_start;
+                        self.raw_open_trim_close = own_trim_close;
+                        self.strip_leading_next_text = false;
+                        self.strip_only_adjacent_text = false;
                     }
                     return Ok(Some(Token::Tag(body)));
                 }
                 Some((0, OpenKind::Var { trim_open })) => {
-                    self.strip_leading_next_text = false;
+                    self.cancel_nonadjacent_strip();
                     let start = self.position;
                     let t = self.consume_variable(trim_open)?;
                     self.record_start(start);
@@ -779,6 +870,8 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                 }
                 Some((idx, kind)) => {
                     let mut text = rest[..idx].to_owned();
+                    let opener_pos = self.position + idx;
+                    self.apply_lstrip_trailing(&mut text, kind, opener_pos);
                     self.apply_leading_strip(&mut text);
                     let trim_open = matches!(
                         kind,
@@ -790,7 +883,6 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                         let keep = text.trim_end().len();
                         text.truncate(keep);
                     }
-                    self.apply_lstrip_trailing(&mut text, kind, self.position + idx);
                     let start = self.position;
                     self.position += idx;
                     if text.is_empty() {
