@@ -255,17 +255,20 @@ async fn render_node_into_inner(
         )),
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
-            let to_render: Vec<crate::ast::Node> = if let Some(ref chains) = state.block_chains {
-                chains
-                    .get(name)
-                    .and_then(|ch| ch.first().cloned())
-                    .unwrap_or_else(|| body.clone())
-            } else {
-                body.clone()
-            };
+            let (to_render, owner): (Vec<crate::ast::Node>, Option<String>) =
+                if let Some(ref chains) = state.block_chains {
+                    match chains.get(name).and_then(|ch| ch.first().cloned()) {
+                        Some(layer) => (layer, state.block_owner(name, 0)),
+                        None => (body.clone(), state.block_root_owner()),
+                    }
+                } else {
+                    (body.clone(), None)
+                };
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
+            let prev_defining = std::mem::replace(&mut state.defining_template, owner);
             let res = render_children_into_async(env, state, &to_render, stack, out).await;
+            state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
         }

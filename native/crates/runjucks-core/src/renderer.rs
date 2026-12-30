@@ -566,6 +566,13 @@ pub struct RenderState<'a> {
     pub(crate) inheritance_setup: bool,
     /// Per-block inheritance: innermost template first (child → parent → …) for `{{ super() }}`.
     pub block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
+    /// Parallel to [`Self::block_chains`]: the template each block layer was defined in, so
+    /// relative `{% include %}` / `{% extends %}` references inside a block resolve against the
+    /// template that defines the block (Nunjucks compiles each block with its own template name).
+    pub block_chain_owners: Option<HashMap<String, Vec<String>>>,
+    /// Template whose source is currently executing, when it differs from the include/extends
+    /// stack top (block bodies inherited from child templates).
+    pub defining_template: Option<String>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
     pub super_context: Option<(String, usize)>,
     /// Innermost `{% call %}` frame for `caller()` / `caller(args…)` inside macro execution.
@@ -602,6 +609,8 @@ impl<'a> RenderState<'a> {
             macro_namespace_values: HashMap::new(),
             inheritance_setup: false,
             block_chains: None,
+            block_chain_owners: None,
+            defining_template: None,
             super_context: None,
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
@@ -627,13 +636,45 @@ impl<'a> RenderState<'a> {
         self.stack.pop();
     }
 
+    /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
+    /// extends visitor). Returns whether a frame was pushed.
+    pub fn push_template_lenient(&mut self, name: &str) -> bool {
+        if self.stack.iter().any(|s| s == name) {
+            return false;
+        }
+        self.stack.push(name.to_string());
+        true
+    }
+
+    /// Template that defined block `name` at inheritance `layer`, if tracked.
+    pub fn block_owner(&self, name: &str, layer: usize) -> Option<String> {
+        self.block_chain_owners
+            .as_ref()
+            .and_then(|m| m.get(name))
+            .and_then(|owners| owners.get(layer))
+            .cloned()
+    }
+
+    /// Root ancestor of the current inheritance chain (defines blocks no child/parent overrode).
+    pub fn block_root_owner(&self) -> Option<String> {
+        self.block_chain_owners
+            .as_ref()
+            .and_then(|m| m.get(BLOCK_ROOT_OWNER_KEY))
+            .and_then(|owners| owners.first())
+            .cloned()
+    }
+
     /// Resolves a template reference used by `{% include %}`, `{% extends %}`, `{% import %}` and
     /// `{% from %}` against the template that contains it, like Nunjucks `resolveTemplate`:
     /// names starting with `./` or `../` are relative to the current template's directory; all
     /// other names are returned unchanged (loader-root relative).
     pub fn resolve_template_ref(&self, name: &str) -> String {
         if crate::loader::is_relative_template_ref(name) {
-            if let Some(parent) = self.stack.last() {
+            let parent = self
+                .defining_template
+                .as_ref()
+                .or_else(|| self.stack.last());
+            if let Some(parent) = parent {
                 return crate::loader::resolve_relative_template_name(parent, name);
             }
         }
@@ -839,8 +880,19 @@ fn render_inheritance_setup_node(
 
 /// Block bodies from innermost (overriding child) to outermost for each block name.
 #[allow(clippy::too_many_arguments)]
+/// Block bodies per block name plus, in parallel, the template each body was defined in.
+pub(crate) type BlockChains = (
+    HashMap<String, Vec<Vec<Node>>>,
+    HashMap<String, Vec<String>>,
+    Arc<Node>,
+);
+
+/// Key under which [`BlockChains`] owners record the root ancestor template name.
+pub(crate) const BLOCK_ROOT_OWNER_KEY: &str = "\0root";
+
 fn build_block_chains(
     parent_name: &str,
+    child_name: &str,
     parent_ast: Arc<Node>,
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
@@ -848,16 +900,17 @@ fn build_block_chains(
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)> {
+) -> Result<BlockChains> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
     }
 
+    let pushed = state.push_template_lenient(parent_name);
     let result = (|| {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
-        let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
+        let (inherited, inherited_owners, root_ast): BlockChains =
             if extends_parent_expr(parent_ast.as_ref()).is_some() {
                 let mut gp_name = None;
                 if let Node::Root(children) = parent_ast.as_ref() {
@@ -877,6 +930,7 @@ fn build_block_chains(
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains(
                     &gp_name,
+                    parent_name,
                     gp_ast,
                     &local_blocks,
                     loader,
@@ -886,31 +940,53 @@ fn build_block_chains(
                     ctx_stack,
                 )?
             } else {
-                (HashMap::new(), Arc::clone(&parent_ast))
+                (HashMap::new(), HashMap::new(), Arc::clone(&parent_ast))
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
         all_names.extend(local_blocks.keys().cloned());
-        all_names.extend(inherited.keys().cloned());
+        all_names.extend(
+            inherited
+                .keys()
+                .filter(|k| k.as_str() != BLOCK_ROOT_OWNER_KEY)
+                .cloned(),
+        );
 
         let mut out = HashMap::new();
+        let mut owners_out: HashMap<String, Vec<String>> = HashMap::new();
         for name in all_names {
             let mut chain: Vec<Vec<Node>> = Vec::new();
+            let mut owners: Vec<String> = Vec::new();
             if let Some(c) = immediate_child_overrides.get(&name) {
                 chain.push(c.clone());
+                owners.push(child_name.to_string());
             }
             if let Some(rest) = inherited.get(&name) {
                 chain.extend(rest.iter().cloned());
+                if let Some(rest_owners) = inherited_owners.get(&name) {
+                    owners.extend(rest_owners.iter().cloned());
+                }
             } else if let Some(l) = local_blocks.get(&name) {
                 chain.push(l.clone());
+                owners.push(parent_name.to_string());
             }
             if !chain.is_empty() {
+                owners_out.insert(name.clone(), owners);
                 out.insert(name, chain);
             }
         }
-        Ok((out, root_ast))
+        let root_owner = inherited_owners
+            .get(BLOCK_ROOT_OWNER_KEY)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_else(|| parent_name.to_string());
+        owners_out.insert(BLOCK_ROOT_OWNER_KEY.to_string(), vec![root_owner]);
+        Ok((out, owners_out, root_ast))
     })();
 
+    if pushed {
+        state.pop_template();
+    }
     visited.remove(parent_name);
     result
 }
@@ -929,8 +1005,16 @@ fn render_extends(
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
-    let (chains, root_ast) = match build_block_chains(
+    let child_name = state
+        .stack
+        .iter()
+        .rev()
+        .nth(1)
+        .cloned()
+        .unwrap_or_default();
+    let (chains, owners, root_ast) = match build_block_chains(
         parent_name,
+        &child_name,
         parent_ast,
         &blocks,
         loader,
@@ -946,11 +1030,14 @@ fn render_extends(
         }
     };
     let prev_chains = state.block_chains.take();
+    let prev_owners = state.block_chain_owners.take();
     state.block_chains = Some(chains);
+    state.block_chain_owners = Some(owners);
     let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack);
     state.macro_scopes.truncate(macro_base);
     let out = out?;
     state.block_chains = prev_chains;
+    state.block_chain_owners = prev_owners;
     state.pop_template();
     Ok(out)
 }
@@ -1345,17 +1432,20 @@ fn render_node_into(
         )),
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
-            let to_render: Vec<Node> = if let Some(ref chains) = state.block_chains {
-                chains
-                    .get(name)
-                    .and_then(|ch| ch.first().cloned())
-                    .unwrap_or_else(|| body.clone())
-            } else {
-                body.clone()
-            };
+            let (to_render, owner): (Vec<Node>, Option<String>) =
+                if let Some(ref chains) = state.block_chains {
+                    match chains.get(name).and_then(|ch| ch.first().cloned()) {
+                        Some(layer) => (layer, state.block_owner(name, 0)),
+                        None => (body.clone(), state.block_root_owner()),
+                    }
+                } else {
+                    (body.clone(), None)
+                };
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
+            let prev_defining = std::mem::replace(&mut state.defining_template, owner);
             let res = render_children_into(env, state, &to_render, stack, out);
+            state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
         }
@@ -2401,7 +2491,10 @@ fn eval_for_output_into(
                         (chain[next].clone(), next)
                     };
                     let prev = state.super_context.replace((block_name.clone(), next));
+                    let owner = state.block_owner(&block_name, next);
+                    let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     let res = render_children_into(env, state, &body_to_render, stack, out);
+                    state.defining_template = prev_defining;
                     state.super_context = prev;
                     return res;
                 }
@@ -3365,7 +3458,11 @@ fn eval_to_value(
                         (chain[next].clone(), next)
                     };
                     let prev = state.super_context.replace((block_name.clone(), next));
-                    let s = render_children(env, state, &body_to_render, stack)?;
+                    let owner = state.block_owner(&block_name, next);
+                    let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let s = render_children(env, state, &body_to_render, stack);
+                    state.defining_template = prev_defining;
+                    let s = s?;
                     state.super_context = prev;
                     return Ok(mark_safe(s));
                 }

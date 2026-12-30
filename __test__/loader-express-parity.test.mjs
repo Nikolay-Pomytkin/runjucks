@@ -343,3 +343,40 @@ test('named template errors include the template name', () => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('relative includes inside inherited blocks resolve against the defining template', async () => {
+  const dir = makeViews({
+    'part.njk': 'ROOTPART',
+    'layouts/part.njk': 'LAYOUTPART',
+    'layouts/base.njk': 'BASE[{% block c %}{% include "./part.njk" %}{% endblock %}]',
+    'page.njk': '{% extends "layouts/base.njk" %}{% block c %}[{% include "./part.njk" %}]{{ super() }}{% endblock %}',
+    'root.njk': 'ROOT',
+    'base.njk': '{% extends "./root.njk" %}{% block c %}B{% endblock %}',
+    'a/parent.njk': '{% extends "../base.njk" %}{% block c %}P{% endblock %}',
+    'page2.njk': '{% extends "a/parent.njk" %}{% block c %}C{% endblock %}',
+    'a/root.njk': 'WRONG',
+  })
+  try {
+    const nj = nunjucks.configure(dir)
+    const env = runjucks.configure(dir)
+    for (const name of ['page.njk', 'page2.njk']) {
+      const expected = nj.render(name)
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, `${name} async`)
+    }
+    assert.equal(env.renderTemplate('page.njk', {}), 'BASE[[ROOTPART]LAYOUTPART]')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    runjucks.reset()
+  }
+})
+
+test('package entry keeps named ESM exports', async () => {
+  const { pathToFileURL } = await import('node:url')
+  const entry = pathToFileURL(path.join(__dirname, '..', 'api.js')).href
+  const mod = await import(entry)
+  assert.equal(typeof mod.Environment, 'function')
+  assert.equal(typeof mod.renderString, 'function')
+  assert.equal(typeof mod.configure, 'function')
+  assert.equal(mod.default.configure, mod.configure)
+})

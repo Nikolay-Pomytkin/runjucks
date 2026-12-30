@@ -123,3 +123,15 @@ if (Environment && Environment.prototype && typeof Environment.prototype.express
 }
 
 module.exports = api
+// Explicit assignments keep named ESM imports (`import { Environment } from '@zneep/runjucks'`) working.
+module.exports.Environment = api.Environment
+module.exports.JsEnvironment = api.JsEnvironment
+module.exports.Template = api.Template
+module.exports.JsTemplate = api.JsTemplate
+module.exports.compile = api.compile
+module.exports.configure = configure
+module.exports.render = api.render
+module.exports.renderString = api.renderString
+module.exports.renderStringFromJson = api.renderStringFromJson
+module.exports.renderStringFromJsonBuffer = api.renderStringFromJsonBuffer
+module.exports.reset = api.reset
