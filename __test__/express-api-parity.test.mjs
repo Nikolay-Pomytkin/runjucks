@@ -939,3 +939,61 @@ test('Jinja compatibility constants are recognized by defined tests', async () =
     'false|false',
   )
 })
+
+test('Express context conversion invokes getters and toJSON once with cycles or BigInts', async (t) => {
+  const f = fixture(t, {
+    'a/p.njk': '{{ user.revision }}|{{ user.value }}|{{ data }}|{{ count }}|{{ items | join(",") }}',
+  })
+  for (const kind of ['plain', 'bigint', 'cycle']) {
+    let hooks = 0
+    let getters = 0
+    const context = {
+      user: {
+        get value() {
+          getters++
+          return 'read'
+        },
+        revision: 0,
+      },
+      data: new Date('2026-01-02T03:04:05.000Z'),
+      count: kind === 'bigint' ? 3n : 3,
+      items: [1, undefined, () => {}, 4n],
+      omitted: () => {},
+    }
+    const user = context.user
+    context.user = {
+      toJSON() {
+        hooks++
+        return { revision: hooks, value: user.value }
+      },
+    }
+    if (kind === 'cycle') context.user.toJSON = () => {
+      hooks++
+      const result = { revision: hooks, value: user.value }
+      result.self = result
+      return result
+    }
+    const s = setup('engine', f.a, f)
+    assert.equal(
+      await output(s.app, 'p', context),
+      '1|read|2026-01-02T03:04:05.000Z|3|1,,,4',
+      kind,
+    )
+    assert.equal(hooks, 1, kind)
+    assert.equal(getters, 1, kind)
+  }
+
+  let calls = 0
+  const s = setup('engine', f.a, f)
+  const result = await appRender(s.app, 'p', {
+    user: {
+      toJSON() {
+        calls++
+        throw new Error('serialization failed')
+      },
+    },
+  })
+  assert.equal(result.error, true)
+  assert.match(result.message, /serialization failed/)
+  assert.equal(calls, 1)
+})

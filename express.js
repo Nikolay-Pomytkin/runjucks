@@ -133,63 +133,32 @@ function createMultiRootLoader(roots) {
   }
 }
 
-/** Convert contexts containing cycles or BigInts while preserving unrelated locals. */
-function convertNonJsonContext(root) {
-  const ancestors = new WeakSet()
-  const OMIT = Symbol('omit')
-
-  function convert(value, key) {
-    if (
-      (value !== null && typeof value === 'object') ||
-      typeof value === 'bigint'
-    ) {
-      if (typeof value.toJSON === 'function') value = value.toJSON(key)
+/** Serialize a view context in one pass, preserving other data when cycles or BigInts occur. */
+function serializeViewContext(merged) {
+  const ancestors = []
+  const active = new Set()
+  let started = false
+  const json = JSON.stringify(merged, function (_key, value) {
+    if (started) {
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+        active.delete(ancestors.pop())
+      }
     }
+    started = true
     if (typeof value === 'bigint') {
       const number = Number(value)
       return Number.isSafeInteger(number) ? number : value.toString()
     }
-    if (value == null) return value
-    if (typeof value === 'function' || typeof value === 'symbol') return OMIT
-    if (typeof value !== 'object') return value
-
-    if (value instanceof Number) return Number(value)
-    if (value instanceof String) return String(value)
-    if (value instanceof Boolean) return value.valueOf()
-
-    if (ancestors.has(value)) return null
-    ancestors.add(value)
-    try {
-      if (Array.isArray(value)) {
-        const out = []
-        for (let i = 0; i < value.length; i++) {
-          const item = convert(value[i], String(i))
-          out.push(item === OMIT ? null : item)
-        }
-        return out
-      }
-      const out = {}
-      for (const k of Object.keys(value)) {
-        const item = convert(value[k], k)
-        if (item !== OMIT) {
-          Object.defineProperty(out, k, {
-            value: item,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          })
-        }
-      }
-      return out
-    } finally {
-      ancestors.delete(value)
+    if (value !== null && typeof value === 'object') {
+      if (active.has(value)) return null
+      ancestors.push(value)
+      active.add(value)
     }
-  }
-
-  return JSON.parse(JSON.stringify(convert(root, '')))
+    return value
+  })
+  return JSON.parse(json)
 }
 
-/** Express merges res.locals into viewOpts and may attach helper functions — only JSON data reaches the Rust renderer. */
 function templateContextFromViewOpts(viewOpts) {
   // Express already builds viewOpts as { ...app.locals, ...res.locals, ...renderOptions },
   // so render options win over res.locals, which win over app.locals (same as Nunjucks).
@@ -202,14 +171,7 @@ function templateContextFromViewOpts(viewOpts) {
     ? { ...suppliedLocals, ...viewOpts }
     : { ...viewOpts }
   delete merged._locals
-  try {
-    return JSON.parse(JSON.stringify(merged))
-  } catch (err) {
-    if (err instanceof TypeError && /circular|BigInt/i.test(err.message)) {
-      return convertNonJsonContext(merged)
-    }
-    throw err
-  }
+  return serializeViewContext(merged)
 }
 
 const loaderTracking = new WeakMap()
