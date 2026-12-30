@@ -305,6 +305,7 @@
     "fix_switch_whole_float_strict_equality",
     "fix_macro_default_references_earlier_param",
     "fix_macro_default_kwargs_and_chained",
-    "fix_macro_default_param_shadows_outer_and_missing_is_undefined"
+    "fix_macro_default_param_shadows_outer_and_missing_is_undefined",
+    "fix_macro_default_scope_not_visible_to_nested_macro"
   ]
 }

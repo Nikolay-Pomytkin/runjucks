@@ -41,6 +41,33 @@ pub(super) async fn render_macro_body_shared_async(
     outer: &mut CtxStack,
     module_closure: Option<&HashMap<String, Value>>,
 ) -> Result<String> {
+    // A macro invoked from another macro's default argument does not see that macro's
+    // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let hidden_outer = outer.take_default_scope();
+    let res = render_macro_body_shared_scoped_async(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+    )
+    .await;
+    outer.restore_default_scope(hidden_outer);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_macro_body_shared_scoped_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Arc<Value>],
+    kwargs: &[(String, Arc<Value>)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+) -> Result<String> {
     // Defaults are evaluated against the caller's context and may run caller() (or another
     // macro that does), which can assign outer variables. The isolated snapshot must be taken
     // before that happens so the macro body does not observe those assignments.
@@ -55,14 +82,16 @@ pub(super) async fn render_macro_body_shared_async(
     }
     // Nunjucks binds arguments left to right, so a default expression sees earlier
     // parameters (and `undefined` for an omitted one without a value). The partially bound
-    // frame is pushed onto the caller's stack while defaults are evaluated.
+    // parameters are visible only to the default expressions, not to macro bodies that a
+    // default invokes.
     let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
-    if needs_param_scope {
-        outer.push_frame_with_capacity(frame.len() + m.params.len());
-        for (k, v) in &frame {
-            outer.insert_local_binding(k, v.clone());
-        }
-    }
+    let saved_default_scope = if needs_param_scope {
+        let saved = outer.take_default_scope();
+        outer.restore_default_scope(Some(frame.clone()));
+        Some(saved)
+    } else {
+        None
+    };
     let bind_res = async {
         for (i, p) in m.params.iter().enumerate() {
             let val = if let Some(v) = positional.get(i) {
@@ -75,15 +104,17 @@ pub(super) async fn render_macro_body_shared_async(
                 Binding::Owned(Arc::new(undefined_value()))
             };
             if needs_param_scope {
-                outer.insert_local_binding(&p.name, val.clone());
+                if let Some(scope) = outer.default_scope_mut() {
+                    scope.insert(p.name.clone(), val.clone());
+                }
             }
             frame.insert(p.name.clone(), val);
         }
         Ok::<(), RunjucksError>(())
     }
     .await;
-    if needs_param_scope {
-        outer.pop_frame();
+    if let Some(saved) = saved_default_scope {
+        outer.restore_default_scope(saved);
     }
     bind_res?;
     stack.frames.push(Arc::new(frame));
@@ -102,6 +133,23 @@ pub(super) async fn render_macro_body_shared_async(
 }
 
 pub(super) async fn render_caller_invocation_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    frame: &CallerFrame,
+    positional: &[Value],
+    kwargs: &[(String, Value)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
+    // default argument that invokes it are not visible.
+    let hidden_default_scope = stack.take_default_scope();
+    let res =
+        render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+    stack.restore_default_scope(hidden_default_scope);
+    res
+}
+
+async fn render_caller_invocation_scoped_async(
     env: &Environment,
     state: &mut RenderState<'_>,
     frame: &CallerFrame,

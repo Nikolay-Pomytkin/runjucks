@@ -1415,5 +1415,12 @@
     "template": "{% macro m(a, b=a * 2) %}{{ a }}|{{ b }}{% endmacro %}{% set a = 7 %}{{ m() }}|{{ m(3) }}|{% macro k(a, b) %}{{ b is undefined }}|{{ b is null }}{% endmacro %}{{ k(1) }}",
     "context": {},
     "expected": "|NaN|3|6|true|false"
+  },
+  {
+    "id": "fix_macro_default_scope_not_visible_to_nested_macro",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set a=9 %}{% macro n() %}{{a}}{% endmacro %}{% macro m(a=3,b=n()) %}{{b}}{% endmacro %}{{m()}}|{% macro q(x, y=x) %}{{y}}{% endmacro %}{% macro r(a=3,b=q(a)) %}{{b}}{% endmacro %}{{r()}}",
+    "context": {},
+    "expected": "9|3"
   }
 ]
