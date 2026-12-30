@@ -83,10 +83,10 @@ fn try_apply_peeled_builtin_filter_chain_value(
                             current = crate::filters::capitalize_string_slice(&current);
                         }
                         "title" => {
-                            current = match crate::filters::filter_title(&Value::String(
+                            current = match &crate::filters::filter_title(&Value::String(
                                 std::mem::take(&mut current),
                             )) {
-                                Value::String(s) => s,
+                                Value::String(s) => s.clone(),
                                 o => crate::value::value_to_string(&o),
                             };
                         }
@@ -132,7 +132,7 @@ pub(super) fn eval_to_value_async<'a>(
     e: &'a Expr,
     stack: &'a mut CtxStack,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + 'a>> {
-    Box::pin(eval_to_value_inner(env, state, e, stack))
+    crate::stack_guard::grow_future(Box::pin(eval_to_value_inner(env, state, e, stack)))
 }
 
 async fn eval_binary_pair_async<F>(
@@ -245,6 +245,10 @@ async fn render_macro_call_no_kwargs_async(
 /// globals, or async callbacks, so the async evaluator would only run plain
 /// synchronous computation. Calls are excluded conservatively.
 pub(super) fn expr_is_pure_sync_pub(env: &Environment, e: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_is_pure_sync_pub_deep(env, e))
+}
+
+pub(super) fn expr_is_pure_sync_pub_deep(env: &Environment, e: &Expr) -> bool {
     match e {
         Expr::Literal(_) | Expr::Variable(_) | Expr::RegexLiteral { .. } => true,
         Expr::Unary { expr, .. } => expr_is_pure_sync_pub(env, expr),
@@ -333,6 +337,15 @@ where
 /// Synchronous evaluator for expressions accepted by [expr_is_pure_sync].
 /// Mirrors the async evaluator arm for arm without allocating boxed futures.
 fn eval_pure_sync(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
+    crate::stack_guard::grow(|| eval_pure_sync_deep(env, state, e, stack))
+}
+
+fn eval_pure_sync_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -639,7 +652,7 @@ fn eval_pure_sync(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match b {
+            match &b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
@@ -656,8 +669,8 @@ fn eval_pure_sync(
             for (k, v) in pairs {
                 let key = match k {
                     Expr::Variable(name) => name.clone(),
-                    _ => match eval_pure_sync(env, state, k, stack)? {
-                        Value::String(s) => s,
+                    _ => match &eval_pure_sync(env, state, k, stack)? {
+                        Value::String(s) => s.clone(),
                         other => crate::value::value_to_string(&other),
                     },
                 };
@@ -1140,7 +1153,7 @@ async fn eval_to_value_inner(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match b {
+            match &b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
@@ -1575,8 +1588,8 @@ async fn eval_to_value_inner(
             for (k, v) in pairs {
                 let key = match k {
                     Expr::Variable(name) => name.clone(),
-                    _ => match eval_to_value_async(env, state, k, stack).await? {
-                        Value::String(s) => s,
+                    _ => match &eval_to_value_async(env, state, k, stack).await? {
+                        Value::String(s) => s.clone(),
                         other => crate::value::value_to_string(&other),
                     },
                 };
@@ -1732,7 +1745,7 @@ pub(super) fn eval_for_output_into_async<'a>(
     stack: &'a mut CtxStack,
     out: &'a mut String,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
-    Box::pin(eval_for_output_into_inner(env, state, e, stack, out))
+    crate::stack_guard::grow_future(Box::pin(eval_for_output_into_inner(env, state, e, stack, out)))
 }
 
 async fn eval_for_output_into_inner(
@@ -1798,10 +1811,10 @@ async fn eval_for_output_into_inner(
                                         current = crate::filters::capitalize_string_slice(&current);
                                     }
                                     "title" => {
-                                        current = match crate::filters::filter_title(
+                                        current = match &crate::filters::filter_title(
                                             &Value::String(std::mem::take(&mut current)),
                                         ) {
-                                            Value::String(s) => s,
+                                            Value::String(s) => s.clone(),
                                             o => crate::value::value_to_string(&o),
                                         };
                                     }

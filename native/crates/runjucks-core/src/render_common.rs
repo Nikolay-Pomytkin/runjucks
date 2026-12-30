@@ -298,10 +298,12 @@ pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Ve
 
 /// Converts a `Value` to an `Iterable`.
 pub fn iterable_from_value(v: Value) -> Iterable {
-    match v {
+    let mut v = v;
+    match &mut v {
         Value::Null => Iterable::Rows(vec![]),
-        Value::Array(a) => Iterable::Rows(a),
+        Value::Array(a) => Iterable::Rows(std::mem::take(a)),
         Value::Object(o) => {
+            let o = std::mem::take(o);
             if !object_has_js_array_index_key(&o) {
                 Iterable::Pairs(o.into_iter().collect())
             } else {
@@ -434,6 +436,18 @@ pub fn collect_attr_chain_from_getattr<'a>(mut e: &'a Expr) -> Option<(&'a str, 
 /// Resolves a plain variable or dotted attribute chain (`foo.bar.baz`) without cloning the final
 /// value when it still points into the live stack/global bindings.
 pub fn resolve_plain_value_or_attr_chain_ref<'a, F>(
+    env: &'a Environment,
+    stack: &'a CtxStack,
+    expr: &'a Expr,
+    skip_root: F,
+) -> Result<Option<Cow<'a, Value>>>
+where
+    F: FnMut(&str) -> bool,
+{
+    crate::stack_guard::grow(|| resolve_plain_value_or_attr_chain_ref_deep(env, stack, expr, skip_root))
+}
+
+fn resolve_plain_value_or_attr_chain_ref_deep<'a, F>(
     env: &'a Environment,
     stack: &'a CtxStack,
     expr: &'a Expr,
@@ -1139,6 +1153,14 @@ pub fn concat_rhs_additive_chain(right: &Expr) -> Option<Vec<ConcatChainStep<'_>
 /// children are flattened. `UnaryOp::Group` is not a binary node, so parenthesized
 /// sub-chains stay one operand.
 fn flatten_additive_chain<'a>(
+    expr: &'a Expr,
+    incoming: Option<BinOp>,
+    steps: &mut Vec<ConcatChainStep<'a>>,
+) {
+    crate::stack_guard::grow(|| flatten_additive_chain_deep(expr, incoming, steps))
+}
+
+fn flatten_additive_chain_deep<'a>(
     expr: &'a Expr,
     incoming: Option<BinOp>,
     steps: &mut Vec<ConcatChainStep<'a>>,

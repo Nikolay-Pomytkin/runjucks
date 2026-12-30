@@ -5,3 +5,9 @@ resolver = "2"
 [profile.release]
 lto = true
 strip = "symbols"
+
+# Vendored serde_json 1.0.149 with stack-safe deep `Value` clone/compare/drop (see vendor/serde_json).
+[patch.crates-io]
+serde_json = { path = "vendor/serde_json" }
+simd-json = { path = "vendor/simd-json" }
+tinytemplate = { path = "vendor/tinytemplate" }

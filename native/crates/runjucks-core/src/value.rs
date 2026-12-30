@@ -279,6 +279,10 @@ pub fn js_to_string(v: &Value) -> String {
 
 /// Append [`js_to_string`] to `out`.
 pub fn push_js_to_string(out: &mut String, v: &Value) {
+    crate::stack_guard::grow(|| push_js_to_string_deep(out, v))
+}
+
+fn push_js_to_string_deep(out: &mut String, v: &Value) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

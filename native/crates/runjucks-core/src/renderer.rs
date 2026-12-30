@@ -1134,6 +1134,10 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
 }
 
 fn collect_blocks_into(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
+    crate::stack_guard::grow(|| collect_blocks_into_deep(nodes, out))
+}
+
+fn collect_blocks_into_deep(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
     for n in nodes {
         match n {
             Node::Block { name, body } => {
@@ -1572,6 +1576,16 @@ fn render_node(
 }
 
 fn render_node_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    n: &Node,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| render_node_into_deep(env, state, n, stack, out))
+}
+
+fn render_node_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     n: &Node,
@@ -2195,6 +2209,10 @@ fn render_switch_into(
 }
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -2248,6 +2266,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -2342,6 +2364,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),
@@ -2471,7 +2497,7 @@ fn render_for_into(
                     stack.push_loop_frame(len);
                     for (i, row) in rows.into_iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Value::Array(cols) = &row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -2544,7 +2570,7 @@ fn render_for_into(
                     stack.push_loop_frame(len);
                     for (i, row) in rows.iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Value::Array(cols) = &row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -2706,6 +2732,15 @@ fn eval_is_truthy(
     expr: &Expr,
     stack: &mut CtxStack,
 ) -> Result<bool> {
+    crate::stack_guard::grow(|| eval_is_truthy_deep(env, state, expr, stack))
+}
+
+fn eval_is_truthy_deep(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<bool> {
     match expr {
         Expr::Literal(v) => Ok(is_truthy(v)),
         Expr::Variable(_) | Expr::GetAttr { .. } => {
@@ -2750,6 +2785,16 @@ fn eval_is_truthy(
 }
 
 fn eval_for_output_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| eval_for_output_into_deep(env, state, e, stack, out))
+}
+
+fn eval_for_output_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -3256,6 +3301,10 @@ fn render_macro_body_with_owner(
 
 /// Returns true if the expression contains any call, which may run caller() indirectly.
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -3677,6 +3726,15 @@ fn eval_to_value(
     e: &Expr,
     stack: &mut CtxStack,
 ) -> Result<Value> {
+    crate::stack_guard::grow(|| eval_to_value_deep(env, state, e, stack))
+}
+
+fn eval_to_value_deep(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
         Expr::Variable(name) => env.resolve_variable(stack, name),
@@ -4030,7 +4088,7 @@ fn eval_to_value(
             if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
                 return Ok(v);
             }
-            match b {
+            match &b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
@@ -4593,8 +4651,8 @@ fn eval_to_value(
             for (k, v) in pairs {
                 let key = match k {
                     Expr::Variable(name) => name.clone(),
-                    _ => match eval_to_value(env, state, k, stack)? {
-                        Value::String(s) => s,
+                    _ => match &eval_to_value(env, state, k, stack)? {
+                        Value::String(s) => s.clone(),
                         other => crate::value::value_to_string(&other),
                     },
                 };

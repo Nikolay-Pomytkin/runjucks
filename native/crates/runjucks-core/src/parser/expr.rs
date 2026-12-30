@@ -641,6 +641,10 @@ fn is_additive_chain(e: &Expr) -> bool {
 }
 
 fn parse_atom(input: &str) -> IResult<&str, Expr> {
+    crate::stack_guard::grow(|| parse_atom_inner(input))
+}
+
+fn parse_atom_inner(input: &str) -> IResult<&str, Expr> {
     let input = trim_start(input);
     if let Some(after) = input.strip_prefix('(') {
         let (rest, e) = parse_inline_if(after)?;
@@ -765,6 +769,10 @@ fn parse_filter_chain(input: &str, mut node: Expr) -> IResult<&str, Expr> {
 }
 
 fn parse_unary_no_filters(input: &str) -> IResult<&str, Expr> {
+    crate::stack_guard::grow(|| parse_unary_no_filters_inner(input))
+}
+
+fn parse_unary_no_filters_inner(input: &str) -> IResult<&str, Expr> {
     let t = trim_start(input);
     if t.starts_with('-')
         && t.as_bytes()
@@ -831,6 +839,10 @@ fn parse_pow(input: &str) -> IResult<&str, Expr> {
 /// tighter than `===`, so `not x is odd` is `(!test) === true`, i.e. the negation of the test
 /// when the test returns a boolean. `in` compiles to a call, so `not` negates the `in` result.
 fn parse_not_prefix(input: &str) -> IResult<&str, Expr> {
+    crate::stack_guard::grow(|| parse_not_prefix_inner(input))
+}
+
+fn parse_not_prefix_inner(input: &str) -> IResult<&str, Expr> {
     let t = trim_start(input);
     let Some(rest) = parse_keyword(t, "not") else {
         return parse_pow(input);
@@ -1347,14 +1359,14 @@ mod tests {
     #[test]
     fn precedence_mul_before_add() {
         let e = parse_expression("2 + 3 * 4").unwrap();
-        match e {
+        match &e {
             Expr::Binary {
                 op: BinOp::Add,
                 left,
                 right,
             } => {
-                assert!(matches!(*left, Expr::Literal(_)));
-                assert!(matches!(*right, Expr::Binary { op: BinOp::Mul, .. }));
+                assert!(matches!(left.as_ref(), Expr::Literal(_)));
+                assert!(matches!(right.as_ref(), Expr::Binary { op: BinOp::Mul, .. }));
             }
             _ => panic!("unexpected {:?}", e),
         }

@@ -43,7 +43,7 @@ pub(super) fn render_node_into_async<'a>(
     stack: &'a mut CtxStack,
     out: &'a mut String,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    Box::pin(render_node_into_inner(env, state, n, stack, out))
+    crate::stack_guard::grow_future(Box::pin(render_node_into_inner(env, state, n, stack, out)))
 }
 
 async fn render_node_into_inner(

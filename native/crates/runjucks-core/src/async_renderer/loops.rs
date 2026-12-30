@@ -89,7 +89,7 @@ pub(super) async fn render_for_async_into(
                     stack.push_loop_frame(len);
                     for (i, row) in rows.into_iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Value::Array(cols) = &row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -164,7 +164,7 @@ pub(super) async fn render_for_async_into(
                     stack.push_loop_frame(len);
                     for (i, row) in rows.iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Value::Array(cols) = &row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);

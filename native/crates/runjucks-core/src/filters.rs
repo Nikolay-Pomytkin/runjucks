@@ -1344,6 +1344,10 @@ fn filter_dump(input: &Value, args: &[Value]) -> Value {
 
 /// Serialize like `JSON.stringify`, keeping SafeString key order (`val`, `length`).
 fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
+    crate::stack_guard::grow(|| dump_write_deep(v, indent, depth, out))
+}
+
+fn dump_write_deep(v: &Value, indent: &str, depth: usize, out: &mut String) {
     let newline_indent = |out: &mut String, depth: usize| {
         if !indent.is_empty() {
             out.push('\n');
@@ -1399,6 +1403,10 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
 /// NaN/Infinity become `null`; `undefined` object properties are omitted; SafeString
 /// serializes as `{ val, length }`; RegExp as `{}`.
 fn dump_normalize(v: &Value) -> Value {
+    crate::stack_guard::grow(|| dump_normalize_deep(v))
+}
+
+fn dump_normalize_deep(v: &Value) -> Value {
     match v {
         Value::Array(a) => Value::Array(
             a.iter()

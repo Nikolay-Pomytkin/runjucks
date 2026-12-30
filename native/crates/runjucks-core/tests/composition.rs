@@ -187,7 +187,7 @@ fn extends_three_level_second_extends_still_literal() {
 fn parse_extends_stores_expression_not_only_string_literal() {
     let t = tokenize(r#"{% extends layout %}"#).unwrap();
     let root = parse(&t).unwrap();
-    let Node::Root(ch) = root else {
+    let Node::Root(ref ch) = root else {
         panic!("expected root");
     };
     let Node::Extends { parent } = &ch[0] else {
