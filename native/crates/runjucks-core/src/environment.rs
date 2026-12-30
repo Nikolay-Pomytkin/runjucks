@@ -870,6 +870,27 @@ impl Environment {
                 .collect();
             return self.eval_user_is_test(test_name, &decoded, &args);
         }
+        if matches!(
+            test_name,
+            "greaterthan" | "gt" | "lessthan" | "lt" | "ge" | "le"
+        ) && (crate::value::has_unpaired_surrogates(value)
+            || arg_vals
+                .iter()
+                .any(|a| crate::value::has_unpaired_surrogates(a)
+                    || (a.is_array() && crate::value::contains_internal_encoding(a))))
+        {
+            let preserve = |v: &Value| {
+                if crate::value::has_unpaired_surrogates(v)
+                    || (v.is_array() && crate::value::contains_internal_encoding(v))
+                {
+                    v.clone()
+                } else {
+                    normalize(v)
+                }
+            };
+            let args: Vec<Value> = arg_vals.iter().map(preserve).collect();
+            return self.apply_is_test_normalized(test_name, &preserve(value), &args);
+        }
         let value = normalize(value);
         let args: Vec<Value> = arg_vals.iter().map(normalize).collect();
         self.apply_is_test_normalized(test_name, &value, &args)

@@ -2683,6 +2683,13 @@ fn apply_builtin_with_args(
             {
                 let mut decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
                 decoded[2] = args[2].clone();
+                if crate::value::has_unpaired_surrogates(input) {
+                    if let Some(result) =
+                        apply_filter_preserving_surrogates(env, rng, name, input, &decoded)
+                    {
+                        return result;
+                    }
+                }
                 let input_v = if is_internal_filter_string(input) {
                     let text = crate::value::decoded_surrogate_string(input).unwrap_or_default();
                     if is_marked_safe(input) { mark_safe(text) } else { Value::String(text) }

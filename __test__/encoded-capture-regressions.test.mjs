@@ -634,3 +634,47 @@ test('strict equality distinguishes surrogate strings from SafeString objects', 
   const same = "{% for c in '😀' %}{% set safeC = c|safe %}{{ safeC === safeC }}|{% endfor %}"
   await both(rj, same, {}, 'true|true|')
 })
+
+test('relational tests preserve UTF-16 comparison operands', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  const ctx = {
+    pua: String.fromCharCode(0xE000),
+    replacement: String.fromCharCode(0xFFFD),
+  }
+  for (const name of ['greaterthan', 'gt', 'lessthan', 'lt', 'ge', 'le']) {
+    for (const [left, right] of [
+      ['c', 'pua'],
+      ['pua', 'c'],
+      ['c', 'replacement'],
+      ['c', 'c'],
+      ['captured', 'pua'],
+      ['pua', 'captured'],
+    ]) {
+      const t = "{% for c in 'a😀' %}{% set captured %}{{ c }}{% endset %}{{ " + left + " is " + name + "(" + right + ") }};{% endfor %}"
+      await both(rj, t, ctx, nj.renderString(t, ctx))
+    }
+  }
+})
+
+test('truncate preserves input units when the suffix contains surrogates', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  const cases = [
+    'c|truncate(1,true,c~c)',
+    'c|truncate(255,true,c)',
+    'c|truncate(0,true,c)',
+    "c|truncate(-1,true,c)",
+    "c|truncate(1,false,c)",
+    "captured|truncate(1,true,c)",
+    "(c|safe)|truncate(1,true,c)",
+    "('a'~c)|truncate(1,true,c)",
+    "('a'~c)|truncate(2,true,c)",
+    "(c~'a')|truncate(1,false,c)",
+  ]
+  for (const expr of cases) {
+    const t = "{% for c in '😀' %}{% set captured %}{{ c }}{% endset %}{{ (" + expr + ")|dump }}{% endfor %}"
+    const expected = nj.renderString(t, {}).replaceAll('&#92;', String.fromCharCode(92))
+    await both(rj, t, {}, expected)
+  }
+})
