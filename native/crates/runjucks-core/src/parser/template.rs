@@ -764,7 +764,7 @@ fn parse_block_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Resu
     let block_name = parse_block_name(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endblock"], ctx)?;
-    let Token::Tag(eb) = &tokens[*i] else {
+    let Some(Token::Tag(eb)) = tokens.get(*i) else {
         return Err(RunjucksError::new("expected `{% endblock %}`"));
     };
     let after = strip_keyword_prefix(eb, &["endblock"])?;
@@ -1046,7 +1046,11 @@ pub(crate) fn parse_template_tokens(
     let mut i = 0usize;
     let mut nodes = Vec::with_capacity(tokens.len().min(65536));
     while i < tokens.len() {
-        nodes.push(parse_node(tokens, &mut i, &ctx)?);
+        match parse_node(tokens, &mut i, &ctx) {
+            Ok(node) => nodes.push(node),
+            // `i` is the index of the token the error was raised at (or `tokens.len()` at EOF).
+            Err(e) => return Err(e.with_token_index(i)),
+        }
     }
     Ok(Node::Root(nodes))
 }
