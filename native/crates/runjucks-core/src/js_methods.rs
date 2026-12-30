@@ -1795,12 +1795,30 @@ fn option_usize(opts: Option<&Value>, key: &str) -> Option<usize> {
     Some(n.trunc() as usize)
 }
 
-fn option_bool(opts: Option<&Value>, key: &str, default: bool) -> bool {
-    match opts.and_then(|o| o.get(key)) {
-        None => default,
-        Some(v) if is_undefined_value(v) => default,
-        Some(Value::Bool(b)) => *b,
-        Some(v) => crate::render_common::is_truthy(v),
+fn locale_grouping(opts: Option<&Value>, notation: &str) -> Result<&'static str> {
+    let default = if notation == "compact" { "min2" } else { "auto" };
+    let Some(v) = opts.and_then(|o| o.get("useGrouping")) else {
+        return Ok(default);
+    };
+    if is_undefined_value(v) {
+        return Ok(default);
+    }
+    if v == &Value::Bool(true) {
+        return Ok("always");
+    }
+    if !crate::render_common::is_truthy(v) {
+        return Ok("false");
+    }
+    let value = js_str(v);
+    match value.as_str() {
+        // The literal strings "true" and "false" retain the notation's default.
+        "true" | "false" => Ok(default),
+        "auto" => Ok("auto"),
+        "always" => Ok("always"),
+        "min2" => Ok("min2"),
+        _ => Err(RunjucksError::new(format!(
+            "RangeError: Value {value} out of range for Intl.NumberFormat options property useGrouping"
+        ))),
     }
 }
 
@@ -2288,7 +2306,7 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
             n.trunc() as usize
         }
     };
-    let grouping = option_bool(opts, "useGrouping", true);
+    let grouping_mode = locale_grouping(opts, notation)?;
 
     let non_finite = !x.is_finite();
     let neg = x.is_sign_negative() && !x.is_nan();
@@ -2431,13 +2449,12 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     while int.len() < min_int {
         int.insert(0, '0');
     }
-    let explicit_grouping = opts
-        .and_then(|o| o.get("useGrouping"))
-        .is_some_and(|v| !is_undefined_value(v));
-    let min_group_digits = if notation == "compact" && !explicit_grouping {
-        spec.min_group_digits.max(5)
-    } else {
-        spec.min_group_digits
+    let grouping = grouping_mode != "false";
+    let min_group_digits = match grouping_mode {
+        "always" => 4,
+        "min2" => spec.min_group_digits.max(5),
+        "auto" if notation == "compact" => spec.min_group_digits.max(5),
+        _ => spec.min_group_digits,
     };
     let plural = crate::js_locale::plural(&loc, &int, &frac);
     // Compact currency names follow the plural category of the full amount.

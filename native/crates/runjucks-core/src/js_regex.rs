@@ -560,7 +560,7 @@ pub(crate) fn regexp_split(re_v: &Value, text: &[u16], limit: u32) -> Result<Val
         let m = found;
         let e = m.end();
         if e == p {
-            q += 1;
+            q = re.advance(text, q);
             continue;
         }
         parts.push(crate::value::string_from_utf16(&text[p..q]));

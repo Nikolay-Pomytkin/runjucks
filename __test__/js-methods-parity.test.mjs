@@ -2335,3 +2335,161 @@ test('callback restoration does not invoke result getters twice', async () => {
     assert.match(actual, /^(true|True)$/)
   }
 })
+
+test('Unicode regex splits and locale grouping modes match Nunjucks in sync and async', async () => {
+  const regressions = [
+    ["{% set parts=s.split(sep) %}{% for part in parts %}[{{ part.length }}:{% for i in range(part.length) %}{{ part.charCodeAt(i) }},{% endfor %}]{% endfor %}", [
+      {"s": "😀x", "sep": {"__runjucks_regexp": true, "pattern": "(?:)", "flags": "u"}},
+      {"s": "a😀😀b", "sep": {"__runjucks_regexp": true, "pattern": "(a*)", "flags": "u"}},
+      {"s": "😀x", "sep": {"__runjucks_regexp": true, "pattern": "(?:)", "flags": "v"}},
+      {"s": "a😀😀b", "sep": {"__runjucks_regexp": true, "pattern": "(a*)", "flags": "v"}},
+      {"s": "😀x", "sep": {"__runjucks_regexp": true, "pattern": "(?:)", "flags": ""}},
+      {"s": "a😀😀b", "sep": {"__runjucks_regexp": true, "pattern": "(a*)", "flags": ""}},
+      {"s": "", "sep": {"__runjucks_regexp": true, "pattern": "(?:)", "flags": "u"}},
+      {"s": "😀x😀", "sep": {"__runjucks_regexp": true, "pattern": "x*", "flags": "u"}},
+      {"s": "abc😀", "sep": {"__runjucks_regexp": true, "pattern": "b|(?:)", "flags": "gu"}},
+    ]],
+    ["{% set parts=s.split(sep,2) %}{% for part in parts %}[{{ part.length }}:{% for i in range(part.length) %}{{ part.charCodeAt(i) }},{% endfor %}]{% endfor %}", [
+      {"s": "😀x", "sep": {"__runjucks_regexp": true, "pattern": "(?:)", "flags": "uy"}},
+    ]],
+    ["{{ a.toLocaleString(loc, opts) }}|{{ b.toLocaleString(loc, opts) }}|{{ c.toLocaleString(loc, opts) }}|{{ [a,b].toLocaleString(loc, opts) }}", [
+      {"loc": "en-US", "opts": {}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": true}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": false}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": null}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": 0}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": 1}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": ""}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": "true"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": "false"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": "auto"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": "always"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": "min2"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-US", "opts": {"useGrouping": "invalid"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": true}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": false}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": null}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": 0}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": 1}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": ""}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": "true"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": "false"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": "auto"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": "always"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": "min2"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "es-ES", "opts": {"useGrouping": "invalid"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": true}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": false}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": null}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": 0}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": 1}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": ""}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": "true"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": "false"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": "auto"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": "always"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": "min2"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "pl-PL", "opts": {"useGrouping": "invalid"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": true}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": false}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": null}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": 0}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": 1}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": ""}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": "true"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": "false"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": "auto"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": "always"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": "min2"}, "a": 1234, "b": -12345, "c": 1234567.5},
+      {"loc": "en-IN", "opts": {"useGrouping": "invalid"}, "a": 1234, "b": -12345, "c": 1234567.5},
+    ]],
+    ["{{ (1234).toLocaleString('en-US', {useGrouping:'min2'}) }}", [
+      {},
+    ]],
+    ["{{ (1234).toLocaleString('es-ES', {useGrouping:'always'}) }}", [
+      {},
+    ]],
+    ["{{ (1234).toLocaleString('es-ES', {useGrouping: 'always' | safe}) }}", [
+      {},
+    ]],
+    ["{{ (1234).toLocaleString('es-ES', {useGrouping: '' | safe}) }}", [
+      {},
+    ]],
+    ["{{ (1234).toLocaleString('en-US', {useGrouping: missing}) }}", [
+      {},
+    ]],
+    ["{{ a.toLocaleString(loc, opts) }}|{{ b.toLocaleString(loc, opts) }}", [
+      {"loc": "en-US", "opts": {"notation": "compact"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific", "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD", "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent", "useGrouping": "auto"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific", "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD", "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent", "useGrouping": "always"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "useGrouping": "min2"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "min2"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific", "useGrouping": "min2"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD", "useGrouping": "min2"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent", "useGrouping": "min2"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "useGrouping": "true"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "true"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific", "useGrouping": "true"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD", "useGrouping": "true"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent", "useGrouping": "true"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific", "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD", "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent", "useGrouping": "false"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "useGrouping": true}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": true}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"notation": "scientific", "useGrouping": true}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "currency", "currency": "USD", "useGrouping": true}, "a": 1234, "b": 123456789012345},
+      {"loc": "en-US", "opts": {"style": "percent", "useGrouping": true}, "a": 12.34, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "compact", "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "scientific", "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"style": "currency", "currency": "USD", "useGrouping": "always"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"style": "percent", "useGrouping": "always"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "compact", "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "scientific", "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"style": "currency", "currency": "USD", "useGrouping": "auto"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"style": "percent", "useGrouping": "auto"}, "a": 12.34, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "compact", "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "compact", "maximumFractionDigits": 3, "minimumIntegerDigits": 4, "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"notation": "scientific", "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"style": "currency", "currency": "USD", "useGrouping": "false"}, "a": 1234, "b": 123456789012345},
+      {"loc": "es-ES", "opts": {"style": "percent", "useGrouping": "false"}, "a": 12.34, "b": 123456789012345},
+    ]],
+  ]
+  for (const [template, contexts] of regressions) {
+    for (const context of contexts) {
+      const referenceContext = context.sep
+        ? { ...context, sep: new RegExp(context.sep.pattern, context.sep.flags) }
+        : structuredClone(context)
+      const reference = new nunjucks.Environment(null, { autoescape: false })
+      const env = new runjucks.Environment()
+      env.setAutoescape(false)
+      const expected = attempt(() => reference.renderString(template, referenceContext))
+      const label = template + ' ' + JSON.stringify(context)
+      assert.deepEqual(attempt(() => env.renderString(template, structuredClone(context))), expected, 'sync: ' + label)
+      assert.deepEqual(
+        await attemptAsync(() => env.renderStringAsync(template, structuredClone(context))),
+        expected,
+        'async: ' + label,
+      )
+    }
+  }
+})
