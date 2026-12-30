@@ -2063,6 +2063,17 @@ const cases = [
   ["{{ (1.23).toLocaleString('en-US', {\"roundingIncrement\":0}) }}", {}, false],
   ["{{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"CLF\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"UYW\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"USD\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"JPY\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"KWD\"}) }}", {}, false],
   ["{{ (-1.2).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"CLF\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"UYW\",\"maximumFractionDigits\":2}) }}", {}, false],
+  ["{{ 'ab'.repeat(5) }}|{{ 'ab'.repeat(1) }}|{{ 'ab'.repeat(0) }}|{{ 'abc'.repeat(2.9) }}", {}, false],
+  ["{{ ''.repeat(100000000) }}|{{ ''.repeat(1000000000000).length }}", {}, false],
+  ["{{ '0123456789'.repeat(100000000) }}", {}, false],
+  ["{{ 'x'.repeat(1000000000) }}", {}, false],
+  ["{{ ''.repeat(-1) }}", {}, false],
+  ["{{ 'ab'.repeat(-1) }}", {}, false],
+  ["{{ '😀x'.repeat(3) }}", {}, false],
+  ["{{ 'a'.padStart(6,'xy') }}|{{ 'a'.padEnd(6,'xy') }}", {}, false],
+  ["{{ 'a'.padStart(1000000000) }}", {}, false],
+  ["{{ 'a'.padEnd(1000000000,'x') }}", {}, false],
+  ["{{ 'a'.padStart(1000000000,'') }}|{{ 'a'.padEnd(1000000000,'') }}", {}, false],
 ]
 
 function attempt(fn) {
@@ -2240,5 +2251,87 @@ test('slice expressions preserve array identity', async () => {
   } finally {
     uninstallRj()
     uninstallNj()
+  }
+})
+
+test('registered JS callbacks preserve identities of returned inputs and nested references', async () => {
+  const setup = (env) => {
+    const filters = {
+      identity: (v) => v,
+      copy: (v) => Array.isArray(v) ? [...v] : { ...v },
+      child: (v) => v.child,
+      wrap: (v) => ({ list: [v, { nested: v.child ?? v }] }),
+      mutate: (v) => {
+        if (Array.isArray(v)) v.push(3)
+        else v.changed = true
+        return v
+      },
+      replaceChild: (v) => {
+        v.child = { ...v.child }
+        return v
+      },
+      matchIndex: (v) => String(v.index),
+      getterWrap: (v) => ({
+        get item() {
+          return v
+        },
+      }),
+    }
+    for (const [name, fn] of Object.entries(filters)) env.addFilter(name, fn)
+    env.addGlobal('pass', (v) => v)
+    return env
+  }
+  const templates = [
+    "{% set x={a:1} %}{{ [x].includes(x|identity) }}|{{ [x].indexOf(x|identity) }}",
+    "{% set x=[1,2] %}{{ [x].includes(x|identity) }}|{{ [x].indexOf(pass(x)) }}",
+    "{{ [data].includes(data|identity) }}|{{ [data].includes(data|copy) }}",
+    "{{ [arr].includes(arr|identity) }}|{{ [arr].includes(arr|copy) }}|{{ [arr[0]].includes((arr|identity)[0]) }}",
+    "{{ [data.child].includes(data|child) }}|{{ (data|wrap).list[0] == data }}|{{ [data].includes((data|wrap).list[0]) }}",
+    "{% set w=data|wrap %}{{ [data.child].includes(w.list[1].nested) }}",
+    "{% set y=data|mutate %}{{ [data].includes(y) }}:{{ y.changed }}",
+    "{% set y=arr|mutate %}{{ [arr].includes(y) }}:{{ y | join(',') }}",
+    "{% set c=data.child %}{% set y=data|replaceChild %}{{ [data].includes(y) }}|{{ [c].includes(y.child) }}",
+    "{{ [data].includes((data|getterWrap).item) }}",
+    "{% set m='banana'.match(r/(a)/) %}{% set n=m|identity %}{{ [m].includes(n) }}|{{ n|matchIndex }}|{{ n | join(',') }}",
+    "{% set m=r/a/ %}{{ [m].includes(m|identity) }}",
+    "{{ [large].includes(large|identity) }}|{{ [large[29]].includes((large|identity)[29]) }}",
+    "{{ [data].includes((data|identity)|identity) }}|{{ data|copy|dump }}",
+  ]
+  const context = {
+    data: { child: { a: 1 } },
+    arr: [{ a: 1 }, 2],
+    large: Array.from({ length: 30 }, (_, i) => ({ i })),
+  }
+  for (const template of templates) {
+    const reference = setup(new nunjucks.Environment(null, { autoescape: false }))
+    const expected = reference.renderString(template, structuredClone(context))
+    const env = setup(new runjucks.Environment())
+    env.setAutoescape(false)
+    assert.equal(env.renderString(template, structuredClone(context)), expected, 'sync: ' + template)
+    assert.equal(
+      await env.renderStringAsync(template, structuredClone(context)),
+      expected,
+      'async: ' + template,
+    )
+  }
+})
+
+test('callback restoration does not invoke result getters twice', async () => {
+  for (const asyncMode of [false, true]) {
+    let calls = 0
+    const env = new runjucks.Environment()
+    env.addFilter('wrap', (v) => ({
+      get item() {
+        calls++
+        return v
+      },
+    }))
+    const template = '{% set w=data|wrap %}{{ [data].includes(w.item) }}'
+    const context = { data: { a: 1 } }
+    const actual = asyncMode
+      ? await env.renderStringAsync(template, context)
+      : env.renderString(template, context)
+    assert.equal(calls, 1)
+    assert.match(actual, /^(true|True)$/)
   }
 })

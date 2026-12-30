@@ -222,6 +222,43 @@ pub fn eq_ignoring_rid(a: &Value, b: &Value) -> bool {
     }
 }
 
+#[doc(hidden)]
+pub fn with_value_stack<R>(f: impl FnOnce() -> R) -> R {
+    crate::stack_guard::grow(f)
+}
+
+/// Restore the identity of an input that a callback returned by reference.
+/// Child references must be restored before calling this on their parent.
+pub fn restore_callback_identity(result: &mut Value, original: &Value) {
+    let Some(id) = ref_id(original) else {
+        return;
+    };
+    if let (Some(items), Value::Array(a)) = (match_items(original), &*result) {
+        let a = array_elems(a);
+        if a == items {
+            *result = original.clone();
+            return;
+        }
+        if let Value::Array(a) = result {
+            let len = array_elems(a).len();
+            a.truncate(len);
+            a.push(rid_marker(id));
+        }
+        return;
+    }
+    match result {
+        Value::Array(a) if original.is_array() => {
+            let len = array_elems(a).len();
+            a.truncate(len);
+            a.push(rid_marker(id));
+        }
+        Value::Object(o) if original.is_object() && !is_primitive_marker(o) => {
+            o.insert(RJ_RID.to_string(), Value::Number(id.into()));
+        }
+        _ => {}
+    }
+}
+
 /// Remove internal identity tags recursively before a value leaves the engine
 /// (for example, as an argument to a registered JS callback).
 pub fn strip_identity_tags(v: &mut Value) {

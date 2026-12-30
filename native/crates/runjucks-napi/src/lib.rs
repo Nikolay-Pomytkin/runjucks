@@ -82,10 +82,9 @@ impl JsFnRef {
                 "get undefined"
             )?;
             let mut raw_args: Vec<sys::napi_value> = Vec::with_capacity(args.len());
+            let mut refs: CallbackRefs<'_> = Vec::new();
             for a in args {
-                let mut a = a.clone();
-                runjucks_core::value::strip_identity_tags(&mut a);
-                raw_args.push(Self::callback_arg_to_napi(self.env, &a)?);
+                raw_args.push(Self::callback_arg_to_napi(self.env, a, &mut refs)?);
             }
             let mut ret = ptr::null_mut();
             check_pending_exception!(
@@ -113,10 +112,22 @@ impl JsFnRef {
                      refers to the async rendering mode, not the callback itself.",
                 ));
             }
-            if let Some(v) = Self::convert_special_return(self.env, ret)? {
+            if refs.is_empty() {
+                if let Some(v) = Self::convert_special_return(self.env, ret)? {
+                    return Ok(v);
+                }
+                return serde_json::Value::from_napi_value(self.env, ret);
+            }
+            let lookup = CallbackLookup::new(refs);
+            if let Some(mut v) = Self::convert_special_return(self.env, ret)? {
+                if matches!(v, serde_json::Value::Object(_)) {
+                    if let Some(original) = lookup.lookup(self.env, ret)? {
+                        runjucks_core::value::restore_callback_identity(&mut v, original);
+                    }
+                }
                 return Ok(v);
             }
-            serde_json::Value::from_napi_value(self.env, ret)
+            lookup.convert(self.env, ret)
         }
     }
 
@@ -171,9 +182,10 @@ impl JsFnRef {
     /// non-global match results become arrays carrying own index/input/groups
     /// properties, unpaired-surrogate strings become JS strings, and the
     /// undefined sentinel becomes undefined.
-    unsafe fn callback_arg_to_napi(
+    unsafe fn callback_arg_to_napi<'a>(
         env: sys::napi_env,
-        v: &serde_json::Value,
+        v: &'a serde_json::Value,
+        refs: &mut CallbackRefs<'a>,
     ) -> Result<sys::napi_value> {
         use runjucks_core::value as rv;
         if rv::is_undefined_value(v) {
@@ -196,7 +208,7 @@ impl JsFnRef {
                 "create match array"
             )?;
             for (i, item) in items.iter().enumerate() {
-                let el = Self::callback_arg_to_napi(env, item)?;
+                let el = Self::callback_arg_to_napi(env, item, refs)?;
                 check_status!(
                     sys::napi_set_element(env, arr, i as u32, el),
                     "set match element"
@@ -205,7 +217,7 @@ impl JsFnRef {
             if let serde_json::Value::Object(o) = v {
                 for key in ["index", "input", "groups"] {
                     if let Some(prop) = o.get(key) {
-                        let pv = Self::callback_arg_to_napi(env, prop)?;
+                        let pv = Self::callback_arg_to_napi(env, prop, refs)?;
                         let mut k = ptr::null_mut();
                         check_status!(
                             sys::napi_create_string_utf8(
@@ -223,6 +235,9 @@ impl JsFnRef {
                     }
                 }
             }
+            if rv::ref_id(v).is_some() {
+                refs.push((arr, v));
+            }
             return Ok(arr);
         }
         match v {
@@ -234,8 +249,11 @@ impl JsFnRef {
                     "create array"
                 )?;
                 for (i, item) in elems.iter().enumerate() {
-                    let el = Self::callback_arg_to_napi(env, item)?;
+                    let el = Self::callback_arg_to_napi(env, item, refs)?;
                     check_status!(sys::napi_set_element(env, arr, i as u32, el), "set element")?;
+                }
+                if rv::ref_id(v).is_some() {
+                    refs.push((arr, v));
                 }
                 Ok(arr)
             }
@@ -243,7 +261,10 @@ impl JsFnRef {
                 let mut obj = ptr::null_mut();
                 check_status!(sys::napi_create_object(env, &mut obj), "create object")?;
                 for (key, val) in o {
-                    let pv = Self::callback_arg_to_napi(env, val)?;
+                    if key == rv::RJ_RID {
+                        continue;
+                    }
+                    let pv = Self::callback_arg_to_napi(env, val, refs)?;
                     let mut k = ptr::null_mut();
                     check_status!(
                         sys::napi_create_string_utf8(
@@ -255,6 +276,9 @@ impl JsFnRef {
                         "create property name"
                     )?;
                     check_status!(sys::napi_set_property(env, obj, k, pv), "set property")?;
+                }
+                if rv::ref_id(v).is_some() {
+                    refs.push((obj, v));
                 }
                 Ok(obj)
             }
@@ -389,6 +413,167 @@ impl JsFnRef {
         }
         // napi_function = 7
         then_type == 7
+    }
+}
+
+type CallbackRefs<'a> = Vec<(sys::napi_value, &'a serde_json::Value)>;
+
+struct CallbackLookup<'a> {
+    entries: CallbackRefs<'a>,
+    map: std::cell::Cell<Option<(sys::napi_value, sys::napi_value)>>,
+}
+
+impl<'a> CallbackLookup<'a> {
+    fn new(entries: CallbackRefs<'a>) -> Self {
+        Self {
+            entries,
+            map: std::cell::Cell::new(None),
+        }
+    }
+
+    unsafe fn invoke(
+        env: sys::napi_env,
+        receiver: sys::napi_value,
+        function: sys::napi_value,
+        args: &[sys::napi_value],
+    ) -> Result<sys::napi_value> {
+        let mut out = ptr::null_mut();
+        check_pending_exception!(
+            env,
+            sys::napi_call_function(env, receiver, function, args.len(), args.as_ptr(), &mut out)
+        )?;
+        Ok(out)
+    }
+
+    unsafe fn kind(env: sys::napi_env, value: sys::napi_value) -> Result<sys::napi_valuetype> {
+        let mut ty = 0;
+        check_status!(sys::napi_typeof(env, value, &mut ty), "inspect callback value")?;
+        Ok(ty)
+    }
+
+    unsafe fn create_map(
+        &self,
+        env: sys::napi_env,
+    ) -> Result<Option<(sys::napi_value, sys::napi_value)>> {
+        let mut global = ptr::null_mut();
+        check_status!(sys::napi_get_global(env, &mut global), "get global")?;
+        let Some(ctor) = JsFnRef::get_named(env, global, "Map") else {
+            check_pending_exception!(env, sys::Status::napi_ok)?;
+            return Ok(None);
+        };
+        let mut map = ptr::null_mut();
+        check_pending_exception!(env, sys::napi_new_instance(env, ctor, 0, ptr::null(), &mut map))?;
+        let (Some(set), Some(get)) = (
+            JsFnRef::get_named(env, map, "set"),
+            JsFnRef::get_named(env, map, "get"),
+        ) else {
+            return Ok(None);
+        };
+        for (i, (js, _)) in self.entries.iter().enumerate() {
+            let mut index = ptr::null_mut();
+            check_status!(
+                sys::napi_create_double(env, i as f64, &mut index),
+                "create callback reference index"
+            )?;
+            Self::invoke(env, map, set, &[*js, index])?;
+        }
+        Ok(Some((map, get)))
+    }
+
+    unsafe fn lookup(
+        &self,
+        env: sys::napi_env,
+        value: sys::napi_value,
+    ) -> Result<Option<&'a serde_json::Value>> {
+        if self.entries.len() > 16 && self.map.get().is_none() {
+            if let Some(map) = self.create_map(env)? {
+                self.map.set(Some(map));
+            } else {
+                // Cache failure so later lookups use the linear fallback directly.
+                self.map.set(Some((ptr::null_mut(), ptr::null_mut())));
+            }
+        }
+        if let Some((map, get)) = self.map.get().filter(|(map, _)| !map.is_null()) {
+            let result = Self::invoke(env, map, get, &[value])?;
+            if Self::kind(env, result)? == 3 {
+                let mut index = 0.0;
+                check_status!(
+                    sys::napi_get_value_double(env, result, &mut index),
+                    "read callback reference index"
+                )?;
+                return Ok(self.entries.get(index as usize).map(|(_, v)| *v));
+            }
+            return Ok(None);
+        }
+        for (js, original) in &self.entries {
+            let mut equal = false;
+            check_status!(
+                sys::napi_strict_equals(env, *js, value, &mut equal),
+                "compare callback references"
+            )?;
+            if equal {
+                return Ok(Some(*original));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Convert once, reading each property only once, and retain input identities.
+    unsafe fn convert(
+        &self,
+        env: sys::napi_env,
+        js: sys::napi_value,
+    ) -> Result<serde_json::Value> {
+        use runjucks_core::value as rv;
+        rv::with_value_stack(|| {
+            if js.is_null() || Self::kind(env, js)? != 6 {
+                return serde_json::Value::from_napi_value(env, js);
+            }
+            let mut is_array = false;
+            check_pending_exception!(env, sys::napi_is_array(env, js, &mut is_array))?;
+            let mut result = if is_array {
+                let mut len = 0;
+                check_pending_exception!(env, sys::napi_get_array_length(env, js, &mut len))?;
+                let mut items = Vec::new();
+                for i in 0..len {
+                    let mut child = ptr::null_mut();
+                    check_pending_exception!(env, sys::napi_get_element(env, js, i, &mut child))?;
+                    items.push(self.convert(env, child)?);
+                }
+                serde_json::Value::Array(items)
+            } else {
+                let mut names = ptr::null_mut();
+                check_pending_exception!(env, sys::napi_get_property_names(env, js, &mut names))?;
+                let keys = Vec::<String>::from_napi_value(env, names)?;
+                let mut map = serde_json::Map::new();
+                for key in keys {
+                    let mut js_key = ptr::null_mut();
+                    check_status!(
+                        sys::napi_create_string_utf8(
+                            env,
+                            key.as_ptr().cast(),
+                            key.len() as isize,
+                            &mut js_key
+                        ),
+                        "create property name"
+                    )?;
+                    let mut child = ptr::null_mut();
+                    check_pending_exception!(
+                        env,
+                        sys::napi_get_property(env, js, js_key, &mut child)
+                    )?;
+                    if Self::kind(env, child)? != 0 {
+                        let value = self.convert(env, child)?;
+                        map.insert(key, value);
+                    }
+                }
+                serde_json::Value::Object(map)
+            };
+            if let Some(original) = self.lookup(env, js)? {
+                rv::restore_callback_identity(&mut result, original);
+            }
+            Ok(result)
+        })
     }
 }
 

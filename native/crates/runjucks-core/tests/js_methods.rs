@@ -2067,6 +2067,17 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ (1.23).toLocaleString('en-US', {\"roundingIncrement\":0}) }}", "{}", false, None),
     ("{{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"CLF\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"UYW\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"USD\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"JPY\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"KWD\"}) }}", "{}", false, Some("CLF 1.2346 | UYW 1.2346 | $1.23 | ¥1 | KWD 1.235")),
     ("{{ (-1.2).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"CLF\"}) }} | {{ (1.23456).toLocaleString('en-US', {\"style\":\"currency\",\"currency\":\"UYW\",\"maximumFractionDigits\":2}) }}", "{}", false, Some("-CLF 1.2000 | UYW 1.23")),
+    ("{{ 'ab'.repeat(5) }}|{{ 'ab'.repeat(1) }}|{{ 'ab'.repeat(0) }}|{{ 'abc'.repeat(2.9) }}", "{}", false, Some("ababababab|ab||abcabc")),
+    ("{{ ''.repeat(100000000) }}|{{ ''.repeat(1000000000000).length }}", "{}", false, Some("|0")),
+    ("{{ '0123456789'.repeat(100000000) }}", "{}", false, None),
+    ("{{ 'x'.repeat(1000000000) }}", "{}", false, None),
+    ("{{ ''.repeat(-1) }}", "{}", false, None),
+    ("{{ 'ab'.repeat(-1) }}", "{}", false, None),
+    ("{{ '😀x'.repeat(3) }}", "{}", false, Some("😀x😀x😀x")),
+    ("{{ 'a'.padStart(6,'xy') }}|{{ 'a'.padEnd(6,'xy') }}", "{}", false, Some("xyxyxa|axyxyx")),
+    ("{{ 'a'.padStart(1000000000) }}", "{}", false, None),
+    ("{{ 'a'.padEnd(1000000000,'x') }}", "{}", false, None),
+    ("{{ 'a'.padStart(1000000000,'') }}|{{ 'a'.padEnd(1000000000,'') }}", "{}", false, Some("a|a")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {
