@@ -116,6 +116,10 @@ pub struct CtxStack {
     /// Context variables that were never assigned by the template live only in the Nunjucks
     /// context, so a `{% set %}` inside a `for` loop does not overwrite them.
     root_frame_names: HashSet<String>,
+    /// Parameters bound so far while evaluating macro default arguments. Visible only to the
+    /// default expressions themselves: macro and `caller()` bodies invoked from a default do
+    /// not see them (Nunjucks macro frames do not inherit the caller's scope).
+    default_scope: Option<AHashMap<String, Binding>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
     stack_id: u64,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
@@ -137,6 +141,7 @@ impl CtxStack {
             frames: Vec::new(),
             frame_kinds: Vec::new(),
             root_frame_names: HashSet::new(),
+            default_scope: None,
             loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
             revision: 0,
@@ -152,6 +157,7 @@ impl CtxStack {
             frames: self.frames.clone(),
             frame_kinds: self.frame_kinds.clone(),
             root_frame_names: self.root_frame_names.clone(),
+            default_scope: self.default_scope.clone(),
             loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
             revision: self.revision,
@@ -247,6 +253,19 @@ impl CtxStack {
             }
             self.bump_revision();
         }
+    }
+
+    /// Hides macro default-argument bindings while a macro or `caller()` body runs.
+    pub(crate) fn take_default_scope(&mut self) -> Option<AHashMap<String, Binding>> {
+        self.default_scope.take()
+    }
+
+    pub(crate) fn restore_default_scope(&mut self, scope: Option<AHashMap<String, Binding>>) {
+        self.default_scope = scope;
+    }
+
+    pub(crate) fn default_scope_mut(&mut self) -> Option<&mut AHashMap<String, Binding>> {
+        self.default_scope.as_mut()
     }
 
     #[inline]
@@ -346,6 +365,11 @@ impl CtxStack {
     /// Borrows the innermost binding for `name` across frames (template context shadows outer).
     #[inline]
     pub fn get_ref(&self, name: &str) -> Option<&Value> {
+        if let Some(scope) = &self.default_scope {
+            if let Some(v) = scope.get(name) {
+                return Some(v.as_value());
+            }
+        }
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
                 return Some(v.as_value());
@@ -397,6 +421,11 @@ impl CtxStack {
     /// Clones the lightweight [`Binding`] for the innermost binding of `name`.
     #[inline]
     pub(crate) fn get_binding(&self, name: &str) -> Option<Binding> {
+        if let Some(scope) = &self.default_scope {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
+            }
+        }
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
                 return Some(v.clone());
@@ -419,6 +448,11 @@ impl CtxStack {
 
     /// Clones the shared handle for the innermost binding of `name`.
     pub fn get_shared(&self, name: &str) -> Option<Arc<Value>> {
+        if let Some(scope) = &self.default_scope {
+            if let Some(v) = scope.get(name) {
+                return Some(v.to_arc());
+            }
+        }
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
                 return Some(v.to_arc());
@@ -455,7 +489,11 @@ impl CtxStack {
         if !self.loop_stack.is_empty() && name == "loop" {
             return true;
         }
-        self.frames.iter().rev().any(|f| f.contains_key(name)) || self.root_contains(name)
+        self.default_scope
+            .as_ref()
+            .is_some_and(|scope| scope.contains_key(name))
+            || self.frames.iter().rev().any(|f| f.contains_key(name))
+            || self.root_contains(name)
     }
 
     pub fn set(&mut self, name: &str, value: Value) {
@@ -1915,8 +1953,11 @@ fn render_node_into(
                 render_node_into(env, state, child, stack, out)?;
             }
             state.pop_lex_macros();
-            while state.macro_scopes.len() > scope_base {
-                state.pop_macros();
+            // Imports made by an extending child stay visible while its parent renders blocks.
+            if !(state.track_extends && state.dynamic_parent.is_some()) {
+                while state.macro_scopes.len() > scope_base {
+                    state.pop_macros();
+                }
             }
             Ok(())
         }
@@ -1995,6 +2036,11 @@ fn render_node_into(
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             // Macros declared by an included template do not leak into the includer.
             let saved_context_macros = state.context_macros.clone();
+            let saved_macro_scopes = state.macro_scopes.clone();
+            let saved_block_depth = state.block_function_depth;
+            let saved_dynamic_parent = state.dynamic_parent.clone();
+            state.block_function_depth = 0;
+            state.dynamic_parent = None;
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry(env, state, included.as_ref(), &mut isolated)
@@ -2003,6 +2049,9 @@ fn render_node_into(
                 render_entry(env, state, included.as_ref(), &mut scoped)
             };
             state.context_macros = saved_context_macros;
+            state.macro_scopes = saved_macro_scopes;
+            state.block_function_depth = saved_block_depth;
+            state.dynamic_parent = saved_dynamic_parent;
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
             state.defining_template = saved_defining;
@@ -2069,6 +2118,16 @@ fn render_node_into(
                     stack.set(local, v.clone());
                 } else {
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
+                }
+            }
+            for (local, mdef) in &scope {
+                if let Some(frame) = state.lex_macros.last_mut() {
+                    if frame.names.contains_key(local) {
+                        frame.names.insert(local.clone(), mdef.clone());
+                    }
+                }
+                if state.context_macros.contains_key(local) {
+                    state.context_macros.insert(local.clone(), mdef.clone());
                 }
             }
             state.push_macros(Arc::new(scope));
@@ -2427,7 +2486,7 @@ fn render_switch_into(
                     }
                 }
             };
-            if case_val.as_ref() == disc.as_ref() {
+            if crate::render_common::js_strict_eq(case_val.as_ref(), disc.as_ref()) {
                 start = Some(i);
                 break;
             }
@@ -3083,29 +3142,12 @@ fn eval_for_output_into(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(());
                     }
-                    match (base_val.as_ref(), index.as_ref()) {
-                        (Value::Array(a), Expr::Literal(Value::Number(n))) => {
-                            let idx = n
-                                .as_u64()
-                                .or_else(|| n.as_f64().map(|x| x as u64))
-                                .unwrap_or(0) as usize;
-                            if let Some(item) = a.get(idx) {
-                                push_value_for_output(out, item, env.autoescape);
-                            }
-                            return Ok(());
-                        }
-                        (Value::Object(o), Expr::Literal(Value::String(k))) => {
-                            if let Some(item) =
-                                crate::globals::dynamic_property(state, base_val.as_ref(), k)
-                            {
-                                push_value_for_output(out, &item, env.autoescape);
-                            } else if let Some(item) = o.get(k) {
-                                push_value_for_output(out, item, env.autoescape);
-                            }
-                            return Ok(());
-                        }
-                        _ => return Ok(()),
+                    if let Expr::Literal(k @ (Value::Number(_) | Value::String(_))) = index.as_ref()
+                    {
+                        let item = crate::render_common::js_member_lookup_in_state(state, base_val.as_ref(), k);
+                        push_value_for_output(out, &item, env.autoescape);
                     }
+                    return Ok(());
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
@@ -3367,18 +3409,18 @@ fn populate_macro_frame(
             frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
         }
     }
-    if kwargs.is_empty() {
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                v.clone()
-            } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
-            } else {
-                Binding::Owned(Arc::new(Value::Null))
-            };
-            frame.insert(p.name.clone(), val);
-        }
+    // Nunjucks binds arguments left to right, so a default expression sees earlier
+    // parameters (and `undefined` for an omitted one without a value). Defaults are still
+    // evaluated against the caller's scope for every other name.
+    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
+    let saved_default_scope = if needs_param_scope {
+        let saved = outer.default_scope.take();
+        outer.default_scope = Some(frame.clone());
+        Some(saved)
     } else {
+        None
+    };
+    let res = (|| -> Result<()> {
         for (i, p) in m.params.iter().enumerate() {
             let val = if let Some(v) = positional.get(i) {
                 v.clone()
@@ -3387,15 +3429,52 @@ fn populate_macro_frame(
             } else if let Some(ref d) = p.default {
                 Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
             } else {
-                Binding::Owned(Arc::new(Value::Null))
+                Binding::Owned(Arc::new(undefined_value()))
             };
+            if needs_param_scope {
+                if let Some(scope) = outer.default_scope.as_mut() {
+                    scope.insert(p.name.clone(), val.clone());
+                }
+            }
             frame.insert(p.name.clone(), val);
         }
+        Ok(())
+    })();
+    if let Some(saved) = saved_default_scope {
+        outer.default_scope = saved;
     }
-    Ok(())
+    res
 }
 
 fn render_macro_body_shared_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    out: &mut String,
+) -> Result<()> {
+    // A macro invoked from another macro's default argument does not see that macro's
+    // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let hidden_default_scope = outer.take_default_scope();
+    let res = render_macro_body_shared_scoped_into(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        out,
+    );
+    outer.restore_default_scope(hidden_default_scope);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_macro_body_shared_scoped_into(
     env: &Environment,
     state: &mut RenderState<'_>,
     m: &MacroDef,
@@ -3659,6 +3738,25 @@ fn render_caller_invocation_shared_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
+    // default argument that invokes it are not visible.
+    let hidden_default_scope = stack.take_default_scope();
+    let res = render_caller_invocation_scoped_into(
+        env, state, frame, positional, kwargs, stack, out,
+    );
+    stack.restore_default_scope(hidden_default_scope);
+    res
+}
+
+fn render_caller_invocation_scoped_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    frame: &CallerFrame,
+    positional: &[Arc<Value>],
+    kwargs: &[(&str, Arc<Value>)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
     state.push_lex_macros(true);
@@ -3890,16 +3988,43 @@ fn eval_to_value(
                 let v = eval_to_value(env, state, expr, stack)?;
                 Ok(json_num(js_to_number(&v)))
             }
+            UnaryOp::Group => eval_to_value(env, state, expr, stack),
         },
         Expr::Binary { op, left, right } => match op {
             BinOp::Add => {
                 eval_binary_pair(env, state, stack, left, right, |a, b| Ok(add_like_js(a, b)))
             }
-            BinOp::Concat => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let mut s = crate::value::js_to_string(a);
-                s.push_str(&crate::value::js_to_string(b));
-                Ok(Value::String(s))
-            }),
+            BinOp::Concat => {
+                if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
+                    let mut acc =
+                        Value::String(crate::value::js_to_string(&eval_to_value(
+                            env, state, left, stack,
+                        )?));
+                    for step in steps {
+                        match step {
+                            crate::render_common::ConcatChainStep::First(e) => {
+                                let v = eval_to_value(env, state, e, stack)?;
+                                acc = crate::render_common::concat_chain_add(acc, &v);
+                            }
+                            crate::render_common::ConcatChainStep::Add(e) => {
+                                let v = eval_to_value(env, state, e, stack)?;
+                                acc = crate::render_common::concat_chain_add(acc, &v);
+                            }
+                            crate::render_common::ConcatChainStep::Sub(e) => {
+                                let v = eval_to_value(env, state, e, stack)?;
+                                acc = crate::render_common::concat_chain_sub(&acc, &v);
+                            }
+                        }
+                    }
+                    Ok(acc)
+                } else {
+                    eval_binary_pair(env, state, stack, left, right, |a, b| {
+                        let mut s = crate::value::js_to_string(a);
+                        s.push_str(&crate::value::js_to_string(b));
+                        Ok(Value::String(s))
+                    })
+                }
+            }
             BinOp::Sub => eval_binary_pair(env, state, stack, left, right, |a, b| {
                 let x = js_to_number(a);
                 let y = js_to_number(b);
@@ -4127,29 +4252,13 @@ fn eval_to_value(
                         return Ok(undefined_value());
                     }
                     match idx_e {
-                        Expr::Literal(Value::Number(n)) => {
-                            let idx = n
-                                .as_u64()
-                                .or_else(|| n.as_f64().map(|x| x as u64))
-                                .unwrap_or(0) as usize;
-                            match base_val.as_ref() {
-                                Value::Array(a) => {
-                                    return Ok(a.get(idx).cloned().unwrap_or_else(undefined_value));
-                                }
-                                _ => return Ok(undefined_value()),
-                            }
+                        Expr::Literal(k @ (Value::Number(_) | Value::String(_))) => {
+                            return Ok(crate::render_common::js_member_lookup_in_state(
+                                state,
+                                base_val.as_ref(),
+                                k,
+                            ));
                         }
-                        Expr::Literal(Value::String(k)) => match base_val.as_ref() {
-                            Value::Object(o) => {
-                                if let Some(v) =
-                                    crate::globals::dynamic_property(state, base_val.as_ref(), k)
-                                {
-                                    return Ok(v);
-                                }
-                                return Ok(o.get(k).cloned().unwrap_or_else(undefined_value));
-                            }
-                            _ => return Ok(undefined_value()),
-                        },
                         _ => {}
                     }
                 }
@@ -4158,22 +4267,7 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
-                match (&b, &i) {
-                    (Value::Array(a), Value::Number(n)) => {
-                        let idx = n
-                            .as_u64()
-                            .or_else(|| n.as_f64().map(|x| x as u64))
-                            .unwrap_or(0) as usize;
-                        Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
-                    }
-                    (Value::Object(o), Value::String(k)) => {
-                        if let Some(v) = crate::globals::dynamic_property(state, &b, k) {
-                            return Ok(v);
-                        }
-                        Ok(o.get(k).cloned().unwrap_or_else(undefined_value))
-                    }
-                    _ => Ok(undefined_value()),
-                }
+                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(

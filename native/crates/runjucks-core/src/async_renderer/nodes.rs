@@ -78,8 +78,11 @@ async fn render_node_into_inner(
                 render_node_into_async(env, state, child, stack, out).await?;
             }
             state.pop_lex_macros();
-            while state.macro_scopes.len() > scope_base {
-                state.pop_macros();
+            // Imports made by an extending child stay visible while its parent renders blocks.
+            if !(state.track_extends && state.dynamic_parent.is_some()) {
+                while state.macro_scopes.len() > scope_base {
+                    state.pop_macros();
+                }
             }
             Ok(())
         }
@@ -185,6 +188,11 @@ async fn render_node_into_inner(
             let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let saved_context_macros = state.context_macros.clone();
+            let saved_macro_scopes = state.macro_scopes.clone();
+            let saved_block_depth = state.block_function_depth;
+            let saved_dynamic_parent = state.dynamic_parent.clone();
+            state.block_function_depth = 0;
+            state.dynamic_parent = None;
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
@@ -193,6 +201,9 @@ async fn render_node_into_inner(
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
             state.context_macros = saved_context_macros;
+            state.macro_scopes = saved_macro_scopes;
+            state.block_function_depth = saved_block_depth;
+            state.dynamic_parent = saved_dynamic_parent;
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
             state.defining_template = saved_defining;
@@ -274,6 +285,16 @@ async fn render_node_into_inner(
                     stack.set(local, v.clone());
                 } else {
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
+                }
+            }
+            for (local, mdef) in &scope {
+                if let Some(frame) = state.lex_macros.last_mut() {
+                    if frame.names.contains_key(local) {
+                        frame.names.insert(local.clone(), mdef.clone());
+                    }
+                }
+                if state.context_macros.contains_key(local) {
+                    state.context_macros.insert(local.clone(), mdef.clone());
                 }
             }
             state.push_macros(Arc::new(scope));

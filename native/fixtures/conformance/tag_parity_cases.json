@@ -1373,6 +1373,57 @@
     "expected": "a   {% for x in y %} {{ x }} {% endfor %}   b|{{- x -}}{%- if -%}"
   },
   {
+    "id": "fix_switch_default_before_case",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% switch 1 %}{% default %}D{% case 1 %}A{% endswitch %}|{% switch 2 %}{% default %}D{% case 1 %}A{% endswitch %}|{% switch 1 %}{% default %}D{% endswitch %}|{% switch 2 %}{% default %}D{% case 1 %}A{% default %}E{% endswitch %}",
+    "context": {},
+    "expected": "A|||E"
+  },
+  {
+    "id": "fix_switch_leading_default_is_case_on_variable_default",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% switch d %}{% default %}D{% endswitch %}|{% switch 1 %}{% default %}D{% case 2 %}B{% endswitch %}|{% switch 1 %}{% default %}{% case 2 %}B{% endswitch %}|{% switch 1 %}{% default %}D{% default %}E{% endswitch %}",
+    "context": {
+      "default": 1
+    },
+    "expected": "|D|B|D"
+  },
+  {
+    "id": "fix_switch_whole_float_strict_equality",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% switch 1.0 %}{% case 1 %}A{% default %}D{% endswitch %}|{% switch 1 %}{% case 1.0 %}A{% default %}D{% endswitch %}",
+    "context": {},
+    "expected": "A|A"
+  },
+  {
+    "id": "fix_macro_default_references_earlier_param",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% macro m(a, b=a * 2, c='x' ~ a) %}{{ a }}|{{ b }}|{{ c }}{% endmacro %}{{ m(3) }}|{% macro n(a, b=a * 2, c=b + 1) %}{{ a }}|{{ b }}|{{ c }}{% endmacro %}{{ n(3) }};{{ n(3, 10) }}",
+    "context": {},
+    "expected": "3|6|x3|3|6|7;3|10|11"
+  },
+  {
+    "id": "fix_macro_default_kwargs_and_chained",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% macro n(a, b=a * 2, c=b + 1) %}{{ a }}|{{ b }}|{{ c }}{% endmacro %}{{ n(a=3) }};{{ n(b=10, a=3) }};{{ n(c=1) }}|{% macro m(a=1, b=a * 2) %}{{ a }}|{{ b }}{% endmacro %}{{ m() }}",
+    "context": {},
+    "expected": "3|6|7;3|10|11;|NaN|1|1|2"
+  },
+  {
+    "id": "fix_macro_default_param_shadows_outer_and_missing_is_undefined",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% macro m(a, b=a * 2) %}{{ a }}|{{ b }}{% endmacro %}{% set a = 7 %}{{ m() }}|{{ m(3) }}|{% macro k(a, b) %}{{ b is undefined }}|{{ b is null }}{% endmacro %}{{ k(1) }}",
+    "context": {},
+    "expected": "|NaN|3|6|true|false"
+  },
+  {
+    "id": "fix_macro_default_scope_not_visible_to_nested_macro",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set a=9 %}{% macro n() %}{{a}}{% endmacro %}{% macro m(a=3,b=n()) %}{{b}}{% endmacro %}{{m()}}|{% macro q(x, y=x) %}{{y}}{% endmacro %}{% macro r(a=3,b=q(a)) %}{{b}}{% endmacro %}{{r()}}",
+    "context": {},
+    "expected": "9|3"
+  },
+  {
     "id": "edge_set_block_scope_isolation",
     "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
     "template": "{% set x = 'outer' %}{% block b %}{% set x = 'block' %}{{ x }}{% endblock %}|{{ x }}",

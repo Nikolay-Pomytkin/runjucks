@@ -775,5 +775,72 @@
       "b": "bee"
     },
     "expected": "AB|odd|3|undef"
+  },
+  {
+    "id": "fix_concat_tilde_before_additive_chain",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ 'a' ~ 1 + 2 }}|{{ 'a' ~ 1 - 2 }}|{{ 1 + 2 ~ 3 + 4 }}|{{ 1 ~ 2 - 3 }}|{{ 'a' ~ 1 + 2 * 3 }}",
+    "context": {},
+    "expected": "a12|NaN|334|9|a16"
+  },
+  {
+    "id": "fix_concat_tilde_parenthesized_additive",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ 'a' ~ (1 + 2) }}|{{ 'a' ~ (1 + 2) + 3 }}|{{ 'a' ~ ((1 + 2)) }}|{{ ('a' ~ 1) + 2 }}",
+    "context": {},
+    "expected": "a3|a33|a3|a12"
+  },
+  {
+    "id": "fix_negative_array_subscript_undefined",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "[{{ arr[-1] }}]|{{ arr[-1] is undefined }}|{{ arr[-1] | default('D') }}|{{ arr[i] }}|{{ arr[-1.0] }}",
+    "context": {
+      "arr": [
+        1,
+        2,
+        3
+      ],
+      "i": -1
+    },
+    "expected": "[]|true|D||"
+  },
+  {
+    "id": "fix_negative_subscript_object_and_string",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ o[-1] }}|{{ o[-1.5] }}|[{{ s[-1] }}]|{{ arr['1'] }}|{{ s[1] }}",
+    "context": {
+      "o": {
+        "-1": "neg",
+        "-1.5": "n15"
+      },
+      "s": "abc",
+      "arr": [
+        1,
+        2,
+        3
+      ]
+    },
+    "expected": "neg|n15|[]|2|b"
+  },
+  {
+    "id": "fix_whole_number_float_literal_prints_as_int",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ 1.0 }}|{{ 0.0 }}|{{ -1.0 }}|{{ -0.0 }}|{{ 100.00 }}|{{ 2.50 }}",
+    "context": {},
+    "expected": "1|0|-1|0|100|2.5"
+  },
+  {
+    "id": "fix_whole_number_float_literal_dump_and_string",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ 1.0 | dump }}|{{ [1.0, 2.0] | dump }}|{{ 1.0 | string }}|{{ '' ~ 1.0 }}|{{ 1.0 ~ '' }}",
+    "context": {},
+    "expected": "1|[1,2]|1|1|1"
+  },
+  {
+    "id": "fix_concat_tilde_mixed_add_sub_chain",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ '' ~ 0 + 1 - 1 }}|{{ 'x' ~ 1 + 2 - 3 }}|{{ 'x' ~ 1 + 2 - 3 + 4 }}|{{ 'x' ~ 1 + (2 - 3) }}|{{ 1 ~ 2 + 3 - 4 }}",
+    "context": {},
+    "expected": "0|NaN|NaN|x1-1|119"
   }
 ]

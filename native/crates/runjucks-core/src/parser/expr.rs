@@ -622,6 +622,21 @@ fn parse_dict_literal(input: &str) -> IResult<&str, Expr> {
     }
 }
 
+/// `true` for `+`/`-` binary chains, or parentheses already marked around one.
+fn is_additive_chain(e: &Expr) -> bool {
+    match e {
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub,
+            ..
+        } => true,
+        Expr::Unary {
+            op: UnaryOp::Group,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
 fn parse_atom(input: &str) -> IResult<&str, Expr> {
     let input = trim_start(input);
     if let Some(after) = input.strip_prefix('(') {
@@ -630,6 +645,17 @@ fn parse_atom(input: &str) -> IResult<&str, Expr> {
         let r = rest.strip_prefix(')').ok_or_else(|| {
             nom::Err::Failure(nom::error::Error::new(rest, nom::error::ErrorKind::Tag))
         })?;
+        // Keep parentheses around `+`/`-` chains: Nunjucks compiles `~` to `+ "" +` without
+        // parentheses, so `(1 + 2)` must stay distinguishable from `1 + 2` (see
+        // [`UnaryOp::Group`]).
+        let e = if is_additive_chain(&e) {
+            Expr::Unary {
+                op: UnaryOp::Group,
+                expr: Box::new(e),
+            }
+        } else {
+            e
+        };
         return Ok((r, e));
     }
     if input.starts_with('[') {
