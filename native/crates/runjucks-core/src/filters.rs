@@ -497,10 +497,27 @@ fn filter_nl2br(input: &Value) -> Result<Value> {
         return Err(type_error("nl2br"));
     }
     let s = value_to_string_raw(input);
-    let out = Regex::new(r"\r\n|\n")
-        .unwrap()
-        .replace_all(&s, "<br />\n")
-        .to_string();
+    if !s.as_bytes().contains(&b'\n') {
+        return Ok(copy_safeness(input, s.into_owned()));
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            out.push_str(&s[start..end]);
+            out.push_str("<br />\n");
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(&s[start..]);
     Ok(copy_safeness(input, out))
 }
 
@@ -1298,13 +1315,18 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
     let nofollow = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
     let nf = if nofollow { r#" rel="nofollow""# } else { "" };
 
-    let punc_re = Regex::new(r"^(?:\(|<|&lt;)?(.*?)(?:\.|,|\)|\n|&gt;)?$").unwrap();
-    let email_re = Regex::new(r"^[\w.!#$%&'*+\-/=?\^`{|}~]+@[a-z\d\-]+(\.[a-z\d\-]+)+$").unwrap();
-    let http_re = Regex::new(r"^https?://.*$").unwrap();
-    let www_re = Regex::new(r"^www\.").unwrap();
-    let tld_re = Regex::new(r"\.(?:org|net|com)(?:\:|\/|$)").unwrap();
-
-    let tok_re = Regex::new(r"\S+|\s+").unwrap();
+    static PUNC_RE: OnceLock<Regex> = OnceLock::new();
+    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
+    static HTTP_RE: OnceLock<Regex> = OnceLock::new();
+    static WWW_RE: OnceLock<Regex> = OnceLock::new();
+    static TLD_RE: OnceLock<Regex> = OnceLock::new();
+    static TOK_RE: OnceLock<Regex> = OnceLock::new();
+    let punc_re = PUNC_RE.get_or_init(|| Regex::new(r"^(?:\(|<|&lt;)?(.*?)(?:\.|,|\)|\n|&gt;)?$").unwrap());
+    let email_re = EMAIL_RE.get_or_init(|| Regex::new(r"^[\w.!#$%&'*+\-/=?\^`{|}~]+@[a-z\d\-]+(\.[a-z\d\-]+)+$").unwrap());
+    let http_re = HTTP_RE.get_or_init(|| Regex::new(r"^https?://.*$").unwrap());
+    let www_re = WWW_RE.get_or_init(|| Regex::new(r"^www\.").unwrap());
+    let tld_re = TLD_RE.get_or_init(|| Regex::new(r"\.(?:org|net|com)(?:\:|\/|$)").unwrap());
+    let tok_re = TOK_RE.get_or_init(|| Regex::new(r"\S+|\s+").unwrap());
     let mut out = String::new();
     for m in tok_re.find_iter(&s) {
         let word = m.as_str();

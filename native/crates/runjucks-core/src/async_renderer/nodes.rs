@@ -338,8 +338,8 @@ async fn render_node_into_inner(
             };
             let mdef = resolve_macro_target(state, macro_target)?;
             let frame = crate::renderer::CallerFrame {
-                body: body.clone(),
-                params: caller_params.clone(),
+                body: std::sync::Arc::clone(body),
+                params: std::sync::Arc::clone(caller_params),
             };
             state.caller_stack.push(frame);
             let module_closure_owned =

@@ -117,9 +117,9 @@ pub enum Node {
     /// `{% call macro(args) %}…{% endcall %}` — macro may invoke `caller()` to render this body.
     /// Optional `{% call(a, b) m() %}` — `caller(x, y)` passes arguments into the call body scope.
     CallBlock {
-        caller_params: Vec<MacroParam>,
+        caller_params: Arc<[MacroParam]>,
         callee: Expr,
-        body: Vec<Node>,
+        body: Arc<[Node]>,
     },
     /// `{% asyncEach var in iter %} … {% endeach %}` — sequential async iteration.
     /// Each iteration body is awaited sequentially; async filters/globals within the body can suspend.

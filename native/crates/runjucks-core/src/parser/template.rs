@@ -872,9 +872,9 @@ fn parse_call_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Resul
     let body = parse_until_tags(tokens, i, &["endcall"], ctx)?;
     expect_tag(tokens, i, &["endcall"])?;
     Ok(Node::CallBlock {
-        caller_params,
+        caller_params: caller_params.into(),
         callee,
-        body,
+        body: body.into(),
     })
 }
 

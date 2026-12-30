@@ -1050,3 +1050,332 @@ fn safe_string_length_and_case_filter_autoescape_match_parity() {
         "&lt;B&gt;"
     );
 }
+
+#[test]
+fn lazy_loop_all_fields_output_and_conditions() {
+    let env = Environment::default();
+    let tpl = "{% for x in items %}[{{ x }}:{{ loop.index }}/{{ loop.index0 }}/{{ loop.revindex }}/{{ loop.revindex0 }}/{{ loop.first }}/{{ loop.last }}/{{ loop.length }}]{% if not loop.last %},{% endif %}{% endfor %}";
+    let out = env
+        .render_string(tpl.into(), json!({ "items": ["a", "b", "c"] }))
+        .unwrap();
+    assert_eq!(
+        out,
+        "[a:1/0/3/2/true/false/3],[b:2/1/2/1/false/false/3],[c:3/2/1/0/false/true/3]"
+    );
+}
+
+#[test]
+fn lazy_loop_nested_for_preserves_outer_loop() {
+    let env = Environment::default();
+    let tpl = "{% for g in groups %}O{{ loop.index }}({% for x in g %}{{ loop.index }}{{ x }}{% endfor %})E{{ loop.last }};{% endfor %}";
+    let out = env
+        .render_string(tpl.into(), json!({ "groups": [["a", "b"], ["c"]] }))
+        .unwrap();
+    assert_eq!(out, "O1(1a2b)Efalse;O2(1c)Etrue;");
+}
+
+#[test]
+fn lazy_loop_shadowed_by_set_does_not_clobber_outer_loop_context() {
+    let env = Environment::default();
+    let tpl = "{{ loop.tag }}|{% for x in items %}{% if loop.first %}{% set loop = {'index': 99} %}{% endif %}{{ loop.index }}{% endfor %}|{{ loop.tag }}";
+    let out = env
+        .render_string(
+            tpl.into(),
+            json!({ "loop": { "tag": "outer" }, "items": ["a", "b"] }),
+        )
+        .unwrap();
+    // On iter 0: loop.first is true, sets loop in loop frame -> loop.index == 99.
+    // On iter 1: loop metadata is refreshed at the start of the iteration -> loop.index == 2
+    // (matches main and Nunjucks).
+    // After loop: outer context loop.tag is untouched!
+    assert_eq!(out, "outer|992|outer");
+}
+
+#[test]
+fn lazy_loop_shadowed_by_loop_var_and_macro_param() {
+    let env = Environment::default();
+    let tpl = "{% for loop in items %}{{ loop }}{% endfor %}";
+    assert_eq!(
+        env.render_string(tpl.into(), json!({ "items": ["x", "y"] }))
+            .unwrap(),
+        "xy"
+    );
+
+    let tpl_macro = "{% macro show(loop) %}{{ loop.v }}{% endmacro %}{% for x in items %}{{ show({'v': x}) }}:{{ loop.index }};{% endfor %}";
+    assert_eq!(
+        env.render_string(tpl_macro.into(), json!({ "items": ["p", "q"] }))
+            .unwrap(),
+        "p:1;q:2;"
+    );
+}
+
+#[test]
+fn lazy_loop_materialized_as_whole_object_and_subscript() {
+    let env = Environment::default();
+    let tpl = "{% for x in items %}{{ loop['index'] }}-{{ loop is defined }}-{{ loop.missing }};{% endfor %}";
+    assert_eq!(
+        env.render_string(tpl.into(), json!({ "items": [10, 20] }))
+            .unwrap(),
+        "1-true-;2-true-;"
+    );
+    let dump_tpl = "{% for x in items %}{{ loop | dump | safe }}{% endfor %}";
+    let dumped = env
+        .render_string(dump_tpl.into(), json!({ "items": ["only"] }))
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&dumped).unwrap();
+    assert_eq!(parsed["index"], json!(1));
+    assert_eq!(parsed["index0"], json!(0));
+    assert_eq!(parsed["revindex"], json!(1));
+    assert_eq!(parsed["revindex0"], json!(0));
+    assert_eq!(parsed["first"], json!(true));
+    assert_eq!(parsed["last"], json!(true));
+    assert_eq!(parsed["length"], json!(1));
+}
+
+#[test]
+fn root_array_cow_safe_when_mutated_during_for_loop() {
+    let env = Environment::default();
+    let tpl = "{% for row in rows %}{{ row.name }}{% if loop.first %}{% set rows = [{'name': 'replaced'}] %}{% endif %},{% endfor %}|{{ rows[0].name }}";
+    let out = env
+        .render_string(
+            tpl.into(),
+            json!({ "rows": [{"name": "a"}, {"name": "b"}] }),
+        )
+        .unwrap();
+    assert_eq!(out, "a,b,|replaced");
+}
+
+#[test]
+fn macro_without_and_with_set_preserve_scope_isolation() {
+    let env = Environment::default();
+    let tpl = "{% set x = 'outer' %}{% macro pure(v) %}{{ v.k }}:{{ x }}{% endmacro %}{% macro mutating(v) %}{% set x = 'inner' %}{{ v.k }}:{{ x }}{% endmacro %}{% for row in rows %}{{ pure(row) }}/{{ mutating(row) }}/{{ x }};{% endfor %}";
+    let out = env
+        .render_string(tpl.into(), json!({ "rows": [{"k": "1"}, {"k": "2"}] }))
+            .unwrap();
+    assert_eq!(out, "1:outer/1:inner/outer;2:outer/2:inner/outer;");
+}
+
+#[test]
+fn call_block_with_args_in_loop_reuses_arc_caller_frame() {
+    let env = Environment::default();
+    let tpl = "{% macro wrap(prefix) %}[{{ prefix }}:{{ caller('ok') }}]{% endmacro %}{% for r in rows %}{% call(tag) wrap(r.id) %}{{ r.name }}-{{ tag }}{% endcall %}{% endfor %}";
+    let out = env
+        .render_string(
+            tpl.into(),
+            json!({ "rows": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}] }),
+        )
+        .unwrap();
+    assert_eq!(out, "[1:a-ok][2:b-ok]");
+}
+
+#[test]
+fn nl2br_fast_path_handles_crlf_lf_plain_and_safe() {
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string("{{ s | nl2br }}".into(), json!({ "s": "plain" }))
+            .unwrap(),
+        "plain"
+    );
+    assert_eq!(
+        env.render_string("{{ s | nl2br }}".into(), json!({ "s": "a\nb\r\nc" }))
+            .unwrap(),
+        "a&lt;br /&gt;
+b&lt;br /&gt;
+c"
+    );
+    assert_eq!(
+        env.render_string("{{ (s | safe) | nl2br }}".into(), json!({ "s": "<b>a</b>\r\nc" }))
+            .unwrap(),
+        "<b>a</b><br />
+c"
+    );
+}
+
+#[test]
+fn macro_calling_super_in_overridden_block_keeps_parent_set_isolated() {
+    use runjucks_core::loader::map_loader;
+    use std::collections::HashMap;
+
+    let mut m = HashMap::new();
+    m.insert(
+        "base.html".to_string(),
+        "{% block b %}parent{% set x = 'inner' %}{% endblock %}".to_string(),
+    );
+    m.insert(
+        "child.html".to_string(),
+        r#"{% extends "base.html" %}{% macro mac() %}{{ super() }}{% endmacro %}{% block b %}{{ mac() }}|{{ x }}{% endblock %}"#.to_string(),
+    );
+    let mut env = Environment::default();
+    env.loader = Some(map_loader(m));
+    let out = env
+        .render_template("child.html", json!({ "x": "outer" }))
+        .unwrap();
+    // The parent block's assignment runs inside the macro's isolated scope.
+    assert_eq!(out, "parent|outer");
+}
+
+
+
+#[test]
+fn lazy_loop_shadows_outer_loop_binding_in_filter_snapshot() {
+    let env = Environment::default();
+    let ctx = json!({ "items": [1, 2], "loop": { "index": 99 }, "fallback": "fallback" });
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{{ loop.index | default(fallback) }};{% endfor %}".into(),
+            ctx.clone()
+        )
+        .unwrap(),
+        "1;2;"
+    );
+    let dumped = env
+        .render_string(
+            "{% for x in items %}{{ loop | default(fallback) | dump }};{% endfor %}".into(),
+            ctx.clone(),
+        )
+        .unwrap();
+    assert!(dumped.contains("index&quot;:1"), "{dumped}");
+    assert!(!dumped.contains("99"), "{dumped}");
+    // Outside the loop the outer binding is still used.
+    assert_eq!(
+        env.render_string("{{ loop.index | default(fallback) }}".into(), ctx.clone())
+            .unwrap(),
+        "99"
+    );
+    // An explicit loop set inside the loop body shadows the lazy metadata.
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{% set loop = {'index': 42} %}{{ loop.index | default(fallback) }};{% endfor %}".into(),
+            ctx
+        )
+        .unwrap(),
+        "42;42;"
+    );
+}
+
+#[test]
+fn macro_with_block_overridden_by_child_keeps_override_set_isolated() {
+    use runjucks_core::loader::map_loader;
+    use std::collections::HashMap;
+
+    let mut m = HashMap::new();
+    m.insert(
+        "base.html".to_string(),
+        "{% macro m() %}{% block b %}parent{% endblock %}{% endmacro %}{{ m() }}|{{ x }}".to_string(),
+    );
+    m.insert(
+        "child.html".to_string(),
+        r#"{% extends "base.html" %}{% block b %}child{% set x = 'inner' %}{% endblock %}"#.to_string(),
+    );
+    let mut env = Environment::default();
+    env.loader = Some(map_loader(m));
+    assert_eq!(
+        env.render_template("child.html", json!({ "x": "outer" })).unwrap(),
+        "child|outer"
+    );
+}
+
+#[test]
+fn loop_assignment_is_refreshed_at_start_of_next_iteration() {
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string(
+            "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}".into(),
+            json!({})
+        )
+        .unwrap(),
+        "1;2;"
+    );
+    // Within the same iteration the assignment stays visible.
+    assert_eq!(
+        env.render_string(
+            "{% for x in [1,2] %}{% set loop = {'index': 99, 'tag': 't'} %}{{ loop.index }}{{ loop.tag }};{% endfor %}".into(),
+            json!({})
+        )
+        .unwrap(),
+        "99t;99t;"
+    );
+    // A loop variable named loop still yields the items.
+    assert_eq!(
+        env.render_string("{% for loop in [1,2] %}{{ loop }}{% endfor %}".into(), json!({}))
+            .unwrap(),
+        "12"
+    );
+}
+
+#[test]
+fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{% for y in loop %}{{ y }}{% else %}empty{% endfor %}{% endfor %}".into(),
+            json!({ "items": [1], "loop": ["wrong"] })
+        )
+        .unwrap(),
+        "empty"
+    );
+    // Outside any loop, a root array named loop is iterated normally.
+    assert_eq!(
+        env.render_string("{% for loop in loop %}{{ loop }}{% endfor %}".into(), json!({ "loop": ["a", "b"] }))
+            .unwrap(),
+        "ab"
+    );
+    // An explicit array assigned to loop inside the loop is iterated.
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{% set loop = ['s'] %}{% for y in loop %}{{ y }}{% endfor %}{% endfor %}".into(),
+            json!({ "items": [1], "loop": ["wrong"] })
+        )
+        .unwrap(),
+        "s"
+    );
+}
+
+#[test]
+fn macro_default_calling_caller_does_not_leak_into_macro_snapshot() {
+    let env = Environment::default();
+    let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}";
+    assert_eq!(
+        env.render_string(t.into(), json!({ "x": "old" })).unwrap(),
+        "old|changed"
+    );
+}
+
+#[test]
+fn macro_assigning_root_variable_in_loop_stays_isolated() {
+    let env = Environment::default();
+    let rows: Vec<String> = (0..50).map(|i| format!("r{i}")).collect();
+    let t = "{% macro m(row) %}{% set flag = true %}{{ row }}:{{ flag }};{% endmacro %}{% for row in rows %}{{ m(row) }}{% endfor %}|{{ flag }}";
+    let out = env
+        .render_string(t.into(), json!({ "flag": false, "rows": rows }))
+        .unwrap();
+    assert!(out.starts_with("r0:true;r1:true;"), "{out}");
+    assert!(out.ends_with("r49:true;|false"), "{out}");
+    // Root assignment outside macros is visible afterwards, including via filters and flatten paths.
+    assert_eq!(
+        env.render_string("{% set flag = true %}{{ flag }}|{{ flag | dump | safe }}".into(), json!({ "flag": false }))
+            .unwrap(),
+        "true|true"
+    );
+}
+
+#[test]
+fn macro_calling_helper_with_caller_default_keeps_assignment_isolated() {
+    let env = Environment::default();
+    let t = "{% macro n(v=caller()) %}N{% endmacro %}{% macro m() %}{{ n() }}{% endmacro %}{% call m() %}{% set x = 'changed' %}{% endcall %}|{{ x }}";
+    assert_eq!(
+        env.render_string(t.into(), json!({ "x": "old" })).unwrap(),
+        "N|old"
+    );
+}
+
+#[test]
+fn filter_snapshot_of_root_sees_reassignment_between_uses() {
+    let env = Environment::default();
+    let t = "{{ data.title | default(fallback) }}|{% set data = {'title': 'B'} %}{{ data.title | default(fallback) }}|{% set data = {'title': 'C'} %}{{ data | default(fallback) | dump | safe }}";
+    assert_eq!(
+        env.render_string(t.into(), json!({ "data": { "title": "A", "rows": [1, 2] }, "fallback": "F" }))
+            .unwrap(),
+        "A|B|{\"title\":\"C\"}"
+    );
+}

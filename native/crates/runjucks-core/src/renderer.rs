@@ -30,11 +30,78 @@ type MacroScopeMap = HashMap<String, Arc<MacroDef>>;
 /// [`Value`] allocation when the stack is cloned or merged (see [`Self::flatten`]).
 ///
 /// Frame maps use [`ahash::AHashMap`] for faster string-key lookup on hot paths (many distinct variables).
+/// A variable binding stored inside a [`CtxStack`] frame.
+///
+/// `ArrayElem` borrows an element of a shared `Value::Array` by index so `for` loops
+/// over context arrays and macro calls passing loop items avoid deep-cloning `Value`.
+static NULL_VALUE: Value = Value::Null;
+
+#[derive(Debug, Clone)]
+pub(crate) enum Binding {
+    Owned(Arc<Value>),
+    ArrayElem {
+        array: Arc<Value>,
+        index: u32,
+    },
+    RootKey {
+        root: Arc<Map<String, Value>>,
+        key: Arc<str>,
+    },
+    RootArrayElem {
+        root: Arc<Map<String, Value>>,
+        key: Arc<str>,
+        index: u32,
+    },
+}
+
+impl Binding {
+    #[inline]
+    pub(crate) fn as_value(&self) -> &Value {
+        match self {
+            Binding::Owned(arc) => arc.as_ref(),
+            Binding::ArrayElem { array, index } => match array.as_ref() {
+                Value::Array(arr) => arr.get(*index as usize).unwrap_or(&NULL_VALUE),
+                _ => &NULL_VALUE,
+            },
+            Binding::RootKey { root, key } => root.get(key.as_ref()).unwrap_or(&NULL_VALUE),
+            Binding::RootArrayElem { root, key, index } => match root.get(key.as_ref()) {
+                Some(Value::Array(arr)) => arr.get(*index as usize).unwrap_or(&NULL_VALUE),
+                _ => &NULL_VALUE,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_arc(&self) -> Arc<Value> {
+        match self {
+            Binding::Owned(arc) => Arc::clone(arc),
+            _ => Arc::new(self.as_value().clone()),
+        }
+    }
+}
+
+/// Active `for` loop counter state, materialized into a 7-key `Value::Object` only on demand.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopFrame {
+    pub(crate) frame_depth: usize,
+    pub(crate) index0: usize,
+    pub(crate) len: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct CtxStack {
-    pub(crate) frames: Vec<Arc<AHashMap<String, Arc<Value>>>>,
+    pub(crate) root: Arc<Map<String, Value>>,
+    /// Copy-on-write overlay for root-level assignments made while root is shared with an
+    /// isolated fork, so a write never deep-clones the whole root context.
+    root_overlay: Option<Arc<AHashMap<String, Arc<Value>>>>,
+    /// Shared snapshots of root bindings handed out by get_shared, so repeated snapshots of a
+    /// large root container clone an Arc instead of deep-cloning the value. Entries are
+    /// dropped when that root name is reassigned.
+    root_shared_cache: Arc<std::cell::RefCell<AHashMap<String, Arc<Value>>>>,
+    pub(crate) frames: Vec<Arc<AHashMap<String, Binding>>>,
+    pub(crate) loop_stack: Vec<LoopFrame>,
     stack_id: u64,
-    /// Incremented on any binding change (frames, `set`, `set_local`, `loop` injection).
+    /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
     revision: u64,
 }
@@ -46,23 +113,25 @@ impl CtxStack {
     }
 
     pub fn from_root(root: Map<String, Value>) -> Self {
-        let mapped: AHashMap<String, Arc<Value>> =
-            root.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
-        Self::from_shared_root(mapped)
-    }
-
-    pub(crate) fn from_shared_root(root: AHashMap<String, Arc<Value>>) -> Self {
         Self {
-            frames: vec![Arc::new(root)],
+            root: Arc::new(root),
+            root_overlay: None,
+            root_shared_cache: Arc::new(std::cell::RefCell::new(AHashMap::new())),
+            frames: Vec::new(),
+            loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
             revision: 0,
         }
     }
 
-    /// Isolated fork that reuses existing frame maps until a write occurs.
+    /// Isolated fork that reuses existing root and frame maps until a write occurs.
     pub(crate) fn fork_isolated(&self) -> Self {
         Self {
+            root: Arc::clone(&self.root),
+            root_overlay: self.root_overlay.clone(),
+            root_shared_cache: Arc::clone(&self.root_shared_cache),
             frames: self.frames.clone(),
+            loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
             revision: self.revision,
         }
@@ -90,75 +159,385 @@ impl CtxStack {
     }
 
     pub fn pop_frame(&mut self) {
-        if self.frames.len() > 1 {
+        if !self.frames.is_empty() {
             self.frames.pop();
+            let new_len = self.frames.len();
+            while self.loop_stack.last().is_some_and(|lf| lf.frame_depth >= new_len) {
+                self.loop_stack.pop();
+            }
             self.bump_revision();
         }
     }
 
+    #[inline]
+    pub(crate) fn push_loop_frame(&mut self, len: usize) {
+        let frame_depth = self.frames.len().saturating_sub(1);
+        self.loop_stack.push(LoopFrame {
+            frame_depth,
+            index0: 0,
+            len,
+        });
+        self.bump_revision();
+    }
+
+    #[inline]
+    pub(crate) fn set_loop_index(&mut self, index0: usize) {
+        let Some(lf) = self.loop_stack.last_mut() else {
+            return;
+        };
+        lf.index0 = index0;
+        let (depth, len) = (lf.frame_depth, lf.len);
+        self.bump_revision();
+        // A loop body may have assigned to loop in the previous iteration. Like the old
+        // per-iteration inject_loop, refresh that explicit binding's metadata at the start
+        // of each iteration (updating objects in place, replacing non-objects).
+        let Some(frame) = self.frames.get_mut(depth) else {
+            return;
+        };
+        if !frame.contains_key("loop") {
+            return;
+        }
+        let frame = Arc::make_mut(frame);
+        match frame.get_mut("loop") {
+            Some(Binding::Owned(arc)) => match Arc::make_mut(arc) {
+                Value::Object(m) => crate::render_common::fill_loop_object(m, index0, len),
+                other => {
+                    let mut m = Map::with_capacity(7);
+                    crate::render_common::fill_loop_object(&mut m, index0, len);
+                    *other = Value::Object(m);
+                }
+            },
+            Some(binding) => {
+                let mut m = Map::with_capacity(7);
+                crate::render_common::fill_loop_object(&mut m, index0, len);
+                if let Value::Object(src) = binding.as_value() {
+                    for (k, v) in src {
+                        m.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                *binding = Binding::Owned(Arc::new(Value::Object(m)));
+            }
+            None => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop_loop_frame(&mut self) {
+        self.loop_stack.pop();
+        self.bump_revision();
+    }
+
+    /// Returns the active `(index0, len)` for `loop` if a `for` loop is active and not
+    /// shadowed by an explicit `loop` binding in the loop's own frame or any inner frame.
+    #[inline]
+    pub(crate) fn active_loop(&self) -> Option<(usize, usize)> {
+        let lf = self.loop_stack.last()?;
+        for f in &self.frames[lf.frame_depth..] {
+            if f.contains_key("loop") {
+                return None;
+            }
+        }
+        Some((lf.index0, lf.len))
+    }
+
+    #[inline]
+    pub(crate) fn resolve_loop_attr(&self, attr: &str) -> Option<Value> {
+        let (i, len) = self.active_loop()?;
+        let v = match attr {
+            "index" => Value::Number(((i + 1) as u64).into()),
+            "index0" => Value::Number((i as u64).into()),
+            "first" => Value::Bool(i == 0),
+            "last" => Value::Bool(len > 0 && i + 1 == len),
+            "length" => Value::Number((len as u64).into()),
+            "revindex" => Value::Number((len.saturating_sub(i) as u64).into()),
+            "revindex0" => Value::Number((len.saturating_sub(1).saturating_sub(i) as u64).into()),
+            _ => undefined_value(),
+        };
+        Some(v)
+    }
+
+    pub(crate) fn materialize_active_loop(&self) -> Option<Value> {
+        let (i, len) = self.active_loop()?;
+        let mut m = Map::with_capacity(7);
+        crate::render_common::fill_loop_object(&mut m, i, len);
+        Some(Value::Object(m))
+    }
+
     /// Borrows the innermost binding for `name` across frames (template context shadows outer).
+    #[inline]
     pub fn get_ref(&self, name: &str) -> Option<&Value> {
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
+                return Some(v.as_value());
+            }
+        }
+        self.root_lookup(name)
+    }
+
+    /// Root-level lookup: overlay (newer assignments) first, then the shared root context.
+    #[inline]
+    fn root_lookup(&self, name: &str) -> Option<&Value> {
+        if let Some(overlay) = &self.root_overlay {
+            if let Some(v) = overlay.get(name) {
                 return Some(v.as_ref());
             }
         }
-        None
+        self.root.get(name)
+    }
+
+    #[inline]
+    fn root_contains(&self, name: &str) -> bool {
+        self.root_overlay
+            .as_ref()
+            .is_some_and(|o| o.contains_key(name))
+            || self.root.contains_key(name)
+    }
+
+    /// Assigns a root-level name without deep-cloning a shared root context.
+    fn set_root(&mut self, name: &str, value: Value) {
+        if self.root_overlay.is_none() {
+            if let Some(root) = Arc::get_mut(&mut self.root) {
+                // Only an in-place change of the shared root invalidates cached snapshots;
+                // overlay writes in an isolated fork leave the caller's root untouched.
+                if !self.root_shared_cache.borrow().is_empty() {
+                    self.root_shared_cache.borrow_mut().remove(name);
+                }
+                root.insert(name.to_string(), value);
+                return;
+            }
+        }
+        let overlay = self
+            .root_overlay
+            .get_or_insert_with(|| Arc::new(AHashMap::new()));
+        Arc::make_mut(overlay).insert(name.to_string(), Arc::new(value));
+    }
+
+    /// Clones the lightweight [`Binding`] for the innermost binding of `name`.
+    #[inline]
+    pub(crate) fn get_binding(&self, name: &str) -> Option<Binding> {
+        for f in self.frames.iter().rev() {
+            if let Some(v) = f.get(name) {
+                return Some(v.clone());
+            }
+        }
+        if let Some(overlay) = &self.root_overlay {
+            if let Some(v) = overlay.get(name) {
+                return Some(Binding::Owned(Arc::clone(v)));
+            }
+        }
+        if self.root.contains_key(name) {
+            Some(Binding::RootKey {
+                root: Arc::clone(&self.root),
+                key: Arc::from(name),
+            })
+        } else {
+            None
+        }
     }
 
     /// Clones the shared handle for the innermost binding of `name`.
     pub fn get_shared(&self, name: &str) -> Option<Arc<Value>> {
         for f in self.frames.iter().rev() {
             if let Some(v) = f.get(name) {
+                return Some(v.to_arc());
+            }
+        }
+        if let Some(overlay) = &self.root_overlay {
+            if let Some(v) = overlay.get(name) {
                 return Some(Arc::clone(v));
             }
         }
-        None
+        let value = self.root.get(name)?;
+        let mut cache = self.root_shared_cache.borrow_mut();
+        if let Some(shared) = cache.get(name) {
+            return Some(Arc::clone(shared));
+        }
+        let shared = Arc::new(value.clone());
+        cache.insert(name.to_string(), Arc::clone(&shared));
+        Some(shared)
     }
 
     pub fn get(&self, name: &str) -> Value {
+        if !self.loop_stack.is_empty() && name == "loop" {
+            if let Some(v) = self.materialize_active_loop() {
+                return v;
+            }
+        }
         self.get_ref(name).cloned().unwrap_or(Value::Null)
     }
 
     pub fn defined(&self, name: &str) -> bool {
-        self.frames.iter().rev().any(|f| f.contains_key(name))
+        if !self.loop_stack.is_empty() && name == "loop" {
+            return true;
+        }
+        self.frames.iter().rev().any(|f| f.contains_key(name)) || self.root_contains(name)
     }
 
     pub fn set(&mut self, name: &str, value: Value) {
-        let arc = Arc::new(value);
+        if !self.loop_stack.is_empty() && name == "loop" {
+            if let Some(&lf) = self.loop_stack.last() {
+                let binding = Binding::Owned(Arc::new(value));
+                if let Some(idx) = (lf.frame_depth..self.frames.len())
+                    .rev()
+                    .find(|&idx| self.frames[idx].contains_key(name))
+                {
+                    Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
+                } else {
+                    Arc::make_mut(&mut self.frames[lf.frame_depth])
+                        .insert(name.to_string(), binding);
+                }
+                self.bump_revision();
+                return;
+            }
+        }
         if let Some(idx) = (0..self.frames.len())
             .rev()
             .find(|&idx| self.frames[idx].contains_key(name))
         {
-            Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), arc);
+            Arc::make_mut(&mut self.frames[idx])
+                .insert(name.to_string(), Binding::Owned(Arc::new(value)));
+            self.bump_revision();
+            return;
+        }
+        if self.frames.is_empty() || self.root_contains(name) {
+            self.set_root(name, value);
             self.bump_revision();
             return;
         }
         if let Some(inner) = self.frames.last_mut() {
-            Arc::make_mut(inner).insert(name.to_string(), arc);
+            Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
             self.bump_revision();
         }
     }
 
     /// Assign in the innermost frame only (for `for` / `loop.*` bindings so inner loops can shadow).
     pub fn set_local(&mut self, name: &str, value: Value) {
-        self.insert_local_shared(name, Arc::new(value));
+        if let Some(inner) = self.frames.last_mut() {
+            Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
+        } else {
+            self.set_root(name, value);
+        }
         self.bump_revision();
     }
 
     pub(crate) fn insert_local_shared(&mut self, name: &str, value: Arc<Value>) {
+        self.insert_local_binding(name, Binding::Owned(value));
+    }
+
+    #[inline]
+    pub(crate) fn insert_local_binding(&mut self, name: &str, value: Binding) {
         if let Some(inner) = self.frames.last_mut() {
             Arc::make_mut(inner).insert(name.to_string(), value);
+        } else {
+            self.set_root(name, value.as_value().clone());
         }
     }
 
-    /// Outer frames first, then inner overwrites — snapshot for macro bodies.
+    #[inline]
+    pub(crate) fn set_local_root_array_elem(
+        &mut self,
+        name: &str,
+        root: &Arc<Map<String, Value>>,
+        key: &Arc<str>,
+        index: usize,
+    ) {
+        if let Some(inner) = self.frames.last_mut() {
+            let map = Arc::make_mut(inner);
+            if let Ok(idx32) = u32::try_from(index) {
+                if let Some(slot) = map.get_mut(name) {
+                    match slot {
+                        Binding::RootArrayElem {
+                            root: existing_root,
+                            key: existing_key,
+                            index: idx,
+                        } if Arc::ptr_eq(existing_root, root) && Arc::ptr_eq(existing_key, key) => {
+                            *idx = idx32;
+                        }
+                        _ => {
+                            *slot = Binding::RootArrayElem {
+                                root: Arc::clone(root),
+                                key: Arc::clone(key),
+                                index: idx32,
+                            };
+                        }
+                    }
+                } else {
+                    map.insert(
+                        name.to_string(),
+                        Binding::RootArrayElem {
+                            root: Arc::clone(root),
+                            key: Arc::clone(key),
+                            index: idx32,
+                        },
+                    );
+                }
+            } else if let Some(Value::Array(arr)) = root.get(key.as_ref()) {
+                map.insert(
+                    name.to_string(),
+                    Binding::Owned(Arc::new(arr[index].clone())),
+                );
+            }
+            self.bump_revision();
+        }
+    }
+
+    /// Updates or inserts a local `ArrayElem` binding in place without allocating a new key `String`
+    /// or cloning the underlying `Value`.
+    #[inline]
+    pub(crate) fn set_local_array_elem(&mut self, name: &str, array: &Arc<Value>, index: usize) {
+        if let Some(inner) = self.frames.last_mut() {
+            let map = Arc::make_mut(inner);
+            if let Ok(idx32) = u32::try_from(index) {
+                if let Some(slot) = map.get_mut(name) {
+                    match slot {
+                        Binding::ArrayElem {
+                            array: existing,
+                            index: idx,
+                        } if Arc::ptr_eq(existing, array) => {
+                            *idx = idx32;
+                        }
+                        _ => {
+                            *slot = Binding::ArrayElem {
+                                array: Arc::clone(array),
+                                index: idx32,
+                            };
+                        }
+                    }
+                } else {
+                    map.insert(
+                        name.to_string(),
+                        Binding::ArrayElem {
+                            array: Arc::clone(array),
+                            index: idx32,
+                        },
+                    );
+                }
+            } else if let Value::Array(arr) = array.as_ref() {
+                map.insert(
+                    name.to_string(),
+                    Binding::Owned(Arc::new(arr[index].clone())),
+                );
+            }
+            self.bump_revision();
+        }
+    }
+
+    /// Outer frames first, then inner overwrites — snapshot for extensions and includes.
     pub fn flatten(&self) -> Map<String, Value> {
-        let cap: usize = self.frames.iter().map(|f| f.len()).sum();
-        let mut m = Map::with_capacity(cap);
-        for f in &self.frames {
-            for (k, v) in f.as_ref() {
+        let mut m = (*self.root).clone();
+        if let Some(overlay) = &self.root_overlay {
+            for (k, v) in overlay.iter() {
                 m.insert(k.clone(), v.as_ref().clone());
+            }
+        }
+        for (depth, f) in self.frames.iter().enumerate() {
+            if let Some(lf) = self.loop_stack.iter().rev().find(|lf| lf.frame_depth == depth) {
+                let mut lm = Map::with_capacity(7);
+                crate::render_common::fill_loop_object(&mut lm, lf.index0, lf.len);
+                m.insert("loop".to_string(), Value::Object(lm));
+            }
+            for (k, v) in f.as_ref() {
+                m.insert(k.clone(), v.as_value().clone());
             }
         }
         m
@@ -168,8 +547,8 @@ impl CtxStack {
 /// One active `{% call %}`: body to render for `caller()` / `caller(args…)`, plus optional formal parameters.
 #[derive(Clone)]
 pub struct CallerFrame {
-    pub body: Vec<Node>,
-    pub params: Vec<MacroParam>,
+    pub body: Arc<[Node]>,
+    pub params: Arc<[MacroParam]>,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -200,9 +579,8 @@ pub struct RenderState<'a> {
     /// Cached `stack.flatten()` for [`Node::ExtensionTag`] when both stack identity and
     /// [`CtxStack::revision`] match.
     extension_context_cache: Option<(usize, u64, Value)>,
-    /// Cache whether a `for` body reads `loop` (keyed by body slice address + len) so repeated
-    /// renders of the same parsed template don't re-scan the subtree each call.
-    loop_usage_cache: HashMap<(usize, usize), bool>,
+    /// Cache whether a macro body may mutate outer scope bindings (keyed by body slice address + len).
+    macro_mutates_outer_cache: HashMap<(usize, usize), bool>,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
 }
@@ -230,7 +608,7 @@ impl<'a> RenderState<'a> {
             joiners: Vec::new(),
             rng,
             extension_context_cache: None,
-            loop_usage_cache: HashMap::new(),
+            macro_mutates_outer_cache: HashMap::new(),
             top_level_macro_cache: HashMap::new(),
         }
     }
@@ -1031,8 +1409,8 @@ fn render_node_into(
                         ));
                     };
                     let frame = CallerFrame {
-                        body: body.clone(),
-                        params: caller_params.clone(),
+                        body: Arc::clone(body),
+                        params: Arc::clone(caller_params),
                     };
                     let module_closure_owned =
                         if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -1259,147 +1637,86 @@ fn render_switch_into(
     Ok(())
 }
 
-fn inject_loop(stack: &mut CtxStack, i: usize, len: usize) {
-    crate::render_common::inject_loop(&mut stack.frames, i, len);
-    stack.bump_revision();
-}
-
-fn expr_uses_variable_name(expr: &Expr, needle: &str) -> bool {
+fn expr_calls_caller(expr: &Expr) -> bool {
     match expr {
-        Expr::Variable(name) => name == needle,
-        Expr::Literal(_) => false,
-        Expr::Unary { expr, .. } => expr_uses_variable_name(expr, needle),
-        Expr::Binary { left, right, .. } => {
-            expr_uses_variable_name(left, needle) || expr_uses_variable_name(right, needle)
+        Expr::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            // caller() runs the call body and super() runs the parent block; either can
+            // execute assignments against the macro's context, so both may mutate it.
+            matches!(callee.as_ref(), Expr::Variable(n) if n == "caller" || n == "super")
+                || expr_calls_caller(callee)
+                || args.iter().any(expr_calls_caller)
+                || kwargs.iter().any(|(_, e)| expr_calls_caller(e))
         }
+        Expr::Unary { expr, .. } => expr_calls_caller(expr),
+        Expr::Binary { left, right, .. } => expr_calls_caller(left) || expr_calls_caller(right),
         Expr::Compare { head, rest } => {
-            expr_uses_variable_name(head, needle)
-                || rest
-                    .iter()
-                    .any(|(_, rhs)| expr_uses_variable_name(rhs, needle))
+            expr_calls_caller(head) || rest.iter().any(|(_, r)| expr_calls_caller(r))
         }
         Expr::InlineIf {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_uses_variable_name(cond, needle)
-                || expr_uses_variable_name(then_expr, needle)
-                || else_expr
-                    .as_ref()
-                    .is_some_and(|e| expr_uses_variable_name(e, needle))
+            expr_calls_caller(cond)
+                || expr_calls_caller(then_expr)
+                || else_expr.as_deref().is_some_and(expr_calls_caller)
         }
-        Expr::GetAttr { base, .. } => expr_uses_variable_name(base, needle),
-        Expr::GetItem { base, index } => {
-            expr_uses_variable_name(base, needle) || expr_uses_variable_name(index, needle)
-        }
+        Expr::GetAttr { base, .. } => expr_calls_caller(base),
+        Expr::GetItem { base, index } => expr_calls_caller(base) || expr_calls_caller(index),
         Expr::Slice { start, stop, step } => {
-            start
-                .as_ref()
-                .is_some_and(|e| expr_uses_variable_name(e, needle))
-                || stop
-                    .as_ref()
-                    .is_some_and(|e| expr_uses_variable_name(e, needle))
-                || step
-                    .as_ref()
-                    .is_some_and(|e| expr_uses_variable_name(e, needle))
-        }
-        Expr::Call {
-            callee,
-            args,
-            kwargs,
-        } => {
-            expr_uses_variable_name(callee, needle)
-                || args.iter().any(|e| expr_uses_variable_name(e, needle))
-                || kwargs
-                    .iter()
-                    .any(|(_, e)| expr_uses_variable_name(e, needle))
+            start.as_deref().is_some_and(expr_calls_caller)
+                || stop.as_deref().is_some_and(expr_calls_caller)
+                || step.as_deref().is_some_and(expr_calls_caller)
         }
         Expr::Filter { input, args, .. } => {
-            expr_uses_variable_name(input, needle)
-                || args.iter().any(|e| expr_uses_variable_name(e, needle))
+            expr_calls_caller(input) || args.iter().any(expr_calls_caller)
         }
-        Expr::List(items) => items.iter().any(|e| expr_uses_variable_name(e, needle)),
+        Expr::List(items) => items.iter().any(expr_calls_caller),
         Expr::Dict(pairs) => pairs
             .iter()
-            .any(|(k, v)| expr_uses_variable_name(k, needle) || expr_uses_variable_name(v, needle)),
-        Expr::RegexLiteral { .. } => false,
+            .any(|(k, v)| expr_calls_caller(k) || expr_calls_caller(v)),
+        Expr::Variable(_) | Expr::Literal(_) | Expr::RegexLiteral { .. } => false,
     }
 }
 
-fn nodes_use_variable_name(nodes: &[Node], needle: &str) -> bool {
-    nodes.iter().any(|n| node_uses_variable_name(n, needle))
-}
-
-fn node_uses_variable_name(node: &Node, needle: &str) -> bool {
-    match node {
-        Node::Root(children) => nodes_use_variable_name(children, needle),
+fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
-        Node::Output(exprs) => exprs.iter().any(|e| expr_uses_variable_name(e, needle)),
-        Node::If { branches } => branches.iter().any(|br| {
-            br.cond
-                .as_ref()
-                .is_some_and(|e| expr_uses_variable_name(e, needle))
-                || nodes_use_variable_name(&br.body, needle)
+        Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
+        Node::Set { .. }
+        | Node::Include { .. }
+        | Node::Import { .. }
+        | Node::FromImport { .. }
+        | Node::Extends { .. }
+        | Node::CallBlock { .. }
+        | Node::ExtensionTag { .. } => true,
+        Node::If { branches } | Node::IfAsync { branches } => branches.iter().any(|br| {
+            br.cond.as_ref().is_some_and(expr_calls_caller) || nodes_may_mutate_outer(&br.body)
         }),
         Node::Switch {
             expr,
             cases,
             default_body,
         } => {
-            expr_uses_variable_name(expr, needle)
-                || cases.iter().any(|c| {
-                    expr_uses_variable_name(&c.cond, needle)
-                        || nodes_use_variable_name(&c.body, needle)
-                })
+            expr_calls_caller(expr)
+                || cases
+                    .iter()
+                    .any(|c| expr_calls_caller(&c.cond) || nodes_may_mutate_outer(&c.body))
                 || default_body
-                    .as_ref()
-                    .is_some_and(|nodes| nodes_use_variable_name(nodes, needle))
+                    .as_deref()
+                    .is_some_and(nodes_may_mutate_outer)
         }
         Node::For {
             iter,
             body,
             else_body,
             ..
-        } => {
-            expr_uses_variable_name(iter, needle)
-                || nodes_use_variable_name(body, needle)
-                || else_body
-                    .as_ref()
-                    .is_some_and(|nodes| nodes_use_variable_name(nodes, needle))
         }
-        Node::Set { value, body, .. } => {
-            value
-                .as_ref()
-                .is_some_and(|e| expr_uses_variable_name(e, needle))
-                || body
-                    .as_ref()
-                    .is_some_and(|nodes| nodes_use_variable_name(nodes, needle))
-        }
-        Node::Include {
-            template,
-            with_context,
-            ..
-        } => {
-            expr_uses_variable_name(template, needle)
-                || (needle == "loop" && !matches!(with_context, Some(false)))
-        }
-        Node::Import { template, .. } | Node::FromImport { template, .. } => {
-            expr_uses_variable_name(template, needle)
-        }
-        Node::Extends { parent } => expr_uses_variable_name(parent, needle),
-        Node::Block { body, .. } => nodes_use_variable_name(body, needle),
-        Node::FilterBlock { args, body, .. } => {
-            args.iter().any(|e| expr_uses_variable_name(e, needle))
-                || nodes_use_variable_name(body, needle)
-        }
-        Node::CallBlock { callee, body, .. } => {
-            expr_uses_variable_name(callee, needle) || nodes_use_variable_name(body, needle)
-        }
-        Node::ExtensionTag { body, .. } => body
-            .as_ref()
-            .is_some_and(|nodes| nodes_use_variable_name(nodes, needle)),
-        Node::AsyncEach {
+        | Node::AsyncEach {
             iter,
             body,
             else_body,
@@ -1411,20 +1728,105 @@ fn node_uses_variable_name(node: &Node, needle: &str) -> bool {
             else_body,
             ..
         } => {
-            expr_uses_variable_name(iter, needle)
-                || nodes_use_variable_name(body, needle)
-                || else_body
-                    .as_ref()
-                    .is_some_and(|nodes| nodes_use_variable_name(nodes, needle))
+            expr_calls_caller(iter)
+                || nodes_may_mutate_outer(body)
+                || else_body.as_deref().is_some_and(nodes_may_mutate_outer)
         }
-        Node::IfAsync { branches } => branches.iter().any(|br| {
-            br.cond
-                .as_ref()
-                .is_some_and(|e| expr_uses_variable_name(e, needle))
-                || nodes_use_variable_name(&br.body, needle)
-        }),
-    }
+        // A block can be replaced by a child template's override (possibly containing
+        // assignments), so its declared body alone cannot prove the macro is read-only.
+        Node::Block { .. } => true,
+        Node::Root(body) => nodes_may_mutate_outer(body),
+        Node::FilterBlock { args, body, .. } => {
+            args.iter().any(expr_calls_caller) || nodes_may_mutate_outer(body)
+        }
+    })
 }
+
+#[inline]
+fn macro_may_mutate_outer(state: &mut RenderState<'_>, body: &[Node]) -> bool {
+    let key = (body.as_ptr() as usize, body.len());
+    if let Some(&cached) = state.macro_mutates_outer_cache.get(&key) {
+        // The cached result only reflects the body itself; helper defaults can appear later
+        // in the render (imports), so re-check them when the body was otherwise read-only.
+        return cached
+            || (nodes_contain_call(body) && any_macro_default_contains_call(state));
+    }
+    let mut computed = nodes_may_mutate_outer(body);
+    // A call in the body may target a macro whose default argument runs caller() and
+    // assigns outer variables, so treat such bodies as potentially mutating.
+    if !computed && nodes_contain_call(body) && any_macro_default_contains_call(state) {
+        computed = true;
+    }
+    state.macro_mutates_outer_cache.insert(key, computed);
+    computed
+}
+
+fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
+    let defaults_call = |defs: &MacroScopeMap| {
+        defs.values().any(|m| {
+            m.params
+                .iter()
+                .any(|p| p.default.as_ref().is_some_and(expr_contains_call))
+        })
+    };
+    state.macro_scopes.iter().any(|defs| defaults_call(defs))
+        || state.macro_namespaces.values().any(|defs| defaults_call(defs))
+}
+
+fn nodes_contain_call(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Text(_) | Node::MacroDef(_) => false,
+        Node::Output(exprs) => exprs.iter().any(expr_contains_call),
+        Node::Set { .. } => true,
+        Node::If { branches } | Node::IfAsync { branches } => branches.iter().any(|br| {
+            br.cond.as_ref().is_some_and(expr_contains_call) || nodes_contain_call(&br.body)
+        }),
+        Node::Switch {
+            expr,
+            cases,
+            default_body,
+        } => {
+            expr_contains_call(expr)
+                || cases
+                    .iter()
+                    .any(|c| expr_contains_call(&c.cond) || nodes_contain_call(&c.body))
+                || default_body.as_deref().is_some_and(nodes_contain_call)
+        }
+        Node::For {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncEach {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncAll {
+            iter,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_contains_call(iter)
+                || nodes_contain_call(body)
+                || else_body.as_deref().is_some_and(nodes_contain_call)
+        }
+        Node::Block { body, .. } | Node::Root(body) => nodes_contain_call(body),
+        Node::FilterBlock { args, body, .. } => {
+            args.iter().any(expr_contains_call) || nodes_contain_call(body)
+        }
+        Node::Include { .. }
+        | Node::Import { .. }
+        | Node::FromImport { .. }
+        | Node::Extends { .. }
+        | Node::CallBlock { .. }
+        | Node::ExtensionTag { .. } => true,
+    })
+}
+
 
 fn render_for_into(
     env: &Environment,
@@ -1436,6 +1838,37 @@ fn render_for_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
+        // An active lazy loop (the metadata object) shadows a root binding named loop.
+        let lazy_loop_shadows_root = var_name == "loop"
+            && !stack.loop_stack.is_empty()
+            && stack.active_loop().is_some();
+        if let (false, Some(Binding::RootKey { root, key })) =
+            (lazy_loop_shadows_root, stack.get_binding(var_name))
+        {
+            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+                let len = items.len();
+                if len == 0 {
+                    return if let Some(eb) = else_body {
+                        render_children_into(env, state, eb, stack, out)
+                    } else {
+                        Ok(())
+                    };
+                }
+                stack.push_frame_with_capacity(1);
+                out.reserve(len.saturating_mul(16));
+                stack.push_loop_frame(len);
+                for i in 0..len {
+                    stack.set_loop_index(i);
+                    stack.set_local_root_array_elem(x, &root, &key, i);
+                    render_children_into(env, state, body, stack, out)?;
+                }
+                stack.pop_loop_frame();
+                stack.pop_frame();
+                return Ok(());
+            }
+        }
+    }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
     match Arc::try_unwrap(shared) {
         Ok(v) => {
@@ -1450,34 +1883,24 @@ fn render_for_into(
 
             stack.push_frame();
 
-            let loop_key = (body.as_ptr() as usize, body.len());
-            let needs_loop_object = if let Some(cached) = state.loop_usage_cache.get(&loop_key) {
-                *cached
-            } else {
-                let computed = nodes_use_variable_name(body, "loop");
-                state.loop_usage_cache.insert(loop_key, computed);
-                computed
-            };
-
             match (vars, it) {
                 (ForVars::Single(x), Iterable::Rows(items)) => {
                     let len = items.len();
                     out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
                     for (i, item) in items.into_iter().enumerate() {
-                        if needs_loop_object {
-                            inject_loop(stack, i, len);
-                        }
+                        stack.set_loop_index(i);
                         stack.set_local(x, item);
                         render_children_into(env, state, body, stack, out)?;
                     }
+                    stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
                     let len = rows.len();
                     out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
                     for (i, row) in rows.into_iter().enumerate() {
-                        if needs_loop_object {
-                            inject_loop(stack, i, len);
-                        }
+                        stack.set_loop_index(i);
                         if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
@@ -1490,18 +1913,19 @@ fn render_for_into(
                         }
                         render_children_into(env, state, body, stack, out)?;
                     }
+                    stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
                     let len = pairs.len();
                     out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
                     for (i, (k, v)) in pairs.into_iter().enumerate() {
-                        if needs_loop_object {
-                            inject_loop(stack, i, len);
-                        }
+                        stack.set_loop_index(i);
                         stack.set_local(&names[0], Value::String(k));
                         stack.set_local(&names[1], v);
                         render_children_into(env, state, body, stack, out)?;
                     }
+                    stack.pop_loop_frame();
                 }
                 (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
                     stack.pop_frame();
@@ -1532,34 +1956,24 @@ fn render_for_into(
 
             stack.push_frame();
 
-            let loop_key = (body.as_ptr() as usize, body.len());
-            let needs_loop_object = if let Some(cached) = state.loop_usage_cache.get(&loop_key) {
-                *cached
-            } else {
-                let computed = nodes_use_variable_name(body, "loop");
-                state.loop_usage_cache.insert(loop_key, computed);
-                computed
-            };
-
             match (vars, arc_v.as_ref()) {
                 (ForVars::Single(x), Value::Array(items)) => {
                     let len = items.len();
                     out.reserve(len.saturating_mul(16));
-                    for (i, item) in items.iter().enumerate() {
-                        if needs_loop_object {
-                            inject_loop(stack, i, len);
-                        }
-                        stack.set_local(x, item.clone());
+                    stack.push_loop_frame(len);
+                    for i in 0..len {
+                        stack.set_loop_index(i);
+                        stack.set_local_array_elem(x, &arc_v, i);
                         render_children_into(env, state, body, stack, out)?;
                     }
+                    stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
                     let len = rows.len();
                     out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
                     for (i, row) in rows.iter().enumerate() {
-                        if needs_loop_object {
-                            inject_loop(stack, i, len);
-                        }
+                        stack.set_loop_index(i);
                         if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
@@ -1572,21 +1986,22 @@ fn render_for_into(
                         }
                         render_children_into(env, state, body, stack, out)?;
                     }
+                    stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
                     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
                     keys.sort_unstable();
                     let len = keys.len();
                     out.reserve(len.saturating_mul(16));
+                    stack.push_loop_frame(len);
                     for (i, k) in keys.into_iter().enumerate() {
-                        if needs_loop_object {
-                            inject_loop(stack, i, len);
-                        }
+                        stack.set_loop_index(i);
                         let v = obj.get(k).cloned().unwrap_or(Value::Null);
                         stack.set_local(&names[0], Value::String(k.to_string()));
                         stack.set_local(&names[1], v);
                         render_children_into(env, state, body, stack, out)?;
                     }
+                    stack.pop_loop_frame();
                 }
                 (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
                     stack.pop_frame();
@@ -1773,7 +2188,30 @@ fn eval_for_output_into(
             push_value_for_output(out, v.as_ref(), env.autoescape);
             Ok(())
         }
-        Expr::GetAttr { .. } => {
+        Expr::GetAttr { base, attr } => {
+            if !stack.loop_stack.is_empty() {
+              if let Expr::Variable(root) = base.as_ref() {
+                if root == "loop"
+                    && !state.macro_namespaces.contains_key("loop")
+                    && !state.macro_namespace_values.contains_key("loop")
+                {
+                    if let Some((i, len)) = stack.active_loop() {
+                        use std::fmt::Write as _;
+                        match attr.as_str() {
+                            "index" => { let _ = write!(out, "{}", i + 1); }
+                            "index0" => { let _ = write!(out, "{i}"); }
+                            "first" => out.push_str(if i == 0 { "true" } else { "false" }),
+                            "last" => out.push_str(if len > 0 && i + 1 == len { "true" } else { "false" }),
+                            "length" => { let _ = write!(out, "{len}"); }
+                            "revindex" => { let _ = write!(out, "{}", len.saturating_sub(i)); }
+                            "revindex0" => { let _ = write!(out, "{}", len.saturating_sub(1).saturating_sub(i)); }
+                            _ => {}
+                        }
+                        return Ok(());
+                    }
+                }
+              }
+            }
             let skip_root = |root_name: &str| {
                 state.macro_namespaces.contains_key(root_name)
                     || state.macro_namespace_values.contains_key(root_name)
@@ -2045,66 +2483,121 @@ fn try_dispatch_builtin(
     )
 }
 
+fn populate_macro_frame(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    frame: &mut AHashMap<String, Binding>,
+) -> Result<()> {
+    if let Some(mc) = module_closure {
+        for (k, v) in mc {
+            frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
+        }
+    }
+    if kwargs.is_empty() {
+        for (i, p) in m.params.iter().enumerate() {
+            let val = if let Some(v) = positional.get(i) {
+                v.clone()
+            } else if let Some(ref d) = p.default {
+                Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
+            } else {
+                Binding::Owned(Arc::new(Value::Null))
+            };
+            frame.insert(p.name.clone(), val);
+        }
+    } else {
+        for (i, p) in m.params.iter().enumerate() {
+            let val = if let Some(v) = positional.get(i) {
+                v.clone()
+            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
+                v.clone()
+            } else if let Some(ref d) = p.default {
+                Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
+            } else {
+                Binding::Owned(Arc::new(Value::Null))
+            };
+            frame.insert(p.name.clone(), val);
+        }
+    }
+    Ok(())
+}
+
 fn render_macro_body_shared_into(
     env: &Environment,
     state: &mut RenderState<'_>,
     m: &MacroDef,
-    positional: &[Arc<Value>],
-    kwargs: &[(&str, Arc<Value>)],
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
     outer: &mut CtxStack,
     module_closure: Option<&HashMap<String, Value>>,
     out: &mut String,
 ) -> Result<()> {
-    let mut stack = outer.fork_isolated();
-    stack.push_frame_with_capacity(module_closure.map_or(0, HashMap::len) + m.params.len());
-    if kwargs.is_empty() {
-        let inner = Arc::make_mut(
-            stack
-                .frames
-                .last_mut()
-                .expect("macro body requires an active local frame"),
-        );
-        if let Some(mc) = module_closure {
-            for (k, v) in mc {
-                inner.insert(k.clone(), Arc::new(v.clone()));
-            }
-        }
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Arc::clone(v)
-            } else if let Some(ref d) = p.default {
-                Arc::new(eval_to_value(env, state, d, outer)?)
-            } else {
-                Arc::new(Value::Null)
-            };
-            inner.insert(p.name.clone(), val);
-        }
-    } else {
-        let inner = Arc::make_mut(
-            stack
-                .frames
-                .last_mut()
-                .expect("macro body requires an active local frame"),
-        );
-        if let Some(mc) = module_closure {
-            for (k, v) in mc {
-                inner.insert(k.clone(), Arc::new(v.clone()));
-            }
-        }
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Arc::clone(v)
-            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
-                Arc::clone(v)
-            } else if let Some(ref d) = p.default {
-                Arc::new(eval_to_value(env, state, d, outer)?)
-            } else {
-                Arc::new(Value::Null)
-            };
-            inner.insert(p.name.clone(), val);
-        }
+    let cap = module_closure.map_or(0, HashMap::len) + m.params.len();
+
+    // Defaults are evaluated against the caller's context and may run caller() (or another
+    // macro that does), which can assign outer variables. The isolated snapshot must be taken
+    // before that happens so the macro body does not observe those assignments.
+    let defaults_may_mutate = m
+        .params
+        .iter()
+        .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
+
+    if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
+        let mut frame = AHashMap::with_capacity(cap);
+        populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
+        outer.frames.push(Arc::new(frame));
+        outer.bump_revision();
+        let res = render_children_into(env, state, &m.body, outer, out);
+        outer.pop_frame();
+        return res;
     }
+
+    let mut stack = outer.fork_isolated();
+    let mut frame = AHashMap::with_capacity(cap);
+    populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
+    stack.frames.push(Arc::new(frame));
+    stack.bump_revision();
     render_children_into(env, state, &m.body, &mut stack, out)
+}
+
+/// Returns true if the expression contains any call, which may run caller() indirectly.
+fn expr_contains_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::Unary { expr, .. } => expr_contains_call(expr),
+        Expr::Binary { left, right, .. } => expr_contains_call(left) || expr_contains_call(right),
+        Expr::Compare { head, rest } => {
+            expr_contains_call(head) || rest.iter().any(|(_, r)| expr_contains_call(r))
+        }
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_call(cond)
+                || expr_contains_call(then_expr)
+                || else_expr.as_deref().is_some_and(expr_contains_call)
+        }
+        Expr::GetAttr { base, .. } => expr_contains_call(base),
+        Expr::GetItem { base, index } => expr_contains_call(base) || expr_contains_call(index),
+        Expr::Slice { start, stop, step } => {
+            start.as_deref().is_some_and(expr_contains_call)
+                || stop.as_deref().is_some_and(expr_contains_call)
+                || step.as_deref().is_some_and(expr_contains_call)
+        }
+        Expr::Filter { input, args, .. } => {
+            expr_contains_call(input) || args.iter().any(expr_contains_call)
+        }
+        Expr::List(items) => items.iter().any(expr_contains_call),
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_contains_call(k) || expr_contains_call(v)),
+        Expr::Variable(_) | Expr::Literal(_) | Expr::RegexLiteral { .. } => false,
+    }
 }
 
 fn render_macro_call_shared_into(
@@ -2138,48 +2631,48 @@ fn with_evaluated_macro_args(
     render: impl FnOnce(
         &mut RenderState<'_>,
         &mut CtxStack,
-        &[Arc<Value>],
-        &[(&str, Arc<Value>)],
+        &[Binding],
+        &[(&str, Binding)],
     ) -> Result<()>,
 ) -> Result<()> {
     if kwargs.is_empty() {
         match args {
             [] => render(state, stack, &[], &[]),
             [a0] => {
-                let arg_vals = [eval_to_shared_value(env, state, a0, stack)?];
+                let arg_vals = [eval_to_binding(env, state, a0, stack)?];
                 render(state, stack, &arg_vals, &[])
             }
             [a0, a1] => {
                 let arg_vals = [
-                    eval_to_shared_value(env, state, a0, stack)?,
-                    eval_to_shared_value(env, state, a1, stack)?,
+                    eval_to_binding(env, state, a0, stack)?,
+                    eval_to_binding(env, state, a1, stack)?,
                 ];
                 render(state, stack, &arg_vals, &[])
             }
             [a0, a1, a2] => {
                 let arg_vals = [
-                    eval_to_shared_value(env, state, a0, stack)?,
-                    eval_to_shared_value(env, state, a1, stack)?,
-                    eval_to_shared_value(env, state, a2, stack)?,
+                    eval_to_binding(env, state, a0, stack)?,
+                    eval_to_binding(env, state, a1, stack)?,
+                    eval_to_binding(env, state, a2, stack)?,
                 ];
                 render(state, stack, &arg_vals, &[])
             }
             _ => {
-                let arg_vals: Vec<Arc<Value>> = args
+                let arg_vals: Vec<Binding> = args
                     .iter()
-                    .map(|a| eval_to_shared_value(env, state, a, stack))
+                    .map(|a| eval_to_binding(env, state, a, stack))
                     .collect::<Result<_>>()?;
                 render(state, stack, &arg_vals, &[])
             }
         }
     } else {
-        let arg_vals: Vec<Arc<Value>> = args
+        let arg_vals: Vec<Binding> = args
             .iter()
-            .map(|a| eval_to_shared_value(env, state, a, stack))
+            .map(|a| eval_to_binding(env, state, a, stack))
             .collect::<Result<_>>()?;
-        let kw_vals: Vec<(&str, Arc<Value>)> = kwargs
+        let kw_vals: Vec<(&str, Binding)> = kwargs
             .iter()
-            .map(|(k, e)| Ok((k.as_str(), eval_to_shared_value(env, state, e, stack)?)))
+            .map(|(k, e)| Ok((k.as_str(), eval_to_binding(env, state, e, stack)?)))
             .collect::<Result<_>>()?;
         render(state, stack, &arg_vals, &kw_vals)
     }
@@ -2285,6 +2778,34 @@ fn render_caller_call_shared_into(
     }
 }
 
+fn eval_to_binding(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Binding> {
+    match e {
+        Expr::Variable(name) => {
+            if name == "loop" {
+                if let Some(v) = stack.materialize_active_loop() {
+                    return Ok(Binding::Owned(Arc::new(v)));
+                }
+            }
+            if let Some(b) = stack.get_binding(name) {
+                Ok(b)
+            } else if let Some(v) = env.globals.get(name) {
+                Ok(Binding::Owned(Arc::new(v.clone())))
+            } else if env.throw_on_undefined {
+                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
+            } else {
+                Ok(Binding::Owned(Arc::new(undefined_value())))
+            }
+        }
+        Expr::Literal(v) => Ok(Binding::Owned(Arc::new(v.clone()))),
+        _ => Ok(Binding::Owned(Arc::new(eval_to_value(env, state, e, stack)?))),
+    }
+}
+
 fn eval_to_shared_value(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -2293,6 +2814,11 @@ fn eval_to_shared_value(
 ) -> Result<Arc<Value>> {
     match e {
         Expr::Variable(name) => {
+            if name == "loop" {
+                if let Some(v) = stack.materialize_active_loop() {
+                    return Ok(Arc::new(v));
+                }
+            }
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
             } else if let Some(v) = env.globals.get(name) {
@@ -2968,7 +3494,16 @@ fn eval_to_value(
                         || (!state.macro_namespaces.contains_key(root_name)
                             && !state.macro_namespace_values.contains_key(root_name)) =>
                 {
-                    stack.get_shared(root_name)
+                    // Inside a for loop, a bare or dotted loop reference resolves to the
+                    // lazy loop metadata, which shadows any outer binding named loop.
+                    if root_name == "loop" && !stack.loop_stack.is_empty() {
+                        stack
+                            .materialize_active_loop()
+                            .map(Arc::new)
+                            .or_else(|| stack.get_shared(root_name))
+                    } else {
+                        stack.get_shared(root_name)
+                    }
                 }
                 _ => None,
             };
