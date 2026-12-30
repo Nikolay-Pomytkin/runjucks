@@ -301,6 +301,38 @@ fn push_js_utf16(out: &mut Vec<u16>, v: &Value) {
     }
 }
 
+// Regex patterns are stored as Rust strings. Encode lone surrogates as Unicode
+// escapes, unless a preceding escape already makes the character literal.
+fn regex_pattern(v: &Value) -> String {
+    match String::from_utf16(&js_utf16(v)) {
+        Ok(s) => s,
+        Err(_) => {
+            let mut out = String::new();
+            let mut backslashes = 0usize;
+            for c in char::decode_utf16(js_utf16(v)) {
+                match c {
+                    Ok(c) => {
+                        out.push(c);
+                        if c == '\\' {
+                            backslashes += 1;
+                        } else {
+                            backslashes = 0;
+                        }
+                    }
+                    Err(e) => {
+                        if backslashes % 2 == 1 {
+                            out.pop();
+                        }
+                        out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate()));
+                        backslashes = 0;
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 fn arg_utf16(args: &[Value], i: usize) -> Vec<u16> {
     args.get(i)
         .map(js_utf16)
@@ -1017,7 +1049,7 @@ fn string_method_units(
                 return Ok(Value::Array(vec![from_units(u)]));
             }
             if let Some(re) = sep.filter(|v| is_regexp_value(v)) {
-                return crate::js_regex::regexp_split(re, s, limit);
+                return crate::js_regex::regexp_split(re, u, limit);
             }
             if limit == 0 {
                 return Ok(Value::Array(vec![]));
@@ -1061,12 +1093,12 @@ fn string_method_units(
                 }
                 Some(v) if is_regexp_value(v) => v,
                 other => {
-                    let pattern = other.map(js_str).unwrap_or_else(|| "undefined".to_string());
+                    let pattern = other.map(regex_pattern).unwrap_or_else(|| "undefined".to_string());
                     re_owned = crate::js_regex::regexp_from_string(&pattern)?;
                     &re_owned
                 }
             };
-            crate::js_regex::regexp_match(state, re, s)
+            crate::js_regex::regexp_match(state, re, u)
         }
         "search" => {
             let re_owned;
@@ -1081,12 +1113,12 @@ fn string_method_units(
                 }
                 Some(v) if is_regexp_value(v) => v,
                 other => {
-                    let pattern = other.map(js_str).unwrap_or_else(|| "undefined".to_string());
+                    let pattern = other.map(regex_pattern).unwrap_or_else(|| "undefined".to_string());
                     re_owned = crate::js_regex::regexp_from_string(&pattern)?;
                     &re_owned
                 }
             };
-            crate::js_regex::regexp_search(re, s)
+            crate::js_regex::regexp_search(re, u)
         }
         _ => Err(not_callable(name)),
     }

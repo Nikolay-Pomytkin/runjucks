@@ -437,11 +437,11 @@ fn find_at_or_after(re: &JsRegex, text: &[u16], start: usize) -> Option<regress:
     }
 }
 
-fn match_array(text: &[u16], m: &regress::Match, input: &str) -> Value {
-    let mut out = vec![Value::String(String::from_utf16_lossy(&text[m.range()]))];
+fn match_array(text: &[u16], m: &regress::Match) -> Value {
+    let mut out = vec![crate::value::string_from_utf16(&text[m.range()])];
     for c in &m.captures {
         out.push(match c {
-            Some(r) => Value::String(String::from_utf16_lossy(&text[r.clone()])),
+            Some(r) => crate::value::string_from_utf16(&text[r.clone()]),
             None => crate::value::undefined_value(),
         });
     }
@@ -452,7 +452,7 @@ fn match_array(text: &[u16], m: &regress::Match, input: &str) -> Value {
         groups.insert(
             name.to_string(),
             match range {
-                Some(r) => Value::String(String::from_utf16_lossy(&text[r])),
+                Some(r) => crate::value::string_from_utf16(&text[r]),
                 None => crate::value::undefined_value(),
             },
         );
@@ -460,7 +460,7 @@ fn match_array(text: &[u16], m: &regress::Match, input: &str) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert(crate::value::RJ_MATCH.to_string(), Value::Array(out));
     obj.insert("index".to_string(), json!(m.start()));
-    obj.insert("input".to_string(), Value::String(input.to_string()));
+    obj.insert("input".to_string(), crate::value::string_from_utf16(text));
     obj.insert(
         "groups".to_string(),
         if has_named {
@@ -475,17 +475,16 @@ fn match_array(text: &[u16], m: &regress::Match, input: &str) -> Value {
 }
 
 /// `String.prototype.match`.
-pub(crate) fn regexp_match(state: &mut RenderState<'_>, re_v: &Value, s: &str) -> Result<Value> {
+pub(crate) fn regexp_match(state: &mut RenderState<'_>, re_v: &Value, text: &[u16]) -> Result<Value> {
     let (pattern, flags) = crate::value::regexp_pattern_flags(re_v)
         .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
     let re = compiled(&pattern, &flags)?;
-    let text = utf16(s);
     if !flags.contains('g') {
         let mut index = take_index(state, re_v);
         let found = re.exec(&text, &mut index);
         store_index(state, re_v, index);
         return Ok(match found {
-            Some(m) => match_array(&text, &m, s),
+            Some(m) => match_array(&text, &m),
             None => Value::Null,
         });
     }
@@ -497,7 +496,7 @@ pub(crate) fn regexp_match(state: &mut RenderState<'_>, re_v: &Value, s: &str) -
         if sticky && m.start() != pos {
             break;
         }
-        out.push(Value::String(String::from_utf16_lossy(&text[m.range()])));
+        out.push(crate::value::string_from_utf16(&text[m.range()]));
         pos = if m.start() == m.end() {
             re.advance(&text, m.end())
         } else {
@@ -516,11 +515,10 @@ pub(crate) fn regexp_match(state: &mut RenderState<'_>, re_v: &Value, s: &str) -
 }
 
 /// `String.prototype.search`.
-pub(crate) fn regexp_search(re_v: &Value, s: &str) -> Result<Value> {
+pub(crate) fn regexp_search(re_v: &Value, text: &[u16]) -> Result<Value> {
     let (pattern, flags) = crate::value::regexp_pattern_flags(re_v)
         .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
     let re = compiled(&pattern, &flags)?;
-    let text = utf16(s);
     let found = find_at_or_after(&re, &text, 0).filter(|m| !flags.contains('y') || m.start() == 0);
     Ok(match found {
         Some(m) => json!(m.start()),
@@ -529,14 +527,13 @@ pub(crate) fn regexp_search(re_v: &Value, s: &str) -> Result<Value> {
 }
 
 /// `String.prototype.split` with a regular expression separator.
-pub(crate) fn regexp_split(re_v: &Value, s: &str, limit: u32) -> Result<Value> {
+pub(crate) fn regexp_split(re_v: &Value, text: &[u16], limit: u32) -> Result<Value> {
     let (pattern, flags) = crate::value::regexp_pattern_flags(re_v)
         .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
     let re = compiled(&pattern, &flags)?;
     if limit == 0 {
         return Ok(Value::Array(vec![]));
     }
-    let text = utf16(s);
     let size = text.len();
     if size == 0 {
         return Ok(if find_at_or_after(&re, &text, 0).is_some() {
@@ -564,13 +561,13 @@ pub(crate) fn regexp_split(re_v: &Value, s: &str, limit: u32) -> Result<Value> {
             q += 1;
             continue;
         }
-        parts.push(Value::String(String::from_utf16_lossy(&text[p..q])));
+        parts.push(crate::value::string_from_utf16(&text[p..q]));
         if parts.len() as u64 >= limit as u64 {
             return Ok(Value::Array(parts));
         }
         for c in &m.captures {
             parts.push(match c {
-                Some(r) => Value::String(String::from_utf16_lossy(&text[r.clone()])),
+                Some(r) => crate::value::string_from_utf16(&text[r.clone()]),
                 None => crate::value::undefined_value(),
             });
             if parts.len() as u64 >= limit as u64 {
@@ -580,7 +577,7 @@ pub(crate) fn regexp_split(re_v: &Value, s: &str, limit: u32) -> Result<Value> {
         p = e;
         q = p;
     }
-    parts.push(Value::String(String::from_utf16_lossy(&text[p..size])));
+    parts.push(crate::value::string_from_utf16(&text[p..size]));
     Ok(Value::Array(parts))
 }
 

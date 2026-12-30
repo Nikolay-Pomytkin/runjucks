@@ -1706,6 +1706,55 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::Array(res))
 }
 
+fn selection_attr<'a>(item: &'a Value, attr: &str) -> Option<Cow<'a, Value>> {
+    let index = || {
+        if attr.is_empty()
+            || !attr.bytes().all(|b| b.is_ascii_digit())
+            || (attr.len() > 1 && attr.starts_with('0'))
+        {
+            None
+        } else {
+            attr.parse::<usize>().ok()
+        }
+    };
+    if let Some(items) = crate::value::array_like(item) {
+        if attr == "length" {
+            return Some(Cow::Owned(json!(items.len())));
+        }
+        if let Some(i) = index() {
+            return items.get(i).map(Cow::Borrowed);
+        }
+        if crate::value::match_items(item).is_some()
+            && matches!(attr, "index" | "input" | "groups")
+        {
+            return item.get(attr).map(Cow::Borrowed);
+        }
+        return None;
+    }
+    let string_attr = |units: Vec<u16>| {
+        if attr == "length" {
+            return Some(Cow::Owned(json!(units.len())));
+        }
+        index()
+            .and_then(|i| units.get(i))
+            .map(|_| Cow::Owned(Value::Bool(true)))
+    };
+    match item {
+        Value::String(s) => string_attr(s.encode_utf16().collect()),
+        Value::Object(o) => {
+            if let Some(units) = crate::value::utf16_units_value(item) {
+                return string_attr(units);
+            }
+            if crate::value::is_rid_key(attr) {
+                None
+            } else {
+                o.get(attr).map(Cow::Borrowed)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let attr: Cow<'_, str> = match args.first() {
         Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
@@ -1718,11 +1767,8 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let out: Vec<Value> = crate::value::array_elems(arr)
         .iter()
         .filter(|item| {
-            let v = match item {
-                Value::Object(o) if !crate::value::is_rid_key(attr.as_ref()) => o.get(attr.as_ref()),
-                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| crate::value::array_elems(a).get(i)),
-                _ => None,
-            };
+            let v = selection_attr(item, attr.as_ref());
+            let v = v.as_deref();
             v.is_some_and(is_truthy_filter)
         })
         .cloned()
@@ -1742,11 +1788,8 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let out: Vec<Value> = crate::value::array_elems(arr)
         .iter()
         .filter(|item| {
-            let v = match item {
-                Value::Object(o) if !crate::value::is_rid_key(attr.as_ref()) => o.get(attr.as_ref()),
-                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| crate::value::array_elems(a).get(i)),
-                _ => None,
-            };
+            let v = selection_attr(item, attr.as_ref());
+            let v = v.as_deref();
             !v.is_some_and(is_truthy_filter)
         })
         .cloned()
