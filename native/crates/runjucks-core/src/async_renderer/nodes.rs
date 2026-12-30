@@ -136,7 +136,7 @@ async fn render_node_into_inner(
         } => {
             state.note_set_export(stack, targets);
             if let Some(expr) = value {
-                let shared_binding = if let Expr::Variable(src) = expr {
+                let shared_binding = if let Expr::Variable(src) = crate::renderer::unwrap_group_expr(expr) {
                     if !state.macro_namespaces.contains_key(src)
                         && !state.macro_namespace_values.contains_key(src)
                         && !(src == "loop"
@@ -151,7 +151,7 @@ async fn render_node_into_inner(
                     None
                 };
                 let copied = shared_binding.is_none();
-                let alias_src = match expr {
+                let alias_src = match crate::renderer::unwrap_group_expr(expr) {
                     Expr::Variable(src) if shared_binding.is_some() => Some(src.clone()),
                     _ => None,
                 };

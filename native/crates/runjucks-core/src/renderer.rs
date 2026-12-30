@@ -1634,7 +1634,7 @@ fn render_node_into(
         } => {
             state.note_set_export(stack, targets);
             if let Some(expr) = value {
-                let shared_binding = if let Expr::Variable(src) = expr {
+                let shared_binding = if let Expr::Variable(src) = unwrap_group(expr) {
                     if !state.macro_namespaces.contains_key(src)
                         && !state.macro_namespace_values.contains_key(src)
                         && !(src == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some())
@@ -1647,7 +1647,7 @@ fn render_node_into(
                     None
                 };
                 let copied = shared_binding.is_none();
-                let alias_src = match expr {
+                let alias_src = match unwrap_group(expr) {
                     Expr::Variable(src) if shared_binding.is_some() => Some(src.clone()),
                     _ => None,
                 };
@@ -4355,6 +4355,11 @@ fn eval_to_value_inner(
                     }
                 }
                 if let Some(r) = try_dispatch_builtin(state, stack, name, &arg_vals) {
+                    if name == "cycler" {
+                        if let Ok(handle) = &r {
+                            register_cycler_args(env, state, stack, handle, args, &arg_vals);
+                        }
+                    }
                     return r;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
@@ -4861,6 +4866,14 @@ pub(crate) fn object_identity(
             if let Some(id) = mapped_member_identity(env, state, stack, base, attr) {
                 return Ok(id);
             }
+            if let Some(base_id) = recorded_expr_id(base) {
+                if let Some(id) = logical_member_id(&base_id, attr) {
+                    return Ok(id);
+                }
+                if matches!(unwrap_group(base), Expr::Call { .. }) {
+                    return Ok(ObjId::Slot(Box::new(base_id), attr.clone()));
+                }
+            }
             let base_id = object_identity(env, state, base, stack)?;
             if let Some(id) = logical_member_id(&base_id, attr) {
                 return Ok(id);
@@ -4997,6 +5010,16 @@ fn member_identity_or_slot(
     if let Some(id) = mapped_member_identity(env, state, stack, container, key) {
         return Ok(id);
     }
+    // Calls such as `cycler.next()` are not stored expressions; use the identity
+    // recorded when the call was evaluated.
+    if let Some(base_id) = recorded_expr_id(container) {
+        if let Some(id) = logical_member_id(&base_id, key) {
+            return Ok(id);
+        }
+        if matches!(unwrap_group(container), Expr::Call { .. }) {
+            return Ok(ObjId::Slot(Box::new(base_id), key.to_string()));
+        }
+    }
     let base_id = object_identity(env, state, container, stack)?;
     if let Some(id) = logical_member_id(&base_id, key) {
         return Ok(id);
@@ -5054,6 +5077,7 @@ impl ObjIdScope {
                 EXPR_IDS.with(|m| m.borrow_mut().clear());
                 RESULT_META.with(|m| m.borrow_mut().clear());
                 LOGICAL_MEMBERS.with(|m| m.borrow_mut().clear());
+                PENDING_CYCLER_ID.with(|p| *p.borrow_mut() = None);
             }
             d.set(d.get() + 1);
         });
@@ -5065,6 +5089,10 @@ impl Drop for ObjIdScope {
     fn drop(&mut self) {
         OBJ_ID_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
+}
+
+pub(crate) fn unwrap_group_expr(e: &Expr) -> &Expr {
+    unwrap_group(e)
 }
 
 fn unwrap_group(e: &Expr) -> &Expr {
@@ -6182,6 +6210,62 @@ fn reverse_child_paths(
     }
 }
 
+/// Expression that produced the value of `expr`, following groups, comma
+/// expressions, inline `if`, and `and`/`or` through recorded branch outcomes.
+fn selected_value_expr<'a>(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    expr: &'a Expr,
+) -> &'a Expr {
+    let mut cur = expr;
+    for _ in 0..64 {
+        let next = match cur {
+            Expr::Unary {
+                op: UnaryOp::Group,
+                expr,
+            } => expr.as_ref(),
+            Expr::Comma(items) => match items.last() {
+                Some(last) => last,
+                None => return cur,
+            },
+            Expr::InlineIf {
+                cond,
+                then_expr,
+                else_expr,
+            } => match branch_outcome(env, state, cond, stack) {
+                Ok(Some(true)) => then_expr.as_ref(),
+                Ok(Some(false)) => match else_expr {
+                    Some(e) => e.as_ref(),
+                    None => return cur,
+                },
+                _ => return cur,
+            },
+            Expr::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => match branch_outcome(env, state, left, stack) {
+                Ok(Some(true)) => right.as_ref(),
+                Ok(Some(false)) => left.as_ref(),
+                _ => return cur,
+            },
+            Expr::Binary {
+                op: BinOp::Or,
+                left,
+                right,
+            } => match branch_outcome(env, state, left, stack) {
+                Ok(Some(true)) => left.as_ref(),
+                Ok(Some(false)) => right.as_ref(),
+                _ => return cur,
+            },
+            _ => return cur,
+        };
+        cur = next;
+    }
+    cur
+}
+
 /// Computes set identities against the pre-assignment scope. `value` is the evaluated RHS.
 pub(crate) fn prepare_set_identity(
     env: &Environment,
@@ -6190,13 +6274,23 @@ pub(crate) fn prepare_set_identity(
     expr: &Expr,
     value: &Value,
 ) -> PendingSetIdentity {
+    // Follow the branch, `and`/`or` operand, or comma element that actually produced
+    // `value`, using the recorded branch outcome instead of evaluating again.
+    let expr = selected_value_expr(env, state, stack, expr);
     let mut children = Vec::new();
     if matches!(unwrap_group(expr), Expr::List(_) | Expr::Dict(_)) {
         literal_child_paths(env, state, stack, value, expr, &mut Vec::new(), &mut children);
     }
     reverse_child_paths(env, state, stack, value, expr, &mut children);
-    let id = if is_ref_object(value) && !matches!(unwrap_group(expr), Expr::Variable(_)) {
-        object_identity(env, state, expr, stack).ok()
+    let id = if is_ref_object(value) {
+        if let Some(id) = recorded_expr_id(expr) {
+            Some(id)
+        } else if matches!(unwrap_group(expr), Expr::Variable(_)) {
+            // A copied variable (e.g. a macro default) still aliases its source.
+            object_identity(env, state, expr, stack).ok()
+        } else {
+            object_identity(env, state, expr, stack).ok()
+        }
     } else {
         None
     };
@@ -6321,7 +6415,63 @@ pub(crate) fn record_cycler_result(state: &RenderState<'_>, id: usize, result: &
         return;
     };
     let ident = mapped_ptr_id(stored).unwrap_or_else(|| ptr_obj_id(stored));
-    remember_heap_id(result, ident);
+    // Address mapping also covers empty arrays and objects, which have no heap key.
+    remember_obj_id(result, ident.clone());
+    copy_member_ids(stored, result);
+    remember_heap_id(result, ident.clone());
+    PENDING_CYCLER_ID.with(|p| *p.borrow_mut() = Some(ident));
+}
+
+thread_local! {
+    /// Identity of the most recent `cycler.next()` result. The returned `Value` is moved
+    /// before `note_result_identity` sees it, so its address mapping does not survive;
+    /// empty arrays and objects also have no heap key.
+    static PENDING_CYCLER_ID: std::cell::RefCell<Option<ObjId>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_pending_cycler_id() -> Option<ObjId> {
+    PENDING_CYCLER_ID.with(|p| p.borrow_mut().take())
+}
+
+/// `cycler(...)` stores clones of its arguments. Give each stored item the identity
+/// (and member identities) of the argument that produced it, so `next()` returns
+/// the same reference JavaScript would.
+pub(crate) fn register_cycler_args(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    handle: &Value,
+    args: &[Expr],
+    arg_vals: &[Value],
+) {
+    let Some(id) = crate::globals::parse_cycler_id(handle) else {
+        return;
+    };
+    let mut ids = Vec::with_capacity(args.len());
+    for (arg, val) in args.iter().zip(arg_vals.iter()) {
+        if !is_ref_object(val) {
+            ids.push(None);
+            continue;
+        }
+        let ident = recorded_expr_id(arg)
+            .or_else(|| mapped_ptr_id(val))
+            .or_else(|| object_identity(env, state, arg, stack).ok());
+        ids.push(ident);
+    }
+    let Some(cycler) = state.cyclers.get(id) else {
+        return;
+    };
+    for ((stored, val), ident) in cycler.items.iter().zip(arg_vals.iter()).zip(ids) {
+        if let Some(ident) = ident {
+            if is_ref_object(stored) {
+                remember_obj_id(stored, ident.clone());
+                record_logical_members(stored, &ident);
+            }
+        }
+        copy_member_ids(val, stored);
+        record_logical_members(val, &ptr_obj_id(val));
+        copy_member_ids(val, stored);
+    }
 }
 
 thread_local! {
@@ -6364,7 +6514,9 @@ pub(crate) fn note_result_identity(
             }
             bound.map(ptr_obj_id)
         }
-        Expr::Call { .. } => heap_obj_id(v),
+        Expr::Call { .. } => take_pending_cycler_id()
+            .or_else(|| mapped_ptr_id(v))
+            .or_else(|| heap_obj_id(v)),
         Expr::Literal(_) => None,
         _ => object_identity(env, _state, e, stack).ok(),
     };

@@ -560,8 +560,17 @@ fn parse_postfix(input: &str, mut node: Expr) -> IResult<&str, Expr> {
         }
         if let Some(r2) = r.strip_prefix('(') {
             let (r3, (args, kwargs)) = parse_call_argument_list(r2)?;
+            // `(range)(3)` calls `range`: parentheses around a callee do not change dispatch.
+            let mut callee = node;
+            while let Expr::Unary {
+                op: UnaryOp::Group,
+                expr,
+            } = callee
+            {
+                callee = *expr;
+            }
             node = Expr::Call {
-                callee: Box::new(node),
+                callee: Box::new(callee),
                 args,
                 kwargs,
             };

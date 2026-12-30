@@ -157,6 +157,38 @@ groups['object identity recovery'] = [
   "{% set arr=[[1],[2]] %}{% set a=arr %}{% set arr=arr[0] %}{% set arr=arr %}{{ arr == a[0] }}",
 ]
 
+// Codex follow-up: parenthesized assignment aliases, grouped callees, cycler argument
+// identities, and literal member aliases through branch / `and` / `or` / comma expressions.
+groups['object identity follow-up'] = [
+  "{% set p=(arr) %}{{ p == arr }}",
+  "{% set p=((arr)) %}{{ p == arr }}",
+  "{% set q=(o) %}{{ q == o }}",
+  "{% set p=(arr) %}{% set r=p %}{{ r == arr }}",
+  "{{ (range)(3) }}",
+  "{{ ((range))(3) }}",
+  "{% set c=cycler(1,2) %}{{ (c.next)() }}|{{ (c.next)() }}",
+  "{{ (cycler)(1, 2).next() }}",
+  "{% macro m() %}{{ (caller)() }}{% endmacro %}{% call m() %}hi{% endcall %}",
+  "{{ (range)(3) | join('-') }}",
+  "{% set c=cycler(arr,o) %}{{ c.next() == arr }}|{{ c.next() == o }}|{{ c.next() == arr }}",
+  "{% set e=[] %}{% set c=cycler(e) %}{{ c.next() == e }}",
+  "{% set c=cycler(arr) %}{% set x=c.next() %}{{ x == arr }}",
+  "{% set c=cycler(items) %}{{ c.next()[0] == items[0] }}|{{ c.next() == items }}",
+  "{% set c=cycler(items) %}{% set x=c.next() %}{{ x[0] == items[0] }}",
+  "{% set al=[arr] %}{% set c=cycler(al) %}{{ c.next()[0] == arr }}",
+  "{% set c=cycler(o) %}{{ c.next().k == o.k }}|{{ c.next() == o }}",
+  "{% set e=[] %}{% set b=[e] if true else [] %}{{ b[0]==e }}",
+  "{% set e=[] %}{% set b=false or [e] %}{{ b[0]==e }}",
+  "{% set e=[] %}{% set b=true and [e] %}{{ b[0]==e }}",
+  "{% set e=[] %}{% set b={x:e} if true else {} %}{{ b.x==e }}",
+  "{% set e=[] %}{% set b=[[e]] if true else [] %}{{ b[0][0]==e }}",
+  "{% set e=[] %}{% set b=(0, [e]) %}{{ b[0]==e }}",
+  "{% set e=[] %}{% set b=[e] if false else [e] %}{{ b[0]==e }}",
+  "{% set cy=cycler(true,false) %}{% set e=[] %}{% set b=[e] if cy.next() else [] %}{{ b[0]==e }}|{{ cy.next() }}",
+  "{% set e=[] %}{% set b={x:[e]} if true else {} %}{{ b.x[0]==e }}",
+  "{% set e=[] %}{% set b=true and (false or [e]) %}{{ b[0]==e }}",
+]
+
 for (const [name, templates] of Object.entries(groups)) {
   test(`expression parity: ${name}`, async () => {
     for (const autoescape of [true, false]) {

@@ -1436,6 +1436,11 @@ async fn eval_to_value_inner(
                     }
                 }
                 if let Some(r) = try_dispatch_builtin(state, stack, name, &arg_vals) {
+                    if name == "cycler" {
+                        if let Ok(handle) = &r {
+                            crate::renderer::register_cycler_args(env, state, stack, handle, args, &arg_vals);
+                        }
+                    }
                     return r;
                 }
                 // Check async globals first, then sync
