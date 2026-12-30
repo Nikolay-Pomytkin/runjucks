@@ -842,5 +842,26 @@
     "template": "{{ '' ~ 0 + 1 - 1 }}|{{ 'x' ~ 1 + 2 - 3 }}|{{ 'x' ~ 1 + 2 - 3 + 4 }}|{{ 'x' ~ 1 + (2 - 3) }}|{{ 1 ~ 2 + 3 - 4 }}",
     "context": {},
     "expected": "0|NaN|NaN|x1-1|119"
+  },
+  {
+    "id": "fix_in_operator_reference_equality_arrays_objects",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ [1] in [[1]] }}|{{ [1] not in [[1]] }}|{{ {a: 1} in [{a: 1}] }}|{{ {a: 1} not in [{a: 1}] }}|{{ r/a/ in [r/a/] }}",
+    "context": {},
+    "expected": "false|true|false|true|false"
+  },
+  {
+    "id": "fix_in_operator_primitives_and_nonfinite",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ 1 in [1, 2] }}|{{ '1' in [1, 2] }}|{{ 1 in [1.0] }}|{{ 0 in [-0] }}|{{ null in [null] }}|{{ missing in [null] }}|{{ missing in [also_missing] }}|{{ (0/0) in [0/0] }}|{{ (1/0) in [1/0] }}|{{ (-1/0) in [-1/0] }}|{{ (1/0) in [-1/0] }}",
+    "context": {},
+    "expected": "true|false|true|true|true|false|true|false|true|true|false"
+  },
+  {
+    "id": "fix_in_operator_safe_string_array_membership",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ ('a' | safe) in ['a'] }}|{{ 'a' in ['a' | safe] }}|{{ ('a' | safe) in ['a' | safe] }}",
+    "context": {},
+    "expected": "false|false|false"
   }
 ]

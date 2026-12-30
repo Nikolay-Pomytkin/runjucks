@@ -869,7 +869,7 @@ fn borrowed_for_loop_over_shared_array_and_object_with_else() {
             ctx
         )
         .unwrap(),
-        "1:x,2:y,|a=1;b=2;|empty"
+        "1:x,2:y,|b=2;a=1;|empty"
     );
 }
 
