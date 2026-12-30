@@ -213,6 +213,14 @@ groups['object identity follow-up'] = [
   "{% set p=items|select %}{{ p[0] == items[0] }}",
   "{% set p=items|reverse|sort %}{{ p[0] == items[0] }}",
   "{% set a=[] %}{% set b=[[a]] %}{{ b|first|first == a }}|{{ b|last|last == a }}",
+  // Codex follow-up: literal members produced by calls keep the call result's identity.
+  "{% set c=cycler(arr) %}{{ [c.next()][0]==arr }}",
+  "{% set c=cycler(arr) %}{{ {k: c.next()}.k==arr }}",
+  "{% set c=cycler(arr) %}{% set p=[c.next()] %}{{ p[0]==arr }}",
+  "{% set c=cycler(arr) %}{% set p={k: c.next()} %}{{ p.k==arr }}",
+  "{% set c=cycler(arr) %}{{ [c.next()]|first==arr }}",
+  "{% set c=cycler(arr) %}{% for x in [c.next()] %}{{ x==arr }}{% endfor %}",
+  "{% set c=cycler(arr) %}{{ [[c.next()]][0][0]==arr }}",
 ]
 
 for (const [name, templates] of Object.entries(groups)) {
@@ -231,3 +239,30 @@ for (const [name, templates] of Object.entries(groups)) {
     }
   })
 }
+
+test('expression parity: include context snapshots keep alias identities', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runjucks-include-identity-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'inner.njk'), '{{ p==arr }}|{{ q==arr }}|{{ b[0]==arr }}|{{ d.k==arr }}')
+    const templates = [
+      "{% set p=arr %}{% include 'inner.njk' %}",
+      "{% set p=arr %}{% set q=p %}{% set b=[arr] %}{% set d={k: arr} %}{% include 'inner.njk' %}",
+      "{% include 'inner.njk' %}",
+    ]
+    for (const autoescape of [true, false]) {
+      const nj = new nunjucks.Environment(new nunjucks.FileSystemLoader(dir), { autoescape })
+      const rj = new runjucks.Environment(null, { autoescape })
+      rj.setLoaderRoot(dir)
+      for (const template of templates) {
+        const expected = nj.renderString(template, context())
+        assert.equal(rj.renderString(template, context()), expected, `sync: ${template}`)
+        assert.equal(await rj.renderStringAsync(template, context()), expected, `async: ${template}`)
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

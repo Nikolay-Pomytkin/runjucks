@@ -1727,6 +1727,7 @@ fn render_node_into(
                 render_entry(env, state, included.as_ref(), &mut isolated)
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                transfer_snapshot_identities(stack, &scoped);
                 scoped.module_owner = Some(state.next_template_context());
                 render_entry(env, state, included.as_ref(), &mut scoped)
             };
@@ -4822,6 +4823,21 @@ fn cycler_current_identity(
     Some(mapped_ptr_id(stored).unwrap_or_else(|| ptr_obj_id(stored)))
 }
 
+/// Identity of a literal member expression. A member produced by a call (such as
+/// `cycler.next()`) carries the identity recorded while it was evaluated, which
+/// expression-based recovery cannot reconstruct without evaluating again.
+fn literal_member_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<ObjId> {
+    if let Some(id) = recorded_expr_id(e) {
+        return Ok(id);
+    }
+    object_identity(env, state, e, stack)
+}
+
 pub(crate) fn object_identity(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -4904,7 +4920,7 @@ pub(crate) fn object_identity(
                 }
             }
             if let Some(v) = literal_container_member(base, attr) {
-                return object_identity(env, state, v, stack);
+                return literal_member_identity(env, state, v, stack);
             }
             if dict_literal_of(base).is_some() || list_literal_of(base).is_some() {
                 return Ok(fresh_obj_id());
@@ -4936,7 +4952,7 @@ pub(crate) fn object_identity(
             };
             if let Some(i) = literal_index(&idx_v) {
                 if let Some(el) = literal_container_member(base, &i.to_string()) {
-                    return object_identity(env, state, el, stack);
+                    return literal_member_identity(env, state, el, stack);
                 }
             }
             if list_literal_of(base).is_some() {
@@ -4946,7 +4962,7 @@ pub(crate) fn object_identity(
                 let key = crate::value::js_to_string(&idx_v);
                 for (k, v) in dict.iter().rev() {
                     if dict_key_name(k).as_deref() == Some(key.as_str()) {
-                        return object_identity(env, state, v, stack);
+                        return literal_member_identity(env, state, v, stack);
                     }
                 }
                 return Ok(fresh_obj_id());
@@ -5101,7 +5117,7 @@ fn element_identity(
     let i = if last { len - 1 } else { 0 };
     if let Some(items) = list_literal_of(input) {
         if let Some(el) = items.get(i) {
-            return object_identity(env, state, el, stack);
+            return literal_member_identity(env, state, el, stack);
         }
     }
     member_identity_or_slot(env, state, stack, input, &i.to_string())
@@ -5293,7 +5309,7 @@ fn loop_cell_identity(
     if let Expr::List(rows) = iter_expr {
         if let Some(row_expr) = rows.get(row_index) {
             if let Some(cell) = literal_container_member(row_expr, &cell_key) {
-                return object_identity(env, state, cell, stack);
+                return literal_member_identity(env, state, cell, stack);
             }
             return member_identity_or_slot(env, state, stack, row_expr, &cell_key);
         }
@@ -5342,7 +5358,7 @@ fn loop_element_identity(
     let iter_expr = unwrap_group(iter_expr);
     if let Some(k) = key {
         if let Some(v) = literal_container_member(iter_expr, k) {
-            return object_identity(env, state, v, stack);
+            return literal_member_identity(env, state, v, stack);
         }
         if let Some(id) = mapped_member_identity(env, state, stack, iter_expr, k) {
             return Ok(id);
@@ -5354,7 +5370,7 @@ fn loop_element_identity(
     }
     if let Expr::List(items) = iter_expr {
         if let Some(el) = items.get(index) {
-            return object_identity(env, state, el, stack);
+            return literal_member_identity(env, state, el, stack);
         }
     }
     if let Expr::Filter { name, input, .. } = iter_expr {
@@ -5389,7 +5405,7 @@ fn collect_literal_children(
         (Value::Array(vals), Expr::List(items)) => {
             for (v, e) in vals.iter().zip(items.iter()) {
                 if is_ref_object(v) {
-                    if let Ok(id) = object_identity(env, state, e, stack) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
                         out.push((v as *const Value as usize, id));
                     }
                 }
@@ -5403,7 +5419,7 @@ fn collect_literal_children(
                 };
                 let Some(v) = map.get(&name) else { continue };
                 if is_ref_object(v) {
-                    if let Ok(id) = object_identity(env, state, e, stack) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
                         out.push((v as *const Value as usize, id));
                     }
                 }
@@ -5544,7 +5560,7 @@ pub(crate) fn register_binding_identity(
 ) {
     let v = binding.as_value();
     if is_ref_object(v) && !matches!(unwrap_group(expr), Expr::Variable(_)) {
-        if let Ok(id) = object_identity(env, state, expr, stack) {
+        if let Ok(id) = literal_member_identity(env, state, expr, stack) {
             remember_obj_id(binding.as_value(), id);
         }
     }
@@ -5604,7 +5620,7 @@ fn filter_input_member_identity(
     key: &str,
 ) -> Option<ObjId> {
     if let Some(v) = literal_container_member(input, key) {
-        return object_identity(env, state, v, stack).ok();
+        return literal_member_identity(env, state, v, stack).ok();
     }
     // `reverse` keeps its elements; map the index back to the reversed input.
     if let Expr::Filter { name, input: inner, .. } = unwrap_group(input) {
@@ -5768,6 +5784,22 @@ fn propagate_positional_filter(
             }
         }
         _ => {}
+    }
+}
+
+/// An included template runs on a snapshot (`stack.flatten()`), which clones every
+/// context value. Carry each binding's JavaScript identity and member identities onto
+/// the snapshot so aliases compare equal inside the included template.
+pub(crate) fn transfer_snapshot_identities(source: &CtxStack, snapshot: &CtxStack) {
+    let names: Vec<String> = snapshot.root.keys().cloned().collect();
+    for name in names {
+        let (Some(src), Some(dst)) = (source.get_ref(&name), snapshot.root.get(&name)) else {
+            continue;
+        };
+        if is_ref_object(src) {
+            inherit_identity(src, dst);
+            record_logical_members(dst, &ptr_obj_id(dst));
+        }
     }
 }
 
@@ -6596,7 +6628,7 @@ fn literal_child_paths(
             for (i, (v, e)) in vals.iter().zip(items.iter()).enumerate() {
                 path.push(i.to_string());
                 if is_ref_object(v) {
-                    if let Ok(id) = object_identity(env, state, e, stack) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
                         out.push((path.clone(), id));
                     }
                 }
@@ -6610,7 +6642,7 @@ fn literal_child_paths(
                 let Some(v) = map.get(&name) else { continue };
                 path.push(name);
                 if is_ref_object(v) {
-                    if let Ok(id) = object_identity(env, state, e, stack) {
+                    if let Ok(id) = literal_member_identity(env, state, e, stack) {
                         out.push((path.clone(), id));
                     }
                 }

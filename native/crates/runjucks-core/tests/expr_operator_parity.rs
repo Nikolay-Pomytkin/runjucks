@@ -561,6 +561,14 @@ const CASES: &[(&str, Option<&str>)] = &[
     (r#"{% set p=items|select %}{{ p[0] == items[0] }}"#, Some(r#"true"#)),
     (r#"{% set p=items|reverse|sort %}{{ p[0] == items[0] }}"#, Some(r#"true"#)),
     (r#"{% set a=[] %}{% set b=[[a]] %}{{ b|first|first == a }}|{{ b|last|last == a }}"#, Some(r#"true|true"#)),
+    // Codex follow-up: literal members produced by calls keep the call result's identity.
+    (r#"{% set c=cycler(arr) %}{{ [c.next()][0]==arr }}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{{ {k: c.next()}.k==arr }}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{% set p=[c.next()] %}{{ p[0]==arr }}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{% set p={k: c.next()} %}{{ p.k==arr }}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{{ [c.next()]|first==arr }}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{% for x in [c.next()] %}{{ x==arr }}{% endfor %}"#, Some(r#"true"#)),
+    (r#"{% set c=cycler(arr) %}{{ [[c.next()]][0][0]==arr }}"#, Some(r#"true"#)),
 ];
 
 #[test]
@@ -607,5 +615,52 @@ async fn expr_operator_parity_async() {
                 got
             ),
         }
+    }
+}
+
+/// Codex follow-up: an included template runs on a cloned context snapshot, which must
+/// keep the caller's alias identities. Expected output recorded from Nunjucks 3.2.4.
+fn include_env() -> Environment {
+    let mut m = std::collections::HashMap::new();
+    m.insert(
+        "inner.njk".to_string(),
+        "{{ p==arr }}|{{ q==arr }}|{{ b[0]==arr }}|{{ d.k==arr }}".to_string(),
+    );
+    let mut env = Environment::default();
+    env.loader = Some(runjucks_core::loader::map_loader(m));
+    env
+}
+
+const INCLUDE_CASES: &[(&str, &str)] = &[
+    (
+        "{% set p=arr %}{% include 'inner.njk' %}",
+        "true|false|false|false",
+    ),
+    (
+        "{% set p=arr %}{% set q=p %}{% set b=[arr] %}{% set d={k: arr} %}{% include 'inner.njk' %}",
+        "true|true|true|true",
+    ),
+    ("{% include 'inner.njk' %}", "false|false|false|false"),
+];
+
+#[test]
+fn include_snapshot_identity_parity() {
+    let env = include_env();
+    for (template, expected) in INCLUDE_CASES {
+        let got = env.render_string((*template).to_string(), context()).unwrap();
+        assert_eq!(got, *expected, "{}", template);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn include_snapshot_identity_parity_async() {
+    let env = include_env();
+    for (template, expected) in INCLUDE_CASES {
+        let got = env
+            .render_string_async((*template).to_string(), context())
+            .await
+            .unwrap();
+        assert_eq!(got, *expected, "{}", template);
     }
 }

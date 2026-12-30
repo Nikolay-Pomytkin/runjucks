@@ -231,6 +231,7 @@ async fn render_node_into_inner(
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                crate::renderer::transfer_snapshot_identities(stack, &scoped);
                 scoped.module_owner = Some(state.next_template_context());
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
