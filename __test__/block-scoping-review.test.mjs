@@ -155,6 +155,51 @@ const cases = [
     t: "{% extends 'outer' %}{% block b %}{% from 'child' import m %}{{ super() }}{{ m() }}{% endblock %}",
     m: {"outer": "Q[{% block b %}OUTER{% endblock %}]", "base": "{% macro m() %}BASE{% endmacro %}P[{% block b %}B{% endblock %}]", "child": "{% extends 'base' %}", "nested": "{% extends 'child2' %}", "child2": "{% extends 'base' %}"},
   },
+  {
+    name: "parent block reached through super exports its macro",
+    t: "{% from 'child' import m %}{{ m() }}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "nested super parent block exports its macro",
+    t: "{% from 'great' import m %}{{ m() }}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "ordinary child block exports its macro",
+    t: "{% from 'base' import m %}{{ m() }}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "wrapper loop does not expose caller inside block",
+    t: "{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}{{ caller is defined }}{% endcall %}{% endblock %}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "wrapper loop does not expose caller at root",
+    t: "{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% call w() %}{{ caller is defined }}{% endcall %}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "wrapper loop does not expose caller inside macro",
+    t: "{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% macro h() %}{% call w() %}{{ caller is defined }}{% endcall %}{% endmacro %}{{ h() }}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "wrapper loop preserves block runtime variables",
+    t: "{% macro w() %}{% set x='W' %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% set x='B' %}{% call w() %}{{ x }}{% endcall %}{% endblock %}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "wrapper loop preserves inherited block super",
+    t: "{% extends 'child' %}{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}{{ caller is defined }}{% endcall %}{{ super() }}{% endblock %}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
+  {
+    name: "nested call inside block and wrapper loop",
+    t: "{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% macro v() %}{% for j in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}A{{ caller is defined }}{% call v() %}B{{ caller is defined }}{% endcall %}{% endcall %}{% endblock %}",
+    m: {"base": "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}", "child": "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}", "grand": "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}", "great": "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"},
+  },
 ];
 
 describe('block scoping review regressions', () => {

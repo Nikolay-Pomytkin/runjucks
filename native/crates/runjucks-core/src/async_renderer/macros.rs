@@ -330,9 +330,11 @@ async fn render_macro_body_with_owner_into_async(
         .block_defined_macros
         .contains(&(m as *const crate::ast::MacroDef as usize));
     state.super_visible.push(if hides_super { 0 } else { -1 });
+    let prev_frame_owner = stack.switch_owner(state.macro_frame_owner(m));
     stack.enter_macro_function();
     let res = render_children_into_async(env, state, &m.body, stack, out).await;
     stack.leave_macro_function();
+    stack.restore_owner(prev_frame_owner);
     state.super_visible.pop();
     state.pop_lex_macros();
     if let Some(prev) = prev_defining {
@@ -618,9 +620,11 @@ async fn render_macro_body_shared_scoped_async(
         .block_defined_macros
         .contains(&(m as *const crate::ast::MacroDef as usize));
     state.super_visible.push(if hides_super { 0 } else { -1 });
+    let prev_frame_owner = stack.switch_owner(state.macro_frame_owner(m));
     stack.enter_macro_function();
     let res = render_children_async(env, state, &m.body, &mut stack).await;
     stack.leave_macro_function();
+    stack.restore_owner(prev_frame_owner);
     state.super_visible.pop();
     state.pop_lex_macros();
     if let Some(prev) = prev_defining {
@@ -648,8 +652,10 @@ pub(super) async fn render_caller_invocation_async(
     let publications_mark = state.context_publications.len();
     let scope_base = state.macro_scopes.len();
     let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
+    let prev_frame_owner = stack.switch_owner(frame.frame_owner);
     let res =
         render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+    stack.restore_owner(prev_frame_owner);
     stack.reattach_frames(detached);
     state.macro_scopes.truncate(scope_base);
     // `{% call %}` bodies may run on a copy of the defining stack; context publications

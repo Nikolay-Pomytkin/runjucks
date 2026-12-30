@@ -1039,3 +1039,39 @@ mod imported_module_inheritance {
         }
     }
 }
+
+#[cfg(feature = "async")]
+mod super_exports_and_wrapper_loops {
+    use runjucks_core::loader::map_loader;
+    use runjucks_core::Environment;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn super_parent_blocks_export_macros_and_wrapper_loops_hide_frames() {
+        let m = HashMap::from([
+            ("base".to_string(), "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}".to_string()),
+            ("child".to_string(), "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}".to_string()),
+            ("grand".to_string(), "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}".to_string()),
+            ("great".to_string(), "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}".to_string()),
+        ]);
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(m));
+        // Expected values verified against Nunjucks 3.2.4.
+        let cases = [
+            ("{% from 'child' import m %}{{ m() }}", "M"),
+            ("{% from 'great' import m %}{{ m() }}", "M"),
+            ("{% from 'base' import m %}{{ m() }}", "M"),
+            ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}{{ caller is defined }}{% endcall %}{% endblock %}", "false"),
+            ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% call w() %}{{ caller is defined }}{% endcall %}", "true"),
+            ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% macro h() %}{% call w() %}{{ caller is defined }}{% endcall %}{% endmacro %}{{ h() }}", "true"),
+            ("{% macro w() %}{% set x='W' %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% set x='B' %}{% call w() %}{{ x }}{% endcall %}{% endblock %}", "B"),
+            ("{% extends 'child' %}{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}{{ caller is defined }}{% endcall %}{{ super() }}{% endblock %}", "false"),
+            ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% macro v() %}{% for j in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}A{{ caller is defined }}{% call v() %}B{{ caller is defined }}{% endcall %}{% endcall %}{% endblock %}", "AfalseBfalse"),
+        ];
+        for (tpl, expected) in cases {
+            assert_eq!(env.render_string(tpl.into(), json!({})).unwrap(), expected, "{tpl}");
+            assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), expected, "{tpl}");
+        }
+    }
+}

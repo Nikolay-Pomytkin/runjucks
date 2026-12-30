@@ -300,3 +300,28 @@ fn imported_modules_isolate_inheritance_state() {
         assert_eq!(render(&env, tpl), expected, "{tpl}");
     }
 }
+
+#[test]
+fn super_parent_blocks_export_macros_and_wrapper_loops_hide_frames() {
+    let env = env_with(&[
+        ("base", "{% block b %}{% macro m() %}M{% endmacro %}{% endblock %}"),
+        ("child", "{% extends 'base' %}{% block b %}{{ super() }}{% endblock %}"),
+        ("grand", "{% extends 'base' %}{% block b %}G{{ super() }}{% endblock %}"),
+        ("great", "{% extends 'grand' %}{% block b %}H{{ super() }}{% endblock %}"),
+    ]);
+    // Expected values verified against Nunjucks 3.2.4.
+    let cases = [
+        ("{% from 'child' import m %}{{ m() }}", "M"),
+        ("{% from 'great' import m %}{{ m() }}", "M"),
+        ("{% from 'base' import m %}{{ m() }}", "M"),
+        ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}{{ caller is defined }}{% endcall %}{% endblock %}", "false"),
+        ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% call w() %}{{ caller is defined }}{% endcall %}", "true"),
+        ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% macro h() %}{% call w() %}{{ caller is defined }}{% endcall %}{% endmacro %}{{ h() }}", "true"),
+        ("{% macro w() %}{% set x='W' %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% set x='B' %}{% call w() %}{{ x }}{% endcall %}{% endblock %}", "B"),
+        ("{% extends 'child' %}{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}{{ caller is defined }}{% endcall %}{{ super() }}{% endblock %}", "false"),
+        ("{% macro w() %}{% for i in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% macro v() %}{% for j in [1] %}{{ caller() }}{% endfor %}{% endmacro %}{% block b %}{% call w() %}A{{ caller is defined }}{% call v() %}B{{ caller is defined }}{% endcall %}{% endcall %}{% endblock %}", "AfalseBfalse"),
+    ];
+    for (tpl, expected) in cases {
+        assert_eq!(render(&env, tpl), expected, "{tpl}");
+    }
+}

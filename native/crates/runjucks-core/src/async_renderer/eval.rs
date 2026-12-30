@@ -2078,6 +2078,7 @@ async fn render_parent_block_async(
     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
     stack.enter_block_owner();
     stack.push_isolated_frame();
+    stack.isolated_write_frames.push(stack.frames.len() - 1);
     stack.mark_top_frame(crate::renderer::FrameRole::Block, Vec::new());
     state.block_function_depth += 1;
     state.push_lex_macros(false);
@@ -2102,6 +2103,7 @@ async fn render_parent_block_async(
     state.super_visible.pop();
     state.pop_lex_macros();
     state.block_function_depth -= 1;
+    stack.isolated_write_frames.pop();
     stack.pop_frame();
     stack.leave_block_owner();
     state.defining_template = prev_defining;

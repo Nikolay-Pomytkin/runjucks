@@ -489,6 +489,19 @@ impl CtxStack {
         self.current_owner
     }
 
+    /// Switches to the compiled function whose frame variable the executing macro or
+    /// caller body uses, returning the previous owner.
+    pub(crate) fn switch_owner(&mut self, owner: u32) -> u32 {
+        if owner == u32::MAX {
+            return self.current_owner;
+        }
+        std::mem::replace(&mut self.current_owner, owner)
+    }
+
+    pub(crate) fn restore_owner(&mut self, owner: u32) {
+        self.current_owner = owner;
+    }
+
     /// Marks the most recently pushed frame with its role and compile-time locals.
     pub(crate) fn mark_top_frame(&mut self, role: FrameRole, locals: Vec<String>) {
         if let Some(r) = self.frame_roles.last_mut() {
@@ -2392,6 +2405,7 @@ fn render_parent_block_into(
     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
     stack.enter_block_owner();
     stack.push_isolated_frame();
+    stack.isolated_write_frames.push(stack.frames.len() - 1);
     stack.mark_top_frame(FrameRole::Block, Vec::new());
     state.block_function_depth += 1;
     state.push_lex_macros(false);
@@ -2413,6 +2427,7 @@ fn render_parent_block_into(
     state.super_visible.pop();
     state.pop_lex_macros();
     state.block_function_depth -= 1;
+    stack.isolated_write_frames.pop();
     stack.pop_frame();
     stack.leave_block_owner();
     state.defining_template = prev_defining;
@@ -4511,9 +4526,11 @@ fn render_macro_body_with_owner(
         .block_defined_macros
         .contains(&(m as *const MacroDef as usize));
     state.super_visible.push(if hides_super { 0 } else { -1 });
+    let prev_frame_owner = stack.switch_owner(state.macro_frame_owner(m));
     stack.enter_macro_function();
     let res = render_children_into(env, state, &m.body, stack, out);
     stack.leave_macro_function();
+    stack.restore_owner(prev_frame_owner);
     state.super_visible.pop();
     state.pop_lex_macros();
     if let Some(prev) = prev_defining {
@@ -4693,9 +4710,11 @@ fn render_caller_invocation_shared_into(
     let publications_mark = state.context_publications.len();
     let scope_base = state.macro_scopes.len();
     let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
+    let prev_frame_owner = stack.switch_owner(frame.frame_owner);
     let res = render_caller_invocation_scoped_into(
         env, state, frame, positional, kwargs, stack, out,
     );
+    stack.current_owner = prev_frame_owner;
     stack.reattach_frames(detached);
     state.macro_scopes.truncate(scope_base);
     // `{% call %}` bodies may run on a copy of the defining stack; context publications
