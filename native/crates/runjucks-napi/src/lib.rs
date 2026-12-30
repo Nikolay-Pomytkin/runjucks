@@ -2514,3 +2514,8 @@ pub fn reset() {
 pub fn set_jinja_compat(enabled: bool) {
     runjucks_core::globals::set_jinja_compat(enabled);
 }
+
+#[napi(js_name = "__getJinjaCompat")]
+pub fn get_jinja_compat() -> bool {
+    runjucks_core::globals::is_jinja_compat_enabled()
+}

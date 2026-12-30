@@ -110,6 +110,8 @@ export type JsTemplate = Template
 /** Internal accessor used by the public JavaScript compatibility layer. */
 export declare function __defaultEnvironment(): JsEnvironment
 
+export declare function __getJinjaCompat(): boolean
+
 /** Internal support for the per-thread install-jinja-compat switch. */
 export declare function __setJinjaCompat(enabled: boolean): void
 

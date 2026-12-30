@@ -275,6 +275,13 @@ const api = Object.assign({}, native, { configure, Environment })
 // Express `views` directory when the environment has no loader yet.
 const loaderConfigured = new WeakSet()
 const nativeLoaders = new WeakMap()
+
+// Native filesystem loaders pin their roots when registered, independently of
+// later changes to the process working directory.
+function captureLoaderRoot(root) {
+  const roots = Array.isArray(root) ? root : [root]
+  return createMultiRootLoader(roots)
+}
 const randomSeeds = new WeakMap()
 {
   const proto = NativeEnvironment && NativeEnvironment.prototype
@@ -302,7 +309,9 @@ if (NativeEnvironment && NativeEnvironment.prototype) {
       loaderConfigured.add(this)
       // The native environment copies template maps at registration; keep the same snapshot.
       const stored = method === 'setTemplateMap' && args[0] && typeof args[0] === 'object' ? [{ ...args[0] }, ...args.slice(1)] : args
-      nativeLoaders.set(this, { method, args: stored })
+      const snapshot = { method, args: stored }
+      if (method === 'setLoaderRoot') snapshot.loader = captureLoaderRoot(stored[0])
+      nativeLoaders.set(this, snapshot)
       return result
     }
   }
@@ -632,7 +641,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
 
   function setupFor(env) {
     const r = apiRegs.regs.get(env)
-    const setup = { opts: env.opts, filters: [], globals: [], tests: [], extensions: [], randomSeed: randomSeeds.has(env) ? randomSeeds.get(env) : null }
+    const setup = { jinjaCompat: native.__getJinjaCompat(), opts: env.opts, filters: [], globals: [], tests: [], extensions: [], randomSeed: randomSeeds.has(env) ? randomSeeds.get(env) : null }
     const fns = { filters: new Map(), globals: new Map(), tests: new Map(), extensions: new Map() }
     if (r) {
       let id = 0
@@ -711,10 +720,6 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       return { src: String(got.src), path: got.path == null ? resolved : got.path }
     }
     if (snap.method === 'setLoaderRoot') {
-      if (!snap.loader) {
-        const roots = Array.isArray(snap.args[0]) ? snap.args[0] : [snap.args[0]]
-        snap.loader = createMultiRootLoader(roots)
-      }
       const got = snap.loader(resolved)
       if (!got) return null
       return { src: got.src, path: got.path }
@@ -1011,7 +1016,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       const tmpl = origCompile.apply(this, arguments)
       const owner = env || (tmpl && tmpl.env)
       if (tmpl && owner) {
-        if (!env && !nativeLoaders.has(owner)) nativeLoaders.set(owner, { method: 'setLoaderRoot', args: ['views'] })
+        if (!env && !nativeLoaders.has(owner)) nativeLoaders.set(owner, { method: 'setLoaderRoot', args: ['views'], loader: captureLoaderRoot('views') })
         templateSources.set(tmpl, { src: normalizeTemplateSource(src), env: owner, path })
       }
       return tmpl
@@ -1024,7 +1029,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
         const tmpl = Reflect.construct(target, args, newTarget === api.Template ? target : newTarget)
         const env = args[1] || tmpl.env
         if (env) {
-          if (!args[1] && !nativeLoaders.has(env)) nativeLoaders.set(env, { method: 'setLoaderRoot', args: ['views'] })
+          if (!args[1] && !nativeLoaders.has(env)) nativeLoaders.set(env, { method: 'setLoaderRoot', args: ['views'], loader: captureLoaderRoot('views') })
           templateSources.set(tmpl, { src: normalizeTemplateSource(args[0]), env, path: args[2] })
         }
         return tmpl

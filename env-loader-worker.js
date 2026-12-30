@@ -49,6 +49,7 @@ function decodeValue(envelope) {
 }
 
 function buildEnv(setup) {
+  require('./index.js').__setJinjaCompat(Boolean(setup.jinjaCompat))
   const env = new (require('./index.js').Environment)(); if (setup.opts) env.configure(setup.opts)
   if (setup.randomSeed !== undefined && setup.randomSeed !== null && typeof env.setRandomSeed === 'function') env.setRandomSeed(setup.randomSeed)
   env.__setNunjucksLoaderCallback((name, parent) => {
