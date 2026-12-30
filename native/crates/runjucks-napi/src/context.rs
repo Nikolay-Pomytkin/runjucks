@@ -687,7 +687,11 @@ impl Converter {
         }
 
         let dp = self.date_proto();
-        if unsafe { self.proto_chain_has(obj, dp) } {
+        // A Date returned by toJSON() is the replacement root: JSON.stringify does not call
+        // its toJSON again, so it serializes as a plain object of enumerable properties.
+        let replacement_root = !self.skip_tojson_root.is_null()
+            && unsafe { strict_eq(env, obj, self.skip_tojson_root) };
+        if !replacement_root && unsafe { self.proto_chain_has(obj, dp) } {
             let display = unsafe { call_string_method(env, obj, "toString") }.unwrap_or_default();
             let iso = unsafe { call_string_method(env, obj, "toISOString") };
             let mut m = Map::new();
@@ -762,6 +766,9 @@ impl Converter {
             }
         }
 
+        if replacement_root && unsafe { self.object_tag(obj) } == "[object Date]" {
+            return Ok(None);
+        }
         Ok(unsafe { self.convert_cross_realm(obj) })
     }
 

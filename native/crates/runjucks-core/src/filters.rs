@@ -1540,13 +1540,21 @@ fn dump_normalize(v: &Value) -> Value {
                 m.insert("val".to_string(), Value::String(inner.to_string()));
                 m.insert("length".to_string(), json!(inner.encode_utf16().count()));
                 for (k, val) in o {
-                    if !k.starts_with("__runjucks_")
-                        && k != "val"
-                        && k != "length"
-                        && !is_undefined_value(val)
+                    if k.starts_with("__runjucks_")
+                        || k == "val"
+                        || k == "length"
+                        || crate::value::is_inherited_key(v, k)
+                        || is_undefined_value(val)
+                        || tojson_is_undefined(val)
+                        || crate::value::symbol_display(val).is_some()
                     {
-                        m.insert(k.clone(), dump_normalize(val));
+                        continue;
                     }
+                    let normalized = dump_normalize(val);
+                    if is_undefined_value(&normalized) {
+                        continue;
+                    }
+                    m.insert(k.clone(), normalized);
                 }
                 return Value::Object(m);
             }
@@ -1554,9 +1562,19 @@ fn dump_normalize(v: &Value) -> Value {
                 // JSON.stringify(regexp) is {}, plus any user-defined enumerable properties.
                 let mut m = serde_json::Map::new();
                 for (k, val) in o {
-                    if !k.starts_with("__runjucks_") && !is_undefined_value(val) {
-                        m.insert(k.clone(), dump_normalize(val));
+                    if k.starts_with("__runjucks_")
+                        || crate::value::is_inherited_key(v, k)
+                        || is_undefined_value(val)
+                        || tojson_is_undefined(val)
+                        || crate::value::symbol_display(val).is_some()
+                    {
+                        continue;
                     }
+                    let normalized = dump_normalize(val);
+                    if is_undefined_value(&normalized) {
+                        continue;
+                    }
+                    m.insert(k.clone(), normalized);
                 }
                 return Value::Object(m);
             }

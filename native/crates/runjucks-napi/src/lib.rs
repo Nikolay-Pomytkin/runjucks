@@ -25,10 +25,18 @@ thread_local! {
     static RENDER_NAPI_ENV: Cell<Option<sys::napi_env>> = const { Cell::new(None) };
 }
 
-struct RenderEnvGuard(Option<sys::napi_env>);
+struct RenderEnvGuard {
+    previous: Option<sys::napi_env>,
+    current: sys::napi_env,
+}
 impl Drop for RenderEnvGuard {
     fn drop(&mut self) {
-        RENDER_NAPI_ENV.with(|c| c.set(self.0));
+        RENDER_NAPI_ENV.with(|c| c.set(self.previous));
+        if self.previous.is_none() {
+            // Outermost render finished: release strong references kept for dump's toJSON
+            // support, including ones created by callback results on JSON-context renders.
+            context::clear_tojson_refs(self.current);
+        }
     }
 }
 
@@ -38,7 +46,10 @@ pub(crate) fn render_scope_active() -> bool {
 
 fn with_render_napi_env<T>(napi_env: sys::napi_env, f: impl FnOnce() -> T) -> T {
     let previous = RENDER_NAPI_ENV.with(|c| c.replace(Some(napi_env)));
-    let _g = RenderEnvGuard(previous);
+    let _g = RenderEnvGuard {
+        previous,
+        current: napi_env,
+    };
     f()
 }
 

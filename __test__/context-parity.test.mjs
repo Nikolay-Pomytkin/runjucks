@@ -1392,3 +1392,64 @@ test('loop metadata ignores internal toJSON reference keys', async () => {
     assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
   }
 })
+
+test('dump serializes a Date returned by toJSON as a plain object', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    () => ({ toJSON() { return new Date(0) } }),
+    () => ({ a: { toJSON() { return new Date(0) } } }),
+    () => [{ toJSON() { return new Date(0) } }],
+    () => ({ toJSON() { return Object.assign(new Date(0), { z: 1 }) } }),
+    () => ({ toJSON() { return new Date('bad') } }),
+    () => ({ toJSON() { return [new Date(0)] } }),
+    () => ({ toJSON() { return { d: new Date(0) } } }),
+    () => new Date(0),
+  ]
+  for (const make of cases) {
+    const t = '{{ x | dump }}'
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, make.toString())
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, make.toString() + ' (async)')
+  }
+})
+
+test('dump omits symbol-valued properties on SafeStrings and RegExps', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    () => Object.assign(/a/, { s: Symbol('s') }),
+    () => Object.assign(/a/, { s: Symbol('s'), t: 1 }),
+    () => Object.assign(new NjSafe('ab'), { s: Symbol('s') }),
+    () => Object.assign(new NjSafe('ab'), { s: Symbol('s'), t: 1 }),
+    () => Object.assign(new RjSafe('ab'), { s: Symbol('s'), u: undefined }),
+  ]
+  for (const make of cases) {
+    for (const t of ['{{ x | dump }}', '{{ x | dump(2) }}']) {
+      const want = expected.renderString(t, { x: make() })
+      assert.equal(actual.renderString(t, { x: make() }), want, t + ' ' + make.toString())
+      assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+    }
+  }
+})
+
+test('JSON-context renders release toJSON references held for callback results', { skip: typeof global.gc !== 'function' && 'requires --expose-gc' }, async () => {
+  let finalized = 0
+  const registry = new FinalizationRegistry(() => { finalized++ })
+  const e = rjEnv(false)
+  e.addGlobal('mk', () => {
+    const d = new Date(0)
+    registry.register(d)
+    return d
+  })
+  const n = 50
+  for (let i = 0; i < n; i++) {
+    e.renderStringFromJson('{{ mk() }}', '{}')
+    e.renderStringFromJsonBuffer('{{ mk() }}', Buffer.from('{}'))
+  }
+  for (let i = 0; i < 10 && finalized < 2 * n; i++) {
+    await new Promise((r) => setTimeout(r, 20))
+    global.gc()
+  }
+  assert.equal(finalized, 2 * n)
+})
