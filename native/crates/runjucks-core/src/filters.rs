@@ -824,17 +824,7 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             Value::String(parts.join("&"))
         }
         Value::Object(o) => {
-            let is_date = crate::value::date_display(input).is_some();
-            let is_regexp = crate::value::is_regexp_value(input);
-            let is_boxed = crate::value::boxed_primitive(input).is_some();
-            let visible = |k: &str| {
-                if !(is_date || is_regexp || is_boxed) {
-                    return !k.starts_with("__runjucks_");
-                }
-                !k.starts_with("__runjucks_")
-                    && !(is_date && k == "iso")
-                    && !(is_regexp && (k == "pattern" || k == "flags"))
-            };
+            let visible = |k: &str| !k.starts_with("__runjucks_");
             let keys: Vec<&String> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.keys().filter(|k| visible(k)).collect()
             } else {
@@ -1372,7 +1362,7 @@ fn dump_normalize(v: &Value) -> Value {
                 // JSON.stringify(regexp) is {}, plus any user-defined enumerable properties.
                 let mut m = serde_json::Map::new();
                 for (k, val) in o {
-                    if !k.starts_with("__runjucks_") && k != "pattern" && k != "flags" && !is_undefined_value(val) {
+                    if !k.starts_with("__runjucks_") && !is_undefined_value(val) {
                         m.insert(k.clone(), dump_normalize(val));
                     }
                 }
@@ -1384,7 +1374,7 @@ fn dump_normalize(v: &Value) -> Value {
             }
             if crate::value::date_display(v).is_some() {
                 // JSON.stringify(date) is the ISO string, or null for an Invalid Date.
-                return match v.get("iso").and_then(|x| x.as_str()) {
+                return match v.get(crate::value::RJ_DATE_ISO).and_then(|x| x.as_str()) {
                     Some(iso) => Value::String(iso.to_string()),
                     None => Value::Null,
                 };

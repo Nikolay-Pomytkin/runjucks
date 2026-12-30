@@ -312,8 +312,8 @@ pub(crate) fn literal_value(
     compiled(pattern, flags)?;
     let mut v = json!({
         crate::value::RJ_REGEXP: true,
-        "pattern": pattern,
-        "flags": canonical_flags(flags),
+        crate::value::RJ_REGEXP_PATTERN: pattern,
+        crate::value::RJ_REGEXP_FLAGS: canonical_flags(flags),
     });
     if flags.contains('g') || flags.contains('y') {
         let id = state.regex_last_indices.len();
@@ -354,7 +354,10 @@ pub(crate) fn property(state: &RenderState<'_>, v: &Value, attr: &str) -> Option
     Some(match attr {
         "lastIndex" => json!(take_index(state, v)),
         "source" => Value::String(source(&pattern)),
-        "flags" => Value::String(canonical_flags(&flags)),
+        "flags" => v
+            .get("flags")
+            .cloned()
+            .unwrap_or_else(|| Value::String(canonical_flags(&flags))),
         "global" => Value::Bool(flags.contains('g')),
         "ignoreCase" => Value::Bool(flags.contains('i')),
         "multiline" => Value::Bool(flags.contains('m')),
@@ -363,7 +366,11 @@ pub(crate) fn property(state: &RenderState<'_>, v: &Value, attr: &str) -> Option
         "unicode" => Value::Bool(flags.contains('u')),
         "hasIndices" => Value::Bool(flags.contains('d')),
         "unicodeSets" => Value::Bool(flags.contains('v')),
-        "__runjucks_regexp" | "pattern" => crate::value::undefined_value(),
+        "pattern" => v
+            .get("pattern")
+            .cloned()
+            .unwrap_or_else(crate::value::undefined_value),
+        "__runjucks_regexp" => crate::value::undefined_value(),
         _ => v
             .get(attr)
             .cloned()

@@ -412,7 +412,7 @@ impl Converter {
                 let iso = unsafe { call_string_method(env, obj, "toISOString") };
                 let mut m = Map::new();
                 m.insert(RJ_DATE.to_string(), Value::String(display));
-                m.insert("iso".to_string(), iso.map(Value::String).unwrap_or(Value::Null));
+                m.insert(runjucks_core::value::RJ_DATE_ISO.to_string(), iso.map(Value::String).unwrap_or(Value::Null));
                 Some(Value::Object(m))
             }
             "[object RegExp]" => {
@@ -439,8 +439,8 @@ impl Converter {
                     .unwrap_or_default();
                 let mut m = Map::new();
                 m.insert(RJ_REGEXP.to_string(), Value::Bool(true));
-                m.insert("pattern".to_string(), Value::String(source));
-                m.insert("flags".to_string(), Value::String(flags));
+                m.insert(runjucks_core::value::RJ_REGEXP_PATTERN.to_string(), Value::String(source));
+                m.insert(runjucks_core::value::RJ_REGEXP_FLAGS.to_string(), Value::String(flags));
                 Some(Value::Object(m))
             }
             "[object String]" | "[object Number]" | "[object Boolean]" => {
@@ -689,7 +689,7 @@ impl Converter {
             let mut m = Map::new();
             m.insert(RJ_DATE.to_string(), Value::String(display));
             m.insert(
-                "iso".to_string(),
+                runjucks_core::value::RJ_DATE_ISO.to_string(),
                 iso.map(Value::String).unwrap_or(Value::Null),
             );
             return Ok(Some(Value::Object(m)));
@@ -707,8 +707,8 @@ impl Converter {
             let flags = read("flags");
             let mut m = Map::new();
             m.insert(RJ_REGEXP.to_string(), Value::Bool(true));
-            m.insert("pattern".to_string(), Value::String(source));
-            m.insert("flags".to_string(), Value::String(flags));
+            m.insert(runjucks_core::value::RJ_REGEXP_PATTERN.to_string(), Value::String(source));
+            m.insert(runjucks_core::value::RJ_REGEXP_FLAGS.to_string(), Value::String(flags));
             return Ok(Some(Value::Object(m)));
         }
 

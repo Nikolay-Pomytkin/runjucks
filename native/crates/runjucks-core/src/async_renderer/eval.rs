@@ -1102,7 +1102,7 @@ async fn eval_to_value_inner(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(undefined_value());
                     }
-                    if let Value::Array(a) = base_val.as_ref() {
+                    if let Value::Array(a) = crate::value::unwrap_json_array(base_val.as_ref()) {
                         return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
                     }
                     return Ok(Value::Null);
@@ -1111,7 +1111,7 @@ async fn eval_to_value_inner(
                 if is_undefined_value(&b) || b.is_null() {
                     return Ok(undefined_value());
                 }
-                let Value::Array(a) = &b else {
+                let Value::Array(a) = crate::value::unwrap_json_array(&b) else {
                     return Ok(Value::Null);
                 };
                 Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))

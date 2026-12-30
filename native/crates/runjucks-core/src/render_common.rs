@@ -387,8 +387,6 @@ fn marker_iterable(v: Value) -> Iterable {
         .encode_utf16()
         .map(|u| Value::String(String::from_utf16_lossy(&[u])))
         .collect();
-    let is_date = crate::value::date_display(&v).is_some();
-    let is_regexp = crate::value::is_regexp_value(&v);
     let Value::Object(o) = v else {
         return Iterable::Rows(chars);
     };
@@ -396,14 +394,6 @@ fn marker_iterable(v: Value) -> Iterable {
         .into_iter()
         .filter(|(k, _)| {
             if k.starts_with("__runjucks_") {
-                return false;
-            }
-            // Hide only fields that belong to this marker type. The same names can be
-            // ordinary user-defined properties on a different exotic object.
-            if is_date && k == "iso" {
-                return false;
-            }
-            if is_regexp && (k == "pattern" || k == "flags") {
                 return false;
             }
             true
@@ -1141,7 +1131,7 @@ fn date_timestamp(v: &Value) -> f64 {
         let days = era * 146097 + doe - 719468;
         Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis)
     }
-    v.get("iso")
+    v.get(crate::value::RJ_DATE_ISO)
         .and_then(Value::as_str)
         .and_then(parse)
         .map_or(f64::NAN, |n| n as f64)

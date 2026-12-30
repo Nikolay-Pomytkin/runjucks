@@ -36,14 +36,14 @@ fn safe_string_marker_exposes_val_and_length() {
 #[test]
 fn date_marker_displays_tostring_and_dumps_iso() {
     use runjucks_core::value::{date_display, date_dump_json};
-    let d = json!({ "__runjucks_date": "Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)", "iso": "1970-01-01T00:00:00.000Z" });
+    let d = json!({ "__runjucks_date": "Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)", "__runjucks_date_iso": "1970-01-01T00:00:00.000Z" });
     assert_eq!(
         date_display(&d),
         Some("Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)")
     );
     assert_eq!(value_to_string(&d), "Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)");
     assert_eq!(date_dump_json(&d).as_deref(), Some("\"1970-01-01T00:00:00.000Z\""));
-    let invalid = json!({ "__runjucks_date": "Invalid Date", "iso": null });
+    let invalid = json!({ "__runjucks_date": "Invalid Date", "__runjucks_date_iso": null });
     assert_eq!(value_to_string(&invalid), "Invalid Date");
     assert_eq!(date_dump_json(&invalid).as_deref(), Some("null"));
     // Ordinary objects are not dates.

@@ -60,6 +60,11 @@ pub fn mark_boxed(inner: Value) -> Value {
 /// Internal marker for a JS Date passed in the render context.
 /// Shape: { "__runjucks_date": Date.prototype.toString(), "iso": toISOString() | null }.
 pub const RJ_DATE: &str = "__runjucks_date";
+/// Internal ISO timestamp of a Date marker (kept apart from a user iso property).
+pub const RJ_DATE_ISO: &str = "__runjucks_date_iso";
+/// Internal source/flags of a RegExp marker (kept apart from user pattern/flags).
+pub const RJ_REGEXP_PATTERN: &str = "__runjucks_regexp_pattern";
+pub const RJ_REGEXP_FLAGS: &str = "__runjucks_regexp_flags";
 
 /// Display string (Date.prototype.toString()) if `v` is a Date marker.
 pub fn date_display(v: &Value) -> Option<&str> {
@@ -77,7 +82,7 @@ pub fn date_dump_json(v: &Value) -> Option<String> {
     if !o.get(RJ_DATE).is_some_and(|x| x.is_string()) {
         return None;
     }
-    Some(match o.get("iso").and_then(|x| x.as_str()) {
+    Some(match o.get(RJ_DATE_ISO).and_then(|x| x.as_str()) {
         Some(iso) => serde_json::to_string(iso).unwrap_or_else(|_| "null".to_string()),
         None => "null".to_string(),
     })
@@ -125,8 +130,8 @@ pub fn regexp_pattern_flags(v: &Value) -> Option<(String, String)> {
     if o.get(RJ_REGEXP).and_then(|x| x.as_bool()) != Some(true) {
         return None;
     }
-    let p = o.get("pattern").and_then(|x| x.as_str())?;
-    let f = o.get("flags").and_then(|x| x.as_str()).unwrap_or("");
+    let p = o.get(RJ_REGEXP_PATTERN).and_then(|x| x.as_str())?;
+    let f = o.get(RJ_REGEXP_FLAGS).and_then(|x| x.as_str()).unwrap_or("");
     Some((p.to_string(), f.to_string()))
 }
 

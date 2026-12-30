@@ -1258,3 +1258,49 @@ test('dump keeps nested toJSON hooks inside a toJSON replacement', async () => {
     assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
   }
 })
+
+test('user properties named like exotic marker fields are preserved', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    ['{{ x.pattern }}|{{ x | dump }}', () => Object.assign(/a/, { pattern: 'user' })],
+    ['{% for k,v in x %}[{{ k }}:{{ v }}]{% endfor %}', () => Object.assign(/a/, { pattern: 'user' })],
+    [
+      '{{ x.pattern }}|{{ x.flags }}|{{ x.source }}|{{ x | dump }}',
+      () => Object.defineProperty(Object.assign(/a/g, { pattern: 'user' }), 'flags', { value: 'zz', enumerable: true }),
+    ],
+    ['{{ x.flags }}|{{ x.source }}', () => /a/g],
+    ['{{ r/b/i.flags }}|{{ r/b/i.pattern }}', () => ({})],
+    ['{{ x.iso }}|{{ x | dump }}|{% for k,v in x %}[{{ k }}:{{ v }}]{% endfor %}', () => Object.assign(new Date(0), { iso: 'user' })],
+    ['{{ x | dump }}', () => new Date(0)],
+    ['{{ isRe(x) }}|{{ x.pattern }}', () => Object.assign(/a/g, { pattern: 'user' })],
+  ]
+  for (const e of [actual, expected]) e.addGlobal('isRe', (x) => x instanceof RegExp)
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})
+
+test('slices unwrap arrays that define toJSON', async () => {
+  const actual = rjEnv(false)
+  const plain = () => [1, 2, 3]
+  const wrapped = () => Object.assign([1, 2, 3], { toJSON() { return this.slice() } })
+  for (const t of [
+    '{{ x[1:] | dump }}',
+    '{{ x[:2] | dump }}',
+    '{{ x[::-1] | dump }}',
+    '{{ x[1:2] | dump }}',
+    '{% set y = x[1:] %}{{ y | dump }}',
+    '{{ x.y[:2] | dump }}',
+  ]) {
+    const p = t.includes('.y') ? { x: { y: plain() } } : { x: plain() }
+    const w = t.includes('.y') ? { x: { y: wrapped() } } : { x: wrapped() }
+    const w2 = t.includes('.y') ? { x: { y: wrapped() } } : { x: wrapped() }
+    const want = actual.renderString(t, p)
+    assert.notEqual(want, 'null', t)
+    assert.equal(actual.renderString(t, w), want, t)
+    assert.equal(await actual.renderStringAsync(t, w2), want, t + ' (async)')
+  }
+})

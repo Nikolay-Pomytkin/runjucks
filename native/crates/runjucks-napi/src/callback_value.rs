@@ -58,8 +58,8 @@ const FACTORY: &str = r#"
       return copy(new SafeString(v.__runjucks_safe), v, ['__runjucks_safe']);
     }
     if (has(v, '__runjucks_date') && typeof v.__runjucks_date === 'string') {
-      const d = new Date(typeof v.iso === 'string' ? v.iso : NaN);
-      return copy(d, v, ['__runjucks_date', 'iso']);
+      const d = new Date(typeof v.__runjucks_date_iso === 'string' ? v.__runjucks_date_iso : NaN);
+      return copy(d, v, ['__runjucks_date', '__runjucks_date_iso']);
     }
     if (has(v, '__runjucks_boxed')) {
       const inner = restore(v.__runjucks_boxed);
@@ -72,9 +72,9 @@ const FACTORY: &str = r#"
       }
       return copy(boxed, v, ['__runjucks_boxed']);
     }
-    if (has(v, '__runjucks_regexp') && v.__runjucks_regexp === true && typeof v.pattern === 'string') {
-      const re = new RegExp(v.pattern, typeof v.flags === 'string' ? v.flags : '');
-      return copy(re, v, ['__runjucks_regexp', 'pattern', 'flags']);
+    if (has(v, '__runjucks_regexp') && v.__runjucks_regexp === true && typeof v.__runjucks_regexp_pattern === 'string') {
+      const re = new RegExp(v.__runjucks_regexp_pattern, typeof v.__runjucks_regexp_flags === 'string' ? v.__runjucks_regexp_flags : '');
+      return copy(re, v, ['__runjucks_regexp', '__runjucks_regexp_pattern', '__runjucks_regexp_flags']);
     }
     for (const k of Object.keys(v)) {
       if (k === '__runjucks_tojson_ref' || k === '__runjucks_tojson' || k === '__runjucks_tojson_undefined' || k === '__runjucks_tojson_error') {
