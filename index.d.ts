@@ -95,7 +95,7 @@ export declare class Template {
 }
 export type JsTemplate = Template
 
-/** Internal support for the process-wide install-jinja-compat switch. */
+/** Internal support for the per-thread install-jinja-compat switch. */
 export declare function __setJinjaCompat(enabled: boolean): void
 
 /** `compile(src, env?, path?, eagerCompile?)` — Nunjucks-compatible factory for [`Template`]. */

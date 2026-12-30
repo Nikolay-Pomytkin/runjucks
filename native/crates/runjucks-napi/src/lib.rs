@@ -2286,7 +2286,7 @@ pub fn reset() {
     *global_env_mutex().lock().unwrap() = None;
 }
 
-/// Internal support for the process-wide install-jinja-compat switch.
+/// Internal support for the per-thread install-jinja-compat switch.
 #[napi(js_name = "__setJinjaCompat")]
 pub fn set_jinja_compat(enabled: bool) {
     runjucks_core::globals::set_jinja_compat(enabled);

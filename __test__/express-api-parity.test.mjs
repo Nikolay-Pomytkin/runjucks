@@ -906,3 +906,36 @@ test('Jinja compatibility installations are independent across worker threads', 
   }
   assert.equal(env.renderString('{{ True }}', {}), '')
 })
+
+test('Jinja compatibility constants are recognized by defined tests', async () => {
+  const source =
+    '{{ True is defined }}|{{ False is defined }}|{{ None is defined }}|' +
+    '{{ True is not defined }}|{{ False is undefined }}|{{ missing is defined }}'
+  const env = new runjucks.Environment()
+  const reference = new nunjucks.Environment(null, { autoescape: true })
+  const before = 'false|false|false|true|true|false'
+  assert.equal(env.renderString(source, {}), before)
+
+  const uninstall = installJinjaCompat()
+  const restore = nunjucks.installJinjaCompat()
+  try {
+    for (const context of [{}, { True: null, False: false, None: 0 }, { True: undefined }]) {
+      const expected = reference.renderString(source, context)
+      assert.equal(env.renderString(source, context), expected)
+      assert.equal(await env.renderStringAsync(source, context), expected)
+    }
+    const conditional = '{% if None is defined %}yes{% else %}no{% endif %}'
+    assert.equal(env.renderString(conditional, {}), reference.renderString(conditional, {}))
+    env.configure({ throwOnUndefined: true })
+    assert.equal(env.renderString(conditional, { True: 1 }), 'yes')
+    assert.equal(await env.renderStringAsync(conditional, {}), 'yes')
+  } finally {
+    uninstall()
+    if (typeof restore === 'function') restore()
+  }
+  assert.equal(env.renderString('{{ True is defined }}|{{ None is defined }}', {}), 'false|false')
+  assert.equal(
+    await env.renderStringAsync('{{ True is defined }}|{{ None is defined }}', {}),
+    'false|false',
+  )
+})

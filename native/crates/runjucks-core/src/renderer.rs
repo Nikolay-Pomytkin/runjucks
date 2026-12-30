@@ -3287,7 +3287,10 @@ fn eval_to_value(
                 })?;
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
-                        return Ok(Value::Bool(stack.defined(n)));
+                        let defined = stack.defined(n)
+                            || (!env.globals.contains_key(n)
+                                && crate::globals::jinja_compat_value(n).is_some());
+                        return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
