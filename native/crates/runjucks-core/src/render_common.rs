@@ -71,9 +71,10 @@ fn comparison_utf16(v: &Value) -> Vec<u16> {
 
 fn surrogate_strict_eq(left: &Value, right: &Value) -> bool {
     let primitive = |v: &Value| {
-        v.is_string()
-            || crate::value::surrogate_unit_of(v).is_some()
-            || crate::value::encoded_output_of(v).is_some()
+        !crate::value::is_marked_safe(v)
+            && (v.is_string()
+                || crate::value::surrogate_unit_of(v).is_some()
+                || crate::value::encoded_output_of(v).is_some())
     };
     if primitive(left) || primitive(right) {
         return primitive(left)

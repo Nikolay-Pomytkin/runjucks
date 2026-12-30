@@ -614,3 +614,23 @@ test('string loops isolate else bodies and register caller-visible loop variable
     }
   }
 })
+
+test('strict equality distinguishes surrogate strings from SafeString objects', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const [left, right] of [
+    ['c', 'c|safe'],
+    ['c|safe', 'c'],
+    ['captured', 'captured|safe'],
+    ['captured|safe', 'c'],
+    ['captured', 'c'],
+    ["'plain'|safe", 'c'],
+  ]) {
+    const t = "{% for c in 'a😀' %}{% set captured %}{{ c }}{% endset %}" +
+      "{{ " + left + " === (" + right + ") }}|{{ " + left + " !== (" + right + ") }}|" +
+      "{{ " + left + " == (" + right + ") }};{% endfor %}"
+    await both(rj, t, {}, nj.renderString(t, {}))
+  }
+  const same = "{% for c in '😀' %}{% set safeC = c|safe %}{{ safeC === safeC }}|{% endfor %}"
+  await both(rj, same, {}, 'true|true|')
+})
