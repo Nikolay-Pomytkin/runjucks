@@ -621,6 +621,22 @@ pub(crate) fn is_string(v: &Value) -> bool {
     v.is_string() || matches!(payload(v), Some((_, false)))
 }
 
+/// Convert a value to its JavaScript string as exact UTF-16 units.
+pub(crate) fn value_units(v: &Value) -> Vec<u16> {
+    if contains(v) {
+        decode(&encoded_string(v))
+    } else {
+        crate::value::js_to_string(v).encode_utf16().collect()
+    }
+}
+
+pub(crate) fn value_from_units(units: Vec<u16>) -> Value {
+    match String::from_utf16(&units) {
+        Ok(s) => Value::String(s),
+        Err(_) => from_host_units(&units, false).unwrap_or(Value::Null),
+    }
+}
+
 /// Preserve unpaired UTF-16 units returned by a JavaScript callback.
 #[doc(hidden)]
 pub fn from_host_units(units: &[u16], safe: bool) -> Option<Value> {

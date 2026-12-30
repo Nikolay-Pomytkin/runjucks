@@ -279,3 +279,94 @@ describe('empty loop bodies and autoescaped filter fast paths', () => {
     }
   }
 });
+
+// Nunjucks fails when an async loop is placed directly inside a synchronous for loop,
+// including for ordinary strings. Positive async iteration cases invoke a macro instead.
+describe('surrogate strings in regular expressions and async loops', () => {
+  const cases = [
+  "{% for c in s %}{{ c|replace(r/./g,'X') }}{% endfor %}",
+  "{% for c in s %}{{ c|replace(r/Z/g,'X') }}{% endfor %}",
+  "{% for c in s %}{{ c|replace(r/Z/,'X')|dump|safe }}{% endfor %}",
+  "{% for c in s %}{{ c|replace(r/(.)/, '$&$1$1') }}{% endfor %}",
+  "{% for c in s %}{{ (c ~ 'a' ~ c)|replace(r/a/, '$`:$\\'') }}{% endfor %}",
+  "{% for c in s %}{{ (c ~ 'a')|replace(r/(?<n>a)/, '[$<n>]') }}{% endfor %}",
+  "{% for c in s %}{{ (c ~ '\ue000\ue800')|replace(r/\ue000/, '[') }}{% endfor %}",
+  "{% for c in s %}{{ (c ~ '\ue000\ue800')|replace(r/Z/, '[') }}{% endfor %}",
+  "{% for c in s %}{{ c|safe|replace(r/./, c) }}{% endfor %}",
+  "{% for c in s %}{{ '<>'|replace(r/./g,c) }}{% endfor %}",
+  "{% for c in s %}{{ '<>'|replace(r/<>/, [c, 'z', none]) }}{% endfor %}",
+  "{% for c in s %}{{ c|replace(r/(?:)/g, '-')|dump|safe }}{% endfor %}",
+  "{% for c in s %}{{ (c ~ c)|replace(r/./u, 'Y') }}{% endfor %}",
+  "{% for c in s %}{{ r/[\\uD800-\\uDFFF]/.test(c) }}{% endfor %}",
+  "{% for c in s %}{{ r/\\uFFFD/.test(c) }}{% endfor %}",
+  "{% for c in s %}{{ r/[\\uD800-\\uDFFF]/u.test(c) }}{% endfor %}",
+  "{% for c in s %}{{ c|replace(r/\\uFFFD/g,'wrong') }}{% endfor %}",
+  "{% for c in s %}{{ c|replace(r/./y,c ~ '!')|replace(r/./g,'Q') }}{% endfor %}",
+  "{{ '\ud83d\ude00'|replace(r/\\uDE00/,'') }}",
+  "{{ '\ud83d\ude00'|replace(r/\\uD83D/,'X') }}",
+  "{{ '\ud83d\ude00'|replace(r/(?:)/g,'-') }}",
+  "{{ '\ud83d\ude00'|replace(r/(?:)/gu,'-') }}",
+  "{% set h = s|first %}{% set l = s|last %}{{ (h ~ 'a' ~ l)|replace(r/a/,'') }}",
+  "{{ s|replace(r/./g, 'X') }}{{ p|replace(r/a/,'b') }}",
+  "{% for c in s %}{% asyncEach q in c %}[{{q|dump|safe}}]{% endeach %};{% endfor %}",
+  "{% for c in s %}{% asyncEach q in c %}[{{q|dump|safe}}]{% else %}E{% endeach %};{% endfor %}",
+  "{% macro m(c) %}{% asyncEach q in c %}[{{q|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncEach q in (c ~ c) %}[{{q|dump|safe}}]{% endeach %};{% endfor %}",
+  "{% for c in s %}{% asyncEach q in (c ~ c) %}[{{q|dump|safe}}]{% else %}E{% endeach %};{% endfor %}",
+  "{% macro m(c) %}{% asyncEach q in (c ~ c) %}[{{q|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncEach q in (c ~ '\ue000') %}[{{q|dump|safe}}]{% endeach %};{% endfor %}",
+  "{% for c in s %}{% asyncEach q in (c ~ '\ue000') %}[{{q|dump|safe}}]{% else %}E{% endeach %};{% endfor %}",
+  "{% macro m(c) %}{% asyncEach q in (c ~ '\ue000') %}[{{q|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v in c %}[{{k|dump|safe}},{{v|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncEach k,v,w in c %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endeach %};{% endfor %}",
+  "{% for c in s %}{% asyncEach k,v,w in c %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% else %}E{% endeach %};{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v,w in c %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncEach k,v,w in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endeach %};{% endfor %}",
+  "{% for c in s %}{% asyncEach k,v,w in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% else %}E{% endeach %};{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v,w in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncEach k,v,w in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endeach %};{% endfor %}",
+  "{% for c in s %}{% asyncEach k,v,w in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% else %}E{% endeach %};{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v,w in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncEach k,v in c|safe %}[{{k}},{{v}}]{% endeach %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncAll q in c %}[{{q|dump|safe}}]{% endall %};{% endfor %}",
+  "{% for c in s %}{% asyncAll q in c %}[{{q|dump|safe}}]{% else %}E{% endall %};{% endfor %}",
+  "{% macro m(c) %}{% asyncAll q in c %}[{{q|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncAll q in (c ~ c) %}[{{q|dump|safe}}]{% endall %};{% endfor %}",
+  "{% for c in s %}{% asyncAll q in (c ~ c) %}[{{q|dump|safe}}]{% else %}E{% endall %};{% endfor %}",
+  "{% macro m(c) %}{% asyncAll q in (c ~ c) %}[{{q|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncAll q in (c ~ '\ue000') %}[{{q|dump|safe}}]{% endall %};{% endfor %}",
+  "{% for c in s %}{% asyncAll q in (c ~ '\ue000') %}[{{q|dump|safe}}]{% else %}E{% endall %};{% endfor %}",
+  "{% macro m(c) %}{% asyncAll q in (c ~ '\ue000') %}[{{q|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v in c %}[{{k|dump|safe}},{{v|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncAll k,v,w in c %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endall %};{% endfor %}",
+  "{% for c in s %}{% asyncAll k,v,w in c %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% else %}E{% endall %};{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v,w in c %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncAll k,v,w in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endall %};{% endfor %}",
+  "{% for c in s %}{% asyncAll k,v,w in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% else %}E{% endall %};{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v,w in (c ~ c) %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% for c in s %}{% asyncAll k,v,w in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endall %};{% endfor %}",
+  "{% for c in s %}{% asyncAll k,v,w in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% else %}E{% endall %};{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v,w in (c ~ '\ue000') %}[{{k|dump|safe}},{{v|dump|safe}},{{w|dump|safe}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{% macro m(c) %}{% asyncAll k,v in c|safe %}[{{k}},{{v}}]{% endall %};{% endmacro %}{% for c in s %}{{m(c)}}{% endfor %}",
+  "{{ s|first }}|{{ s|last }}|{{ s[0] }}|{{ s[1] }}",
+  "{% set h = s|first %}{% set l = s|last %}{{ (h ~ 'a' ~ l)|replace(r/a/,'') }}",
+  "{{ ('a' ~ s)|reverse|dump|safe }}{{ (s ~ p)|reverse|length }}",
+];
+  for (const autoescape of [true, false]) {
+    const nj = new nunjucks.Environment(null, { autoescape });
+    const rj = new Environment(null, { autoescape });
+    for (const src of cases) {
+      it(JSON.stringify(src) + ' (autoescape: ' + autoescape + ')', async () => {
+        const context = { s: '😀', p: 'a' };
+        assert.deepEqual(await outcome(() => rj.renderString(src, structuredClone(context))),
+          await outcome(() => nj.renderString(src, structuredClone(context))), 'sync output');
+        assert.deepEqual(await outcome(() => rj.renderStringAsync(src, structuredClone(context))),
+          await outcome(() => njAsync(nj, src, context)), 'async output');
+      });
+    }
+  }
+});

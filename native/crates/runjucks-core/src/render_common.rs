@@ -1327,13 +1327,7 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
             }
             canonical_index(&k)
                 .and_then(|i| s.encode_utf16().nth(i))
-                .map(|u| {
-                    Value::String(
-                        char::from_u32(u32::from(u))
-                            .map(String::from)
-                            .unwrap_or_else(|| String::from_utf16_lossy(&[u])),
-                    )
-                })
+                .map(crate::utf16::unit_value)
                 .unwrap_or_else(undefined_value)
         }
         Value::Object(o) => {
@@ -1673,9 +1667,12 @@ pub fn plan_async_loop(v: Value, vars: &crate::ast::ForVars, has_else: bool) -> 
         }
         return Ok(LoopSource::Rows { items, raw_len: None });
     }
-    if let Value::String(text) = &v {
+    if matches!(v, Value::String(_)) || matches!(crate::utf16::payload(&v), Some((_, false))) {
+        let units = match &v {
+            Value::String(text) => utf16_units(text),
+            _ => crate::utf16::iteration_units(&v).unwrap_or_default(),
+        };
         if names_len == 2 {
-            let units = utf16_units(text);
             if units.is_empty() {
                 return Ok(LoopSource::Empty { run_else: true, stale_len: false });
             }
@@ -1686,7 +1683,7 @@ pub fn plan_async_loop(v: Value, vars: &crate::ast::ForVars, has_else: bool) -> 
                 .collect();
             return Ok(LoopSource::Pairs { pairs, run_else_after: false });
         }
-        if !text.is_empty() {
+        if !units.is_empty() {
             return Ok(LoopSource::Error);
         }
         return Ok(LoopSource::Empty { run_else: true, stale_len: false });

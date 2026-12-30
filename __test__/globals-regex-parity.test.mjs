@@ -295,20 +295,7 @@ test('regex parity: empty matches, sticky replacement, and ignored count', () =>
   ]) {
     for (const input of ['', 'aa', 'baa', '😀a']) {
       const template = '{{ input | replace(r/' + pattern + '/' + flags + ', "_") }}'
-      const expected = render(nunjucks, template, { input })
-      if ('output' in expected && expected.output && /[\uD800-\uDFFF]/.test(
-        expected.output.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')
-      )) {
-        // Rust strings cannot contain the unpaired UTF-16 surrogates JavaScript returns.
-        // Keep UTF-16 match positions and represent those halves with U+FFFD.
-        const normalized = expected.output.replace(
-          /[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g,
-          unit => unit.length === 2 ? unit : '\uFFFD',
-        )
-        assert.deepEqual(render(runjucks, template, { input }), { output: normalized }, template)
-      } else {
-        check(template, { input })
-      }
+      check(template, { input })
     }
   }
   for (const count of [0, 1, 2, -1]) {

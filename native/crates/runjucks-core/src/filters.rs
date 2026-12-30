@@ -443,7 +443,7 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
 /// JS string indexing is UTF-16 code units.
 fn utf16_units(s: &str) -> Vec<Value> {
     s.encode_utf16()
-        .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+        .map(crate::utf16::unit_value)
         .collect()
 }
 
@@ -496,7 +496,7 @@ fn filter_reverse(input: &Value) -> Value {
         Value::String(s) => {
             let mut units: Vec<u16> = s.encode_utf16().collect();
             units.reverse();
-            Value::String(String::from_utf16_lossy(&units))
+            crate::utf16::value_from_units(units)
         }
         Value::Array(a) => {
             let mut v = a.clone();
@@ -1946,6 +1946,12 @@ pub fn apply_builtin(
         if let Some(f) = env.custom_filters.get(name) {
             let args: Vec<Value> = args.iter().map(|a| crate::utf16::host_value(a).into_owned()).collect();
             return f(&crate::utf16::host_value(input), &args);
+        }
+        // Regular expressions operate directly on JavaScript UTF-16 code units.
+        if name == "replace" {
+            if let Some(result) = crate::js_regex::replace_value(None, input, args) {
+                return result;
+            }
         }
         if name == "dump" {
             return Ok(filter_dump(input, args));
