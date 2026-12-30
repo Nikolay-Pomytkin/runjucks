@@ -278,8 +278,27 @@ pub fn dump_surrogate_unit(v: &Value) -> Value {
     Value::String(format!("\"\\u{:04x}\"", unit))
 }
 
-/// UTF-16 unit at idx of an encoded capture, as a loop-style unit value.
-pub fn encoded_index(v: &Value, idx: usize) -> Option<Value> {
+/// Decode internal string representations before passing a value to a custom callback,
+/// preserving the structure of arrays and ordinary objects.
+pub fn decode_custom_filter_value(v: Value) -> Value {
+    if encoded_output_of(&v).is_some() || surrogate_unit_of(&v).is_some() {
+        if let Some(decoded) = decoded_surrogate_string(&v) {
+            return Value::String(decoded);
+        }
+    }
+    match v {
+        Value::Array(items) => Value::Array(items.into_iter().map(decode_custom_filter_value).collect()),
+        Value::Object(obj) => Value::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, decode_custom_filter_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// UTF-16 units represented by an encoded capture, preserving lone surrogate units.
+pub fn encoded_units(v: &Value) -> Option<Vec<Value>> {
     let enc = encoded_output_of(v)?;
     let chars: Vec<char> = enc.chars().collect();
     let mut units: Vec<u16> = Vec::with_capacity(chars.len());
@@ -304,7 +323,12 @@ pub fn encoded_index(v: &Value, idx: usize) -> Option<Value> {
         units.extend_from_slice(chars[i].encode_utf16(&mut buf));
         i += 1;
     }
-    units.get(idx).copied().map(utf16_unit_value)
+    Some(units.into_iter().map(utf16_unit_value).collect())
+}
+
+/// UTF-16 unit at idx of an encoded capture, as a loop-style unit value.
+pub fn encoded_index(v: &Value, idx: usize) -> Option<Value> {
+    encoded_units(v)?.into_iter().nth(idx)
 }
 
 /// Comparison/string form of an encoded capture or surrogate unit, as UTF-16 units mapped to

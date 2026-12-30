@@ -960,6 +960,12 @@ async fn eval_to_value_inner(
                     }
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
+                // Custom callbacks receive decoded strings, never the internal output encoding.
+                let input_v = crate::value::decode_custom_filter_value(input_v);
+                let arg_vals: Vec<_> = arg_vals
+                    .into_iter()
+                    .map(crate::value::decode_custom_filter_value)
+                    .collect();
                 return af(&input_v, &arg_vals).await;
             }
             let input_v = eval_to_value_async(env, state, input, stack).await?;

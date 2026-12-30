@@ -239,6 +239,9 @@ pub enum Iterable {
 /// Converts a `Value` to an `Iterable`.
 /// UTF-16 code units of a string (or marked-safe string), as Nunjucks iterates strings.
 fn string_units_for_loop(v: &Value) -> Option<Vec<Value>> {
+    if let Some(units) = crate::value::encoded_units(v) {
+        return Some(units);
+    }
     let s: String = match v {
         Value::String(s) => s.clone(),
         Value::Object(_) if crate::value::is_marked_safe(v) => crate::value::js_to_string(v),

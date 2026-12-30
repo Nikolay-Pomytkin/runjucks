@@ -2396,7 +2396,8 @@ fn render_for_into_inner(
         }
         Err(arc_v)
             if matches!(arc_v.as_ref(), Value::String(_))
-                || crate::value::is_marked_safe(arc_v.as_ref()) =>
+                || crate::value::is_marked_safe(arc_v.as_ref())
+                || crate::value::encoded_output_of(arc_v.as_ref()).is_some() =>
         {
             let it = crate::render_common::iterable_from_value_for(
                 arc_v.as_ref().clone(),
@@ -3234,19 +3235,7 @@ pub(crate) fn execute_import_module(
     let mut root = module_stack.flatten();
     let module_id = state.macro_modules.len();
     state.macro_modules.push(Arc::new(Map::new()));
-    let keys: Vec<String> = root.keys().cloned().collect();
-    for key in keys {
-        if let Some(v) = root.get(&key).cloned() {
-            if let Some(id) = parse_macro_id(&v) {
-                if let Some(inst) = state.macro_instances.get(id).cloned() {
-                    if inst.module.is_none() {
-                        let handle = state.store_macro(inst.def, Some(module_id));
-                        root.insert(key, handle);
-                    }
-                }
-            }
-        }
-    }
+    bind_module_macros(state, &mut root, module_id);
     state.macro_modules[module_id] = Arc::new(root.clone());
     let mut out = HashMap::new();
     for name in exports {
@@ -3257,6 +3246,49 @@ pub(crate) fn execute_import_module(
     Ok(out)
 }
 
+
+/// Bind macros stored in a module's root, including those inside arrays and objects,
+/// to the module that defines them. Macros already bound to another module keep that binding.
+pub(crate) fn bind_module_macros(state: &mut RenderState<'_>, root: &mut Map<String, Value>, module_id: usize) {
+    fn bind(
+        state: &mut RenderState<'_>,
+        v: &mut Value,
+        module_id: usize,
+        rebound: &mut HashMap<usize, Value>,
+    ) {
+        if let Some(id) = parse_macro_id(v) {
+            if let Some(handle) = rebound.get(&id) {
+                *v = handle.clone();
+            } else if let Some(inst) = state.macro_instances.get(id) {
+                if inst.module.is_none() {
+                    let def = Arc::clone(&inst.def);
+                    let handle = state.store_macro(def, Some(module_id));
+                    rebound.insert(id, handle.clone());
+                    *v = handle;
+                }
+            }
+            return;
+        }
+        match v {
+            Value::Array(items) => {
+                for item in items {
+                    bind(state, item, module_id, rebound);
+                }
+            }
+            Value::Object(obj) => {
+                for item in obj.values_mut() {
+                    bind(state, item, module_id, rebound);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut rebound = HashMap::new();
+    for v in root.values_mut() {
+        bind(state, v, module_id, &mut rebound);
+    }
+}
 
 fn render_macro_instance_evaluated_into(
     env: &Environment,

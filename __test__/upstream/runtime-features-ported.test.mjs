@@ -270,4 +270,73 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
       {},
     )
   })
+  test('macros stored in imported arrays and objects keep their module context', async () => {
+    const map = {
+      'lib.njk': "{% set x='MODULE' %}{% macro read() %}{{ x }}{% endmacro %}{% set fs=[read, {'nested': [read]}] %}{% set obj={'a': read} %}",
+      're.njk': "{% import 'lib.njk' as l %}{% set x='RE' %}{% set fs=[l.read, l.fs[0]] %}",
+      'main.njk': "{% import 'lib.njk' as l %}{% set x='CALLER' %}{{ l.read() }}|{{ l.fs[0]() }}|{{ l.fs[1].nested[0]() }}|{{ l.obj.a() }}",
+      'from.njk': "{% from 'lib.njk' import fs %}{% set x='CALLER' %}{{ fs[0]() }}",
+      're-main.njk': "{% import 're.njk' as r %}{% set x='CALLER' %}{{ r.fs[0]() }}|{{ r.fs[1]() }}",
+    }
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    for (const [name, expected] of [
+      ['main.njk', 'MODULE|MODULE|MODULE|MODULE'],
+      ['from.njk', 'MODULE'],
+      ['re-main.njk', 'MODULE|MODULE'],
+    ]) {
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, 'async ' + name)
+    }
+  })
+
+  test('async custom filters receive decoded captured strings', async () => {
+    const env = new runjucks.Environment()
+    env.configure({ autoescape: false })
+    const inspect = (v) => typeof v + ':' + (typeof v === 'string' ? v : JSON.stringify(v))
+    env.addFilter('typ', inspect)
+    env.addAsyncFilter('atyp', (v, extra) =>
+      inspect(v) + (extra === undefined ? '' : '|' + inspect(extra)))
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const ctx = { icon }
+      for (const prefix of [
+        '{% set x %}{{ icon }}{% endset %}',
+        '{% macro m() %}{{ icon }}{% endmacro %}{% set x = m() %}',
+      ]) {
+        // Ordinary safe macro output keeps its existing safe wrapper; encoded output is decoded.
+        const expected = env.renderString(prefix + '{{ x|typ }}', ctx)
+        if (!prefix.includes('macro') || icon !== 'x') assert.equal(expected, 'string:' + icon)
+        assert.equal(await env.renderStringAsync(prefix + '{{ x|atyp }}', ctx), expected)
+        if (!prefix.includes('macro') || icon !== 'x') {
+          assert.equal(await env.renderStringAsync(prefix + '{{ [x]|atyp(x) }}', ctx),
+            'object:' + JSON.stringify([icon]) + '|string:' + icon)
+        }
+      }
+    }
+    assert.equal(await env.renderStringAsync('{{ [1, 2]|atyp }}', {}), 'object:[1,2]')
+  })
+
+  test('loops iterate decoded characters of encoded strings', async () => {
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const ctx = { icon }
+      await assertSame('{% macro m() %}{{ icon }}{% endmacro %}{% for c in m() %}[{{ c }}]{% endfor %}', ctx)
+      await assertSame('{% set x %}{{ icon }}{% endset %}{% for c in x %}[{{ c }}]{% endfor %}', ctx)
+      await assertSame('{% set x %}{{ icon }}{% endset %}{% for k, c in x %}[{{ k }}:{{ c }}]{% endfor %}', ctx)
+      const env = new runjucks.Environment()
+      for (const prefix of [
+        '{% macro m() %}{{ icon }}😀{% endmacro %}{% set x = [m()] | join %}',
+        '{% set x %}{{ icon }}😀{% endset %}',
+      ]) {
+        for (const t of [
+          prefix + '{% for c in x %}{{ c }}{% endfor %}',
+          prefix + '{% for k, c in x %}{{ c }}{% endfor %}',
+        ]) {
+          assert.equal(env.renderString(t, ctx), icon + '😀', t)
+          assert.equal(await env.renderStringAsync(t, ctx), icon + '😀', 'async ' + t)
+        }
+      }
+    }
+    await assertSame('{{ icon }}{% for k, v in obj %}{{ k }}={{ v }}{% endfor %}',
+      { icon: '\uE000', obj: { a: 1 } })
+  })
 })

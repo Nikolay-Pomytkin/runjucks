@@ -627,19 +627,7 @@ async fn execute_import_module_async(
     let mut root = module_stack.flatten();
     let module_id = state.macro_modules.len();
     state.macro_modules.push(std::sync::Arc::new(serde_json::Map::new()));
-    let keys: Vec<String> = root.keys().cloned().collect();
-    for key in keys {
-        if let Some(v) = root.get(&key).cloned() {
-            if let Some(id) = crate::renderer::parse_macro_id(&v) {
-                if let Some(inst) = state.macro_instances.get(id).cloned() {
-                    if inst.module.is_none() {
-                        let handle = state.store_macro(inst.def, Some(module_id));
-                        root.insert(key, handle);
-                    }
-                }
-            }
-        }
-    }
+    crate::renderer::bind_module_macros(state, &mut root, module_id);
     state.macro_modules[module_id] = std::sync::Arc::new(root.clone());
     let mut out = HashMap::new();
     for name in exports {
