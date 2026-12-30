@@ -310,7 +310,18 @@ function normalizeWorkerContext(value, bridge) {
       } catch {
         threw = true
       }
-      const defaultDate = v instanceof Date && hook === Date.prototype.toJSON
+      let defaultDate = v instanceof Date && hook === Date.prototype.toJSON
+      if (defaultDate) {
+        // Date.prototype.toJSON delegates to overridable conversion methods.
+        try {
+          defaultDate = v.toISOString === Date.prototype.toISOString &&
+            v.valueOf === Date.prototype.valueOf &&
+            v.toString === Date.prototype.toString &&
+            v[Symbol.toPrimitive] === Date.prototype[Symbol.toPrimitive]
+        } catch {
+          defaultDate = false
+        }
+      }
       if (threw || (typeof hook === 'function' && !defaultDate)) {
         const id = bridge.hooks.push(v) - 1
         const d = Object.getOwnPropertyDescriptor(v, 'toJSON')
@@ -327,8 +338,10 @@ function normalizeWorkerContext(value, bridge) {
     }
 
     let out
+    let safePayload
     if (safe) {
-      out = { __rj_worker_safe: v.val }
+      safePayload = v.val
+      out = {}
     } else if (v instanceof Date) {
       out = new Date(v.getTime())
     } else if (Array.isArray(v)) {
@@ -357,6 +370,11 @@ function normalizeWorkerContext(value, bridge) {
         } catch {}
       }
       meta = Object.assign(meta || {}, { boxed })
+    }
+
+    if (safe) {
+      // Keep the safe payload separate from all public properties.
+      meta = Object.assign(meta || {}, { safe: safePayload })
     }
 
     // User-owned keys matching transport markers must remain ordinary data.

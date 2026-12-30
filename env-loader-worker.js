@@ -231,6 +231,11 @@ function reviveWorkerSafeStrings(value, seen) {
         target = new Date(info.date.getTime())
         seen.set(value, target)
         copyProperties(source, target)
+      } else if (workerOwns(info, 'safe')) {
+        const SafeString = api.runtime && api.runtime.SafeString
+        target = new SafeString(info.safe)
+        seen.set(value, target)
+        copyProperties(source, target)
       } else if (info.boxed) {
         const b = info.boxed
         const C = b.type === 'string' ? String : b.type === 'number' ? Number : Boolean

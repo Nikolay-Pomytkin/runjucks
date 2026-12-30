@@ -271,3 +271,40 @@ test('RegExp attribute lookup reads public prefixed properties', async () => {
     ["{{ x.__runjucks_user }}|{{ x['__runjucks_user'] }}|{{ x.normal }}|{{ x.source }}|{{ x.flags }}|{{ x | dump }}", make],
   ])
 })
+
+test('worker rendering preserves customized Date serialization and separate SafeString payloads', async () => {
+  class CustomDate extends Date {
+    toISOString() { return 'custom' }
+  }
+  class PrimitiveDate extends Date {
+    [Symbol.toPrimitive]() { return NaN }
+  }
+  await compare([
+    ['{{ x | dump }}', () => ({ x: new CustomDate(0) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toISOString() { return 'own' } }) })],
+    ['{{ x | dump }}', () => ({ x: new PrimitiveDate(0) })],
+    ['{{ x | dump }}', () => ({ x: new Date(NaN) })],
+    ['{{ x | dump }}', () => ({ x: new Date(0) })],
+    ['{{ x.own }}', () => ({ x: Object.assign(new CustomDate(0), { own: 2 }) })],
+  ])
+  const template = '{{ x }}|{{ x.__rj_worker_safe }}|{{ x.__rj_worker_encoded.kind }}|{{ x | dump }}'
+  const make = (lib) => {
+    const s = new lib.runtime.SafeString('<b>good</b>')
+    return { x: Object.assign(s, {
+      __rj_worker_safe: 'bad',
+      __rj_worker_encoded: { kind: 'public' },
+    }) }
+  }
+  // Compare against the same SafeString implementation used by each library.
+  const expected = new nunjucks.Environment(null, { autoescape: true }).renderString(template, make(nunjucks))
+  const env = new rj.Environment(null, { autoescape: true })
+  assert.equal(env.renderString(template, make(rj)), expected)
+  assert.equal(await env.renderStringAsync(template, make(rj)), expected)
+  env.addFilter('unusedAsyncFilter', (value, cb) => cb(null, value), true)
+  assert.equal(await callback((cb) => env.renderString(template, make(rj), cb)), expected)
+  const worker = new rj.Environment({
+    async: true,
+    getSource(name, cb) { setTimeout(() => cb(null, { src: template, path: name }), 1) },
+  }, { autoescape: true })
+  assert.equal(await callback((cb) => worker.render('main', make(rj), cb)), expected)
+})
