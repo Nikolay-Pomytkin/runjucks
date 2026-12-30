@@ -305,3 +305,66 @@ test('user-defined properties on Date / RegExp / boxed primitives / SafeString s
   d.self = d
   assert.throws(() => e.renderString('x', { d }), /circular/)
 })
+
+test('SafeString iterates its characters like Nunjucks', async () => {
+  for (const autoescape of [true, false]) {
+    const e = rjEnv(autoescape)
+    const n = njEnv(autoescape)
+    for (const tpl of [
+      '{% for a in x %}[{{ a }}]{% else %}empty{% endfor %}',
+      '{% for a, b in x %}[{{ a }}:{{ b }}]{% else %}empty{% endfor %}',
+      '{% set y = x %}{% for a, b in y %}[{{ a }}:{{ b }}]{% else %}empty{% endfor %}',
+      '{% for a, b in x %}[{{ a }}:{{ b }}]{% else %}empty{% endfor %}',
+    ]) {
+      for (const mk of [
+        () => new NjSafe('ab'),
+        () => Object.assign(new NjSafe('ab'), { extra: 1 }),
+        () => new NjSafe(''),
+      ]) {
+        const ctx = { x: mk() }
+        assert.equal(e.renderString(tpl, ctx), n.renderString(tpl, ctx), tpl)
+        assert.equal(await e.renderStringAsync(tpl, ctx), n.renderString(tpl, ctx), `async ${tpl}`)
+      }
+    }
+  }
+})
+
+test('loops keep user properties named iso, pattern, or flags on other exotic objects', async () => {
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  const cases = [
+    () => Object.assign(new Number(5), { iso: 'price' }),
+    () => Object.assign(new Date(0), { pattern: 'p', flags: 'f' }),
+    () => Object.assign(/a/g, { iso: 'when' }),
+    () => Object.assign(new Boolean(true), { iso: 'b', pattern: 'p' }),
+  ]
+  const tpls = [
+    '{% for k, v in x %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}',
+    '{% set y = x %}{% for k, v in y %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}',
+  ]
+  for (const mk of cases) {
+    for (const tpl of tpls) {
+      // Object key order is sorted in runjucks (pre-existing); compare the yielded pairs.
+      const norm = (s) => s.match(/\[[^\]]*\]/g)?.sort().join('') ?? s
+      assert.equal(norm(e.renderString(tpl, { x: mk() })), norm(n.renderString(tpl, { x: mk() })), tpl)
+      assert.equal(norm(await e.renderStringAsync(tpl, { x: mk() })), norm(n.renderString(tpl, { x: mk() })), `async ${tpl}`)
+    }
+  }
+})
+
+test('boxed primitives compare as objects against other objects', async () => {
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  const cases = [
+    ['{{ a == b }}', () => ({ a: new String('1'), b: new Number(1) })],
+    ['{{ a != b }}', () => ({ a: new String('1'), b: new Number(1) })],
+    ['{{ a == b }}', () => ({ a: new String('1'), b: '1' })],
+    ['{{ a == b }}', () => ({ a: 1, b: new Number(1) })],
+    ['{{ a == b }}', () => ({ a: new Boolean(false), b: false })],
+    ['{{ a == b }}', () => ({ a: new String('a'), b: ['a'] })],
+  ]
+  for (const [tpl, mk] of cases) {
+    assert.equal(e.renderString(tpl, mk()), n.renderString(tpl, mk()), tpl)
+    assert.equal(await e.renderStringAsync(tpl, mk()), n.renderString(tpl, mk()), `async ${tpl}`)
+  }
+})

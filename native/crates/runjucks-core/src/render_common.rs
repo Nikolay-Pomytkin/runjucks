@@ -255,21 +255,53 @@ pub fn iterable_from_value(v: Value) -> Iterable {
 /// key/value pairs, matching Nunjucks.
 fn marker_iterable(v: Value) -> Iterable {
     let boxed_string = matches!(crate::value::boxed_primitive(&v), Some(Value::String(_)));
-    let chars: Vec<Value> = match crate::value::boxed_primitive(&v) {
-        Some(Value::String(s)) => s
-            .encode_utf16()
-            .map(|u| Value::String(String::from_utf16_lossy(&[u])))
-            .collect(),
-        _ => Vec::new(),
+    let safe = crate::value::is_marked_safe(&v);
+    let char_text: Option<String> = if boxed_string {
+        match crate::value::boxed_primitive(&v) {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        }
+    } else if safe {
+        match &v {
+            Value::Object(o) => o
+                .get(crate::value::RJ_SAFE)
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string()),
+            _ => None,
+        }
+    } else {
+        None
     };
+    let string_like = boxed_string || safe;
+    let chars: Vec<Value> = char_text
+        .unwrap_or_default()
+        .encode_utf16()
+        .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+        .collect();
+    let is_date = crate::value::date_display(&v).is_some();
+    let is_regexp = crate::value::is_regexp_value(&v);
     let Value::Object(o) = v else {
         return Iterable::Rows(chars);
     };
     let mut extras: Vec<(String, Value)> = o
         .into_iter()
-        .filter(|(k, _)| !k.starts_with("__runjucks_") && k != "iso" && k != "pattern" && k != "flags")
+        .filter(|(k, _)| {
+            if k.starts_with("__runjucks_") {
+                return false;
+            }
+            // Hide only fields that belong to this marker type. The same names can be
+            // ordinary user-defined properties on a different exotic object.
+            if is_date && k == "iso" {
+                return false;
+            }
+            if is_regexp && (k == "pattern" || k == "flags") {
+                return false;
+            }
+            true
+        })
         .collect();
-    if boxed_string || extras.is_empty() {
+    // Boxed strings and SafeStrings iterate characters even when they carry extra properties.
+    if string_like || extras.is_empty() {
         return Iterable::Rows(chars);
     }
     extras.sort_by(|a, b| a.0.cmp(&b.0));
@@ -973,8 +1005,8 @@ pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
         crate::value::boxed_primitive(left),
         crate::value::boxed_primitive(right),
     ) {
-        (Some(l), _) if !is_object_like(right) || crate::value::boxed_primitive(right).is_some() => {
-            return js_loose_eq(l, crate::value::boxed_primitive(right).unwrap_or(right));
+        (Some(l), _) if !is_object_like(right) => {
+            return js_loose_eq(l, right);
         }
         (_, Some(r)) if !is_object_like(left) => return js_loose_eq(left, r),
         _ => {}
