@@ -213,19 +213,18 @@ impl JsRegex {
         }
     }
 
-    fn replace(&self, hay: &str, replacement: &str, last_index: &mut usize) -> String {
-        let text = utf16(hay);
+    fn replace(&self, hay: Vec<u16>, replacement: &[u16], last_index: &mut usize) -> Vec<u16> {
+        let text = hay;
         if self.global {
             *last_index = 0;
         }
-        let replacement = utf16(replacement);
         let mut out: Vec<u16> = Vec::with_capacity(text.len());
         let mut end = 0usize;
         let mut matched = false;
         while let Some(m) = self.exec(&text, last_index) {
             matched = true;
             out.extend_from_slice(&text[end..m.start()]);
-            substitute(&mut out, &text, &m, &replacement);
+            substitute(&mut out, &text, &m, replacement);
             end = m.end();
             if !self.global {
                 break;
@@ -235,10 +234,10 @@ impl JsRegex {
             }
         }
         if !matched {
-            return hay.to_string();
+            return text;
         }
         out.extend_from_slice(&text[end..]);
-        String::from_utf16_lossy(&out)
+        out
     }
 }
 
@@ -341,10 +340,10 @@ pub(crate) fn test_value(state: &mut RenderState<'_>, v: &Value, args: &[Value])
     let re = compiled(&pattern, &flags)?;
     let s = args
         .first()
-        .map(crate::value::js_to_string)
-        .unwrap_or_else(|| "undefined".to_string());
+        .map(crate::utf16::value_units)
+        .unwrap_or_else(|| utf16("undefined"));
     let mut index = take_index(state, v);
-    let matched = re.exec(&utf16(&s), &mut index).is_some();
+    let matched = re.exec(&s, &mut index).is_some();
     store_index(state, v, index);
     Ok(Value::Bool(matched))
 }
@@ -378,9 +377,10 @@ pub(crate) fn replace_value(
     Some((|| {
         let re = compiled(&pattern, &flags)?;
         let hay = match input {
-            Value::String(s) => s.clone(),
+            Value::String(s) => utf16(s),
+            _ if crate::utf16::payload(input).is_some() => crate::utf16::value_units(input),
             _ if crate::value::is_marked_safe(input) => {
-                crate::value::value_to_string_raw(input).into_owned()
+                utf16(&crate::value::value_to_string_raw(input))
             }
             _ => {
                 return Err(RunjucksError::new(
@@ -390,14 +390,14 @@ pub(crate) fn replace_value(
         };
         let replacement = args
             .get(1)
-            .map(crate::value::js_to_string)
-            .unwrap_or_else(|| "undefined".to_string());
+            .map(crate::utf16::value_units)
+            .unwrap_or_else(|| utf16("undefined"));
         let mut index = state.as_deref().map(|s| take_index(s, from)).unwrap_or(0);
-        let out = re.replace(&hay, &replacement, &mut index);
+        let out = re.replace(hay, &replacement, &mut index);
         if let Some(state) = state {
             store_index(state, from, index);
         }
-        Ok(Value::String(out))
+        Ok(crate::utf16::value_from_units(out))
     })())
 }
 
@@ -478,7 +478,7 @@ mod tests {
     fn unicode_empty_global_replacement() {
         let re = compiled("", "gu").unwrap();
         let mut index = 5;
-        assert_eq!(re.replace("😀a", "-", &mut index), "-😀-a-");
+        assert_eq!(re.replace(utf16("😀a"), &utf16("-"), &mut index), utf16("-😀-a-"));
         assert_eq!(index, 0);
     }
 

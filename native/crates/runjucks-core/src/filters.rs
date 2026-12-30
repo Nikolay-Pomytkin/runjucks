@@ -37,7 +37,8 @@ fn normalized_string_input(input: &Value) -> Cow<'_, Value> {
 pub(crate) fn requires_string_method(input: &Value) -> bool {
     !(is_nullish(input)
         || matches!(input, Value::Bool(false) | Value::String(_))
-        || is_marked_safe(input))
+        || is_marked_safe(input)
+        || crate::utf16::payload(input).is_some())
 }
 
 fn check_string_method(filter: &str, input: &Value) -> Result<()> {
@@ -49,7 +50,7 @@ fn check_string_method(filter: &str, input: &Value) -> Result<()> {
 
 /// `trim` calls `str.replace` without `normalize`, and SafeString has `replace`.
 fn check_trim_input(input: &Value) -> Result<()> {
-    if matches!(input, Value::String(_)) || is_marked_safe(input) {
+    if matches!(input, Value::String(_)) || is_marked_safe(input) || crate::utf16::payload(input).is_some() {
         Ok(())
     } else {
         Err(type_error("trim"))
@@ -83,6 +84,9 @@ pub(crate) fn check_chain_filter_input(name: &str, input: &Value) -> Result<()> 
 /// String used by the `upper` / `lower` filters; Nunjucks normalizes `false` to `''`.
 #[inline]
 pub(crate) fn case_filter_input(input: &Value) -> String {
+    if let Some((s, _)) = crate::utf16::payload(input) {
+        return s.to_string();
+    }
     if input == &Value::Bool(false) {
         String::new()
     } else {
@@ -102,6 +106,9 @@ pub(crate) fn str_utf16_len(s: &str) -> usize {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if let Some((s, _)) = crate::utf16::payload(input) {
+        return Some(crate::utf16::decode(s).len());
+    }
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
@@ -128,6 +135,9 @@ fn copy_safeness(input: &Value, s: String) -> Value {
 
 /// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
 pub(crate) fn value_length(input: &Value) -> usize {
+    if let Some((s, _)) = crate::utf16::payload(input) {
+        return Some(crate::utf16::decode(s).len()).unwrap_or(0);
+    }
     if is_undefined_value(input) {
         return 0;
     }
@@ -433,7 +443,7 @@ fn filter_batch(input: &Value, args: &[Value]) -> Result<Value> {
 /// JS string indexing is UTF-16 code units.
 fn utf16_units(s: &str) -> Vec<Value> {
     s.encode_utf16()
-        .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+        .map(crate::utf16::unit_value)
         .collect()
 }
 
@@ -486,7 +496,7 @@ fn filter_reverse(input: &Value) -> Value {
         Value::String(s) => {
             let mut units: Vec<u16> = s.encode_utf16().collect();
             units.reverse();
-            Value::String(String::from_utf16_lossy(&units))
+            crate::utf16::value_from_units(units)
         }
         Value::Array(a) => {
             let mut v = a.clone();
@@ -1161,7 +1171,23 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     };
 
     let mut order: Vec<usize> = (0..arr.len()).collect();
+    let sort_map = active_filter_sort_map();
     order.sort_by(|&i, &j| {
+        if let Some(map) = sort_map.as_deref() {
+            if (crate::utf16::is_string(keys[i]) && crate::utf16::is_string(keys[j]))
+                && (!(keys[i].is_string() && keys[j].is_string()))
+            {
+                let ord = mapped_filter_value_cmp(map, keys[i], keys[j], case_sensitive);
+                return if reversed { ord.reverse() } else { ord };
+            }
+            if let (Value::String(x), Value::String(y)) = (keys[i], keys[j]) {
+                let ord = match (lowered.get(i), lowered.get(j)) {
+                    (Some(Some(lx)), Some(Some(ly))) => mapped_filter_cmp(map, lx, ly),
+                    _ => mapped_filter_cmp(map, x, y),
+                };
+                return if reversed { ord.reverse() } else { ord };
+            }
+        }
         let ord = match (lowered.get(i), lowered.get(j)) {
             (Some(Some(x)), Some(Some(y))) => {
                 // JS relational comparison of strings is by UTF-16 code units.
@@ -1179,8 +1205,105 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     Ok(Value::Array(order.into_iter().map(|i| arr[i].clone()).collect()))
 }
 
+type FilterSortMap = std::collections::HashMap<char, u16>;
+
+thread_local! {
+    static FILTER_SORT_MAP: std::cell::RefCell<Option<std::rc::Rc<FilterSortMap>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct FilterSortGuard {
+    previous: Option<std::rc::Rc<FilterSortMap>>,
+}
+
+impl FilterSortGuard {
+    fn enter(map: std::rc::Rc<FilterSortMap>) -> Self {
+        let previous = FILTER_SORT_MAP.with(|m| m.replace(Some(map)));
+        Self { previous }
+    }
+}
+
+impl Drop for FilterSortGuard {
+    fn drop(&mut self) {
+        FILTER_SORT_MAP.with(|m| {
+            m.replace(self.previous.take());
+        });
+    }
+}
+
+fn active_filter_sort_map() -> Option<std::rc::Rc<FilterSortMap>> {
+    FILTER_SORT_MAP.with(|m| m.borrow().clone())
+}
+
+fn mapped_filter_cmp(map: &FilterSortMap, a: &str, b: &str) -> std::cmp::Ordering {
+    let units = |c: char| {
+        let mut buf = [0u16; 2];
+        let len;
+        if let Some(u) = map.get(&c) {
+            buf[0] = *u;
+            len = 1;
+        } else {
+            len = c.encode_utf16(&mut buf).len();
+        }
+        buf.into_iter().take(len)
+    };
+    a.chars().flat_map(units).collect::<Vec<_>>()
+        .cmp(&b.chars().flat_map(units).collect::<Vec<_>>())
+}
+
+fn mapped_filter_value_cmp(
+    map: &FilterSortMap,
+    a: &Value,
+    b: &Value,
+    case_sensitive: bool,
+) -> std::cmp::Ordering {
+    fn key(map: &FilterSortMap, v: &Value, case_sensitive: bool) -> Vec<u16> {
+        let mut out = Vec::new();
+        let mut plain = String::new();
+        let flush = |plain: &mut String, out: &mut Vec<u16>| {
+            if case_sensitive {
+                out.extend(plain.encode_utf16());
+            } else {
+                out.extend(plain.to_lowercase().encode_utf16());
+            }
+            plain.clear();
+        };
+        for c in char::decode_utf16(crate::utf16::value_units(v)) {
+            match c {
+                Ok(c) => {
+                    if let Some(u) = map.get(&c) {
+                        flush(&mut plain, &mut out);
+                        out.push(*u);
+                    } else {
+                        plain.push(c);
+                    }
+                }
+                Err(e) => {
+                    flush(&mut plain, &mut out);
+                    out.push(e.unpaired_surrogate());
+                }
+            }
+        }
+        flush(&mut plain, &mut out);
+        out
+    }
+    key(map, a, case_sensitive).cmp(&key(map, b, case_sensitive))
+}
+
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
     use crate::ast::CompareOp;
+    if crate::utf16::is_string(a) && crate::utf16::is_string(b) && !(a.is_string() && b.is_string()) {
+        if let Some(map) = active_filter_sort_map() {
+            return mapped_filter_value_cmp(&map, a, b, case_sensitive);
+        }
+    }
+    if let (Some(map), Value::String(x), Value::String(y)) = (active_filter_sort_map(), a, b) {
+        return if case_sensitive {
+            mapped_filter_cmp(&map, x, y)
+        } else {
+            mapped_filter_cmp(&map, &x.to_lowercase(), &y.to_lowercase())
+        };
+    }
     let (sa, sb);
     let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
         sa = Value::String(crate::value::js_to_string(a).to_lowercase());
@@ -1356,6 +1479,10 @@ fn dump_write_deep(v: &Value, indent: &str, depth: usize, out: &mut String) {
             }
         }
     };
+    if let Some((text, _)) = crate::utf16::payload(v) {
+        out.push_str(&crate::utf16::json_string(text));
+        return;
+    }
     match v {
         Value::Array(a) if !a.is_empty() => {
             out.push('[');
@@ -1407,6 +1534,15 @@ fn dump_normalize(v: &Value) -> Value {
 }
 
 fn dump_normalize_deep(v: &Value) -> Value {
+    if let Some((text, safe)) = crate::utf16::payload(v) {
+        if safe {
+            let mut m = serde_json::Map::new();
+            m.insert("val".to_string(), crate::utf16::from_encoded(text.to_string(), false));
+            m.insert("length".to_string(), json!(crate::utf16::decode(text).len()));
+            return Value::Object(m);
+        }
+        return v.clone();
+    }
     match v {
         Value::Array(a) => Value::Array(
             a.iter()
@@ -1858,6 +1994,56 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
 ///
 /// Resolves user filters from [`Environment`] first; built-ins are used when no custom filter matches.
 pub fn apply_builtin(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if crate::utf16::contains(input) || args.iter().any(crate::utf16::contains) {
+        if let Some(f) = env.custom_filters.get(name) {
+            let args: Vec<Value> = args.iter().map(|a| crate::utf16::host_value(a).into_owned()).collect();
+            return f(&crate::utf16::host_value(input), &args);
+        }
+        // Regular expressions operate directly on JavaScript UTF-16 code units.
+        if name == "replace" {
+            if let Some(result) = crate::js_regex::replace_value(None, input, args) {
+                return result;
+            }
+        }
+        if name == "dump" {
+            return Ok(filter_dump(input, args));
+        }
+        if name == "length" {
+            if let Some((s, _)) = crate::utf16::payload(input) {
+                return Ok(json!(crate::utf16::decode(s).len()));
+            }
+        }
+        if name == "default" || name == "d" {
+            return Ok(filter_default(input, args));
+        }
+        if name == "urlencode" && crate::utf16::contains(input) {
+            // encodeURIComponent throws on unpaired surrogates.
+            return Err(RunjucksError::new("URI malformed"));
+        }
+        let mut values = Vec::with_capacity(args.len() + 1);
+        values.push(input);
+        values.extend(args.iter());
+        let codec = crate::utf16::FilterCodec::new(&values);
+        let encoded_input = codec.encode(input);
+        let encoded_args: Vec<Value> = args.iter().map(|a| codec.encode(a)).collect();
+        let result = if name == "sort" || name == "dictsort" {
+            let _guard = FilterSortGuard::enter(std::rc::Rc::new(codec.clone_reverse()));
+            apply_builtin_inner(env, rng, name, &encoded_input, &encoded_args)
+        } else {
+            apply_builtin_inner(env, rng, name, &encoded_input, &encoded_args)
+        }?;
+        return Ok(codec.decode(result));
+    }
+    apply_builtin_inner(env, rng, name, input, args)
+}
+
+fn apply_builtin_inner(
     env: &Environment,
     rng: &mut impl Rng,
     name: &str,

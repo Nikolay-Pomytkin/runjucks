@@ -103,6 +103,9 @@ pub fn json_num(x: f64) -> Value {
 /// `RegExp` values never match by structural equality (matching Nunjucks 3.2.4 `[1] in [[1]]`
 /// -> `false`).
 pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
+    if crate::utf16::payload(elem).is_some() || crate::utf16::payload(key).is_some() {
+        return js_strict_eq(elem, key);
+    }
     if std::ptr::eq(elem, key) {
         return crate::value::nonfinite_kind(key) != Some(crate::value::NonFinite::Nan);
     }
@@ -130,6 +133,23 @@ pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
 /// substring (needle coerced with ToString), object key (coerced with ToString, plus
 /// `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if matches!(container, Value::String(_))
+        || crate::value::is_marked_safe(container)
+        || crate::utf16::payload(container).is_some()
+    {
+        if crate::utf16::contains(key) || crate::utf16::payload(container).is_some() {
+            let hay = crate::utf16::comparison_units(container).unwrap_or_default();
+            let needle = if is_undefined_value(key) {
+                "undefined".encode_utf16().collect()
+            } else if key.is_null() {
+                "null".encode_utf16().collect()
+            } else {
+                crate::utf16::comparison_units(key)
+                    .unwrap_or_else(|| crate::value::js_to_string(key).encode_utf16().collect())
+            };
+            return Ok(needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice()));
+        }
+    }
     if is_undefined_value(container) || crate::value::nonfinite_kind(container).is_some() {
         return Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
@@ -334,20 +354,30 @@ pub fn iterable_empty(it: &Iterable) -> bool {
 }
 
 /// Fills a `loop` variable object for `for` loops.
+/// Key order matches Nunjucks: index, index0, revindex, revindex0, first, last, length.
 pub fn fill_loop_object(m: &mut Map<String, Value>, i: usize, len: usize) {
+    fill_loop_object_raw(m, i, len, None);
+}
+
+/// Like [`fill_loop_object`], but `raw_len` is the original `length` value for array-like
+/// objects, which Nunjucks stores on `loop.length` without coercing it.
+pub fn fill_loop_object_raw(m: &mut Map<String, Value>, i: usize, len: usize, raw_len: Option<&Value>) {
+    let numeric_len = match raw_len {
+        Some(v) => js_to_number(v),
+        None => len as f64,
+    };
+    let length_value = match raw_len {
+        Some(v) => v.clone(),
+        None => Value::Number((len as u64).into()),
+    };
+    let idx = i as f64;
     m.insert("index".to_string(), Value::Number(((i + 1) as u64).into()));
     m.insert("index0".to_string(), Value::Number((i as u64).into()));
+    m.insert("revindex".to_string(), json_num(numeric_len - idx));
+    m.insert("revindex0".to_string(), json_num(numeric_len - idx - 1.0));
     m.insert("first".to_string(), Value::Bool(i == 0));
-    m.insert("last".to_string(), Value::Bool(len > 0 && i + 1 == len));
-    m.insert("length".to_string(), Value::Number((len as u64).into()));
-    m.insert(
-        "revindex".to_string(),
-        Value::Number((len.saturating_sub(i) as u64).into()),
-    );
-    m.insert(
-        "revindex0".to_string(),
-        Value::Number((len.saturating_sub(1).saturating_sub(i) as u64).into()),
-    );
+    m.insert("last".to_string(), Value::Bool(idx == numeric_len - 1.0));
+    m.insert("length".to_string(), length_value);
 }
 
 /// Reuses the same `loop` object map in the innermost frame when possible.
@@ -489,7 +519,11 @@ where
                 return Ok(None);
             }
 
-            if !stack.loop_stack.is_empty() && root_name == "loop" && stack.active_loop().is_some() {
+            if stack.loop_alias().is_none()
+                && !stack.loop_stack.is_empty()
+                && root_name == "loop"
+                && stack.active_loop().is_some()
+            {
                 if inline_len == 1 && overflow_attrs.is_empty() {
                     if let Some(v) = stack.resolve_loop_attr(inline_attrs[0]) {
                         return Ok(Some(Cow::Owned(v)));
@@ -522,6 +556,21 @@ where
 
             if crate::value::module_ns_index(cur).is_some() {
                 return Ok(None);
+            }
+
+            if matches!(cur, Value::Array(_)) {
+                let first = if overflow_attrs.is_empty() {
+                    inline_attrs[..inline_len].last().copied()
+                } else {
+                    overflow_attrs.last().copied()
+                };
+                if let Some(attr) = first {
+                    if inline_len + overflow_attrs.len() == 1 {
+                        if let Some(v) = stack.array_named_prop(root_name, attr) {
+                            return Ok(Some(Cow::Owned(v)));
+                        }
+                    }
+                }
             }
 
             let dynamic = crate::globals::has_dynamic_property;
@@ -644,6 +693,20 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     mut current: Cow<'_, Value>,
     rev_names: &[&str],
 ) -> Result<Value> {
+    if crate::utf16::payload(current.as_ref()).is_some() {
+        let mut value = current.into_owned();
+        for name in rev_names {
+            crate::filters::check_chain_filter_input(name, &value)?;
+            if *name == "length" {
+                return Ok(json!(crate::filters::value_length(&value)));
+            }
+            let codec = crate::utf16::FilterCodec::new(&[&value]);
+            let encoded = codec.encode(&value);
+            let result = apply_builtin_filter_chain_on_cow_value(Cow::Owned(encoded), &[*name])?;
+            value = codec.decode(result);
+        }
+        return Ok(value);
+    }
     for n in rev_names {
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
@@ -755,6 +818,23 @@ pub fn peel_builtin_filter_chain_small<'a>(
 /// Applies a peeled builtin filter chain directly to a borrowed `&Value` and streams the formatted
 /// result into `out`, avoiding intermediate `Value::String` wrapping and extra clones.
 pub fn push_builtin_filter_chain_output(
+    out: &mut String,
+    input: &Value,
+    rev_names: &[&str],
+    autoescape: bool,
+) -> Result<()> {
+    if crate::utf16::payload(input).is_some() {
+        let value = apply_builtin_filter_chain_on_cow_value(Cow::Borrowed(input), rev_names)?;
+        crate::value::push_value_for_output(out, &value, autoescape);
+        return Ok(());
+    }
+    let start = out.len();
+    let result = push_plain_builtin_filter_chain_output(out, input, rev_names, autoescape);
+    crate::utf16::escape_appended(out, start);
+    result
+}
+
+fn push_plain_builtin_filter_chain_output(
     out: &mut String,
     input: &Value,
     rev_names: &[&str],
@@ -971,6 +1051,14 @@ fn prim_to_number(p: &Prim<'_>) -> f64 {
 
 /// JavaScript abstract relational comparison: ordering, or None when undefined (NaN).
 fn js_relational(left: &Value, right: &Value) -> Option<Ordering> {
+    if crate::utf16::contains(left) || crate::utf16::contains(right) {
+        if let (Some(a), Some(b)) = (
+            crate::utf16::comparison_units(left),
+            crate::utf16::comparison_units(right),
+        ) {
+            return Some(a.cmp(&b));
+        }
+    }
     let a = to_primitive(left);
     let b = to_primitive(right);
     if let (Prim::Str(x), Prim::Str(y)) = (&a, &b) {
@@ -996,6 +1084,18 @@ fn is_undef_or_null(v: &Value) -> bool {
 /// JavaScript abstract equality. Object/array identity is approximated structurally
 /// (JS object identity is not tracked across the JSON model).
 pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
+    if crate::utf16::payload(left).is_some() || crate::utf16::payload(right).is_some() {
+        if is_undef_or_null(left) || is_undef_or_null(right) {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (
+            crate::utf16::comparison_units(left),
+            crate::utf16::comparison_units(right),
+        ) {
+            return a == b;
+        }
+        return false;
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undef_or_null(left) && is_undef_or_null(right);
     }
@@ -1056,6 +1156,11 @@ pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript strict equality for JSON-shaped values (objects/arrays structural).
 pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
+    if crate::utf16::payload(left).is_some() || crate::utf16::payload(right).is_some() {
+        return crate::utf16::is_string(left)
+            && crate::utf16::is_string(right)
+            && crate::utf16::comparison_units(left) == crate::utf16::comparison_units(right);
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undefined_value(left) && is_undefined_value(right);
     }
@@ -1085,6 +1190,9 @@ pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
 
 /// JavaScript +: string concatenation when either primitive is a string, otherwise numeric addition.
 pub fn js_add(a: &Value, b: &Value) -> Value {
+    if crate::utf16::contains(a) || crate::utf16::contains(b) {
+        return crate::utf16::concat(a, b);
+    }
     let pa = to_primitive(a);
     let pb = to_primitive(b);
     if matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {
@@ -1220,6 +1328,18 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
                 .and_then(|i| a.get(i).cloned())
                 .unwrap_or_else(undefined_value)
         }
+        Value::Object(_) if crate::utf16::payload(base).is_some() => {
+            let (s, _) = crate::utf16::payload(base).unwrap_or(("", false));
+            let units = crate::utf16::decode(s);
+            let k = crate::value::js_to_string(key);
+            if k == "length" {
+                return json!(units.len());
+            }
+            return canonical_index(&k)
+                .and_then(|i| units.get(i).copied())
+                .map(crate::utf16::unit_value)
+                .unwrap_or_else(undefined_value);
+        }
         Value::String(s) => {
             let k = crate::value::js_to_string(key);
             if k == "length" {
@@ -1227,13 +1347,7 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
             }
             canonical_index(&k)
                 .and_then(|i| s.encode_utf16().nth(i))
-                .map(|u| {
-                    Value::String(
-                        char::from_u32(u32::from(u))
-                            .map(String::from)
-                            .unwrap_or_else(|| String::from_utf16_lossy(&[u])),
-                    )
-                })
+                .map(crate::utf16::unit_value)
                 .unwrap_or_else(undefined_value)
         }
         Value::Object(o) => {
@@ -1291,4 +1405,361 @@ pub fn push_output_value(
     check_output_defined(env, v)?;
     crate::value::push_value_for_output(out, v, autoescape);
     Ok(())
+}
+
+/// How a `{% for %}` / `{% asyncEach %}` / `{% asyncAll %}` should iterate.
+pub enum LoopSource {
+    /// No iterations. `run_else` says whether `{% else %}` runs.
+    Empty { run_else: bool, stale_len: bool },
+    /// Throw before iterating (Nunjucks TypeError).
+    Error,
+    Rows {
+        items: Vec<Value>,
+        raw_len: Option<Value>,
+    },
+    Pairs {
+        pairs: Vec<(String, Value)>,
+        /// Async object loops still run `{% else %}` when `!arr.length`.
+        run_else_after: bool,
+    },
+}
+
+fn object_keys_ordered(obj: &Map<String, Value>) -> Vec<String> {
+    if !object_has_js_array_index_key(obj) {
+        obj.keys().cloned().collect()
+    } else {
+        js_ordered_object_keys(obj)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn is_special_object(v: &Value) -> bool {
+    crate::value::is_undefined_value(v) || crate::value::is_regexp_value(v)
+}
+
+/// JS property access used when unpacking a loop row: `row[u]`.
+fn unpack_index(row: &Value, u: usize) -> Result<Value> {
+    if row.is_null() || crate::value::is_undefined_value(row) {
+        return Err(crate::errors::RunjucksError::new(
+            "Cannot read properties of null or undefined",
+        ));
+    }
+    Ok(js_member_lookup(row, &json!(u)))
+}
+
+fn js_length_of(v: &Value) -> Option<Value> {
+    match v {
+        Value::Array(a) => Some(json!(a.len())),
+        Value::String(s) => Some(json!(s.encode_utf16().count())),
+        Value::Object(o) => {
+            if crate::value::is_marked_safe(v) {
+                let s = o.get(crate::value::RJ_SAFE).and_then(|x| x.as_str()).unwrap_or("");
+                return Some(json!(s.encode_utf16().count()));
+            }
+            o.get("length").cloned()
+        }
+        _ => None,
+    }
+}
+
+fn else_when_not_length(v: &Value) -> bool {
+    match js_length_of(v) {
+        None => true,
+        Some(len) => !is_truthy(&len),
+    }
+}
+
+
+/// UTF-16 code units of text as JavaScript would index them. Supplementary
+/// characters become two distinct surrogate-unit values.
+fn utf16_units(text: &str) -> Vec<Value> {
+    text.encode_utf16().map(crate::utf16::unit_value).collect()
+}
+
+/// Iteration units for strings: UTF-16 code units for primitive strings, code points for
+/// SafeString objects. `None` for non-strings.
+fn string_loop_units(v: &Value) -> Option<Vec<Value>> {
+    if let Some((text, true)) = crate::utf16::payload(v) {
+        return Some(
+            char::decode_utf16(crate::utf16::decode(text))
+                .map(|c| match c {
+                    Ok(c) => Value::String(c.to_string()),
+                    Err(e) => crate::utf16::unit_value(e.unpaired_surrogate()),
+                })
+                .collect(),
+        );
+    }
+    if let Some(units) = crate::utf16::iteration_units(v) {
+        return Some(units);
+    }
+    if let Value::String(text) = v {
+        return Some(utf16_units(text));
+    }
+    if crate::value::is_marked_safe(v) {
+        let text = v
+            .as_object()
+            .and_then(|o| o.get(crate::value::RJ_SAFE))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        return Some(text.chars().map(|c| Value::String(c.to_string())).collect());
+    }
+    None
+}
+
+/// Plan iteration for a normal `{% for %}`.
+pub fn plan_for_loop(v: Value, vars: &crate::ast::ForVars) -> Result<LoopSource> {
+    use crate::ast::ForVars;
+    if crate::value::is_undefined_value(&v) || v.is_null() || !is_truthy(&v) {
+        return Ok(LoopSource::Empty { run_else: true, stale_len: true });
+    }
+    // Primitive strings iterate UTF-16 code units; SafeString objects are iterable and
+    // yield Unicode code points (Nunjucks `runtime.fromIterator`).
+    if let Some(units) = string_loop_units(&v) {
+        if units.is_empty() {
+            return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+        }
+        return Ok(match vars {
+            ForVars::Single(_) => LoopSource::Rows { items: units, raw_len: None },
+            ForVars::Multi(names) => {
+                let primitive = matches!(v, Value::String(_))
+                    || matches!(crate::utf16::payload(&v), Some((_, false)));
+                let mut items = Vec::with_capacity(units.len());
+                for (i, unit) in units.iter().enumerate() {
+                    let mut cols = Vec::with_capacity(names.len());
+                    for u in 0..names.len() {
+                        if primitive && u == 0 {
+                            cols.push(Value::String(i.to_string()));
+                        } else {
+                            let idx = if primitive { u - 1 } else { u };
+                            cols.push(js_member_lookup(unit, &json!(idx)));
+                        }
+                    }
+                    items.push(Value::Array(cols));
+                }
+                LoopSource::Rows { items, raw_len: None }
+            }
+        });
+    }
+    match vars {
+        ForVars::Single(_) => match v {
+            Value::Array(items) => {
+                if items.is_empty() {
+                    Ok(LoopSource::Empty { run_else: true, stale_len: false })
+                } else {
+                    Ok(LoopSource::Rows { items, raw_len: None })
+                }
+            }
+            Value::Object(o) if !is_special_object(&Value::Object(o.clone())) => {
+                let Some(len_v) = o.get("length").cloned() else {
+                    return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+                };
+                if crate::value::is_undefined_value(&len_v) {
+                    return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+                }
+                let n = js_to_number(&len_v);
+                let mut items = Vec::new();
+                let mut i = 0usize;
+                while (i as f64) < n {
+                    let key = i.to_string();
+                    items.push(o.get(&key).cloned().unwrap_or_else(crate::value::undefined_value));
+                    i += 1;
+                    if i > 1_000_000 {
+                        break;
+                    }
+                }
+                if items.is_empty() {
+                    Ok(LoopSource::Empty {
+                        run_else: !is_truthy(&len_v),
+                        stale_len: false,
+                    })
+                } else {
+                    Ok(LoopSource::Rows {
+                        items,
+                        raw_len: Some(len_v),
+                    })
+                }
+            }
+            _ => Ok(LoopSource::Empty { run_else: true, stale_len: false }),
+        },
+        ForVars::Multi(names) => match v {
+            Value::Array(rows) => {
+                if rows.is_empty() {
+                    return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+                }
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut cols = Vec::with_capacity(names.len());
+                    for u in 0..names.len() {
+                        cols.push(unpack_index(&row, u)?);
+                    }
+                    items.push(Value::Array(cols));
+                }
+                Ok(LoopSource::Rows {
+                    items,
+                    raw_len: None,
+                })
+            }
+            Value::Object(o) if !is_special_object(&Value::Object(o.clone())) => {
+                let keys = object_keys_ordered(&o);
+                if keys.is_empty() {
+                    return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+                }
+                let mut pairs = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let val = o.get(&k).cloned().unwrap_or(Value::Null);
+                    pairs.push((k, val));
+                }
+                Ok(LoopSource::Pairs {
+                    pairs,
+                    run_else_after: false,
+                })
+            }
+            _ => Ok(LoopSource::Empty { run_else: true, stale_len: false }),
+        },
+    }
+}
+
+/// Plan iteration for `{% asyncEach %}` / `{% asyncAll %}`.
+pub fn plan_async_loop(v: Value, vars: &crate::ast::ForVars, has_else: bool) -> Result<LoopSource> {
+    use crate::ast::ForVars;
+    let names_len = match vars {
+        ForVars::Single(_) => 1,
+        ForVars::Multi(n) => n.len(),
+    };
+    if v.is_null() || crate::value::is_undefined_value(&v) {
+        if has_else {
+            return Ok(LoopSource::Error);
+        }
+        return Ok(LoopSource::Empty { run_else: false, stale_len: false });
+    }
+    if let Value::Array(rows) = v {
+        if rows.is_empty() {
+            return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+        }
+        if names_len == 1 {
+            return Ok(LoopSource::Rows {
+                items: rows,
+                raw_len: None,
+            });
+        }
+        let mut items = Vec::with_capacity(rows.len());
+        let len = rows.len();
+        for (i, mut row) in rows.into_iter().enumerate() {
+            if names_len > 3 {
+                if row.is_null() || crate::value::is_undefined_value(&row) {
+                    return Err(crate::errors::RunjucksError::new(
+                        "Cannot read properties of null (reading 'push')",
+                    ));
+                }
+                let Value::Array(cols) = &mut row else {
+                    return Err(crate::errors::RunjucksError::new(
+                        "item.push is not a function",
+                    ));
+                };
+                let original_len = cols.len();
+                cols.push(json!(i));
+                cols.push(json!(len));
+                cols.push(Value::Null);
+                if original_len != names_len {
+                    return Err(crate::errors::RunjucksError::new("next is not a function"));
+                }
+            }
+            let mut cols = Vec::with_capacity(names_len);
+            for u in 0..names_len {
+                cols.push(unpack_index(&row, u)?);
+            }
+            items.push(Value::Array(cols));
+        }
+        return Ok(LoopSource::Rows {
+            items,
+            raw_len: None,
+        });
+    }
+    // SafeString objects become arrays of code points; primitive strings are not arrays,
+    // so async loops walk them with for-in (indexes) only when two names are declared.
+    if crate::value::is_marked_safe(&v) {
+        let units = string_loop_units(&v).unwrap_or_default();
+        if units.is_empty() {
+            return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+        }
+        if names_len == 1 {
+            return Ok(LoopSource::Rows { items: units, raw_len: None });
+        }
+        let mut items = Vec::with_capacity(units.len());
+        for unit in &units {
+            let mut cols = Vec::with_capacity(names_len);
+            for u in 0..names_len {
+                cols.push(js_member_lookup(unit, &json!(u)));
+            }
+            items.push(Value::Array(cols));
+        }
+        return Ok(LoopSource::Rows { items, raw_len: None });
+    }
+    if matches!(v, Value::String(_)) || matches!(crate::utf16::payload(&v), Some((_, false))) {
+        let units = match &v {
+            Value::String(text) => utf16_units(text),
+            _ => crate::utf16::iteration_units(&v).unwrap_or_default(),
+        };
+        if names_len == 2 {
+            if units.is_empty() {
+                return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+            }
+            let pairs = units
+                .into_iter()
+                .enumerate()
+                .map(|(i, unit)| (i.to_string(), unit))
+                .collect();
+            return Ok(LoopSource::Pairs { pairs, run_else_after: false });
+        }
+        if !units.is_empty() {
+            return Ok(LoopSource::Error);
+        }
+        return Ok(LoopSource::Empty { run_else: true, stale_len: false });
+    }
+    if let Value::Object(o) = &v {
+        if is_special_object(&v) {
+            // regex: no enumerable keys
+            return Ok(LoopSource::Empty {
+                run_else: else_when_not_length(&v),
+                stale_len: false,
+            });
+        }
+        let keys = object_keys_ordered(o);
+        if names_len != 2 {
+            if !keys.is_empty() {
+                return Ok(LoopSource::Error);
+            }
+            return Ok(LoopSource::Empty {
+                run_else: else_when_not_length(&v),
+                stale_len: false,
+            });
+        }
+        let run_else = else_when_not_length(&v);
+        if keys.is_empty() {
+            return Ok(LoopSource::Empty { run_else, stale_len: false });
+        }
+        let mut pairs = Vec::new();
+        for k in keys {
+            let val = o.get(&k).cloned().unwrap_or(Value::Null);
+            pairs.push((k, val));
+        }
+        // Caller runs else after body when run_else. Encode by... we need else after iterations.
+        // Use raw_len marker? We'll return Pairs and let caller decide else separately.
+        return Ok(LoopSource::Pairs {
+            pairs,
+            run_else_after: run_else,
+        });
+    }
+    // numbers / bools: no keys
+    Ok(LoopSource::Empty {
+        run_else: else_when_not_length(&v),
+        stale_len: false,
+    })
+}
+
+/// Whether async else runs after iterating object pairs.
+pub fn async_else_after_pairs(v: &Value) -> bool {
+    else_when_not_length(v)
 }

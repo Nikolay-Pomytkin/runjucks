@@ -81,11 +81,23 @@ impl Binding {
 }
 
 /// Active `for` loop counter state, materialized into a 7-key `Value::Object` only on demand.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+pub(crate) struct LoopAlias {
+    loop_depth: usize,
+    template_depth: usize,
+    value: Value,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct LoopFrame {
     pub(crate) frame_depth: usize,
     pub(crate) index0: usize,
     pub(crate) len: usize,
+    /// Original `length` for array-like objects (may be non-numeric in output).
+    pub(crate) raw_len: Option<Value>,
+    /// Scope marker for an empty loop's `{% else %}` body. Assignments stay local to
+    /// that body, but `loop` metadata still comes from the enclosing loop.
+    pub(crate) else_scope: bool,
 }
 
 /// Scoping behavior of a runtime frame for `{% set %}` writes.
@@ -118,12 +130,17 @@ pub(crate) struct CallerSync {
     caller_depth: usize,
     /// (name, frame index holding the local).
     locals: Vec<(String, usize)>,
+    /// Parentless wrapper macro frame sharing the call site's compiled frame variable.
+    /// Runtime reads stop here and fall back to the template context.
+    read_boundary: usize,
     /// Wrapper macro/block barriers active when this caller body started.
     /// The caller body is not lexically inside the wrapper that invokes `caller()`.
     saved_barriers: usize,
     /// Macro declarations and imports inside this caller body that shadow a captured local:
     /// (name, frame index), in declaration order.
     shadows: Vec<(String, usize)>,
+    /// Each caller() invocation is a separate function with fresh loop-length variables.
+    saved_loop_lens: AHashMap<usize, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +175,31 @@ pub struct CtxStack {
     /// not see them (Nunjucks macro frames do not inherit the caller's scope).
     default_scope: Option<AHashMap<String, Binding>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
+    /// Compile-time aliases for loop targets named `loop`. Each entry is
+    /// `(loop_stack length after the introducing loop was pushed, value)`.
+    loop_aliases: Vec<LoopAlias>,
+    /// Include/import nesting depth of the template currently being rendered.
+    pub(crate) template_depth: usize,
+    /// When nonzero, lexical `loop` aliases are hidden (macro bodies, includes).
+    loop_alias_hidden: u32,
+    /// Alias stacks saved while a macro body hides the caller's aliases.
+    saved_loop_aliases: Vec<Vec<LoopAlias>>,
+    /// Loop target names of the loops currently being rendered (compile-time JS variables
+    /// in Nunjucks, so a `{% call %}` body can assign them and the loop sees the change).
+    loop_target_names: Vec<String>,
+    /// Number of `loop_target_names` entries added by each active loop.
+    loop_target_marks: Vec<usize>,
+    /// Loop target names saved while a macro body hides the caller's loops.
+    saved_loop_target_names: Vec<Vec<String>>,
+    saved_loop_target_marks: Vec<Vec<usize>>,
+    /// Named properties assigned onto arrays (loop metadata), keyed by root name or Arc pointer.
+    array_named_props: AHashMap<String, Map<String, Value>>,
+    /// Last assigned loop length for a compiled loop, keyed by body pointer.
+    /// Nunjucks reuses a function-scoped `len` variable, so a later falsy iterable
+    /// can see the previous iteration's length when deciding `{% else %}`.
+    pub(crate) stale_loop_lens: AHashMap<usize, usize>,
+    /// Cached loop lengths saved across macro invocations. Each macro call starts fresh.
+    saved_stale_loop_lens: Vec<AHashMap<usize, usize>>,
     /// Parallel to `frames`: the compiled JS function whose `frame` variable owns each frame.
     frame_owners: Vec<u32>,
     /// Parallel to `frames`: what kind of scope each frame is, for `caller()` scoping.
@@ -209,6 +251,17 @@ impl CtxStack {
             root_frame_names: HashSet::new(),
             default_scope: None,
             loop_stack: Vec::new(),
+            loop_aliases: Vec::new(),
+            template_depth: 0,
+            loop_alias_hidden: 0,
+            saved_loop_aliases: Vec::new(),
+            loop_target_names: Vec::new(),
+            loop_target_marks: Vec::new(),
+            saved_loop_target_names: Vec::new(),
+            saved_loop_target_marks: Vec::new(),
+            array_named_props: AHashMap::new(),
+            stale_loop_lens: AHashMap::new(),
+            saved_stale_loop_lens: Vec::new(),
             frame_owners: Vec::new(),
             frame_roles: Vec::new(),
             frame_locals: Vec::new(),
@@ -238,6 +291,17 @@ impl CtxStack {
             root_frame_names: self.root_frame_names.clone(),
             default_scope: self.default_scope.clone(),
             loop_stack: self.loop_stack.clone(),
+            loop_aliases: self.loop_aliases.clone(),
+            template_depth: self.template_depth,
+            loop_alias_hidden: self.loop_alias_hidden,
+            saved_loop_aliases: self.saved_loop_aliases.clone(),
+            loop_target_names: self.loop_target_names.clone(),
+            loop_target_marks: self.loop_target_marks.clone(),
+            saved_loop_target_names: self.saved_loop_target_names.clone(),
+            saved_loop_target_marks: self.saved_loop_target_marks.clone(),
+            array_named_props: self.array_named_props.clone(),
+            stale_loop_lens: self.stale_loop_lens.clone(),
+            saved_stale_loop_lens: self.saved_stale_loop_lens.clone(),
             frame_owners: self.frame_owners.clone(),
             frame_roles: self.frame_roles.clone(),
             frame_locals: self.frame_locals.clone(),
@@ -427,8 +491,23 @@ impl CtxStack {
             }
         }
         let saved_barriers = self.caller_fn_barriers;
+        let inherited = self
+            .caller_syncs
+            .last()
+            .map_or(0, |sync| sync.read_boundary);
+        let wrapper = (frame.frame_depth.min(caller_depth)..caller_depth)
+            .rev()
+            .find(|&idx| {
+                self.frame_kinds[idx] == FrameKind::Macro
+                    && self.frame_owners[idx] == frame.frame_owner
+            })
+            .unwrap_or(0);
+        let read_boundary = inherited.max(wrapper);
         self.caller_fn_barriers = 0;
+        let saved_loop_lens = std::mem::take(&mut self.stale_loop_lens);
         self.caller_syncs.push(CallerSync {
+            saved_loop_lens,
+            read_boundary,
             caller_depth,
             locals,
             saved_barriers,
@@ -438,6 +517,7 @@ impl CtxStack {
 
     pub(crate) fn end_caller_sync(&mut self) {
         if let Some(sync) = self.caller_syncs.pop() {
+            self.stale_loop_lens = sync.saved_loop_lens;
             self.caller_fn_barriers = sync.saved_barriers;
         }
     }
@@ -687,6 +767,10 @@ impl CtxStack {
             {
                 self.loop_stack.pop();
             }
+            let depth = self.loop_stack.len();
+            while self.loop_aliases.last().is_some_and(|a| a.loop_depth > depth) {
+                self.loop_aliases.pop();
+            }
             self.bump_revision();
         }
     }
@@ -708,12 +792,29 @@ impl CtxStack {
     pub(crate) fn push_loop_frame(&mut self, len: usize) {
         self.import_local_depth += 1;
         let frame_depth = self.frames.len().saturating_sub(1);
+        self.loop_target_marks.push(self.loop_target_names.len());
         self.loop_stack.push(LoopFrame {
             frame_depth,
             index0: 0,
             len,
+            raw_len: None,
+            else_scope: false,
         });
         self.bump_revision();
+    }
+
+    /// Enter an empty loop's `{% else %}` body without introducing loop metadata.
+    #[inline]
+    pub(crate) fn push_loop_else_scope(&mut self) {
+        self.push_loop_frame(0);
+        if let Some(lf) = self.loop_stack.last_mut() {
+            lf.else_scope = true;
+        }
+    }
+
+    /// Innermost real loop, skipping `{% else %}` scope markers.
+    fn active_loop_frame(&self) -> Option<&LoopFrame> {
+        self.loop_stack.iter().rev().find(|lf| !lf.else_scope)
     }
 
     #[inline]
@@ -722,53 +823,349 @@ impl CtxStack {
             return;
         };
         lf.index0 = index0;
-        let (depth, len) = (lf.frame_depth, lf.len);
         self.bump_revision();
-        // A loop body may have assigned to loop in the previous iteration. Like the old
-        // per-iteration inject_loop, refresh that explicit binding's metadata at the start
-        // of each iteration (updating objects in place, replacing non-objects).
-        let Some(frame) = self.frames.get_mut(depth) else {
-            return;
-        };
-        if !frame.contains_key("loop") {
-            return;
+    }
+
+    pub(crate) fn set_loop_raw_len(&mut self, raw: Option<Value>) {
+        if let Some(lf) = self.loop_stack.last_mut() {
+            lf.raw_len = raw;
         }
-        let frame = Arc::make_mut(frame);
-        match frame.get_mut("loop") {
-            Some(Binding::Owned(arc)) => match Arc::make_mut(arc) {
-                Value::Object(m) => crate::render_common::fill_loop_object(m, index0, len),
-                other => {
+    }
+
+    /// Apply Nunjucks `frame.set("loop.<prop>", ...)` to an explicit `loop` binding.
+    /// Objects are updated in place, arrays get their length rewritten (and loop properties,
+    /// which this value model cannot store), falsy primitives are replaced by a fresh loop
+    /// object, and truthy primitives throw.
+    pub(crate) fn apply_loop_metadata(&mut self) -> Result<()> {
+        let Some(lf) = self.active_loop_frame() else {
+            return Ok(());
+        };
+        let (depth, index0, len) = (lf.frame_depth, lf.index0, lf.len);
+        let raw = lf.raw_len.clone();
+        // The explicit binding lives in the loop frame or an inner frame.
+        let Some(idx) = (depth..self.frames.len())
+            .rev()
+            .find(|&idx| self.frames[idx].contains_key("loop"))
+        else {
+            return Ok(());
+        };
+        let current = self.frames[idx]
+            .get("loop")
+            .map(|b| b.as_value().clone())
+            .unwrap_or(Value::Null);
+        let numeric_len = match &raw {
+            Some(v) => crate::render_common::js_to_number(v),
+            None => len as f64,
+        };
+        match current {
+            Value::Object(_) if !is_undefined_value(&current) => {
+                let owned = matches!(self.frames[idx].get("loop"), Some(Binding::Owned(_)));
+                if owned {
+                    let mut m = match &current {
+                        Value::Object(src) => src.clone(),
+                        _ => Map::new(),
+                    };
+                    crate::render_common::fill_loop_object_raw(&mut m, index0, len, raw.as_ref());
+                    self.write_loop_binding_shared(idx, Value::Object(m));
+                } else {
                     let mut m = Map::with_capacity(7);
-                    crate::render_common::fill_loop_object(&mut m, index0, len);
-                    *other = Value::Object(m);
+                    if let Value::Object(src) = &current {
+                        for (k, v) in src {
+                            m.insert(k.clone(), v.clone());
+                        }
+                    }
+                    crate::render_common::fill_loop_object_raw(&mut m, index0, len, raw.as_ref());
+                    self.write_loop_binding_shared(idx, Value::Object(m));
                 }
-            },
-            Some(binding) => {
-                let mut m = Map::with_capacity(7);
-                crate::render_common::fill_loop_object(&mut m, index0, len);
-                if let Value::Object(src) = binding.as_value() {
-                    for (k, v) in src {
-                        m.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Value::Array(mut arr) => {
+                // Setting `length` on an array truncates or extends it.
+                if numeric_len.is_finite() && numeric_len >= 0.0 {
+                    let new_len = numeric_len as usize;
+                    if new_len < arr.len() {
+                        arr.truncate(new_len);
+                    } else if new_len > arr.len() && new_len < 1_000_000 {
+                        arr.resize(new_len, Value::Null);
                     }
                 }
-                *binding = Binding::Owned(Arc::new(Value::Object(m)));
+                let old_key = self.array_prop_key_for_loop_binding(idx);
+                self.record_array_loop_props(idx, index0, len, raw.as_ref());
+                let mutated = Value::Array(arr);
+                self.write_loop_binding_shared(idx, mutated);
+                if let (Some(old_key), Some(new_key)) = (old_key, self.array_prop_key_for_loop_binding(idx)) {
+                    if old_key != new_key {
+                        if let Some(props) = self.array_named_props.get(&old_key).cloned() {
+                            self.array_named_props.insert(new_key, props);
+                        }
+                    }
+                }
             }
-            None => {}
+            other => {
+                if crate::render_common::is_truthy(&other) {
+                    return Err(RunjucksError::new(
+                        "Cannot create property 'index' on loop value",
+                    ));
+                }
+                let mut m = Map::with_capacity(7);
+                crate::render_common::fill_loop_object_raw(&mut m, index0, len, raw.as_ref());
+                let frame = Arc::make_mut(&mut self.frames[idx]);
+                frame.insert("loop".to_string(), Binding::Owned(Arc::new(Value::Object(m))));
+            }
         }
+        self.bump_revision();
+        Ok(())
     }
 
     #[inline]
     pub(crate) fn pop_loop_frame(&mut self) {
         self.import_local_depth = self.import_local_depth.saturating_sub(1);
         self.loop_stack.pop();
+        if let Some(mark) = self.loop_target_marks.pop() {
+            self.loop_target_names.truncate(mark);
+        }
+        let depth = self.loop_stack.len();
+        while self.loop_aliases.last().is_some_and(|a| a.loop_depth > depth) {
+            self.loop_aliases.pop();
+        }
         self.bump_revision();
+    }
+
+    /// Records the compiled temp for a loop target named `loop`.
+    pub(crate) fn push_loop_alias(&mut self, value: Value) {
+        let depth = self.loop_stack.len();
+        if self
+            .loop_aliases
+            .last()
+            .is_some_and(|a| a.loop_depth == depth && a.template_depth == self.template_depth)
+        {
+            if let Some(last) = self.loop_aliases.last_mut() {
+                last.value = value;
+            }
+            return;
+        }
+        self.loop_aliases.push(LoopAlias {
+            loop_depth: depth,
+            template_depth: self.template_depth,
+            value,
+        });
+    }
+
+    pub(crate) fn set_loop_alias(&mut self, value: Value) {
+        if self.loop_alias_hidden == 0 {
+            if let Some(slot) = self.loop_aliases.last_mut() {
+                if slot.template_depth == self.template_depth {
+                    slot.value = value;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn loop_alias(&self) -> Option<&Value> {
+        if self.loop_alias_hidden != 0 {
+            return None;
+        }
+        self.loop_aliases.last().map(|a| &a.value)
+    }
+
+    /// After metadata writes, object/array loop targets share the mutated frame value.
+    pub(crate) fn sync_loop_alias_from_binding(&mut self) {
+        if self.loop_alias_hidden != 0 {
+            return;
+        }
+        let Some(alias) = self.loop_aliases.last() else {
+            return;
+        };
+        if !matches!(alias.value, Value::Array(_) | Value::Object(_)) {
+            return;
+        }
+        let Some(lf) = self.active_loop_frame() else {
+            return;
+        };
+        let depth = lf.frame_depth;
+        let Some(idx) = (depth..self.frames.len())
+            .rev()
+            .find(|&idx| self.frames[idx].contains_key("loop"))
+        else {
+            return;
+        };
+        let Some(bound) = self.frames[idx].get("loop").map(|b| b.as_value().clone()) else {
+            return;
+        };
+        if matches!(bound, Value::Array(_) | Value::Object(_)) {
+            if let Some(alias) = self.loop_aliases.last_mut() {
+                alias.value = bound;
+            }
+        }
+    }
+
+
+    fn write_loop_binding_shared(&mut self, idx: usize, mutated: Value) {
+        let binding = self.frames[idx].get("loop").cloned();
+        match binding {
+            Some(Binding::RootKey { root, key }) => {
+                if Arc::ptr_eq(&self.root, &root) {
+                    let old_root = Arc::clone(&self.root);
+                    {
+                        let root_mut = Arc::make_mut(&mut self.root);
+                        root_mut.insert(key.to_string(), mutated.clone());
+                    }
+                    if !Arc::ptr_eq(&old_root, &self.root) {
+                        let new_root = Arc::clone(&self.root);
+                        for frame in &mut self.frames {
+                            let frame = Arc::make_mut(frame);
+                            for binding in frame.values_mut() {
+                                match binding {
+                                    Binding::RootKey { root, .. } | Binding::RootArrayElem { root, .. } => {
+                                        if Arc::ptr_eq(root, &old_root) {
+                                            *root = Arc::clone(&new_root);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let overlay = self.root_overlay.get_or_insert_with(|| Arc::new(AHashMap::new()));
+                    Arc::make_mut(overlay).insert(key.to_string(), Arc::new(mutated.clone()));
+                }
+                let frame = Arc::make_mut(&mut self.frames[idx]);
+                frame.insert("loop".to_string(), Binding::Owned(Arc::new(mutated)));
+            }
+            Some(Binding::Owned(arc)) => {
+                let ptr = Arc::as_ptr(&arc);
+                let shared = Arc::new(mutated);
+                for frame in &mut self.frames {
+                    let frame = Arc::make_mut(frame);
+                    for binding in frame.values_mut() {
+                        if let Binding::Owned(existing) = binding {
+                            if Arc::as_ptr(existing) == ptr {
+                                *existing = Arc::clone(&shared);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let frame = Arc::make_mut(&mut self.frames[idx]);
+                frame.insert("loop".to_string(), Binding::Owned(Arc::new(mutated)));
+            }
+        }
+    }
+
+
+    fn array_prop_key_for_loop_binding(&self, idx: usize) -> Option<String> {
+        match self.frames.get(idx).and_then(|f| f.get("loop")) {
+            Some(Binding::RootKey { key, .. }) => Some(format!("root:{key}")),
+            Some(Binding::RootArrayElem { key, index, .. }) => Some(format!("elem:{key}:{index}")),
+            Some(Binding::Owned(arc)) => Some(format!("ptr:{:p}", Arc::as_ptr(arc))),
+            _ => None,
+        }
+    }
+
+    fn record_array_loop_props(&mut self, idx: usize, index0: usize, len: usize, raw: Option<&Value>) {
+        let Some(key) = self.array_prop_key_for_loop_binding(idx) else { return; };
+        let mut m = Map::with_capacity(7);
+        crate::render_common::fill_loop_object_raw(&mut m, index0, len, raw);
+        self.array_named_props.insert(key, m);
+    }
+
+    pub(crate) fn array_named_prop(&self, name: &str, attr: &str) -> Option<Value> {
+        let key = match self.get_binding(name) {
+            Some(Binding::RootKey { key, .. }) => format!("root:{key}"),
+            Some(Binding::RootArrayElem { key, index, .. }) => format!("elem:{key}:{index}"),
+            Some(Binding::Owned(arc)) => format!("ptr:{:p}", Arc::as_ptr(&arc)),
+            _ => return None,
+        };
+        self.array_named_props.get(&key).and_then(|m| m.get(attr).cloned())
+    }
+
+    pub(crate) fn hide_loop_aliases(&mut self) {
+        self.loop_alias_hidden += 1;
+    }
+
+    pub(crate) fn unhide_loop_aliases(&mut self) {
+        self.loop_alias_hidden = self.loop_alias_hidden.saturating_sub(1);
+    }
+
+    /// Hide caller loops and aliases for a macro body. Caller aliases stay saved so
+    /// caller() can see the lexical alias of the call site.
+    /// Runtime frames remain in place: macros are parentless write boundaries, and
+    /// enter_caller_body restores the call site's frames when caller() runs.
+    pub(crate) fn enter_macro_loop_scope(&mut self) -> (Vec<LoopFrame>, u32) {
+        let loops = std::mem::take(&mut self.loop_stack);
+        self.saved_loop_aliases.push(std::mem::take(&mut self.loop_aliases));
+        self.saved_loop_target_names
+            .push(std::mem::take(&mut self.loop_target_names));
+        self.saved_loop_target_marks
+            .push(std::mem::take(&mut self.loop_target_marks));
+        // Nunjucks compiles each macro body as its own function, so the per-loop
+        // len variable that suppresses else for null/undefined iterables
+        // starts unset on every invocation.
+        self.saved_stale_loop_lens
+            .push(std::mem::take(&mut self.stale_loop_lens));
+        let hidden = self.loop_alias_hidden;
+        self.loop_alias_hidden = 0;
+        (loops, hidden)
+    }
+
+    pub(crate) fn leave_macro_loop_scope(&mut self, saved: (Vec<LoopFrame>, u32)) {
+        self.loop_stack = saved.0;
+        if let Some(aliases) = self.saved_loop_aliases.pop() {
+            self.loop_aliases = aliases;
+        }
+        if let Some(names) = self.saved_loop_target_names.pop() {
+            self.loop_target_names = names;
+        }
+        if let Some(marks) = self.saved_loop_target_marks.pop() {
+            self.loop_target_marks = marks;
+        }
+        if let Some(lens) = self.saved_stale_loop_lens.pop() {
+            self.stale_loop_lens = lens;
+        }
+        self.loop_alias_hidden = saved.1;
+    }
+
+    /// Records loop target names bound by the loop that is starting and marks the
+    /// loop frame so caller() bodies can capture its compile-time variables.
+    pub(crate) fn note_loop_targets(&mut self, vars: &crate::ast::ForVars) {
+        match vars {
+            crate::ast::ForVars::Single(x) => self.loop_target_names.push(x.clone()),
+            crate::ast::ForVars::Multi(names) => {
+                self.loop_target_names.extend(names.iter().cloned());
+            }
+        }
+        self.mark_top_frame_loop(vars);
+    }
+
+    /// Swap in the `{% call %}` site aliases while `caller()` renders.
+    pub(crate) fn enter_caller_alias_scope(&mut self) -> Vec<LoopAlias> {
+        let macro_aliases = std::mem::take(&mut self.loop_aliases);
+        if let Some(caller_aliases) = self.saved_loop_aliases.last() {
+            self.loop_aliases = caller_aliases.clone();
+        }
+        macro_aliases
+    }
+
+    pub(crate) fn leave_caller_alias_scope(&mut self, macro_aliases: Vec<LoopAlias>) {
+        if let Some(caller_aliases) = self.saved_loop_aliases.last_mut() {
+            *caller_aliases = std::mem::take(&mut self.loop_aliases);
+        }
+        self.loop_aliases = macro_aliases;
+    }
+
+
+    fn active_loop_raw_len(&self) -> Option<Value> {
+        let lf = self.active_loop_frame()?;
+        self.active_loop()?;
+        lf.raw_len.clone()
     }
 
     /// Returns the active `(index0, len)` for `loop` if a `for` loop is active and not
     /// shadowed by an explicit `loop` binding in the loop's own frame or any inner frame.
     #[inline]
     pub(crate) fn active_loop(&self) -> Option<(usize, usize)> {
-        let lf = self.loop_stack.last()?;
+        let lf = self.active_loop_frame()?;
         for f in &self.frames[lf.frame_depth..] {
             if f.contains_key("loop") {
                 return None;
@@ -780,6 +1177,11 @@ impl CtxStack {
     #[inline]
     pub(crate) fn resolve_loop_attr(&self, attr: &str) -> Option<Value> {
         let (i, len) = self.active_loop()?;
+        if let Some(raw) = self.active_loop_raw_len() {
+            let mut m = Map::with_capacity(7);
+            crate::render_common::fill_loop_object_raw(&mut m, i, len, Some(&raw));
+            return Some(m.get(attr).cloned().unwrap_or_else(undefined_value));
+        }
         let v = match attr {
             "index" => Value::Number(((i + 1) as u64).into()),
             "index0" => Value::Number((i as u64).into()),
@@ -795,14 +1197,20 @@ impl CtxStack {
 
     pub(crate) fn materialize_active_loop(&self) -> Option<Value> {
         let (i, len) = self.active_loop()?;
+        let raw = self.active_loop_raw_len();
         let mut m = Map::with_capacity(7);
-        crate::render_common::fill_loop_object(&mut m, i, len);
+        crate::render_common::fill_loop_object_raw(&mut m, i, len, raw.as_ref());
         Some(Value::Object(m))
     }
 
     /// Borrows the innermost binding for `name` across frames (template context shadows outer).
     #[inline]
     pub fn get_ref(&self, name: &str) -> Option<&Value> {
+        if name == "loop" {
+            if let Some(v) = self.loop_alias() {
+                return Some(v);
+            }
+        }
         if let Some(scope) = &self.default_scope {
             if let Some(v) = scope.get(name) {
                 return Some(v.as_value());
@@ -811,10 +1219,8 @@ impl CtxStack {
         if let Some(v) = self.caller_lexical_lookup(name) {
             return Some(v);
         }
-        for f in self.frames.iter().rev() {
-            if let Some(v) = f.get(name) {
-                return Some(v.as_value());
-            }
+        if let Some(v) = self.visible_binding(name) {
+            return Some(v.as_value());
         }
         self.root_lookup(name)
     }
@@ -852,6 +1258,34 @@ impl CtxStack {
             sync.shadows.push((name.to_string(), idx));
             self.bump_revision();
         }
+    }
+
+    /// Lowest frame visible to runtime reads. Compile-time locals captured by a caller body
+    /// are resolved separately, directly in their defining frames.
+    #[inline]
+    fn read_boundary(&self) -> usize {
+        if self.caller_syncs.is_empty() {
+            0
+        } else {
+            self.caller_syncs
+                .last()
+                .map_or(0, |sync| sync.read_boundary)
+                .min(self.frames.len())
+        }
+    }
+
+    #[inline]
+    fn visible_binding(&self, name: &str) -> Option<&Binding> {
+        let boundary = self.read_boundary();
+        for f in self.frames[boundary..].iter().rev() {
+            if let Some(v) = f.get(name) {
+                return Some(v);
+            }
+        }
+        if boundary > 0 && self.top_level_frame {
+            return self.frames.first()?.get(name);
+        }
+        None
     }
 
     /// Inside a `caller()` body, a compile-time local of the call site (loop variable, macro
@@ -924,10 +1358,8 @@ impl CtxStack {
                 return Some(v.clone());
             }
         }
-        for f in self.frames.iter().rev() {
-            if let Some(v) = f.get(name) {
-                return Some(v.clone());
-            }
+        if let Some(v) = self.visible_binding(name) {
+            return Some(v.clone());
         }
         if let Some(overlay) = &self.root_overlay {
             if let Some(v) = overlay.get(name) {
@@ -951,10 +1383,13 @@ impl CtxStack {
                 return Some(v.to_arc());
             }
         }
-        for f in self.frames.iter().rev() {
-            if let Some(v) = f.get(name) {
-                return Some(v.to_arc());
+        if self.read_boundary() > 0 {
+            if let Some(v) = self.caller_lexical_lookup(name) {
+                return Some(Arc::new(v.clone()));
             }
+        }
+        if let Some(v) = self.visible_binding(name) {
+            return Some(v.to_arc());
         }
         if let Some(overlay) = &self.root_overlay {
             if let Some(v) = overlay.get(name) {
@@ -975,6 +1410,11 @@ impl CtxStack {
     }
 
     pub fn get(&self, name: &str) -> Value {
+        if name == "loop" {
+            if let Some(v) = self.loop_alias() {
+                return v.clone();
+            }
+        }
         if !self.loop_stack.is_empty() && name == "loop" {
             if let Some(v) = self.materialize_active_loop() {
                 return v;
@@ -984,13 +1424,14 @@ impl CtxStack {
     }
 
     pub fn defined(&self, name: &str) -> bool {
-        if !self.loop_stack.is_empty() && name == "loop" {
+        if self.active_loop_frame().is_some() && name == "loop" {
             return true;
         }
         self.default_scope
             .as_ref()
             .is_some_and(|scope| scope.contains_key(name))
-            || self.frames.iter().rev().any(|f| f.contains_key(name))
+            || (self.read_boundary() > 0 && self.caller_lexical_lookup(name).is_some())
+            || self.visible_binding(name).is_some()
             || self.root_contains(name)
     }
 
@@ -999,6 +1440,9 @@ impl CtxStack {
     }
 
     pub(crate) fn set_binding(&mut self, name: &str, binding: Binding) {
+        if name == "loop" {
+            self.set_loop_alias(binding.as_value().clone());
+        }
         self.set_binding_inner(name, binding.clone());
         if self.caller_syncs.is_empty() || self.caller_fn_barriers > 0 {
             return;
@@ -1040,14 +1484,14 @@ impl CtxStack {
 
     fn set_binding_inner(&mut self, name: &str, binding: Binding) {
         if !self.loop_stack.is_empty() && name == "loop" {
-            if let Some(&lf) = self.loop_stack.last() {
-                if let Some(idx) = (lf.frame_depth..self.frames.len())
+            if let Some(lf) = self.active_loop_frame().map(|lf| lf.frame_depth) {
+                if let Some(idx) = (lf..self.frames.len())
                     .rev()
                     .find(|&idx| self.frames[idx].contains_key(name))
                 {
                     Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
                 } else {
-                    Arc::make_mut(&mut self.frames[lf.frame_depth])
+                    Arc::make_mut(&mut self.frames[lf])
                         .insert(name.to_string(), binding);
                 }
                 self.bump_revision();
@@ -1224,7 +1668,11 @@ impl CtxStack {
                 m.insert(k.clone(), v.as_ref().clone());
             }
         }
+        let boundary = self.read_boundary();
         for (depth, f) in self.frames.iter().enumerate() {
+            if depth < boundary && !(depth == 0 && self.top_level_frame) {
+                continue;
+            }
             if let Some(lf) = self
                 .loop_stack
                 .iter()
@@ -2991,7 +3439,7 @@ fn render_node_into_deep(
             Ok(())
         }
         Node::Text(s) => {
-            out.push_str(s);
+            crate::utf16::push_plain(out, s);
             Ok(())
         }
         Node::Output(exprs) => render_output_into(env, state, exprs, stack, out),
@@ -3054,7 +3502,7 @@ fn render_node_into_deep(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
-                let binding = Binding::Owned(Arc::new(Value::String(captured)));
+                let binding = Binding::Owned(Arc::new(crate::utf16::from_encoded(captured, false)));
                 for t in targets {
                     stack.set_binding(t, binding.clone());
                 }
@@ -3346,15 +3794,10 @@ fn render_node_into_deep(
                 env,
                 state.rng(),
                 name,
-                &Value::String(captured),
+                &crate::utf16::from_encoded(captured, false),
                 &arg_vals,
             )?;
-            let rendered = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                out.push_str(&crate::filters::escape_html(&rendered));
-            } else {
-                out.push_str(&rendered);
-            }
+            crate::value::push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
         Node::CallBlock {
@@ -3514,22 +3957,38 @@ fn render_node_into_deep(
             };
             // Drop any stale flag left by a host callback that failed after marking its output.
             let _ = crate::extension::take_last_extension_output_safe();
-            let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
+            let rendered = handler(&crate::utf16::host_value(&ctx_for_handler), args.as_str(), body_s.map(crate::utf16::decode_lossy))?;
             let output_marked_safe = crate::extension::take_last_extension_output_safe();
             state.extension_context_cache = Some((sid, rev, ctx_for_handler));
             if !output_marked_safe && env.should_escape_extension_output(extension_name) {
-                out.push_str(&crate::filters::escape_html(&rendered));
+                crate::utf16::push_plain(out, &crate::filters::escape_html(&rendered));
             } else {
-                out.push_str(&rendered);
+                crate::utf16::push_plain(out, &rendered);
             }
             Ok(())
         }
-        Node::AsyncEach { .. } => Err(RunjucksError::new(
-            "`{% asyncEach %}` requires async render mode; use `renderStringAsync()` or `renderTemplateAsync()`",
-        )),
-        Node::AsyncAll { .. } => Err(RunjucksError::new(
-            "`{% asyncAll %}` requires async render mode; use `renderStringAsync()` or `renderTemplateAsync()`",
-        )),
+        Node::AsyncEach {
+            vars,
+            iter,
+            body,
+            else_body,
+        }
+        | Node::AsyncAll {
+            vars,
+            iter,
+            body,
+            else_body,
+        } => render_loop_into(
+            env,
+            state,
+            vars,
+            iter,
+            body,
+            else_body.as_deref(),
+            stack,
+            out,
+            true,
+        ),
         Node::IfAsync { .. } => Err(RunjucksError::new(
             "`{% ifAsync %}` requires async render mode; use `renderStringAsync()` or `renderTemplateAsync()`",
         )),
@@ -3913,6 +4372,82 @@ fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     })
 }
 
+
+pub(crate) fn write_back_async_unpack_mutation(
+    stack: &mut CtxStack,
+    iter_expr: &Expr,
+    vars: &ForVars,
+) {
+    let ForVars::Multi(names) = vars else { return; };
+    if names.len() <= 3 {
+        return;
+    }
+    let Expr::Variable(name) = iter_expr else { return; };
+    let Some(mut value) = stack.get_ref(name).cloned() else { return; };
+    let Value::Array(rows) = &mut value else { return; };
+    let len = rows.len();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if let Value::Array(cols) = row {
+            if cols.len() == names.len() {
+                cols.push(serde_json::json!(i));
+                cols.push(serde_json::json!(len));
+                cols.push(Value::Null);
+            }
+        }
+    }
+    stack.set(name, value);
+}
+
+pub(crate) fn bind_loop_vars(stack: &mut CtxStack, vars: &ForVars, item: Value) {
+    match vars {
+        ForVars::Single(x) => {
+            if x == "loop" {
+                stack.push_loop_alias(item.clone());
+            }
+            stack.set_local(x, item);
+        }
+        ForVars::Multi(names) => {
+            if let Value::Array(cols) = item {
+                for (u, name) in names.iter().enumerate() {
+                    let cell = cols.get(u).cloned().unwrap_or_else(undefined_value);
+                    // Multi-target array loops compile `loop` to a temp and store the
+                    // binding under a bogus key, so the name `loop` is not a frame binding.
+                    if name == "loop" {
+                        stack.push_loop_alias(cell);
+                    } else {
+                        stack.set_local(name, cell);
+                    }
+                }
+            } else {
+                for name in names {
+                    if name == "loop" {
+                        stack.push_loop_alias(undefined_value());
+                    } else {
+                        stack.set_local(name, undefined_value());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn bind_loop_pair(stack: &mut CtxStack, vars: &ForVars, k: String, v: Value) {
+    let ForVars::Multi(names) = vars else {
+        return;
+    };
+    for (u, name) in names.iter().enumerate() {
+        let cell = match u {
+            0 => Value::String(k.clone()),
+            1 => v.clone(),
+            _ => undefined_value(),
+        };
+        if name == "loop" {
+            stack.push_loop_alias(cell.clone());
+        }
+        stack.set_local(name, cell);
+    }
+}
+
 fn render_for_into(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -3923,220 +4458,185 @@ fn render_for_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
-        // An active lazy loop (the metadata object) shadows a root binding named loop.
-        let lazy_loop_shadows_root =
-            var_name == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some();
-        if let (false, Some(Binding::RootKey { root, key })) =
-            (lazy_loop_shadows_root, stack.get_binding(var_name))
-        {
-            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
-                let len = items.len();
-                if len == 0 {
-                    return if let Some(eb) = else_body {
-                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
-                        stack.push_frame();
-                        let res = render_children_into(env, state, eb, stack, out);
-                        stack.pop_frame();
-                        res
-                    } else {
-                        Ok(())
-                    };
+    render_loop_into(env, state, vars, iter_expr, body, else_body, stack, out, false)
+}
+
+pub(crate) fn render_loop_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    vars: &ForVars,
+    iter_expr: &Expr,
+    body: &[Node],
+    else_body: Option<&[Node]>,
+    stack: &mut CtxStack,
+    out: &mut String,
+    async_loop: bool,
+) -> Result<()> {
+    // Fast path for a single target over a root context array stays in place for normal `for`.
+    if !async_loop {
+        if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
+            let lazy_loop_shadows_root =
+                var_name == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some();
+            if let (false, Some(Binding::RootKey { root, key })) =
+                (lazy_loop_shadows_root, stack.get_binding(var_name))
+            {
+                if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+                    let len = items.len();
+                    if len == 0 {
+                        stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, 0);
+                        return if let Some(eb) = else_body {
+                            // The else body keeps the enclosing loop's metadata, but its
+                            // assignments stay local like any other loop body.
+                            stack.push_frame();
+                            stack.push_loop_else_scope();
+                            let res = render_children_into(env, state, eb, stack, out);
+                            stack.pop_loop_frame();
+                            stack.pop_frame();
+                            res
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    stack.push_frame_with_capacity(1);
+                    out.reserve(len.saturating_mul(16));
+                    stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, len);
+                    stack.push_loop_frame(len);
+                    stack.note_loop_targets(vars);
+                    let mut res = Ok(());
+                    for i in 0..len {
+                        stack.set_loop_index(i);
+                        stack.set_local_root_array_elem(x, &root, &key, i);
+                        if x == "loop" {
+                            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+                                if let Some(item) = items.get(i) {
+                                    stack.push_loop_alias(item.clone());
+                                }
+                            }
+                        }
+                        if let Err(e) = stack.apply_loop_metadata() {
+                            res = Err(e);
+                            break;
+                        }
+                        if x == "loop" {
+                            stack.sync_loop_alias_from_binding();
+                        }
+                        if let Err(e) = render_children_into(env, state, body, stack, out) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    stack.pop_loop_frame();
+                    stack.pop_frame();
+                    return res;
                 }
-                stack.push_frame_with_capacity(1);
-                out.reserve(len.saturating_mul(16));
-                stack.push_loop_frame(len);
-                stack.mark_top_frame_loop(vars);
-                for i in 0..len {
-                    stack.set_loop_index(i);
-                    stack.set_local_root_array_elem(x, &root, &key, i);
-                    render_children_into(env, state, body, stack, out)?;
-                }
-                stack.pop_loop_frame();
-                stack.pop_frame();
-                return Ok(());
             }
         }
     }
-    let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
-    match Arc::try_unwrap(shared) {
-        Ok(v) => {
-            let it = iterable_from_value(v);
-            if iterable_empty(&it) {
-                return if let Some(eb) = else_body {
-                    // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+
+    let value = eval_to_value(env, state, iter_expr, stack)?;
+    let plan = if async_loop {
+        crate::render_common::plan_async_loop(value, vars, else_body.is_some())?
+    } else {
+        crate::render_common::plan_for_loop(value, vars)?
+    };
+    if async_loop {
+        write_back_async_unpack_mutation(stack, iter_expr, vars);
+    }
+    match plan {
+        crate::render_common::LoopSource::Error => Err(RunjucksError::new(
+            "Cannot read properties of null (reading 'length')",
+        )),
+        crate::render_common::LoopSource::Empty { run_else, stale_len } => {
+            let key = iter_expr as *const Expr as usize;
+            let mut run_else = run_else;
+            if stale_len {
+                if let Some(prev) = stack.stale_loop_lens.get(&key).copied() {
+                    if prev != 0 {
+                        run_else = false;
+                    }
+                }
+            } else {
+                stack.stale_loop_lens.insert(key, 0);
+            }
+            if run_else {
+                if let Some(eb) = else_body {
+                    // `{% else %}` of a for loop runs inside the loop frame.
+                    // The else body keeps the enclosing loop's metadata, but its
+                    // assignments stay local like any other loop body.
                     stack.push_frame();
+                    stack.push_loop_else_scope();
                     let res = render_children_into(env, state, eb, stack, out);
+                    stack.pop_loop_frame();
                     stack.pop_frame();
-                    res
-                } else {
-                    Ok(())
-                };
-            }
-
-            stack.push_frame();
-
-            match (vars, it) {
-                (ForVars::Single(x), Iterable::Rows(items)) => {
-                    let len = items.len();
-                    out.reserve(len.saturating_mul(16));
-                    stack.push_loop_frame(len);
-                    stack.mark_top_frame_loop(vars);
-                    for (i, item) in items.into_iter().enumerate() {
-                        stack.set_loop_index(i);
-                        stack.set_local(x, item);
-                        render_children_into(env, state, body, stack, out)?;
-                    }
-                    stack.pop_loop_frame();
-                }
-                (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
-                    let len = rows.len();
-                    out.reserve(len.saturating_mul(16));
-                    stack.push_loop_frame(len);
-                    stack.mark_top_frame_loop(vars);
-                    for (i, row) in rows.into_iter().enumerate() {
-                        stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
-                            for (u, name) in names.iter().enumerate() {
-                                let cell = cols.get(u).cloned().unwrap_or(Value::Null);
-                                stack.set_local(name, cell);
-                            }
-                        } else {
-                            for name in names {
-                                stack.set_local(name, Value::Null);
-                            }
-                        }
-                        render_children_into(env, state, body, stack, out)?;
-                    }
-                    stack.pop_loop_frame();
-                }
-                (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
-                    let len = pairs.len();
-                    out.reserve(len.saturating_mul(16));
-                    stack.push_loop_frame(len);
-                    stack.mark_top_frame_loop(vars);
-                    for (i, (k, v)) in pairs.into_iter().enumerate() {
-                        stack.set_loop_index(i);
-                        stack.set_local(&names[0], Value::String(k));
-                        stack.set_local(&names[1], v);
-                        render_children_into(env, state, body, stack, out)?;
-                    }
-                    stack.pop_loop_frame();
-                }
-                (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
-                    stack.pop_frame();
-                    return if let Some(eb) = else_body {
-                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
-                        stack.push_frame();
-                        let res = render_children_into(env, state, eb, stack, out);
-                        stack.pop_frame();
-                        res
-                    } else {
-                        Ok(())
-                    };
+                    return res;
                 }
             }
-
-            stack.pop_frame();
             Ok(())
         }
-        Err(arc_v) => {
-            let empty = match arc_v.as_ref() {
-                Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
-                _ => true,
-            };
-            if empty {
-                return if let Some(eb) = else_body {
-                    // Nunjucks renders the else body inside the loop's `frame.push()` frame.
-                    stack.push_frame();
-                    let res = render_children_into(env, state, eb, stack, out);
-                    stack.pop_frame();
-                    res
-                } else {
-                    Ok(())
-                };
-            }
-
+        crate::render_common::LoopSource::Rows { items, raw_len } => {
+            let len = items.len();
+            stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, len);
             stack.push_frame();
-
-            match (vars, arc_v.as_ref()) {
-                (ForVars::Single(x), Value::Array(items)) => {
-                    let len = items.len();
-                    out.reserve(len.saturating_mul(16));
-                    stack.push_loop_frame(len);
-                    stack.mark_top_frame_loop(vars);
-                    for i in 0..len {
-                        stack.set_loop_index(i);
-                        stack.set_local_array_elem(x, &arc_v, i);
-                        render_children_into(env, state, body, stack, out)?;
-                    }
-                    stack.pop_loop_frame();
+            out.reserve(len.saturating_mul(16));
+            stack.push_loop_frame(len);
+            stack.note_loop_targets(vars);
+            stack.set_loop_raw_len(raw_len);
+            let mut res = Ok(());
+            for (i, item) in items.into_iter().enumerate() {
+                stack.set_loop_index(i);
+                bind_loop_vars(stack, vars, item);
+                if let Err(e) = stack.apply_loop_metadata() {
+                    res = Err(e);
+                    break;
                 }
-                (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
-                    let len = rows.len();
-                    out.reserve(len.saturating_mul(16));
-                    stack.push_loop_frame(len);
-                    stack.mark_top_frame_loop(vars);
-                    for (i, row) in rows.iter().enumerate() {
-                        stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
-                            for (u, name) in names.iter().enumerate() {
-                                let cell = cols.get(u).cloned().unwrap_or(Value::Null);
-                                stack.set_local(name, cell);
-                            }
-                        } else {
-                            for name in names {
-                                stack.set_local(name, Value::Null);
-                            }
-                        }
-                        render_children_into(env, state, body, stack, out)?;
-                    }
-                    stack.pop_loop_frame();
+                if matches!(vars, ForVars::Single(_)) {
+                    stack.sync_loop_alias_from_binding();
                 }
-                (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let len = obj.len();
-                    out.reserve(len.saturating_mul(16));
-                    stack.push_loop_frame(len);
-                    stack.mark_top_frame_loop(vars);
-                    if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
-                            stack.set_loop_index(i);
-                            stack.set_local(&names[0], Value::String(k.clone()));
-                            stack.set_local(&names[1], v.clone());
-                            render_children_into(env, state, body, stack, out)?;
-                        }
-                    } else {
-                        let keys = crate::render_common::js_ordered_object_keys(obj);
-                        for (i, k) in keys.into_iter().enumerate() {
-                            stack.set_loop_index(i);
-                            let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                            stack.set_local(&names[0], Value::String(k.to_string()));
-                            stack.set_local(&names[1], v);
-                            render_children_into(env, state, body, stack, out)?;
-                        }
-                    }
-                    stack.pop_loop_frame();
-                }
-                (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
-                    stack.pop_frame();
-                    return if let Some(eb) = else_body {
-                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
-                        stack.push_frame();
-                        let res = render_children_into(env, state, eb, stack, out);
-                        stack.pop_frame();
-                        res
-                    } else {
-                        Ok(())
-                    };
+                if let Err(e) = render_children_into(env, state, body, stack, out) {
+                    res = Err(e);
+                    break;
                 }
             }
-
+            stack.pop_loop_frame();
             stack.pop_frame();
-            Ok(())
+            res
+        }
+        crate::render_common::LoopSource::Pairs {
+            pairs,
+            run_else_after,
+        } => {
+            let len = pairs.len();
+            stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, len);
+            stack.push_frame();
+            out.reserve(len.saturating_mul(16));
+            stack.push_loop_frame(len);
+            stack.note_loop_targets(vars);
+            let mut res = Ok(());
+            for (i, (k, v)) in pairs.into_iter().enumerate() {
+                stack.set_loop_index(i);
+                bind_loop_pair(stack, vars, k, v);
+                if let Err(e) = stack.apply_loop_metadata() {
+                    res = Err(e);
+                    break;
+                }
+                stack.sync_loop_alias_from_binding();
+                if let Err(e) = render_children_into(env, state, body, stack, out) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            stack.pop_loop_frame();
+            if res.is_ok() && run_else_after {
+                if let Some(eb) = else_body {
+                    res = render_children_into(env, state, eb, stack, out);
+                }
+            }
+            stack.pop_frame();
+            res
         }
     }
 }
+
 
 fn render_children(
     env: &Environment,
@@ -4330,9 +4830,11 @@ fn eval_for_output_into_deep(
             if !stack.loop_stack.is_empty() {
                 if let Expr::Variable(root) = base.as_ref() {
                     if root == "loop"
+                        && stack.loop_alias().is_none()
                         && !state.macro_namespaces.contains_key("loop")
                         && !state.macro_namespace_values.contains_key("loop")
                     {
+                        if stack.active_loop_raw_len().is_none() {
                         if let Some((i, len)) = stack.active_loop() {
                             use std::fmt::Write as _;
                             match attr.as_str() {
@@ -4365,6 +4867,7 @@ fn eval_for_output_into_deep(
                             }
                             return Ok(());
                         }
+                    }
                     }
                 }
             }
@@ -4734,6 +5237,8 @@ fn render_macro_body_shared_into(
     // A macro invoked from another macro's default argument does not see that macro's
     // parameters (Nunjucks macro frames do not inherit the caller's scope).
     let hidden_default_scope = outer.take_default_scope();
+    // Macros compile in their own function, so they do not see the caller's `loop`.
+    let saved_loops = outer.enter_macro_loop_scope();
     let res = render_macro_body_shared_scoped_into(
         env,
         state,
@@ -4744,6 +5249,7 @@ fn render_macro_body_shared_into(
         module_closure,
         out,
     );
+    outer.leave_macro_loop_scope(saved_loops);
     outer.restore_default_scope(hidden_default_scope);
     res
 }
@@ -5037,6 +5543,7 @@ fn render_caller_invocation_shared_into(
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
     let publications_mark = state.context_publications.len();
+    let saved_aliases = stack.enter_caller_alias_scope();
     let scope_base = state.macro_scopes.len();
     let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
     let prev_frame_owner = stack.switch_owner(frame.frame_owner);
@@ -5046,6 +5553,7 @@ fn render_caller_invocation_shared_into(
     stack.current_owner = prev_frame_owner;
     stack.reattach_frames(detached);
     state.macro_scopes.truncate(scope_base);
+    stack.leave_caller_alias_scope(saved_aliases);
     // `{% call %}` bodies may run on a copy of the defining stack; context publications
     // (imports in macro bodies declared there) still reach the template context.
     replay_context_publications(state, stack, publications_mark);
@@ -5220,6 +5728,9 @@ fn eval_to_binding(
     match e {
         Expr::Variable(name) => {
             if name == "loop" {
+                if let Some(v) = stack.loop_alias() {
+                    return Ok(Binding::Owned(Arc::new(v.clone())));
+                }
                 if let Some(v) = stack.materialize_active_loop() {
                     return Ok(Binding::Owned(Arc::new(v)));
                 }
@@ -5250,6 +5761,9 @@ fn eval_to_shared_value(
     match e {
         Expr::Variable(name) => {
             if name == "loop" {
+                if let Some(v) = stack.loop_alias() {
+                    return Ok(Arc::new(v.clone()));
+                }
                 if let Some(v) = stack.materialize_active_loop() {
                     return Ok(Arc::new(v));
                 }
@@ -5374,9 +5888,9 @@ fn eval_to_value_deep(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(&eval_to_value(
+                    let mut acc = crate::utf16::string_value(&eval_to_value(
                         env, state, left, stack,
-                    )?));
+                    )?);
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -5396,9 +5910,7 @@ fn eval_to_value_deep(
                     Ok(acc)
                 } else {
                     eval_binary_pair(env, state, stack, left, right, |a, b| {
-                        let mut s = crate::value::js_to_string(a);
-                        s.push_str(&crate::value::js_to_string(b));
-                        Ok(Value::String(s))
+                        Ok(crate::utf16::concat(&a, &b))
                     })
                 }
             }
@@ -5768,7 +6280,7 @@ fn eval_to_value_deep(
                 if let Some(mref) = bound_macro_ref(env, state, stack, name) {
                     let mut rendered = String::new();
                     call_macro_ref_into(env, state, mref, args, kwargs, stack, &mut rendered)?;
-                    return Ok(mark_safe(rendered));
+                    return Ok(crate::utf16::from_encoded(rendered, true));
                 }
                 if let Some(mdef) = state
                     .lookup_macro(name)
@@ -5784,7 +6296,7 @@ fn eval_to_value_deep(
                         stack,
                         None,
                     )?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
                 if name == "caller" {
                     let frame = state.caller_stack.last().cloned().ok_or_else(|| {
@@ -5796,7 +6308,7 @@ fn eval_to_value_deep(
                     render_caller_call_shared_into(
                         env, state, &frame, args, kwargs, stack, &mut s,
                     )?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -5812,7 +6324,7 @@ fn eval_to_value_deep(
                             stack,
                             mc.as_ref(),
                         )?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::utf16::from_encoded(s, true));
                     }
                 }
             }
@@ -5883,7 +6395,7 @@ fn eval_to_value_deep(
                         ));
                     }
                     if let Some(lifted) = lifted_super_output(state) {
-                        return Ok(mark_safe(lifted));
+                        return Ok(crate::utf16::from_encoded(lifted, true));
                     }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
@@ -5926,7 +6438,7 @@ fn eval_to_value_deep(
                     state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
 
                 if !state.joiners.is_empty() {
@@ -5987,7 +6499,7 @@ fn eval_to_value_deep(
                         stack,
                         &mut rendered,
                     )?;
-                    return Ok(mark_safe(rendered));
+                    return Ok(crate::utf16::from_encoded(rendered, true));
                 }
             }
             Err(RunjucksError::new(
@@ -6189,7 +6701,9 @@ fn eval_to_value_deep(
                 {
                     // Inside a for loop, a bare or dotted loop reference resolves to the
                     // lazy loop metadata, which shadows any outer binding named loop.
-                    if root_name == "loop" && !stack.loop_stack.is_empty() {
+                    if root_name == "loop" && stack.loop_alias().is_some() {
+                        stack.loop_alias().cloned().map(Arc::new)
+                    } else if root_name == "loop" && !stack.loop_stack.is_empty() {
                         stack
                             .materialize_active_loop()
                             .map(Arc::new)

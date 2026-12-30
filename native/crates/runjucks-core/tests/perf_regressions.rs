@@ -1107,12 +1107,11 @@ fn lazy_loop_shadowed_by_set_does_not_clobber_outer_loop_context() {
 #[test]
 fn lazy_loop_shadowed_by_loop_var_and_macro_param() {
     let env = Environment::default();
+    // Nunjucks binds loop metadata onto the loop variable, which fails for strings.
     let tpl = "{% for loop in items %}{{ loop }}{% endfor %}";
-    assert_eq!(
-        env.render_string(tpl.into(), json!({ "items": ["x", "y"] }))
-            .unwrap(),
-        "xy"
-    );
+    assert!(env
+        .render_string(tpl.into(), json!({ "items": ["x", "y"] }))
+        .is_err());
 
     let tpl_macro = "{% macro show(loop) %}{{ loop.v }}{% endmacro %}{% for x in items %}{{ show({'v': x}) }}:{{ loop.index }};{% endfor %}";
     assert_eq!(
@@ -1155,6 +1154,8 @@ fn root_array_cow_safe_when_mutated_during_for_loop() {
             json!({ "rows": [{"name": "a"}, {"name": "b"}] }),
         )
         .unwrap();
+    // Rebinding `rows` inside the loop does not change the array being iterated,
+    // and the loop frame hides the new value afterwards (Nunjucks prints `a,b,|a`).
     assert_eq!(out, "a,b,|a");
 }
 
@@ -1313,15 +1314,13 @@ fn loop_assignment_is_refreshed_at_start_of_next_iteration() {
         .unwrap(),
         "99t;99t;"
     );
-    // A loop variable named loop still yields the items.
-    assert_eq!(
-        env.render_string(
+    // A loop variable named loop receives loop metadata, which numbers reject.
+    assert!(env
+        .render_string(
             "{% for loop in [1,2] %}{{ loop }}{% endfor %}".into(),
             json!({})
         )
-        .unwrap(),
-        "12"
-    );
+        .is_err());
 }
 
 #[test]
@@ -1334,17 +1333,16 @@ fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
             json!({ "items": [1], "loop": ["wrong"] })
         )
         .unwrap(),
-        "empty"
+        ""
     );
-    // Outside any loop, a root array named loop is iterated normally.
-    assert_eq!(
-        env.render_string(
+    // Outside any loop, a root array named loop is iterated, but the loop variable
+    // named `loop` receives metadata and strings fail like Nunjucks.
+    assert!(env
+        .render_string(
             "{% for loop in loop %}{{ loop }}{% endfor %}".into(),
             json!({ "loop": ["a", "b"] })
         )
-        .unwrap(),
-        "ab"
-    );
+        .is_err());
     // An explicit array assigned to loop inside the loop is iterated.
     assert_eq!(
         env.render_string(
@@ -1360,6 +1358,8 @@ fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
 fn macro_default_calling_caller_does_not_leak_into_macro_snapshot() {
     let env = Environment::default();
     let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}";
+    // `{% set %}` inside a `{% call %}` body stays local to that body, so `x` stays "old"
+    // (Nunjucks itself raises because `caller` is not defined in the default argument).
     assert_eq!(
         env.render_string(t.into(), json!({ "x": "old" })).unwrap(),
         "old|old"

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use super::entry::render_entry_into_async;
 use super::eval::{eval_for_output_into_async, eval_to_value_async};
-use super::loops::{render_for_async_into, render_switch_async_into};
+use super::loops::{render_loop_async_into, render_switch_async_into};
 use super::macros::render_macro_body_async;
 
 pub(super) fn render_node_async<'a>(
@@ -91,7 +91,7 @@ async fn render_node_into_inner(
             Ok(())
         }
         Node::Text(s) => {
-            out.push_str(s);
+            crate::utf16::push_plain(out, s);
             Ok(())
         }
         Node::Output(exprs) => render_output_into_async(env, state, exprs, stack, out).await,
@@ -135,7 +135,7 @@ async fn render_node_into_inner(
         } => {
             state.push_lex_macros(true);
             let scope_base = state.macro_scopes.len();
-            let res = render_for_async_into(
+            let res = render_loop_async_into(
                 env,
                 state,
                 vars,
@@ -144,6 +144,7 @@ async fn render_node_into_inner(
                 else_body.as_deref(),
                 stack,
                 out,
+                false,
             )
             .await;
             state.macro_scopes.truncate(scope_base);
@@ -185,7 +186,7 @@ async fn render_node_into_inner(
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
                 let binding =
-                    crate::renderer::Binding::Owned(std::sync::Arc::new(Value::String(captured)));
+                    crate::renderer::Binding::Owned(std::sync::Arc::new(crate::utf16::from_encoded(captured, false)));
                 for t in targets {
                     stack.set_binding(t, binding.clone());
                 }
@@ -471,29 +472,31 @@ async fn render_node_into_inner(
             }
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
-                let v = af(&Value::String(captured), &arg_vals).await?;
-                let rendered = crate::value::value_to_string(&v);
-                return if env.autoescape && !crate::value::is_marked_safe(&v) {
-                    out.push_str(&crate::filters::escape_html(&rendered));
-                    Ok(())
-                } else {
-                    out.push_str(&rendered);
-                    Ok(())
-                };
+                let input_v = crate::utf16::from_encoded(captured, false);
+                let input_host = crate::utf16::host_value(&input_v);
+                let args_host: std::borrow::Cow<'_, [Value]> =
+                    if arg_vals.iter().any(crate::utf16::contains) {
+                        std::borrow::Cow::Owned(
+                            arg_vals
+                                .iter()
+                                .map(|a| crate::utf16::host_value(a).into_owned())
+                                .collect(),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(&arg_vals)
+                    };
+                let v = af(&input_host, &args_host).await?;
+                crate::value::push_value_for_output(out, &v, env.autoescape);
+                return Ok(());
             }
             let v = crate::filters::apply_builtin(
                 env,
                 state.rng(),
                 name,
-                &Value::String(captured),
+                &crate::utf16::from_encoded(captured, false),
                 &arg_vals,
             )?;
-            let rendered = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                out.push_str(&crate::filters::escape_html(&rendered));
-            } else {
-                out.push_str(&rendered);
-            }
+            crate::value::push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
         Node::CallBlock {
@@ -640,12 +643,12 @@ async fn render_node_into_inner(
             };
             // Drop any stale flag left by a host callback that failed after marking its output.
             let _ = crate::extension::take_last_extension_output_safe();
-            let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
+            let rendered = handler(&crate::utf16::host_value(&ctx_for_handler), args.as_str(), body_s.map(crate::utf16::decode_lossy))?;
             let output_marked_safe = crate::extension::take_last_extension_output_safe();
             if !output_marked_safe && env.should_escape_extension_output(extension_name) {
-                out.push_str(&crate::filters::escape_html(&rendered));
+                crate::utf16::push_plain(out, &crate::filters::escape_html(&rendered));
             } else {
-                out.push_str(&rendered);
+                crate::utf16::push_plain(out, &rendered);
             }
             Ok(())
         }
@@ -657,7 +660,7 @@ async fn render_node_into_inner(
         } => {
             state.push_lex_macros(true);
             let scope_base = state.macro_scopes.len();
-            let res = render_for_async_into(
+            let res = render_loop_async_into(
                 env,
                 state,
                 vars,
@@ -666,6 +669,7 @@ async fn render_node_into_inner(
                 else_body.as_deref(),
                 stack,
                 out,
+                true,
             )
             .await;
             state.macro_scopes.truncate(scope_base);
@@ -680,7 +684,7 @@ async fn render_node_into_inner(
         } => {
             state.push_lex_macros(true);
             let scope_base = state.macro_scopes.len();
-            let res = render_for_async_into(
+            let res = render_loop_async_into(
                 env,
                 state,
                 vars,
@@ -689,6 +693,7 @@ async fn render_node_into_inner(
                 else_body.as_deref(),
                 stack,
                 out,
+                true,
             )
             .await;
             state.macro_scopes.truncate(scope_base);
@@ -756,7 +761,7 @@ pub(super) async fn render_children_into_async(
         // every node on every render.
         match child {
             Node::Text(t) => {
-                out.push_str(t);
+                crate::utf16::push_plain(out, t);
                 continue;
             }
             Node::Output(exprs) => {

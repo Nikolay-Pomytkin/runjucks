@@ -372,6 +372,7 @@ pub(super) async fn render_macro_body_bindings_into_async(
 ) -> Result<()> {
     // A macro invoked from another macro's default argument does not see that macro's parameters.
     let hidden_outer = outer.take_default_scope();
+    let saved_loops = outer.enter_macro_loop_scope();
     let res = render_macro_body_bindings_scoped_into_async(
         env,
         state,
@@ -383,6 +384,7 @@ pub(super) async fn render_macro_body_bindings_into_async(
         out,
     )
     .await;
+    outer.leave_macro_loop_scope(saved_loops);
     outer.restore_default_scope(hidden_outer);
     res
 }
@@ -653,6 +655,7 @@ pub(super) async fn render_caller_invocation_async(
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
     let publications_mark = state.context_publications.len();
+    let saved_aliases = stack.enter_caller_alias_scope();
     let scope_base = state.macro_scopes.len();
     let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
     let prev_frame_owner = stack.switch_owner(frame.frame_owner);
@@ -661,6 +664,7 @@ pub(super) async fn render_caller_invocation_async(
     stack.restore_owner(prev_frame_owner);
     stack.reattach_frames(detached);
     state.macro_scopes.truncate(scope_base);
+    stack.leave_caller_alias_scope(saved_aliases);
     // `{% call %}` bodies may run on a copy of the defining stack; context publications
     // (imports in macro bodies declared there) still reach the template context.
     crate::renderer::replay_context_publications(state, stack, publications_mark);

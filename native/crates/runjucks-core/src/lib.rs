@@ -49,3 +49,5 @@ pub use errors::RunjucksError;
 pub use extension::{CustomExtensionHandler, ExtensionTagMeta};
 pub use lexer::{LexerOptions, Tags};
 pub use loader::{file_system_loader, map_loader, FileSystemLoader, FnLoader, TemplateLoader};
+
+pub mod utf16;

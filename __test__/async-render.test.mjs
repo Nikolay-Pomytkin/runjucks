@@ -254,15 +254,12 @@ describe('async template tags', () => {
     assert.equal(result, '[a][b]');
   });
 
-  it('sync render rejects asyncEach with clear error', () => {
+  it('sync render executes asyncEach like Nunjucks renderString', () => {
+    const nunjucks = require('nunjucks');
     const env = new Environment();
-    assert.throws(
-      () => env.renderString('{% asyncEach x in items %}{{ x }}{% endeach %}', { items: [1] }),
-      (err) => {
-        assert.ok(err.message.includes('async render mode'));
-        return true;
-      }
-    );
+    const src = '{% asyncEach x in items %}{{ x }}{% endeach %}';
+    const ctx = { items: [1, 2] };
+    assert.equal(env.renderString(src, ctx), nunjucks.renderString(src, ctx));
   });
 });
 

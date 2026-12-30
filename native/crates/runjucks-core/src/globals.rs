@@ -293,7 +293,7 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
 }
 
 pub(crate) fn has_dynamic_property(v: &Value) -> bool {
-    parse_cycler_id(v).is_some() || crate::value::is_regexp_value(v)
+    parse_cycler_id(v).is_some() || crate::value::is_regexp_value(v) || crate::utf16::payload(v).is_some()
 }
 
 /// Resolve properties whose values live in per-render state.
@@ -302,6 +302,12 @@ pub(crate) fn dynamic_property(
     v: &Value,
     attr: &str,
 ) -> Option<Value> {
+    if crate::utf16::payload(v).is_some() {
+        return Some(crate::render_common::js_member_lookup(
+            v,
+            &serde_json::Value::String(attr.to_string()),
+        ));
+    }
     if let Some(id) = parse_cycler_id(v) {
         return Some(match attr {
             "current" => state

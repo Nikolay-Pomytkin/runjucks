@@ -152,19 +152,17 @@ mod tests {
         assert_eq!(out, "visible");
     }
 
-    /// Sync renderer should return error for async-only tags.
+    /// Sync rendering executes asyncEach like Nunjucks `renderString`.
     #[test]
-    fn sync_renderer_rejects_async_tags() {
+    fn sync_renderer_executes_async_tags() {
         let env = Environment::default();
-        let result = env.render_string(
-            "{% asyncEach x in items %}{{ x }}{% endeach %}".to_string(),
-            json!({ "items": [1] }),
-        );
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("async render mode"));
+        let result = env
+            .render_string(
+                "{% asyncEach x in items %}{{ x }}{% endeach %}".to_string(),
+                json!({ "items": [1, 2] }),
+            )
+            .unwrap();
+        assert_eq!(result, "12");
     }
 
     /// Set tag in async mode.
@@ -338,7 +336,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(out, "empty");
+        assert_eq!(out, "");
     }
 
     #[tokio::test]

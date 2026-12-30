@@ -277,6 +277,7 @@ fn is_test_le(value: &Value, arg_vals: &[Value]) -> bool {
 fn string_for_case_test(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
+        Value::Object(_) if crate::utf16::payload(v).is_some() => crate::utf16::lossy(v),
         _ => None,
     }
 }
@@ -284,12 +285,15 @@ fn string_for_case_test(v: &Value) -> Option<String> {
 fn is_test_iterable(v: &Value) -> bool {
     match v {
         Value::String(_) | Value::Array(_) => true,
-        Value::Object(_) if is_marked_safe(v) => true,
+        Value::Object(_) if is_marked_safe(v) || crate::utf16::payload(v).is_some() => true,
         _ => false,
     }
 }
 
 fn is_test_mapping(v: &Value) -> bool {
+    if let Some((_, safe)) = crate::utf16::payload(v) {
+        return safe;
+    }
     if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
         return false;
     }
@@ -311,6 +315,9 @@ pub(crate) fn equalto_sameas_pair(
 ) -> bool {
     if same_template_variable {
         return true;
+    }
+    if crate::utf16::payload(left).is_some() || crate::utf16::payload(right).is_some() {
+        return crate::render_common::js_strict_eq(left, right);
     }
     match (left, right) {
         (Value::Object(_), Value::Object(_)) | (Value::Array(_), Value::Array(_)) => false,
@@ -547,7 +554,7 @@ impl Environment {
         };
         let mut stack = renderer::CtxStack::from_root(root);
         let loader = self.loader.as_ref().map(|arc| arc.as_ref());
-        renderer::render(self, loader, ast, &mut stack)
+        renderer::render(self, loader, ast, &mut stack).map(crate::utf16::finish)
     }
 
     /// Renders a parsed inline template whose explicit path anchors relative references and errors.
@@ -579,6 +586,7 @@ impl Environment {
         };
         let out = scanned
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
+            .map(crate::utf16::finish)
             .map_err(|e| with_render_template_name(&state.stack, path, e));
         state.clear_root_template();
         out
@@ -593,7 +601,7 @@ impl Environment {
         path: Option<&str>,
     ) -> Result<String> {
         let Some(path) = path.filter(|p| !p.is_empty()) else {
-            return crate::async_renderer::render_async(self, ast, context).await;
+            return crate::async_renderer::render_async(self, ast, context).await.map(crate::utf16::finish);
         };
         let root = match context {
             Value::Object(m) => m,
@@ -612,6 +620,7 @@ impl Environment {
                 .await
         }
         .await
+        .map(crate::utf16::finish)
         .map_err(|e| with_render_template_name(&state.stack, path, e))
     }
 
@@ -765,7 +774,16 @@ impl Environment {
         args: &[Value],
     ) -> Result<bool> {
         match self.custom_tests.get(name) {
-            Some(t) => t(value, args),
+            Some(t) => {
+                if crate::utf16::contains(value) || args.iter().any(crate::utf16::contains) {
+                    let args: Vec<_> = args
+                        .iter()
+                        .map(|a| crate::utf16::host_value(a).into_owned())
+                        .collect();
+                    return t(&crate::utf16::host_value(value), &args);
+                }
+                t(value, args)
+            }
             None => Err(RunjucksError::new(format!("unknown test: `{name}`"))),
         }
     }
@@ -789,7 +807,7 @@ impl Environment {
             "falsy" => Ok(!is_truthy_value(value)),
             "truthy" => Ok(is_truthy_value(value)),
             "number" => Ok(value.is_number() || crate::value::nonfinite_kind(value).is_some()),
-            "string" => Ok(value.is_string()),
+            "string" => Ok(crate::utf16::is_string(value)),
             "lower" => {
                 if is_marked_safe(value) {
                     return Ok(false);
@@ -865,6 +883,11 @@ impl Environment {
         stack: &'a renderer::CtxStack,
         name: &str,
     ) -> Result<Cow<'a, Value>> {
+        if name == "loop" {
+            if let Some(v) = stack.loop_alias() {
+                return Ok(Cow::Owned(v.clone()));
+            }
+        }
         if !stack.loop_stack.is_empty() && name == "loop" {
             if let Some(v) = stack.materialize_active_loop() {
                 return Ok(Cow::Owned(v));
@@ -945,6 +968,7 @@ impl Environment {
         state.note_loaded_template(name);
         let out = renderer::scan_literal_extends_graph(self, &mut state, ast, loader.as_ref())
             .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
+            .map(crate::utf16::finish)
             .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.clear_root_template();
         out
@@ -976,7 +1000,7 @@ impl Environment {
     #[cfg(feature = "async")]
     pub async fn render_string_async(&self, template: String, context: Value) -> Result<String> {
         let ast = self.parse_or_cached_inline(&template)?;
-        crate::async_renderer::render_async(self, ast.as_ref(), context).await
+        crate::async_renderer::render_async(self, ast.as_ref(), context).await.map(crate::utf16::finish)
     }
 
     /// Async render of a named template. Returns a `Future` that produces the rendered output.
@@ -1018,6 +1042,7 @@ impl Environment {
                 .await
         }
         .await
+        .map(crate::utf16::finish)
         .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.pop_template();
         out

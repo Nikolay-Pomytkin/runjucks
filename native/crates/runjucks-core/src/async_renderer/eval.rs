@@ -369,9 +369,9 @@ fn eval_pure_sync_deep(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(&eval_pure_sync(
+                    let mut acc = crate::utf16::string_value(&eval_pure_sync(
                         env, state, left, stack,
-                    )?));
+                    )?);
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e)
@@ -389,9 +389,7 @@ fn eval_pure_sync_deep(
                 }
                 let a = eval_pure_sync(env, state, left, stack)?;
                 let b = eval_pure_sync(env, state, right, stack)?;
-                let mut s = crate::value::js_to_string(&a);
-                s.push_str(&crate::value::js_to_string(&b));
-                Ok(Value::String(s))
+                Ok(crate::utf16::concat(&a, &b))
             }
             BinOp::Sub => sync_binary_pair(env, state, stack, left, right, |a, b| {
                 Ok(json_num(js_to_number(a) - js_to_number(b)))
@@ -629,6 +627,12 @@ fn eval_pure_sync_deep(
                             cur = Cow::Owned(member);
                             continue;
                         }
+                        if matches!(cur.as_ref(), Value::Array(_)) && attrs.len() == 1 {
+                            if let Some(v) = stack.array_named_prop(root_name, a) {
+                                cur = Cow::Owned(v);
+                                continue;
+                            }
+                        }
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
@@ -706,6 +710,9 @@ async fn eval_to_binding_async(
         Expr::Variable(name) => {
             // The lazy loop object lives on the loop stack, not in explicit bindings.
             if name == "loop" {
+                if let Some(v) = stack.loop_alias() {
+                    return Ok(Binding::Owned(std::sync::Arc::new(v.clone())));
+                }
                 if let Some(v) = stack.materialize_active_loop() {
                     return Ok(Binding::Owned(std::sync::Arc::new(v)));
                 }
@@ -736,6 +743,11 @@ pub(super) async fn eval_to_shared_value_async(
     match e {
         Expr::Variable(name) => {
             // The lazy loop object lives on the loop stack, not in explicit bindings.
+            if name == "loop" {
+                if let Some(v) = stack.loop_alias() {
+                    return Ok(std::sync::Arc::new(v.clone()));
+                }
+            }
             if name == "loop" && !stack.loop_stack.is_empty() {
                 if let Some(v) = stack.materialize_active_loop() {
                     return Ok(std::sync::Arc::new(v));
@@ -808,9 +820,9 @@ async fn eval_to_value_inner(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(
+                    let mut acc = crate::utf16::string_value(
                         &eval_to_value_async(env, state, left, stack).await?,
-                    ));
+                    );
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -831,9 +843,7 @@ async fn eval_to_value_inner(
                 } else {
                     let a = eval_to_value_async(env, state, left, stack).await?;
                     let b = eval_to_value_async(env, state, right, stack).await?;
-                    let mut s = crate::value::js_to_string(&a);
-                    s.push_str(&crate::value::js_to_string(&b));
-                    Ok(Value::String(s))
+                    Ok(crate::utf16::concat(&a, &b))
                 }
             }
             BinOp::Sub => {
@@ -1225,7 +1235,7 @@ async fn eval_to_value_inner(
                 if let Some(mref) = crate::renderer::bound_macro_ref(env, state, stack, name) {
                     {
                         let s = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::utf16::from_encoded(s, true));
                     }
                 }
             }
@@ -1245,7 +1255,7 @@ async fn eval_to_value_inner(
                             None,
                         )
                         .await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::utf16::from_encoded(s, true));
                     }
                 }
                 if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -1261,7 +1271,7 @@ async fn eval_to_value_inner(
                                 mc.as_ref(),
                             )
                             .await?;
-                            return Ok(mark_safe(s));
+                            return Ok(crate::utf16::from_encoded(s, true));
                         }
                     }
                 }
@@ -1333,7 +1343,7 @@ async fn eval_to_value_inner(
                         ));
                     }
                     if let Some(lifted) = crate::renderer::lifted_super_output(state) {
-                        return Ok(mark_safe(lifted));
+                        return Ok(crate::utf16::from_encoded(lifted, true));
                     }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
@@ -1376,7 +1386,7 @@ async fn eval_to_value_inner(
                     state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
                 if name == "caller" {
                     let frame = state.caller_stack.last().cloned().ok_or_else(|| {
@@ -1388,7 +1398,7 @@ async fn eval_to_value_inner(
                         env, state, &frame, &arg_vals, &kw_vals, stack,
                     )
                     .await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
                 if let Some(mdef) = state.lookup_macro(name).cloned() {
                     let s = render_macro_body_async(
@@ -1401,7 +1411,7 @@ async fn eval_to_value_inner(
                         None,
                     )
                     .await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
                 if !state.joiners.is_empty() {
                     let v = env.resolve_variable_ref(stack, name)?;
@@ -1437,7 +1447,7 @@ async fn eval_to_value_inner(
                             mc.as_ref(),
                         )
                         .await?;
-                        return Ok(mark_safe(s));
+                        return Ok(crate::utf16::from_encoded(s, true));
                     }
                 }
             }
@@ -1468,7 +1478,7 @@ async fn eval_to_value_inner(
                 if let Some(mref) = state.macro_ref(&callee_val) {
                     // Arguments were already evaluated above; do not evaluate them again.
                     let s = call_macro_ref_values_async(env, state, mref, &arg_vals, &kw_vals, stack).await?;
-                    return Ok(mark_safe(s));
+                    return Ok(crate::utf16::from_encoded(s, true));
                 }
             }
             Err(RunjucksError::new(
@@ -1574,6 +1584,14 @@ async fn eval_to_value_inner(
                         kw_vals.push((k.clone(), eval_to_value_async(env, state, v, stack).await?));
                     }
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
+                }
+                if crate::utf16::contains(&input_v) || arg_vals.iter().any(crate::utf16::contains) {
+                    let input_host = crate::utf16::host_value(&input_v);
+                    let args_host: Vec<Value> = arg_vals
+                        .iter()
+                        .map(|a| crate::utf16::host_value(a).into_owned())
+                        .collect();
+                    return af(&input_host, &args_host).await;
                 }
                 return af(&input_v, &arg_vals).await;
             }
@@ -1841,9 +1859,9 @@ async fn eval_for_output_into_inner(
                                     "length" => {
                                         let s = crate::filters::str_utf16_len(&current).to_string();
                                         if env.autoescape {
-                                            crate::filters::push_escaped_html(out, &s);
+                                            crate::utf16::push_escaped_plain(out, &s);
                                         } else {
-                                            out.push_str(&s);
+                                            crate::utf16::push_plain(out, &s);
                                         }
                                         return Ok(());
                                     }
@@ -1851,9 +1869,9 @@ async fn eval_for_output_into_inner(
                                 }
                             }
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &current);
+                                crate::utf16::push_escaped_plain(out, &current);
                             } else {
-                                out.push_str(&current);
+                                crate::utf16::push_plain(out, &current);
                             }
                             return Ok(());
                         }
@@ -1877,9 +1895,9 @@ async fn eval_for_output_into_inner(
                             let s =
                                 crate::filters::case_filter_input(input_v.as_ref()).to_uppercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &s);
+                                crate::utf16::push_escaped_plain(out, &s);
                             } else {
-                                out.push_str(&s);
+                                crate::utf16::push_plain(out, &s);
                             }
                             return Ok(());
                         }
@@ -1887,9 +1905,9 @@ async fn eval_for_output_into_inner(
                             let s =
                                 crate::filters::case_filter_input(input_v.as_ref()).to_lowercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &s);
+                                crate::utf16::push_escaped_plain(out, &s);
                             } else {
-                                out.push_str(&s);
+                                crate::utf16::push_plain(out, &s);
                             }
                             return Ok(());
                         }
@@ -1922,18 +1940,18 @@ async fn eval_for_output_into_inner(
                         "upper" => {
                             let r = s.to_uppercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &r);
+                                crate::utf16::push_escaped_plain(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::utf16::push_plain(out, &r);
                             }
                             return Ok(());
                         }
                         "lower" => {
                             let r = s.to_lowercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &r);
+                                crate::utf16::push_escaped_plain(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::utf16::push_plain(out, &r);
                             }
                             return Ok(());
                         }
@@ -1945,9 +1963,9 @@ async fn eval_for_output_into_inner(
                         "capitalize" => {
                             let r = crate::filters::capitalize_string_slice(s);
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &r);
+                                crate::utf16::push_escaped_plain(out, &r);
                             } else {
-                                out.push_str(&r);
+                                crate::utf16::push_plain(out, &r);
                             }
                             return Ok(());
                         }
@@ -1993,7 +2011,7 @@ async fn eval_for_output_into_inner(
                 if let Some(mref) = crate::renderer::bound_macro_ref(env, state, stack, name) {
                     {
                         let rendered = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
-                        crate::value::push_value_for_output(out, &crate::value::mark_safe(rendered), env.autoescape);
+                        crate::value::push_value_for_output(out, &crate::utf16::from_encoded(rendered, true), env.autoescape);
                         return Ok(());
                     }
                 }
