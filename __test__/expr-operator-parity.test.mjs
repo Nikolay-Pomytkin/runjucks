@@ -187,6 +187,32 @@ groups['object identity follow-up'] = [
   "{% set cy=cycler(true,false) %}{% set e=[] %}{% set b=[e] if cy.next() else [] %}{{ b[0]==e }}|{{ cy.next() }}",
   "{% set e=[] %}{% set b={x:[e]} if true else {} %}{{ b.x[0]==e }}",
   "{% set e=[] %}{% set b=true and (false or [e]) %}{{ b[0]==e }}",
+  // Codex follow-up: destructured loop cells, cycler.current, boolean default, grouped
+  // macro arguments, literal members through filters, and container-producing filters.
+  "{% for a,b in [[arr,o]] %}{{ a == arr }}|{{ b == o }}{% endfor %}",
+  "{% for a,b in [[arr,o],[o,arr]] %}{{ a == arr }}|{{ b == o }};{% endfor %}",
+  "{% set rows=[[arr,o]] %}{% for a,b in rows %}{{ a == arr }}|{{ b == o }}{% endfor %}",
+  "{% for a,b in [[arr,o]]|reverse %}{{ a == arr }}|{{ b == o }}{% endfor %}",
+  "{% set c=cycler(arr) %}{{ c.next() == c.current }}",
+  "{% set c=cycler(arr,o) %}{{ c.current == arr }}|{{ c.next() == c.current }}|{{ c.current == o }}",
+  "{{ false|default(arr,true) == arr }}",
+  "{% set p=false|default(arr,true) %}{{ p == arr }}",
+  "{{ 0|default(arr,true) == arr }}|{{ ''|default(arr,true) == arr }}",
+  "{{ arr|default(o,true) == arr }}|{{ false|default(arr,false) == arr }}|{{ false|default(arr) == false }}",
+  "{% macro m(p) %}{{ p==arr }}{% endmacro %}{{ m((arr)) }}",
+  "{% macro m(p) %}{{ p==o }}{% endmacro %}{{ m(((o))) }}",
+  "{% macro m(p) %}{{ p[0]==arr }}{% endmacro %}{{ m(([arr])) }}",
+  "{{ ([arr]|list)[0] == arr }}",
+  "{% set p=[arr]|list %}{{ p[0]==arr }}",
+  "{{ ([[arr]]|list)[0][0] == arr }}",
+  "{{ ({k: arr}|list)[0].value == arr }}",
+  "{{ (items | sort)[0] == items[0] }}",
+  "{{ (items | batch(2))[0][0] == items[0] }}",
+  "{% set p=items|sort(true) %}{{ p[0] == items[2] }}",
+  "{% set p=items|slice(2) %}{{ p[0][0] == items[0] }}",
+  "{% set p=items|select %}{{ p[0] == items[0] }}",
+  "{% set p=items|reverse|sort %}{{ p[0] == items[0] }}",
+  "{% set a=[] %}{% set b=[[a]] %}{{ b|first|first == a }}|{{ b|last|last == a }}",
 ]
 
 for (const [name, templates] of Object.entries(groups)) {

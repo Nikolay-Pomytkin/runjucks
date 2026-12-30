@@ -134,6 +134,7 @@ pub(super) fn eval_to_value_async<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + 'a>> {
     Box::pin(async move {
         let v = eval_to_value_inner(env, state, e, stack).await?;
+        crate::renderer::propagate_filter_member_identities(env, state, stack, e, &v);
         crate::renderer::note_result_identity(env, state, stack, e, &v);
         Ok(v)
     })
@@ -634,7 +635,7 @@ fn eval_pure_sync(
                             continue;
                         }
                         match cur.as_ref() {
-                            Value::Object(o) => {
+                            Value::Object(ref o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
                                     .or_else(|| o.get(*a).cloned())
                                     .unwrap_or_else(undefined_value);
@@ -657,7 +658,11 @@ fn eval_pure_sync(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => {
+                    let out = o.get(attr).cloned().unwrap_or_else(undefined_value);
+                    crate::renderer::copy_attr_identity(&b, attr, &out);
+                    Ok(out)
+                }
                 _ => Ok(undefined_value()),
             }
         }
@@ -666,6 +671,7 @@ fn eval_pure_sync(
             for it in items {
                 out.push(eval_pure_sync(env, state, it, stack)?);
             }
+            crate::renderer::register_literal_members(env, state, stack, items, &out);
             Ok(Value::Array(out))
         }
         Expr::Dict(pairs) => {
@@ -680,7 +686,9 @@ fn eval_pure_sync(
                 };
                 m.insert(key, eval_pure_sync(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            let out = Value::Object(m);
+            crate::renderer::register_dict_members(env, state, stack, pairs, &out);
+            Ok(out)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -724,6 +732,13 @@ async fn eval_to_binding_async_inner(
     stack: &mut CtxStack,
 ) -> Result<crate::renderer::Binding> {
     use crate::renderer::Binding;
+    if let Expr::Unary {
+        op: crate::ast::UnaryOp::Group,
+        expr,
+    } = e
+    {
+        return Box::pin(eval_to_binding_async_inner(env, state, expr, stack)).await;
+    }
     match e {
         Expr::Variable(name) => {
             // The lazy loop object lives on the loop stack, not in explicit bindings.
@@ -1165,7 +1180,7 @@ async fn eval_to_value_inner(
                             continue;
                         }
                         match cur.as_ref() {
-                            Value::Object(o) => {
+                            Value::Object(ref o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
                                     .or_else(|| o.get(*a).cloned())
                                     .unwrap_or_else(undefined_value);
@@ -1188,7 +1203,11 @@ async fn eval_to_value_inner(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => {
+                    let out = o.get(attr).cloned().unwrap_or_else(undefined_value);
+                    crate::renderer::copy_attr_identity(&b, attr, &out);
+                    Ok(out)
+                }
                 _ => Ok(undefined_value()),
             }
         }
@@ -1228,7 +1247,7 @@ async fn eval_to_value_inner(
                     }
                     match idx_e {
                         Expr::Literal(k @ (Value::Number(_) | Value::String(_))) => {
-                            return Ok(crate::render_common::js_member_lookup_in_state(
+                            return Ok(crate::renderer::lookup_member_with_identity(
                                 state,
                                 base_val.as_ref(),
                                 k,
@@ -1243,7 +1262,7 @@ async fn eval_to_value_inner(
                 }
                 let i = eval_to_value_async(env, state, idx_e, stack).await?;
                 crate::renderer::record_index_key(idx_e, &i);
-                Ok(crate::render_common::js_member_lookup_in_state(
+                Ok(crate::renderer::lookup_member_with_identity(
                     state, &b, &i,
                 ))
             }
@@ -1630,6 +1649,7 @@ async fn eval_to_value_inner(
             for it in items {
                 out.push(eval_to_value_async(env, state, it, stack).await?);
             }
+            crate::renderer::register_literal_members(env, state, stack, items, &out);
             Ok(Value::Array(out))
         }
         Expr::Dict(pairs) => {
@@ -1644,7 +1664,9 @@ async fn eval_to_value_inner(
                 };
                 m.insert(key, eval_to_value_async(env, state, v, stack).await?);
             }
-            Ok(Value::Object(m))
+            let out = Value::Object(m);
+            crate::renderer::register_dict_members(env, state, stack, pairs, &out);
+            Ok(out)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)

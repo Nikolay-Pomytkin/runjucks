@@ -99,6 +99,11 @@ pub(super) async fn render_for_async_into(
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
+                                if let Some(source) = cols.get(u) {
+                                    crate::renderer:: register_loop_cell_binding(
+                                        env, state, stack, name, iter_expr, i, u, source,
+                                    );
+                                }
                             }
                         } else {
                             for name in names {
@@ -190,6 +195,11 @@ pub(super) async fn render_for_async_into(
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
+                                if let Some(source) = cols.get(u) {
+                                    crate::renderer:: register_loop_cell_binding(
+                                        env, state, stack, name, iter_expr, i, u, source,
+                                    );
+                                }
                             }
                         } else {
                             for name in names {
