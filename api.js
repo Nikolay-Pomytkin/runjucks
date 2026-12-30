@@ -8,6 +8,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const native = require('./index.js')
+require('./template-compat.js').install(native)
 
 /** Nunjucks `lib.isObject`: plain objects only (arrays are treated as a path list). */
 function isPlainObject(v) {
