@@ -397,6 +397,7 @@ async fn render_macro_body_bindings_scoped_into_async(
         .params
         .iter()
         .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
+    let publications_mark = state.context_publications.len();
 
     if has_caller || (!defaults_may_mutate && !macro_may_mutate_outer(state, &m.body)) {
         let mut frame = ahash::AHashMap::with_capacity(cap);
@@ -414,6 +415,7 @@ async fn render_macro_body_bindings_scoped_into_async(
         outer.push_macro_frame(frame);
         outer.set_top_frame_owner(state.macro_frame_owner(m));
         outer.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
+        outer.enter_parentless_import_scope();
         let hidden = if has_caller {
             outer.bind_caller();
             Vec::new()
@@ -423,7 +425,9 @@ async fn render_macro_body_bindings_scoped_into_async(
         let res = render_macro_body_with_owner_into_async(env, state, m, outer, out).await;
         // The helper ran on the caller's stack: give an enclosing wrapper its caller back.
         outer.restore_caller_bindings(hidden);
+        outer.leave_parentless_import_scope();
         outer.pop_frame();
+        crate::renderer::replay_context_publications(state, outer, publications_mark);
         return res;
     }
 
@@ -443,12 +447,18 @@ async fn render_macro_body_bindings_scoped_into_async(
     stack.push_macro_frame(frame);
     stack.set_top_frame_owner(state.macro_frame_owner(m));
     stack.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
+    stack.enter_parentless_import_scope();
     if has_caller {
         stack.bind_caller();
     } else {
         stack.hide_caller_binding();
     }
-    render_macro_body_with_owner_into_async(env, state, m, &mut stack, out).await
+    let res = render_macro_body_with_owner_into_async(env, state, m, &mut stack, out).await;
+    stack.leave_parentless_import_scope();
+    // The isolated copy drops root writes; context publications (imports in macro bodies)
+    // still belong to the caller's template context.
+    crate::renderer::replay_context_publications(state, outer, publications_mark);
+    res
 }
 
 pub(super) async fn render_macro_body_bindings_async(
@@ -635,12 +645,16 @@ pub(super) async fn render_caller_invocation_async(
     // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
+    let publications_mark = state.context_publications.len();
     let scope_base = state.macro_scopes.len();
     let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
     let res =
         render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
     stack.reattach_frames(detached);
     state.macro_scopes.truncate(scope_base);
+    // `{% call %}` bodies may run on a copy of the defining stack; context publications
+    // (imports in macro bodies declared there) still reach the template context.
+    crate::renderer::replay_context_publications(state, stack, publications_mark);
     stack.restore_default_scope(hidden_default_scope);
     res
 }
@@ -653,6 +667,34 @@ async fn render_caller_invocation_scoped_async(
     kwargs: &[(String, Value)],
     stack: &mut CtxStack,
 ) -> Result<String> {
+    if !frame.scope_applied {
+        if let Some(saved) = frame.scope.as_ref().or_else(|| state.caller_saved.last()) {
+            let mut caller_stack = saved.stack.clone();
+            let module_scopes = std::mem::replace(&mut state.macro_scopes, saved.macro_scopes.clone());
+            let module_ns =
+                std::mem::replace(&mut state.macro_namespaces, saved.macro_namespaces.clone());
+            let module_nsv = std::mem::replace(
+                &mut state.macro_namespace_values,
+                saved.macro_namespace_values.clone(),
+            );
+            let mut body_frame = frame.clone();
+            body_frame.scope = None;
+            body_frame.scope_applied = true;
+            let res = Box::pin(render_caller_invocation_async(
+                env,
+                state,
+                &body_frame,
+                positional,
+                kwargs,
+                &mut caller_stack,
+            ))
+            .await;
+            state.macro_scopes = module_scopes;
+            state.macro_namespaces = module_ns;
+            state.macro_namespace_values = module_nsv;
+            return res;
+        }
+    }
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
     stack.begin_caller_sync(frame);
@@ -660,6 +702,7 @@ async fn render_caller_invocation_scoped_async(
     let saved_lex_macros = std::mem::replace(&mut state.lex_macros, frame.lex_macros.clone());
     state.push_lex_macros(true);
     state.super_visible.push(frame.super_visible.unwrap_or(1));
+    stack.enter_caller_import_scope();
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             state.super_visible.pop();
@@ -667,6 +710,7 @@ async fn render_caller_invocation_scoped_async(
             state.lex_macros = saved_lex_macros;
             stack.end_caller_sync();
             stack.pop_frame();
+            stack.leave_caller_import_scope();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
@@ -677,6 +721,7 @@ async fn render_caller_invocation_scoped_async(
         stack.end_caller_sync();
             stack.pop_frame();
         state.super_visible.pop();
+        stack.leave_caller_import_scope();
         return res;
     }
     let kw_lookup = (!kwargs.is_empty()).then(|| {
@@ -702,6 +747,7 @@ async fn render_caller_invocation_scoped_async(
                     state.super_visible.pop();
                     stack.end_caller_sync();
             stack.pop_frame();
+                    stack.leave_caller_import_scope();
                     return Err(e);
                 }
             }
@@ -719,6 +765,7 @@ async fn render_caller_invocation_scoped_async(
     stack.end_caller_sync();
             stack.pop_frame();
     state.super_visible.pop();
+    stack.leave_caller_import_scope();
     Ok(out)
 }
 
@@ -732,7 +779,7 @@ pub(super) async fn render_inheritance_setup_node_async(
         return Ok(());
     }
     if let Node::MacroDef(def) = node {
-        crate::renderer::register_inheritance_macro(state, def);
+        crate::renderer::register_inheritance_macro(state, def, ctx_stack);
         return Ok(());
     }
     let prev = std::mem::replace(&mut state.inheritance_setup, true);

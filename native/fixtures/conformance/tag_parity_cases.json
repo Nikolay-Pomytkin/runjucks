@@ -1850,6 +1850,545 @@
     "expected": "outer"
   },
   {
+    "id": "scope_macro_alias_call",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m(x) %}M{{ x }}{% endmacro %}{% set s = m %}{{ s('b') }}",
+    "context": {},
+    "expected": "Mb"
+  },
+  {
+    "id": "scope_macro_alias_of_alias",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m(x) %}M{{ x }}{% endmacro %}{% set s = m %}{% set t = s %}{{ t('b') }}|{{ s is callable }}",
+    "context": {},
+    "expected": "Mb|true"
+  },
+  {
+    "id": "scope_macro_alias_kwargs",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m(x, y=2) %}M{{ x }}{{ y }}{% endmacro %}{% set s = m %}{{ s('b', y=5) }}{{ s(y=7, x='c') }}",
+    "context": {},
+    "expected": "Mb5Mc7"
+  },
+  {
+    "id": "scope_macro_alias_call_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m(x) %}M{{ x }}{{ caller() }}{% endmacro %}{% set s = m %}{% call s('b') %}C{% endcall %}",
+    "context": {},
+    "expected": "MbC"
+  },
+  {
+    "id": "scope_macro_alias_passed_as_arg",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m(x) %}M{{ x }}{% endmacro %}{% macro call(f) %}{{ f('z') }}{% endmacro %}{{ call(m) }}",
+    "context": {},
+    "expected": "Mz"
+  },
+  {
+    "id": "scope_imported_macro_alias",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{% set s = lib.m %}{{ s('b') }}{% from 'lib.njk' import m %}{% set u = m %}{{ u('c') }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m(x) %}M{{ x }}{% endmacro %}"
+      }
+    },
+    "expected": "MbMc"
+  },
+  {
+    "id": "scope_import_without_context_default",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% from 'lib.njk' import m %}{{ m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}[{{ name }}]{% endmacro %}"
+      }
+    },
+    "expected": "[]|[]"
+  },
+  {
+    "id": "scope_import_without_context_explicit",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib without context %}{{ lib.m() }}|{% from 'lib.njk' import m without context %}{{ m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}[{{ name }}]{% endmacro %}"
+      }
+    },
+    "expected": "[]|[]"
+  },
+  {
+    "id": "scope_import_with_context",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib with context %}{{ lib.m() }}|{% from 'lib.njk' import m with context %}{{ m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}[{{ name }}]{% endmacro %}"
+      }
+    },
+    "expected": "[CALLER]|[CALLER]"
+  },
+  {
+    "id": "scope_import_with_context_snapshot",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib with context %}{% set name = 'LATER' %}{{ lib.m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}[{{ name }}]{% endmacro %}"
+      }
+    },
+    "expected": "[CALLER]"
+  },
+  {
+    "id": "scope_import_with_context_ignores_loop_var",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% for name in ['L'] %}{% import 'lib.njk' as lib with context %}{{ lib.m() }}{% endfor %}",
+    "context": {
+      "name": "C"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}[{{ name }}]{% endmacro %}"
+      }
+    },
+    "expected": "[C]"
+  },
+  {
+    "id": "scope_import_without_context_caller_body",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{% call lib.m() %}C{{ name }}{% endcall %}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m() %}[{{ name }}]{{ caller() }}{% endmacro %}"
+      }
+    },
+    "expected": "[]CCALLER"
+  },
+  {
+    "id": "scope_from_import_macro_sees_module_set",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% from 'lib.njk' import m %}{{ m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set v = 'MOD' %}{% macro m() %}[{{ v }}]{% endmacro %}"
+      }
+    },
+    "expected": "[MOD]"
+  },
+  {
+    "id": "scope_imported_macro_sees_module_macro",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% from 'lib.njk' import m as n %}{{ n() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro helper() %}H{% endmacro %}{% macro m() %}[{{ helper() }}]{% endmacro %}"
+      }
+    },
+    "expected": "[H]|[H]"
+  },
+  {
+    "id": "scope_imported_macro_recursive",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.m(3) }}|{% from 'lib.njk' import m %}{{ m(3) }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m(n) %}{% if n > 0 %}{{ n }}{{ m(n-1) }}{% endif %}{% endmacro %}"
+      }
+    },
+    "expected": "321|321"
+  },
+  {
+    "id": "scope_module_conditional_set_export",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.m() }}|{{ lib.w }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% if true %}{% set w = 'MOD' %}{% endif %}{% macro m() %}[{{ w }}]{% endmacro %}"
+      }
+    },
+    "expected": "[MOD]|MOD"
+  },
+  {
+    "id": "scope_nested_import_in_imported_macro",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'a.njk' as a %}{{ a.m() }}|{{ a.b }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "a.njk": "{% import 'b.njk' as b %}{% macro m() %}[{{ b.x() }}][{{ b.v }}]{% endmacro %}",
+        "b.njk": "{% set v = 'BV' %}{% macro x() %}X{% endmacro %}"
+      }
+    },
+    "expected": "[X][BV]|"
+  },
+  {
+    "id": "scope_nested_from_import_in_imported_macro",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'a.njk' as a %}{{ a.m() }}|{{ a.x is defined }}|{% from 'a.njk' import m %}{{ m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "a.njk": "{% from 'b.njk' import x, v %}{% macro m() %}[{{ x() }}][{{ v }}]{% endmacro %}",
+        "b.njk": "{% set v = 'BV' %}{% macro x() %}X{% endmacro %}"
+      }
+    },
+    "expected": "[X][BV]|false|[X][BV]"
+  },
+  {
+    "id": "scope_nested_import_context_propagation",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'a.njk' as a %}{{ a.m() }}|{% import 'a.njk' as b with context %}{{ b.m() }}|{% import 'c.njk' as c with context %}{{ c.m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "a.njk": "{% import 'b.njk' as b with context %}{% macro m() %}[{{ b.x() }}]{% endmacro %}",
+        "c.njk": "{% import 'b.njk' as b %}{% macro m() %}[{{ b.x() }}]{% endmacro %}",
+        "b.njk": "{% macro x() %}[{{ name }}]{% endmacro %}"
+      }
+    },
+    "expected": "[[]]|[[CALLER]]|[[]]"
+  },
+  {
+    "id": "scope_imported_macro_default_without_context",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% from 'lib.njk' import m %}{{ m() }}|{{ lib.m('A') }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m(n=name) %}[{{ n }}]{% endmacro %}"
+      }
+    },
+    "expected": "[]|[]|[A]"
+  },
+  {
+    "id": "scope_imported_macro_default_with_context",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib with context %}{{ lib.m() }}|{% from 'lib.njk' import m with context %}{{ m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m(n=name) %}[{{ n }}]{% endmacro %}"
+      }
+    },
+    "expected": "[CALLER]|[CALLER]"
+  },
+  {
+    "id": "scope_imported_macro_default_module_set",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.m() }}|{% import 'lib.njk' as lib2 with context %}{{ lib2.m() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set name = 'MOD' %}{% macro m(n=name) %}[{{ n }}]{% endmacro %}"
+      }
+    },
+    "expected": "[MOD]|[MOD]"
+  },
+  {
+    "id": "scope_imported_macro_alias_default",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{% set s = lib.m %}{{ s() }}",
+    "context": {
+      "name": "CALLER"
+    },
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro m(n=name) %}[{{ n }}]{% endmacro %}"
+      }
+    },
+    "expected": "[]"
+  },
+  {
+    "id": "scope_import_namespace_attribute_fast_paths",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.x }}|{{ lib.x|upper }}|{% if lib.x %}yes{% else %}no{% endif %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = 'hi' %}"
+      }
+    },
+    "expected": "hi|HI|yes"
+  },
+  {
+    "id": "scope_import_namespace_nested_attribute",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.x.y }}|{{ lib.x.y|upper }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = { y: 'hi' } %}"
+      }
+    },
+    "expected": "hi|HI"
+  },
+  {
+    "id": "scope_import_namespace_subscript",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib['x'] }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = 'hi' %}"
+      }
+    },
+    "expected": "hi"
+  },
+  {
+    "id": "scope_block_loop_set_does_not_leak",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% block b %}{% for i in [1,2] %}{% set x = i %}{% endfor %}{{ x }}{% endblock %}",
+    "context": {},
+    "expected": ""
+  },
+  {
+    "id": "scope_block_loop_set_updates_outer",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set x = 'OUT' %}{% block b %}{% for i in [1] %}{% set x = i %}{% endfor %}{{ x }}{% endblock %}|{{ x }}",
+    "context": {},
+    "expected": "1|1"
+  },
+  {
+    "id": "scope_nested_imported_call_caller",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'outer.njk' as o %}{{ o.m('ARG') }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "outer.njk": "{% import 'inner.njk' as i %}{% macro m(x) %}{% call i.wrap() %}{{ x }}{% endcall %}{% endmacro %}",
+        "inner.njk": "{% macro wrap() %}[{{ caller() }}]{% endmacro %}"
+      }
+    },
+    "expected": "[ARG]"
+  },
+  {
+    "id": "scope_imported_namespace_macro_args_once",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{% set c = cycler('a','b','c') %}{{ lib.echo(c.next()) }}|{{ c.next() }}|{% set d = cycler('a','b','c') %}{{ lib.add(d.next(), b=d.next()) }}|{{ d.next() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% macro echo(v) %}{{ v }}{% endmacro %}{% macro add(a, b=10) %}{{ a }}+{{ b }}{% endmacro %}"
+      }
+    },
+    "expected": "a|b|a+b|c"
+  },
+  {
+    "id": "scope_import_inside_inherited_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% extends 'base.njk' %}{% block b %}{% import 'lib2.njk' as lib %}{{ lib.m() }}{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib2.njk": "{% block b %}LIB{% endblock %}{% macro m() %}M{% endmacro %}",
+        "base.njk": "[{% block b %}BASE{% endblock %}]"
+      }
+    },
+    "expected": "[M]"
+  },
+  {
+    "id": "scope_from_import_inside_inherited_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% extends 'base.njk' %}{% block b %}{% from 'lib2.njk' import m %}{{ m() }}{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib2.njk": "{% block b %}LIB{% endblock %}{% macro m() %}M{% endmacro %}",
+        "base.njk": "[{% block b %}BASE{% endblock %}]"
+      }
+    },
+    "expected": "[M]"
+  },
+  {
+    "id": "scope_import_alias_in_loop_is_local",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set lib = 'OUT' %}{% for i in [1] %}{% import 'lib.njk' as lib %}{{ lib.m() }}{% endfor %}|{{ lib }}|{% set m = 'OUT' %}{% for i in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set title = 'LIB' %}{% macro m() %}M{% endmacro %}{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M|OUT|M|OUT"
+  },
+  {
+    "id": "scope_local_macro_callback_defining_scope",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set title = 'MAIN' %}{% macro callback() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib %}{{ lib.apply(callback) }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set title = 'LIB' %}{% macro m() %}M{% endmacro %}{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "MAIN"
+  },
+  {
+    "id": "scope_loop_local_macro_does_not_leak",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% for i in [1] %}{% macro m() %}M{% endmacro %}{{ m() }}{% endfor %}|{{ m is defined }}|{% macro t() %}T{% endmacro %}{% for i in [1] %}{% macro t() %}M{% endmacro %}{{ t() }}{% endfor %}{{ t() }}",
+    "context": {},
+    "expected": "M|false|MT"
+  },
+  {
+    "id": "scope_module_exports_after_macro_definition",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib2.njk' as lib %}{{ lib.x }}|{{ lib.y }}|{{ lib.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib2.njk": "{% macro m() %}M{% endmacro %}{% set x = 'X' %}{% set y = 'Y' %}"
+      }
+    },
+    "expected": "X|Y|M"
+  },
+  {
+    "id": "scope_joiner_indirect_macro_callee_once",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set j=joiner(',') %}{% set c=cycler(a,b) %}{{ c.next()() }}|{{ c.next()() }}",
+    "context": {},
+    "expected": "A|B"
+  },
+  {
+    "id": "scope_module_macros_inside_containers",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set secret='MAIN' %}{% import 'lib.njk' as lib %}{{ lib.callbacks[0]() }}|{{ lib.obj.k() }}|{{ lib.nested[0][0]() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set secret='LIB' %}{% macro m() %}{{ secret }}{% endmacro %}{% set callbacks=[m] %}{% set obj={'k': m} %}{% set nested=[[m]] %}"
+      }
+    },
+    "expected": "LIB|LIB|LIB"
+  },
+  {
+    "id": "scope_nested_macro_definition_shadows_outer",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m() %}OUT{% endmacro %}{% macro outer() %}{% macro m() %}IN{% endmacro %}X{% endmacro %}{{ outer() }}|{{ m() }}",
+    "context": {},
+    "expected": "X|OUT"
+  },
+  {
+    "id": "scope_indirect_macro_callee_before_arguments",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set c=cycler(a,b) %}{{ c.next()(c.next()) }}|{{ c.next()() }}",
+    "context": {},
+    "expected": "A|A"
+  },
+  {
+    "id": "scope_with_context_import_keeps_caller_macro_scope",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set title='MAIN' %}{% macro cb() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib with context %}{{ lib.apply() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set title='LIB' %}{% macro apply() %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "MAIN"
+  },
+  {
+    "id": "scope_with_context_import_reads_loop_var",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% for i in ['LOOP'] %}{% import 'lib.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = i %}{% macro m() %}M{{ x }}|{{ i }}{% endmacro %}{{ i }}"
+      }
+    },
+    "expected": "LOOP|MLOOP|"
+  },
+  {
+    "id": "scope_with_context_import_reads_block_and_macro_locals",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% block b %}{% set q = 'Q' %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endblock %}|{% macro outer(q) %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endmacro %}{{ outer('P') }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libb.njk": "{% set x = q %}{% macro m() %}{{ x }}|{{ q }}{% endmacro %}"
+      }
+    },
+    "expected": "Q|Q||P|P|"
+  },
+  {
+    "id": "scope_with_context_import_restores_root_shadowed_by_loop",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set q='ROOT' %}{% for q in ['LOOP'] %}{% import 'libb.njk' as l with context %}{{ l.x }}|{{ l.m() }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libb.njk": "{% set x = q %}{% macro m() %}{{ x }}|{{ q }}{% endmacro %}"
+      }
+    },
+    "expected": "LOOP|LOOP|ROOT"
+  },
+  {
+    "id": "scope_with_context_import_keeps_module_assignment_over_parent_frame",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% for i in ['LOOP'] %}{% import 'liba.njk' as l with context %}{{ l.m() }}|{{ l.i }}|{{ l.x }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "liba.njk": "{% set i = 'MOD' %}{% set x = i %}{% macro m() %}{{ i }}|{{ x }}{% endmacro %}"
+      }
+    },
+    "expected": "MOD|MOD|MOD|MOD"
+  },
+  {
+    "id": "scope_block_level_import_alias_survives_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% block b %}{% import 'libm.njk' as l %}{% endblock %}{{ l.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libm.njk": "{% macro m() %}M{% endmacro %}{% set v = 'V' %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_inherited_block_import_alias_survives_block",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% extends 'base.njk' %}{% block b %}{% import 'libm.njk' as l %}{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libm.njk": "{% macro m() %}M{% endmacro %}",
+        "base.njk": "{% block b %}{% endblock %}{{ l.m() }}"
+      }
+    },
+    "expected": "M"
+  },
+  {
     "id": "fix_macro_is_tests",
     "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
     "template": "{% macro m() %}x{% endmacro %}{{ m is defined }},{{ m is truthy }},{{ m is iterable }},{{ m is mapping }},{{ m is callable }}",
@@ -1919,5 +2458,323 @@
     "template": "{% set a, b, c %}xy{% endset %}{{ a }}-{{ b }}-{{ c }}|{% set a, b = 5 %}{{ a }},{{ b }}",
     "context": {},
     "expected": "xy-xy-xy|5,5"
+  },
+  {
+    "id": "scope_with_context_keeps_private_module_assignment",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set _x='ROOT' %}{% for _x in ['LOOP'] %}{% import 'libp.njk' as l with context %}{{ l.m() }}{% endfor %}|{% for _x in ['LOOP'] %}{% import 'libp.njk' as l with context %}{{ l.m() }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libp.njk": "{% set _x='LIB' %}{% macro m() %}{{ _x }}{% endmacro %}"
+      }
+    },
+    "expected": "LIB|LIB"
+  },
+  {
+    "id": "scope_macro_body_import_alias_survives_macro",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{{ load() }}{{ l.m() }}|{% macro load2() %}{% from 'libm.njk' import m as m2 %}{% endmacro %}{{ load2() }}{{ m2() }}|{% for i in [1] %}{% macro load3() %}{% import 'libm.njk' as l3 %}{% endmacro %}{{ load3() }}{{ l3.m() }}{% endfor %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "libm.njk": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "M|M|M"
+  },
+  {
+    "id": "scope_imported_macro_body_import_persists_in_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'libp2.njk' as l %}{{ l.load() }}{{ l.use() }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "innerp.njk": "{% macro m() %}I{% endmacro %}",
+        "libp2.njk": "{% macro load() %}{% import 'innerp.njk' as i %}{% endmacro %}{% macro use() %}{{ i.m() }}{% endmacro %}"
+      }
+    },
+    "expected": "I|false"
+  },
+  {
+    "id": "scope_module_import_publication_stays_in_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'libo.njk' as l %}{% macro run() %}{{ l.load() }}{% endmacro %}{{ run() }}|{{ i is defined }}|{% import 'libo2.njk' as l2 %}{{ l2.load() }}{{ l2.use() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "innero.njk": "{% macro m() %}I{% endmacro %}",
+        "deepo.njk": "{% macro d() %}D{% endmacro %}",
+        "innero2.njk": "{% import 'deepo.njk' as j %}{% macro m() %}I{% endmacro %}",
+        "libo.njk": "{% macro load() %}{% import 'innero.njk' as i %}{% endmacro %}",
+        "libo2.njk": "{% macro load() %}{% import 'innero2.njk' as i %}{% endmacro %}{% macro use() %}{{ j is defined }}{% endmacro %}"
+      }
+    },
+    "expected": "|false|false"
+  },
+  {
+    "id": "scope_included_template_import_not_persisted_in_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'libo3.njk' as l %}{{ l.load() }}{{ l.probe() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "innero.njk": "{% macro m() %}I{% endmacro %}",
+        "parto.njk": "{% import 'innero.njk' as i %}",
+        "libo3.njk": "{% macro load() %}{% include 'parto.njk' %}{% endmacro %}{% macro probe() %}{{ i is defined }}{% endmacro %}"
+      }
+    },
+    "expected": "false"
+  },
+  {
+    "id": "scope_call_block_target_evaluated_before_arguments",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro a(x) %}A{{ caller() }}{% endmacro %}{% macro b(x) %}B{{ caller() }}{% endmacro %}{% set c=cycler(a,b) %}{% call c.next()(c.next()) %}X{% endcall %}",
+    "context": {},
+    "expected": "AX"
+  },
+  {
+    "id": "scope_callback_pub_basic",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'lib' as l %}{{ l.apply(cb) }}{{ i.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_callback_pub_from",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% from 'inner' import m as mm %}{% endmacro %}{% import 'lib' as l %}{{ l.apply(cb) }}{{ mm() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_callback_pub_indirect",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'lib' as l %}{% set c=cycler(l.apply) %}{{ c.next()(cb) }}{{ i.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_callback_pub_call",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'lib' as l %}{% call l.apply(cb) %}x{% endcall %}{{ i.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_callback_pub_nested",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'lib' as l %}{% set n=[{'f':l.apply}] %}{{ n[0].f(cb) }}{{ i.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_callback_pub_include",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro load() %}{% include 'part' %}{% endmacro %}{{ load() }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "part": "{% import 'inner' as i %}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "|false"
+  },
+  {
+    "id": "scope_callback_pub_include_cb",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib' as l %}{% include 'partcb' %}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "partcb": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{{ l.apply(cb) }}{{ i.m() if i is defined else 'missing' }}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "M|false"
+  },
+  {
+    "id": "scope_callback_pub_include_cb2",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib' as l %}{% include 'partcb2' %}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "partcb2": "{% import 'lib' as ll %}{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{{ ll.apply(cb) }}{{ i.m() if i is defined else 'missing' }}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "M|false"
+  },
+  {
+    "id": "scope_callback_pub_module_cb",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'a' as a %}{{ a.run() }}{{ a.probe() }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "a": "{% import 'lib' as l %}{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% macro run() %}{{ l.apply(cb) }}{% endmacro %}{% macro probe() %}{{ i is defined }}{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "true|false"
+  },
+  {
+    "id": "scope_callback_pub_module_cb2",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'a2' as a %}{{ a.run() }}{{ a.probe() }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "a2": "{% import 'lib' as l %}{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% macro run() %}{{ l.apply(cb) }}{{ i is defined }}{% endmacro %}{% macro probe() %}{{ i is defined }}{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "truetrue|false"
+  },
+  {
+    "id": "scope_callback_pub_repeat",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{{ i.m() if i is defined else '-' }}{% import 'inner' as i %}{% endmacro %}{% macro probe() %}{{ i.m() if i is defined else '-' }}{% endmacro %}{% import 'lib2' as l %}{{ l.apply(cb,probe) }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib2": "{% macro apply(cb,probe) %}{{ cb() }}{{ cb() }}{{ probe() }}{% endmacro %}"
+      }
+    },
+    "expected": "-MM"
+  },
+  {
+    "id": "scope_callback_pub_inner_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% include 'part' %}{% endmacro %}{% import 'lib' as l %}{{ l.apply(cb) }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "part": "{% import 'inner' as i %}",
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "|false"
+  },
+  {
+    "id": "scope_callback_pub_module_own",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'own' as l %}{{ l.apply() }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "own": "{% import 'inner' as z %}{% macro apply() %}{% import 'inner' as i %}{% endmacro %}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "|false"
+  },
+  {
+    "id": "scope_callback_pub_loop",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'lib' as l %}{% for x in [1] %}{{ l.apply(cb) }}{{ i.m() }}{% endfor %}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M|true"
+  },
+  {
+    "id": "scope_callback_pub_include_macro_direct",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib' as l %}{% include 'partcb3' %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "partcb3": "{% import 'lib' as ll %}{% macro cb() %}{% import 'inner' as i %}{% set c=cycler(cb) %}{{ c.next()() }}{% endmacro %}{% macro cb2() %}{% import 'inner' as i %}{% endmacro %}{{ cb2() }}{{ i is defined }}",
+        "inner": "{% macro m() %}M{% endmacro %}"
+      }
+    },
+    "expected": "true"
+  },
+  {
+    "id": "scope_callback_pub_nested_lib",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'outer' as o %}{{ o.apply(cb) }}{{ i.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "outer": "{% import 'lib' as l %}{% macro apply(cb) %}{{ l.apply(cb) }}{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
+  },
+  {
+    "id": "scope_callback_pub_distinct_includes",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib' as l %}{% include 'partcb' %}|{% include 'probe' %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "partcb": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{{ l.apply(cb) }}{{ i.m() if i is defined else 'missing' }}",
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "probe": "{{ i is defined }}"
+      }
+    },
+    "expected": "M|false"
+  },
+  {
+    "id": "scope_callback_pub_argument",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro cb() %}{% import 'inner' as i %}{% endmacro %}{% import 'lib' as l %}{% import 'arg' as a %}{{ a.show(l.apply(cb)) }}{{ i.m() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "inner": "{% macro m() %}M{% endmacro %}",
+        "lib": "{% macro apply(cb) %}{{ cb() }}{% endmacro %}",
+        "arg": "{% macro show(x) %}{{ x }}{% endmacro %}"
+      }
+    },
+    "expected": "M"
   }
 ]
