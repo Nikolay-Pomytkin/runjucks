@@ -98,6 +98,10 @@ impl JsFnRef {
             // Detect Promise returns from async JS functions and reject with a
             // clear error — we cannot await Promises on the synchronous render thread.
             if Self::is_promise(self.env, ret) {
+                // A rejected Promise would otherwise surface later as an unhandled
+                // rejection (which can crash the Node process). Attach a no-op
+                // rejection handler so the render error below is the only outcome.
+                Self::mark_rejection_handled(self.env, ret);
                 return Err(Error::from_reason(
                     "async filter/global returned a Promise. Callbacks registered via \
                      addAsyncFilter/addAsyncGlobal must be synchronous functions, not \
@@ -105,7 +109,149 @@ impl JsFnRef {
                      rendering mode, not the callback itself.",
                 ));
             }
+            if let Some(v) = Self::convert_special_return(self.env, ret)? {
+                return Ok(v);
+            }
             serde_json::Value::from_napi_value(self.env, ret)
+        }
+    }
+
+    /// `undefined` → internal undefined sentinel; Nunjucks `SafeString` → safe marker.
+    /// Returns `Ok(None)` when the value should go through normal JSON conversion.
+    unsafe fn convert_special_return(
+        env: sys::napi_env,
+        ret: sys::napi_value,
+    ) -> Result<Option<serde_json::Value>> {
+        let mut vtype = 0i32;
+        if sys::napi_typeof(env, ret, &mut vtype) != sys::Status::napi_ok {
+            return Ok(None);
+        }
+        // napi_undefined = 0
+        if vtype == 0 {
+            return Ok(Some(runjucks_core::value::undefined_value()));
+        }
+        // napi_object = 6
+        if vtype != 6 || !Self::is_nunjucks_safe_string(env, ret) {
+            return Ok(None);
+        }
+        let Some(val) = Self::get_named(env, ret, "val") else {
+            return Ok(None);
+        };
+        let s = serde_json::Value::from_napi_value(env, val)?;
+        Ok(Some(match s {
+            serde_json::Value::String(s) => runjucks_core::value::mark_safe(s),
+            other => other,
+        }))
+    }
+
+    unsafe fn get_named(
+        env: sys::napi_env,
+        obj: sys::napi_value,
+        name: &str,
+    ) -> Option<sys::napi_value> {
+        let mut key = ptr::null_mut();
+        if sys::napi_create_string_utf8(env, name.as_ptr().cast(), name.len() as isize, &mut key)
+            != sys::Status::napi_ok
+        {
+            return None;
+        }
+        let mut out = ptr::null_mut();
+        if sys::napi_get_property(env, obj, key, &mut out) != sys::Status::napi_ok {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Detects a Nunjucks `SafeString`: an object with an own string `val` whose
+    /// prototype's prototype is `String.prototype` (`SafeString.prototype` is
+    /// `Object.create(String.prototype)`). Plain objects with a `val` key do not match.
+    unsafe fn is_nunjucks_safe_string(env: sys::napi_env, obj: sys::napi_value) -> bool {
+        let mut is_array = false;
+        if sys::napi_is_array(env, obj, &mut is_array) != sys::Status::napi_ok || is_array {
+            return false;
+        }
+        let mut key = ptr::null_mut();
+        if sys::napi_create_string_utf8(env, "val".as_ptr().cast(), 3, &mut key)
+            != sys::Status::napi_ok
+        {
+            return false;
+        }
+        let mut has_val = false;
+        if sys::napi_has_own_property(env, obj, key, &mut has_val) != sys::Status::napi_ok
+            || !has_val
+        {
+            return false;
+        }
+        let Some(val) = Self::get_named(env, obj, "val") else {
+            return false;
+        };
+        let mut vtype = 0i32;
+        // napi_string = 4
+        if sys::napi_typeof(env, val, &mut vtype) != sys::Status::napi_ok || vtype != 4 {
+            return false;
+        }
+        let mut proto = ptr::null_mut();
+        if sys::napi_get_prototype(env, obj, &mut proto) != sys::Status::napi_ok {
+            return false;
+        }
+        let mut ptype = 0i32;
+        if sys::napi_typeof(env, proto, &mut ptype) != sys::Status::napi_ok || ptype != 6 {
+            return false;
+        }
+        let mut proto2 = ptr::null_mut();
+        if sys::napi_get_prototype(env, proto, &mut proto2) != sys::Status::napi_ok {
+            return false;
+        }
+        let mut global = ptr::null_mut();
+        if sys::napi_get_global(env, &mut global) != sys::Status::napi_ok {
+            return false;
+        }
+        let Some(string_ctor) = Self::get_named(env, global, "String") else {
+            return false;
+        };
+        let Some(string_proto) = Self::get_named(env, string_ctor, "prototype") else {
+            return false;
+        };
+        let mut eq = false;
+        sys::napi_strict_equals(env, proto2, string_proto, &mut eq) == sys::Status::napi_ok && eq
+    }
+
+    /// Calls the promise's `catch` with a no-op so a rejected Promise is not reported as unhandled.
+    unsafe fn mark_rejection_handled(env: sys::napi_env, promise: sys::napi_value) {
+        unsafe extern "C" fn noop(
+            env: sys::napi_env,
+            _info: sys::napi_callback_info,
+        ) -> sys::napi_value {
+            let mut undef = ptr::null_mut();
+            let _ = sys::napi_get_undefined(env, &mut undef);
+            undef
+        }
+        let Some(catch_fn) = Self::get_named(env, promise, "catch") else {
+            return;
+        };
+        let mut ctype = 0i32;
+        if sys::napi_typeof(env, catch_fn, &mut ctype) != sys::Status::napi_ok || ctype != 7 {
+            return;
+        }
+        let mut handler = ptr::null_mut();
+        if sys::napi_create_function(
+            env,
+            ptr::null(),
+            0,
+            Some(noop),
+            ptr::null_mut(),
+            &mut handler,
+        ) != sys::Status::napi_ok
+        {
+            return;
+        }
+        let mut ignored = ptr::null_mut();
+        let _ = sys::napi_call_function(env, promise, catch_fn, 1, &handler, &mut ignored);
+        // Swallow any exception raised while attaching the handler.
+        let mut pending = false;
+        if sys::napi_is_exception_pending(env, &mut pending) == sys::Status::napi_ok && pending {
+            let mut exc = ptr::null_mut();
+            let _ = sys::napi_get_and_clear_last_exception(env, &mut exc);
         }
     }
 
@@ -362,6 +508,55 @@ fn napi_async_custom_global_from_sync(js: Arc<JsFnRef>) -> AsyncCustomGlobalFn {
                 >
         },
     )
+}
+
+thread_local! {
+    /// Reused current-thread runtime for async renders on this Node thread.
+    /// Building a fresh runtime per `renderStringAsync` / `renderTemplateAsync`
+    /// call costs about 1 us, which is a large share of small renders.
+    static RENDER_RUNTIME: std::cell::RefCell<Option<tokio::runtime::Runtime>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Drives an async render to completion on the calling thread, reusing a cached
+/// runtime. If a JS callback re-enters async rendering while the cached runtime is
+/// in use, a temporary runtime is built for the nested call instead.
+fn block_on_render<F: std::future::Future<Output = runjucks_core::errors::Result<String>>>(
+    fut: F,
+) -> runjucks_core::errors::Result<String> {
+    let cached = RENDER_RUNTIME.with(|slot| slot.try_borrow_mut().ok().map(|mut g| g.take()));
+    match cached {
+        Some(Some(rt)) => {
+            let out = rt.block_on(fut);
+            RENDER_RUNTIME.with(|slot| {
+                if let Ok(mut g) = slot.try_borrow_mut() {
+                    *g = Some(rt);
+                }
+            });
+            out
+        }
+        Some(None) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| runjucks_core::errors::RunjucksError::new(e.to_string()))?;
+            let out = rt.block_on(fut);
+            RENDER_RUNTIME.with(|slot| {
+                if let Ok(mut g) = slot.try_borrow_mut() {
+                    *g = Some(rt);
+                }
+            });
+            out
+        }
+        None => {
+            // Re-entrant call: the cached runtime is currently driving a render.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| runjucks_core::errors::RunjucksError::new(e.to_string()))?;
+            rt.block_on(fut)
+        }
+    }
 }
 
 /// Wraps a `Result<String>` as a resolved/rejected JS `Promise`.
@@ -1074,11 +1269,7 @@ impl JsEnvironment {
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         let result = with_render_napi_env(env.raw(), || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| Error::from_reason(e.to_string()))?;
-            rt.block_on(inner.render_string_async(template, context))
+            block_on_render(inner.render_string_async(template, context))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
         wrap_result_as_promise(env.raw(), result)
@@ -1098,11 +1289,7 @@ impl JsEnvironment {
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         let result = with_render_napi_env(env.raw(), || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| Error::from_reason(e.to_string()))?;
-            rt.block_on(inner.render_template_async(&name, context))
+            block_on_render(inner.render_template_async(&name, context))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
         wrap_result_as_promise(env.raw(), result)

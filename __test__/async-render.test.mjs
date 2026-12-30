@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Environment } from '../index.js';
@@ -261,5 +263,136 @@ describe('async template tags', () => {
         return true;
       }
     );
+  });
+});
+
+describe('async callback return values and Promise rejections', () => {
+  it('async filter returning a Nunjucks SafeString keeps it safe under autoescape', async () => {
+    const nunjucks = require('nunjucks');
+    const env = new Environment();
+    env.configure({ autoescape: true });
+    env.addAsyncFilter('mk', (v) => new nunjucks.runtime.SafeString('<b>' + v + '</b>'));
+    assert.equal(await env.renderStringAsync('{{ "x" | mk }}', {}), '<b>x</b>');
+    assert.equal(await env.renderStringAsync('{% filter mk %}<i>{% endfilter %}', {}), '<b><i></b>');
+  });
+
+  it('sync filter returning a Nunjucks SafeString keeps it safe under autoescape', () => {
+    const nunjucks = require('nunjucks');
+    const env = new Environment();
+    env.configure({ autoescape: true });
+    env.addFilter('mk', (v) => new nunjucks.runtime.SafeString('<b>' + v + '</b>'));
+    assert.equal(env.renderString('{{ "x" | mk }}', {}), '<b>x</b>');
+  });
+
+  it('async global returning a Nunjucks SafeString keeps it safe under autoescape', async () => {
+    const nunjucks = require('nunjucks');
+    const env = new Environment();
+    env.configure({ autoescape: true });
+    env.addAsyncGlobal('mk', () => new nunjucks.runtime.SafeString('<b>g</b>'));
+    assert.equal(await env.renderStringAsync('{{ mk() }}', {}), '<b>g</b>');
+  });
+
+  it('plain objects with a val key are not treated as SafeString', async () => {
+    const env = new Environment();
+    env.configure({ autoescape: true });
+    env.addAsyncFilter('plain', () => ({ val: '<b>' }));
+    assert.equal(await env.renderStringAsync('{{ "x" | plain }}', {}), '[object Object]');
+  });
+
+  it('filter returning undefined renders empty (like Nunjucks)', async () => {
+    const env = new Environment();
+    env.addAsyncFilter('nada', () => undefined);
+    env.addFilter('nadaSync', () => undefined);
+    assert.equal(await env.renderStringAsync('[{{ "x" | nada }}]', {}), '[]');
+    assert.equal(env.renderString('[{{ "x" | nadaSync }}]', {}), '[]');
+  });
+
+  it('global returning undefined renders empty', async () => {
+    const env = new Environment();
+    env.addAsyncGlobal('nada', () => undefined);
+    assert.equal(await env.renderStringAsync('[{{ nada() }}]', {}), '[]');
+  });
+
+  it('undefined filter result behaves as undefined for default()', async () => {
+    const env = new Environment();
+    env.addAsyncFilter('nada', () => undefined);
+    assert.equal(await env.renderStringAsync('{{ "x" | nada | default("d") }}', {}), 'd');
+  });
+
+  for (const [label, setup, tpl] of [
+    ['async filter', (env) => env.addAsyncFilter('boom', async () => { throw new Error('kaboom'); }), '{{ "a" | boom }}'],
+    ['async filter block', (env) => env.addAsyncFilter('boom', async () => { throw new Error('kaboom'); }), '{% filter boom %}a{% endfilter %}'],
+    ['async global', (env) => env.addAsyncGlobal('boom', async () => { throw new Error('kaboom'); }), '{{ boom() }}'],
+  ]) {
+    it('rejected Promise from ' + label + ' rejects render without an unhandled rejection', async () => {
+      const env = new Environment();
+      setup(env);
+      const unhandled = [];
+      const onUnhandled = (err) => unhandled.push(err);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        await assert.rejects(() => env.renderStringAsync(tpl, {}), (err) => {
+          assert.ok(err.message.includes('returned a Promise'));
+          return true;
+        });
+        await new Promise((r) => setTimeout(r, 50));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+      assert.deepEqual(unhandled, []);
+    });
+  }
+});
+
+describe('async tag parity with Nunjucks async rendering', () => {
+  it('asyncEach / asyncAll expose loop variables and else branches', async () => {
+    const env = new Environment();
+    assert.equal(
+      await env.renderStringAsync(
+        '{% asyncEach x in xs %}{{ loop.index }}{{ loop.first }}{{ loop.last }}{{ x }};{% else %}E{% endeach %}',
+        { xs: ['a', 'b'] }
+      ),
+      '1truefalsea;2falsetrueb;'
+    );
+    assert.equal(
+      await env.renderStringAsync('{% asyncAll x in xs %}{{ loop.revindex }}{% else %}E{% endall %}', { xs: [] }),
+      'E'
+    );
+  });
+
+  it('nested asyncEach sees its own loop and async filters run inside conditions', async () => {
+    const env = new Environment();
+    env.addAsyncFilter('neg', (v) => !v);
+    assert.equal(
+      await env.renderStringAsync(
+        '{% asyncEach x in xs %}{% asyncAll y in ys %}{{ loop.index }}{% endall %}{{ loop.index }}{% endeach %}',
+        { xs: [1, 2], ys: ['a', 'b'] }
+      ),
+      '121122'
+    );
+    assert.equal(await env.renderStringAsync('{% ifAsync false | neg %}Y{% else %}N{% endif %}', {}), 'Y');
+  });
+
+  it('async render matches sync render for include, extends/super, import, macros, call, and switch', async () => {
+    const env = new Environment();
+    env.setTemplateMap({
+      'p.njk': '{{ v }}<{% block b %}P{% endblock %}',
+      'c.njk': '{% extends "p.njk" %}{% block b %}C{{ super() }}{% endblock %}|{% include "missing.njk" ignore missing %}{% include "p.njk" without context %}',
+      'm.njk': '{% macro hi(n) %}Hi {{ n }}{% endmacro %}{% macro w() %}[{{ caller() }}]{% endmacro %}',
+      'x.njk':
+        '{% import "m.njk" as m %}{% extends "c.njk" %}{% block b %}G{{ super() }}{{ m.hi(v) }}{% call m.w() %}c{% endcall %}{% switch v %}{% case 2 %}two{% default %}d{% endswitch %}{% endblock %}',
+    });
+    const sync = env.renderTemplate('x.njk', { v: 2 });
+    const asyncOut = await env.renderTemplateAsync('x.njk', { v: 2 });
+    assert.equal(asyncOut, sync);
+    assert.equal(asyncOut, '2<GCPHi 2[c]two');
+  });
+
+  it('thrown errors from async filters and globals reject the render promise', async () => {
+    const env = new Environment();
+    env.addAsyncFilter('boom', () => { throw new Error('filter-kaboom'); });
+    env.addAsyncGlobal('gboom', () => { throw new Error('global-kaboom'); });
+    await assert.rejects(() => env.renderStringAsync('{{ "a" | boom }}', {}), /filter-kaboom/);
+    await assert.rejects(() => env.renderStringAsync('{{ gboom() }}', {}), /global-kaboom/);
   });
 });

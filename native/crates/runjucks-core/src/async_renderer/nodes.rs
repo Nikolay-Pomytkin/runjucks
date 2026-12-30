@@ -13,11 +13,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::entry::render_entry_async;
-use super::eval::{eval_for_output_async, eval_to_value_async};
-use super::loops::{
-    render_async_all, render_async_each, render_for_async_into, render_switch_async_into,
-};
+use super::entry::render_entry_into_async;
+use super::eval::{eval_for_output_into_async, eval_to_value_async};
+use super::loops::{render_for_async_into, render_switch_async_into};
 use super::macros::render_macro_body_async;
 
 pub(super) fn render_node_async<'a>(
@@ -171,15 +169,14 @@ async fn render_node_into_inner(
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
-                render_entry_async(env, state, included.as_ref(), &mut isolated).await
+                render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
-                render_entry_async(env, state, included.as_ref(), &mut scoped).await
+                render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
             state.inheritance_setup = prev_setup;
-            let rendered = rendered?;
+            rendered?;
             state.pop_template();
-            out.push_str(&rendered);
             Ok(())
         }
         Node::Import {
@@ -410,11 +407,17 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            out.push_str(
-                &render_async_each(env, state, vars, iter, body, else_body.as_deref(), stack)
-                    .await?,
-            );
-            Ok(())
+            render_for_async_into(
+                env,
+                state,
+                vars,
+                iter,
+                body,
+                else_body.as_deref(),
+                stack,
+                out,
+            )
+            .await
         }
         Node::AsyncAll {
             vars,
@@ -422,11 +425,17 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            out.push_str(
-                &render_async_all(env, state, vars, iter, body, else_body.as_deref(), stack)
-                    .await?,
-            );
-            Ok(())
+            render_for_async_into(
+                env,
+                state,
+                vars,
+                iter,
+                body,
+                else_body.as_deref(),
+                stack,
+                out,
+            )
+            .await
         }
         Node::IfAsync { branches } => {
             for br in branches {
@@ -468,19 +477,20 @@ pub(super) async fn render_children_async(
     Ok(out)
 }
 
-pub(super) fn render_children_into_async<'a>(
-    env: &'a Environment,
-    state: &'a mut RenderState<'_>,
-    nodes: &'a [Node],
-    stack: &'a mut CtxStack,
-    out: &'a mut String,
-) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    Box::pin(async move {
-        for child in nodes {
-            render_node_into_async(env, state, child, stack, out).await?;
-        }
-        Ok(())
-    })
+/// Not boxed itself: every recursive cycle goes through the boxed
+/// [render_node_into_async], so the future size stays finite and each child list
+/// avoids one heap allocation.
+pub(super) async fn render_children_into_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    nodes: &[Node],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    for child in nodes {
+        render_node_into_async(env, state, child, stack, out).await?;
+    }
+    Ok(())
 }
 
 async fn render_output_into_async(
@@ -491,7 +501,7 @@ async fn render_output_into_async(
     out: &mut String,
 ) -> Result<()> {
     for e in exprs {
-        out.push_str(&eval_for_output_async(env, state, e, stack).await?);
+        eval_for_output_into_async(env, state, e, stack, out).await?;
     }
     Ok(())
 }
