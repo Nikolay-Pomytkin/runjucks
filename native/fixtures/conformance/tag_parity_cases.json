@@ -2135,5 +2135,26 @@
       }
     },
     "expected": "|false|false"
+  },
+  {
+    "id": "scope_included_template_import_not_persisted_in_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'libo3.njk' as l %}{{ l.load() }}{{ l.probe() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "innero.njk": "{% macro m() %}I{% endmacro %}",
+        "parto.njk": "{% import 'innero.njk' as i %}",
+        "libo3.njk": "{% macro load() %}{% include 'parto.njk' %}{% endmacro %}{% macro probe() %}{{ i is defined }}{% endmacro %}"
+      }
+    },
+    "expected": "false"
+  },
+  {
+    "id": "scope_call_block_target_evaluated_before_arguments",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro a(x) %}A{{ caller() }}{% endmacro %}{% macro b(x) %}B{{ caller() }}{% endmacro %}{% set c=cycler(a,b) %}{% call c.next()(c.next()) %}X{% endcall %}",
+    "context": {},
+    "expected": "AX"
   }
 ]

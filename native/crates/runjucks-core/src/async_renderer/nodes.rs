@@ -388,6 +388,8 @@ async fn render_node_into_inner(
                     "`{% call %}` expects a macro call expression",
                 ));
             };
+            // JavaScript evaluates the call target before its arguments.
+            let target_val = eval_to_value_async(env, state, macro_target, stack).await?;
             let arg_vals = {
                 let mut v = Vec::with_capacity(args.len());
                 for a in args {
@@ -402,7 +404,6 @@ async fn render_node_into_inner(
                 }
                 v
             };
-            let target_val = eval_to_value_async(env, state, macro_target, stack).await?;
             let mref = if let Some(mref) = state.macro_ref(&target_val) {
                 mref
             } else {

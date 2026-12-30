@@ -1860,12 +1860,12 @@ fn render_node_into(
                     "`{% call %}` expects a macro call expression such as `wrap()` or `ns.wrap()`",
                 ));
             };
-            // Evaluate arguments before resolving the macro or installing its caller.
+            // JavaScript evaluates the call target before its arguments.
+            let target_val = eval_to_value(env, state, macro_target, stack)?;
             let call_publications_mark = state.context_publications.len();
             with_evaluated_macro_args(
                 env, state, args, kwargs, stack,
                 |state, stack, arg_vals, kw_vals| {
-                    let target_val = eval_to_value(env, state, macro_target, stack)?;
                     let mref = if let Some(mref) = state.macro_ref(&target_val) {
                         mref
                     } else if let Expr::Variable(name) = macro_target.as_ref() {
@@ -4956,10 +4956,12 @@ pub(crate) fn publish_context_binding(
     // An imported macro runs on a temporary copy of its module context, so also store the
     // publication in the module itself for later calls into the same module.
     if let Some(module) = state.active_modules.last() {
+      if stack.module_owner == Some(Arc::as_ptr(module) as usize) {
         module
             .values
             .borrow_mut()
             .insert(name.to_string(), value.clone());
+      }
     }
     // Nunjucks also binds the alias in the compile-time frame, so later references in the
     // same scope resolve to the import even when an existing frame binding (a macro

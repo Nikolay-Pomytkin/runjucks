@@ -376,6 +376,8 @@
     "scope_with_context_keeps_private_module_assignment",
     "scope_macro_body_import_alias_survives_macro",
     "scope_imported_macro_body_import_persists_in_module",
-    "scope_module_import_publication_stays_in_module"
+    "scope_module_import_publication_stays_in_module",
+    "scope_included_template_import_not_persisted_in_module",
+    "scope_call_block_target_evaluated_before_arguments"
   ]
 }
