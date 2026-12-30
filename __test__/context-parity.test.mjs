@@ -861,3 +861,104 @@ test('exotic context values from another JavaScript realm retain their semantics
     assert.equal(await e.renderStringAsync('{{ x.label }}', { x }), 'custom')
   }
 })
+
+
+test('lower and upper tests return false for boxed strings (sync and async)', async () => {
+  const vm = require('vm')
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  actual.setTemplateMap({ case: '{{ x is lower }} / {{ x is upper }}' })
+  const templates = [
+    '{{ x is lower }} / {{ x is upper }}',
+    '{{ x is not lower }} / {{ x is not upper }}',
+    '{% if x is lower %}lower{% else %}not lower{% endif %}|{% if x is upper %}upper{% else %}not upper{% endif %}',
+    '{{ arr | select("lower") | length }} / {{ arr | reject("lower") | length }}',
+    '{{ arr | select("upper") | length }} / {{ arr | reject("upper") | length }}',
+  ]
+  const values = [
+    new String('abc'),
+    new String('ABC'),
+    new String(''),
+    Object.assign(new String('abc'), { extra: true }),
+    vm.runInNewContext('new String("abc")'),
+    'abc',
+    'ABC',
+    '',
+  ]
+  for (const x of values) {
+    const ctx = { x, arr: [x] }
+    for (const t of templates) {
+      const want = expected.renderString(t, ctx)
+      assert.equal(actual.renderString(t, ctx), want, t)
+      assert.equal(await actual.renderStringAsync(t, ctx), want, t + ' (async)')
+    }
+    const t = '{{ x is lower }} / {{ x is upper }}'
+    assert.equal(actual.renderTemplate('case', ctx), expected.renderString(t, ctx))
+    assert.equal(await actual.renderTemplateAsync('case', ctx), expected.renderString(t, ctx))
+  }
+  for (const x of [new String('abc'), new String('ABC'), new String('')]) {
+    const t = '{{ x is lower }} / {{ x is upper }}'
+    assert.equal(actual.renderString(t, { x }), 'false / false')
+    assert.equal(await actual.renderStringAsync(t, { x }), 'false / false')
+  }
+  for (const name of ['lower', 'upper']) {
+    const t = '{{ x is ' + name + ' }}'
+    for (const x of [1, null, new Number(1), new Boolean(false), {}]) {
+      assert.throws(() => actual.renderString(t, { x }))
+      await assert.rejects(async () => actual.renderStringAsync(t, { x }))
+    }
+  }
+})
+
+test('list filter enumerates SafeString properties (sync and async)', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  actual.setTemplateMap({ list: '{{ x | list | dump }}' })
+  const templates = [
+    '{{ x | list | dump }}',
+    "{{ 'ab' | safe | list | dump }}",
+    '{% for entry in x | list %}{{ entry.key }}={{ entry.value }};{% endfor %}',
+    '{{ arr | list | dump }}',
+    '{{ chars | list | dump }} / {{ boxed | list | dump }}',
+  ]
+  for (const content of ['ab', '<b>😀</b>', '']) {
+    for (const make of [
+      () => new NjSafe(content),
+      () => new RjSafe(content),
+      () => rj.runtime.markSafe(content),
+    ]) {
+      const x = make()
+      const ctx = { x, arr: ['a', 'b'], chars: 'ab', boxed: new String('ab') }
+      const ref = { ...ctx, x: new NjSafe(content) }
+      for (const t of templates) {
+        const want = expected.renderString(t, ref)
+        assert.equal(actual.renderString(t, ctx), want, t)
+        assert.equal(await actual.renderStringAsync(t, ctx), want, t + ' (async)')
+      }
+      const want = JSON.stringify([
+        { key: 'val', value: content },
+        { key: 'length', value: content.length },
+      ])
+      assert.equal(actual.renderTemplate('list', ctx), want)
+      assert.equal(await actual.renderTemplateAsync('list', ctx), want)
+      for (const output of [rjEnv(true).renderString('{{ x | list | dump }}', ctx),
+        await rjEnv(true).renderStringAsync('{{ x | list | dump }}', ctx)]) {
+        assert.equal(output, njEnv(true).renderString('{{ x | list | dump }}', ref))
+      }
+    }
+  }
+
+  const x = new NjSafe('ab')
+  x.extra = 'custom'
+  x[2] = 'two'
+  const t = '{{ x | list | dump }}'
+  const want = expected.renderString(t, { x })
+  assert.equal(actual.renderString(t, { x }), want)
+  assert.equal(await actual.renderStringAsync(t, { x }), want)
+
+  actual.addAsyncFilter('asSafe', () => new NjSafe('ab'))
+  assert.equal(
+    await actual.renderStringAsync("{{ 'ab' | asSafe | list | dump }}", {}),
+    JSON.stringify([{ key: 'val', value: 'ab' }, { key: 'length', value: 2 }]),
+  )
+})

@@ -720,7 +720,11 @@ impl Environment {
             "number" => Ok(value.is_number() || crate::value::nonfinite_kind(value).is_some()),
             "string" => Ok(value.is_string()),
             "lower" => {
-                if is_marked_safe(value) {
+                // Strict equality in JavaScript: objects never equal the string returned by
+                // toLowerCase() or toUpperCase().
+                if is_marked_safe(value)
+                    || matches!(crate::value::boxed_primitive(value), Some(Value::String(_)))
+                {
                     return Ok(false);
                 }
                 let Some(s) = string_for_case_test(value) else {
@@ -729,7 +733,11 @@ impl Environment {
                 Ok(s.to_lowercase() == s)
             }
             "upper" => {
-                if is_marked_safe(value) {
+                // Strict equality in JavaScript: objects never equal the string returned by
+                // toLowerCase() or toUpperCase().
+                if is_marked_safe(value)
+                    || matches!(crate::value::boxed_primitive(value), Some(Value::String(_)))
+                {
                     return Ok(false);
                 }
                 let Some(s) = string_for_case_test(value) else {

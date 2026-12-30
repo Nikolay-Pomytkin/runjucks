@@ -1251,8 +1251,39 @@ fn filter_list(input: &Value) -> Result<Value> {
     match input {
         Value::String(s) => Ok(Value::Array(utf16_units(s))),
         Value::Array(a) => Ok(Value::Array(a.clone())),
-        Value::Object(_) if is_marked_safe(input) => {
-            Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
+        Value::Object(o) if is_marked_safe(input) => {
+            // Nunjucks treats SafeString as an object and lists its public properties.
+            let s = value_to_string_raw(input);
+            let index = |k: &str| -> Option<u32> {
+                k.parse::<u32>()
+                    .ok()
+                    .filter(|i| *i != u32::MAX && i.to_string() == k)
+            };
+            let mut indices: Vec<(u32, &String, &Value)> = Vec::new();
+            let mut extras: Vec<(&String, &Value)> = Vec::new();
+            for (k, v) in o {
+                if k.starts_with("__runjucks_") || k == "val" || k == "length" {
+                    continue;
+                }
+                if let Some(i) = index(k) {
+                    indices.push((i, k, v));
+                } else {
+                    extras.push((k, v));
+                }
+            }
+            indices.sort_by_key(|(i, _, _)| *i);
+            let mut out: Vec<Value> = indices
+                .into_iter()
+                .map(|(_, k, v)| json!({ "key": k, "value": v }))
+                .collect();
+            out.push(json!({ "key": "val", "value": s.as_ref() }));
+            out.push(json!({ "key": "length", "value": s.encode_utf16().count() }));
+            out.extend(
+                extras
+                    .into_iter()
+                    .map(|(k, v)| json!({ "key": k, "value": v })),
+            );
+            Ok(Value::Array(out))
         }
         Value::Object(_) if is_exotic_context_value(input) => {
             Err(RunjucksError::new("list filter: type not iterable"))
