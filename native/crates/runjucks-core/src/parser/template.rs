@@ -56,10 +56,43 @@ pub(crate) struct ParseCtx<'a> {
     pub ext_closing: &'a HashSet<String>,
 }
 
-/// True when s is kw followed by an ASCII space (the original "{kw} " prefix test).
+/// True when s is kw followed by an ASCII space (the original common path).
 #[inline]
 fn starts_with_keyword_space(s: &str, kw: &str) -> bool {
     s.len() > kw.len() && s.starts_with(kw) && s.as_bytes()[kw.len()] == b' '
+}
+
+/// True when s is kw followed by Nunjucks whitespace or a Nunjucks delimiter.
+/// Quotes do not terminate a Nunjucks symbol, so an adjacent quoted string is not a separator.
+/// Closing tags and else accept no delimiter-adjacent arguments in Nunjucks.
+#[inline]
+fn starts_with_keyword_separator(s: &str, kw: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() <= kw.len() || !s.starts_with(kw) {
+        return false;
+    }
+    match bytes[kw.len()] {
+        b' ' | b'\t' | b'\n' | b'\r' => true,
+        b if b < 128 => {
+            is_nunjucks_delim(char::from(b))
+                && !matches!(
+                    kw,
+                    "else"
+                        | "endif"
+                        | "endfor"
+                        | "endeach"
+                        | "endall"
+                        | "endblock"
+                        | "endmacro"
+                        | "endfilter"
+                        | "endcall"
+                        | "endset"
+                        | "endswitch"
+                )
+        }
+        0xc2 => bytes.get(kw.len() + 1) == Some(&0xa0),
+        _ => false,
+    }
 }
 
 /// Nunjucks lexer whitespace (`whitespaceChars = " \n\t\r\xA0"`).
@@ -191,14 +224,68 @@ fn parse_extension_stmt(
     })
 }
 
-fn first_tag_keyword(body: &str) -> &str {
-    let s = body.trim();
-    // Nunjucks allows `{% call(item) macro %}` with no space before `(`.
-    if s.starts_with("call(") {
-        return "call";
+#[inline]
+fn lookup_tag_keyword(word: &str) -> Option<&'static str> {
+    match word {
+        "endswitch" => Some("endswitch"),
+        "endset" => Some("endset"),
+        "elseif" => Some("elseif"),
+        "elif" => Some("elif"),
+        "endcall" => Some("endcall"),
+        "endfilter" => Some("endfilter"),
+        "endblock" => Some("endblock"),
+        "endmacro" => Some("endmacro"),
+        "endif" => Some("endif"),
+        "endfor" => Some("endfor"),
+        "endeach" => Some("endeach"),
+        "endall" => Some("endall"),
+        "extends" => Some("extends"),
+        "include" => Some("include"),
+        "import" => Some("import"),
+        "from" => Some("from"),
+        "macro" => Some("macro"),
+        "call" => Some("call"),
+        "filter" => Some("filter"),
+        "block" => Some("block"),
+        "switch" => Some("switch"),
+        "case" => Some("case"),
+        "default" => Some("default"),
+        "asyncEach" => Some("asyncEach"),
+        "asyncAll" => Some("asyncAll"),
+        "ifAsync" => Some("ifAsync"),
+        "for" => Some("for"),
+        "set" => Some("set"),
+        "if" => Some("if"),
+        "else" => Some("else"),
+        _ => None,
     }
-    for kw in TAG_KEYWORDS {
-        if s == *kw || starts_with_keyword_space(s, kw) {
+}
+
+#[inline]
+fn first_tag_keyword<'a>(body: &'a str, ctx: &ParseCtx<'_>) -> &'a str {
+    let s = body.trim();
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+        end += 1;
+    }
+    if let Some(kw) = lookup_tag_keyword(&s[..end]) {
+        if end == bytes.len() || bytes[end] == b' ' {
+            return kw;
+        }
+        if starts_with_keyword_separator(s, kw) {
+            let next = bytes[end];
+            // Preserve previously registered custom tag names containing delimiter characters,
+            // except for the existing precedence of call(...).
+            if (!ctx.ext_tags.is_empty() || !ctx.ext_closing.is_empty())
+                && is_nunjucks_delim(char::from(next))
+                && !s.starts_with("call(")
+            {
+                let word = s.split_whitespace().next().unwrap_or("");
+                if ctx.ext_tags.contains_key(word) || ctx.ext_closing.contains(word) {
+                    return word;
+                }
+            }
             return kw;
         }
     }
@@ -215,12 +302,17 @@ fn strip_keyword_prefix<'a>(body: &'a str, kws: &[&str]) -> Result<&'a str> {
             return Ok(s[kw.len() + 1..].trim_start());
         }
     }
+    for kw in kws {
+        if starts_with_keyword_separator(s, kw) {
+            return Ok(s[kw.len()..].trim_start());
+        }
+    }
     Err(RunjucksError::new(format!(
         "expected tag starting with one of {kws:?}, got {body:?}"
     )))
 }
 
-/// Strips the `call` keyword from `{% call … %}`, allowing `call ` or `call(` (no space before `(`).
+/// Strips the call keyword from a call statement.
 fn strip_call_prefix(body: &str) -> Result<&str> {
     let s = body.trim();
     if s == "call" {
@@ -229,26 +321,26 @@ fn strip_call_prefix(body: &str) -> Result<&str> {
     if let Some(rest) = s.strip_prefix("call ") {
         return Ok(rest.trim_start());
     }
-    if s.starts_with("call(") {
-        return Ok(&s[4..]);
+    if starts_with_keyword_separator(s, "call") {
+        return Ok(s[4..].trim_start());
     }
     Err(RunjucksError::new(format!(
         "expected tag starting with `call`, got {body:?}"
     )))
 }
 
-fn peek_tag_keyword(tokens: &[Token], i: usize) -> Option<&str> {
+fn peek_tag_keyword<'a>(tokens: &'a [Token], i: usize, ctx: &ParseCtx<'_>) -> Option<&'a str> {
     match tokens.get(i)? {
-        Token::Tag(b) => Some(first_tag_keyword(b)),
+        Token::Tag(b) => Some(first_tag_keyword(b, ctx)),
         _ => None,
     }
 }
 
-fn expect_tag(tokens: &[Token], i: &mut usize, kws: &[&str]) -> Result<()> {
+fn expect_tag(tokens: &[Token], i: &mut usize, kws: &[&str], ctx: &ParseCtx<'_>) -> Result<()> {
     let Some(Token::Tag(b)) = tokens.get(*i) else {
         return Err(RunjucksError::new("expected `{% %}` tag"));
     };
-    let kw = first_tag_keyword(b);
+    let kw = first_tag_keyword(b, ctx);
     if !kws.iter().any(|k| *k == kw) {
         return Err(RunjucksError::new(format!(
             "expected one of {kws:?}, found `{kw}`"
@@ -674,7 +766,7 @@ fn parse_until_tags(
 ) -> Result<Vec<Node>> {
     let mut out = Vec::new();
     while *i < tokens.len() {
-        if let Some(kw) = peek_tag_keyword(tokens, *i) {
+        if let Some(kw) = peek_tag_keyword(tokens, *i, ctx) {
             if stop.iter().any(|s| *s == kw) {
                 break;
             }
@@ -704,7 +796,7 @@ fn parse_if_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
         let Token::Tag(b) = &tokens[*i] else {
             return Err(RunjucksError::new("internal parse state"));
         };
-        let kw = first_tag_keyword(b);
+        let kw = first_tag_keyword(b, ctx);
         match kw {
             "elif" | "elseif" => {
                 let rest = strip_keyword_prefix(b, &["elif", "elseif"])?;
@@ -719,7 +811,7 @@ fn parse_if_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
                 *i += 1;
                 let body = parse_until_tags(tokens, i, &["endif"], ctx)?;
                 branches.push(IfBranch { cond: None, body });
-                expect_tag(tokens, i, &["endif"])?;
+                expect_tag(tokens, i, &["endif"], ctx)?;
                 return Ok(Node::If { branches });
             }
             "endif" => {
@@ -743,13 +835,13 @@ fn parse_for_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
     let (vars, iter) = parse_for_header(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["else", "endfor"], ctx)?;
-    let else_body = if peek_tag_keyword(tokens, *i).as_deref() == Some("else") {
+    let else_body = if peek_tag_keyword(tokens, *i, ctx).as_deref() == Some("else") {
         *i += 1;
         Some(parse_until_tags(tokens, i, &["endfor"], ctx)?)
     } else {
         None
     };
-    expect_tag(tokens, i, &["endfor"])?;
+    expect_tag(tokens, i, &["endfor"], ctx)?;
     Ok(Node::For {
         vars,
         iter,
@@ -783,7 +875,7 @@ fn parse_set_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
     }
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endset"], ctx)?;
-    expect_tag(tokens, i, &["endset"])?;
+    expect_tag(tokens, i, &["endset"], ctx)?;
     Ok(Node::Set {
         targets,
         value: None,
@@ -821,7 +913,7 @@ fn parse_switch_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
                 "unclosed `{% switch %}`: missing `{% endswitch %}`",
             ));
         }
-        let kw = peek_tag_keyword(tokens, *i)
+        let kw = peek_tag_keyword(tokens, *i, ctx)
             .ok_or_else(|| RunjucksError::new("expected tag inside `switch`"))?;
         match kw {
             "case" => {
@@ -838,7 +930,7 @@ fn parse_switch_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
                 *i += 1;
                 let body = parse_until_tags(tokens, i, &["endswitch"], ctx)?;
                 default_body = Some(body);
-                expect_tag(tokens, i, &["endswitch"])?;
+                expect_tag(tokens, i, &["endswitch"], ctx)?;
                 return Ok(Node::Switch {
                     expr,
                     cases,
@@ -905,7 +997,7 @@ fn parse_filter_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
     let (name, args, kwargs) = crate::parser::expr::parse_filter_tag_header(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endfilter"], ctx)?;
-    expect_tag(tokens, i, &["endfilter"])?;
+    expect_tag(tokens, i, &["endfilter"], ctx)?;
     Ok(Node::FilterBlock {
         name,
         args,
@@ -963,7 +1055,7 @@ fn parse_call_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Resul
     let callee = parse_expr(&callee_src)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endcall"], ctx)?;
-    expect_tag(tokens, i, &["endcall"])?;
+    expect_tag(tokens, i, &["endcall"], ctx)?;
     Ok(Node::CallBlock {
         caller_params: caller_params.into(),
         callee,
@@ -979,13 +1071,18 @@ fn parse_macro_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Resu
     let (name, params) = parse_macro_header(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endmacro"], ctx)?;
-    expect_tag(tokens, i, &["endmacro"])?;
+    expect_tag(tokens, i, &["endmacro"], ctx)?;
     Ok(Node::MacroDef(MacroDef { name, params, body }))
 }
 
 /// `{% raw %}…{% endraw %}` / `{% verbatim %}…{% endverbatim %}` — lexer emits literal [`Token::Text`]
 /// between opening and closing tags (including nested inner raw/verbatim pairs).
-fn parse_raw_block(tokens: &[Token], i: &mut usize, close_tags: &[&str]) -> Result<Node> {
+fn parse_raw_block(
+    tokens: &[Token],
+    i: &mut usize,
+    close_tags: &[&str],
+    ctx: &ParseCtx<'_>,
+) -> Result<Node> {
     let Some(Token::Tag(_)) = tokens.get(*i) else {
         return Err(RunjucksError::new("internal: expected raw/verbatim tag"));
     };
@@ -995,7 +1092,7 @@ fn parse_raw_block(tokens: &[Token], i: &mut usize, close_tags: &[&str]) -> Resu
         content = s.clone();
         *i += 1;
     }
-    expect_tag(tokens, i, close_tags)?;
+    expect_tag(tokens, i, close_tags, ctx)?;
     Ok(Node::Text(content.into()))
 }
 
@@ -1007,13 +1104,13 @@ fn parse_async_each_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) ->
     let (vars, iter) = parse_for_header(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["else", "endeach"], ctx)?;
-    let else_body = if peek_tag_keyword(tokens, *i).as_deref() == Some("else") {
+    let else_body = if peek_tag_keyword(tokens, *i, ctx).as_deref() == Some("else") {
         *i += 1;
         Some(parse_until_tags(tokens, i, &["endeach"], ctx)?)
     } else {
         None
     };
-    expect_tag(tokens, i, &["endeach"])?;
+    expect_tag(tokens, i, &["endeach"], ctx)?;
     Ok(Node::AsyncEach {
         vars,
         iter,
@@ -1030,13 +1127,13 @@ fn parse_async_all_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
     let (vars, iter) = parse_for_header(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["else", "endall"], ctx)?;
-    let else_body = if peek_tag_keyword(tokens, *i).as_deref() == Some("else") {
+    let else_body = if peek_tag_keyword(tokens, *i, ctx).as_deref() == Some("else") {
         *i += 1;
         Some(parse_until_tags(tokens, i, &["endall"], ctx)?)
     } else {
         None
     };
-    expect_tag(tokens, i, &["endall"])?;
+    expect_tag(tokens, i, &["endall"], ctx)?;
     Ok(Node::AsyncAll {
         vars,
         iter,
@@ -1065,7 +1162,7 @@ fn parse_if_async_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
         let Token::Tag(b) = &tokens[*i] else {
             return Err(RunjucksError::new("internal parse state"));
         };
-        let kw = first_tag_keyword(b);
+        let kw = first_tag_keyword(b, ctx);
         match kw {
             "elif" | "elseif" => {
                 let rest = strip_keyword_prefix(b, &["elif", "elseif"])?;
@@ -1080,7 +1177,7 @@ fn parse_if_async_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
                 *i += 1;
                 let body = parse_until_tags(tokens, i, &["endif"], ctx)?;
                 branches.push(IfBranch { cond: None, body });
-                expect_tag(tokens, i, &["endif"])?;
+                expect_tag(tokens, i, &["endif"], ctx)?;
                 return Ok(Node::IfAsync { branches });
             }
             "endif" => {
@@ -1108,7 +1205,7 @@ fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Nod
             Ok(Node::Output(vec![e]))
         }
         Token::Tag(body) => {
-            let kw = first_tag_keyword(body);
+            let kw = first_tag_keyword(body, ctx);
             match kw {
                 "if" => parse_if_chain(tokens, i, ctx),
                 "for" => parse_for_stmt(tokens, i, ctx),
@@ -1125,8 +1222,8 @@ fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Nod
                 "asyncEach" => parse_async_each_stmt(tokens, i, ctx),
                 "asyncAll" => parse_async_all_stmt(tokens, i, ctx),
                 "ifAsync" => parse_if_async_chain(tokens, i, ctx),
-                "raw" => parse_raw_block(tokens, i, &["endraw"]),
-                "verbatim" => parse_raw_block(tokens, i, &["endverbatim"]),
+                "raw" => parse_raw_block(tokens, i, &["endraw"], ctx),
+                "verbatim" => parse_raw_block(tokens, i, &["endverbatim"], ctx),
                 "elif" | "elseif" | "else" | "endif" | "endfor" | "endeach" | "endall"
                 | "endblock" | "endmacro" | "endfilter" | "endcall" | "case" | "default"
                 | "endswitch" | "endset" | "endraw" | "endverbatim" => Err(RunjucksError::new(
