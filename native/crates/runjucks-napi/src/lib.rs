@@ -801,39 +801,100 @@ fn validate_context_for_static_fast_path(
     }
 }
 
-/// Direct raw N-API conversion from `napi_value` to `serde_json::Value`, avoiding
-/// `serde::Deserializer` Visitor indirection and double-call UTF-8 string reads.
-
-#[cfg(feature = "fast-json")]
-fn try_js_value_via_json_stringify(
+/// Returns true iff `raw_val` has `Object.prototype` or `null` as its prototype and no `toJSON`
+/// property — guaranteeing that own enumerable property enumeration is semantically identical to
+/// `JSON.stringify` when all property values are JSON primitives.
+#[inline]
+fn is_plain_object_without_to_json(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
-) -> napi::Result<Option<serde_json::Value>> {
-    let mut global = std::ptr::null_mut();
-    if unsafe { napi::sys::napi_get_global(raw_env, &mut global) } != napi::sys::Status::napi_ok {
-        return Ok(None);
-    }
-    let mut json_obj = std::ptr::null_mut();
-    let json_key = c"JSON";
-    if unsafe {
-        napi::sys::napi_get_named_property(raw_env, global, json_key.as_ptr(), &mut json_obj)
-    } != napi::sys::Status::napi_ok
+) -> bool {
+    let mut proto = std::ptr::null_mut();
+    if unsafe { napi::sys::napi_get_prototype(raw_env, raw_val, &mut proto) }
+        != napi::sys::Status::napi_ok
     {
-        return Ok(None);
+        return false;
     }
-    let mut stringify_fn = std::ptr::null_mut();
-    let stringify_key = c"stringify";
+    let mut proto_ty = 0;
+    if unsafe { napi::sys::napi_typeof(raw_env, proto, &mut proto_ty) }
+        != napi::sys::Status::napi_ok
+    {
+        return false;
+    }
+    let is_plain_proto = if proto_ty == napi::sys::ValueType::napi_null {
+        true
+    } else {
+        let mut global = std::ptr::null_mut();
+        let mut obj_ctor = std::ptr::null_mut();
+        let mut obj_proto = std::ptr::null_mut();
+        let mut eq = false;
+        unsafe {
+            napi::sys::napi_get_global(raw_env, &mut global) == napi::sys::Status::napi_ok
+                && napi::sys::napi_get_named_property(
+                    raw_env,
+                    global,
+                    c"Object".as_ptr(),
+                    &mut obj_ctor,
+                ) == napi::sys::Status::napi_ok
+                && napi::sys::napi_get_named_property(
+                    raw_env,
+                    obj_ctor,
+                    c"prototype".as_ptr(),
+                    &mut obj_proto,
+                ) == napi::sys::Status::napi_ok
+                && napi::sys::napi_strict_equals(raw_env, proto, obj_proto, &mut eq)
+                    == napi::sys::Status::napi_ok
+                && eq
+        }
+    };
+    if !is_plain_proto {
+        return false;
+    }
+    let mut has_to_json = false;
     if unsafe {
-        napi::sys::napi_get_named_property(
+        napi::sys::napi_has_named_property(
             raw_env,
-            json_obj,
-            stringify_key.as_ptr(),
-            &mut stringify_fn,
+            raw_val,
+            c"toJSON".as_ptr(),
+            &mut has_to_json,
         )
     } != napi::sys::Status::napi_ok
     {
-        return Ok(None);
+        return false;
     }
+    !has_to_json
+}
+
+/// Converts a JS value to `serde_json::Value` via `JSON.stringify` + Rust JSON parser
+/// (`simd-json` when `fast-json` is enabled, `serde_json` otherwise).
+fn js_value_via_json_stringify(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+) -> napi::Result<serde_json::Value> {
+    let mut global = std::ptr::null_mut();
+    check_napi(
+        unsafe { napi::sys::napi_get_global(raw_env, &mut global) },
+        "failed to access JS global",
+    )?;
+    let mut json_obj = std::ptr::null_mut();
+    check_napi(
+        unsafe {
+            napi::sys::napi_get_named_property(raw_env, global, c"JSON".as_ptr(), &mut json_obj)
+        },
+        "failed to access JSON global",
+    )?;
+    let mut stringify_fn = std::ptr::null_mut();
+    check_napi(
+        unsafe {
+            napi::sys::napi_get_named_property(
+                raw_env,
+                json_obj,
+                c"stringify".as_ptr(),
+                &mut stringify_fn,
+            )
+        },
+        "failed to access JSON.stringify",
+    )?;
     let mut args = [raw_val];
     let mut result = std::ptr::null_mut();
     let status = unsafe {
@@ -847,19 +908,30 @@ fn try_js_value_via_json_stringify(
         )
     };
     if status != napi::sys::Status::napi_ok {
-        // Clear pending JS exception and fall back to element-wise conversion so error messages
-        // remain consistent (e.g. BigInt, circular refs).
         let mut exc = std::ptr::null_mut();
-        unsafe {
-            let _ = napi::sys::napi_get_and_clear_last_exception(raw_env, &mut exc);
+        let _ = unsafe { napi::sys::napi_get_and_clear_last_exception(raw_env, &mut exc) };
+        let mut msg = "Failed to serialize JS context with JSON.stringify".to_string();
+        if !exc.is_null() {
+            let mut str_val = std::ptr::null_mut();
+            if unsafe { napi::sys::napi_coerce_to_string(raw_env, exc, &mut str_val) }
+                == napi::sys::Status::napi_ok
+            {
+                if let Ok(s) = js_string_to_owned(raw_env, str_val) {
+                    msg = s;
+                }
+            }
         }
-        return Ok(None);
+        return Err(Error::from_reason(msg));
     }
     let mut ty = 0;
-    if unsafe { napi::sys::napi_typeof(raw_env, result, &mut ty) } != napi::sys::Status::napi_ok
-        || ty != napi::sys::ValueType::napi_string
-    {
-        return Ok(None);
+    check_napi(
+        unsafe { napi::sys::napi_typeof(raw_env, result, &mut ty) },
+        "failed to inspect JSON.stringify result",
+    )?;
+    if ty != napi::sys::ValueType::napi_string {
+        return Err(Error::from_reason(
+            "undefined cannot be represented as a serde_json::Value",
+        ));
     }
     let mut full_len: usize = 0;
     check_napi(
@@ -889,40 +961,24 @@ fn try_js_value_via_json_stringify(
         "failed to read JSON string",
     )?;
     buf.truncate(copied);
-    let parsed = simd_json::serde::from_slice::<serde_json::Value>(&mut buf)
-        .map_err(|e| Error::from_reason(format!("JSON parse: {e}")))?;
-    Ok(Some(parsed))
+    parse_json_context_bytes(buf)
 }
 
-fn js_value_to_serde(
+#[inline]
+fn js_primitive_to_serde(
     raw_env: napi::sys::napi_env,
     raw_val: napi::sys::napi_value,
-) -> napi::Result<serde_json::Value> {
-    js_value_to_serde_inner(raw_env, raw_val, 0)
-}
-
-fn js_value_to_serde_inner(
-    raw_env: napi::sys::napi_env,
-    raw_val: napi::sys::napi_value,
-    depth: usize,
-) -> napi::Result<serde_json::Value> {
-    let mut ty = 0;
-    check_napi(
-        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut ty) },
-        "failed to inspect JS value type",
-    )?;
+    ty: napi::sys::napi_valuetype,
+) -> napi::Result<Option<serde_json::Value>> {
     match ty {
-        napi::sys::ValueType::napi_null => Ok(serde_json::Value::Null),
-        napi::sys::ValueType::napi_undefined => Err(Error::from_reason(
-            "undefined cannot be represented as a serde_json::Value",
-        )),
+        napi::sys::ValueType::napi_null => Ok(Some(serde_json::Value::Null)),
         napi::sys::ValueType::napi_boolean => {
             let mut b = false;
             check_napi(
                 unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut b) },
                 "failed to read JS boolean",
             )?;
-            Ok(serde_json::Value::Bool(b))
+            Ok(Some(serde_json::Value::Bool(b)))
         }
         napi::sys::ValueType::napi_number => {
             let mut d = 0.0f64;
@@ -931,69 +987,63 @@ fn js_value_to_serde_inner(
                 "failed to read JS number",
             )?;
             if !d.is_finite() {
-                return Err(Error::from_reason(
-                    "Failed to convert js number to serde_json::Number",
-                ));
+                // JSON.stringify serializes NaN/Infinity as null.
+                return Ok(Some(serde_json::Value::Null));
             }
             if d == 0.0 {
-                return Ok(serde_json::Value::Number(0i32.into()));
+                return Ok(Some(serde_json::Value::Number(0i32.into())));
             }
             if d.fract() == 0.0 {
                 if d >= i32::MIN as f64 && d <= i32::MAX as f64 {
-                    return Ok(serde_json::Value::Number((d as i32).into()));
+                    return Ok(Some(serde_json::Value::Number((d as i32).into())));
                 }
                 if d >= 0.0 && d <= u32::MAX as f64 {
-                    return Ok(serde_json::Value::Number((d as u32).into()));
+                    return Ok(Some(serde_json::Value::Number((d as u32).into())));
                 }
             }
-            serde_json::Number::from_f64(d)
-                .map(serde_json::Value::Number)
-                .ok_or_else(|| {
-                    Error::from_reason("Failed to convert js number to serde_json::Number")
-                })
+            Ok(serde_json::Number::from_f64(d).map(serde_json::Value::Number))
         }
-        napi::sys::ValueType::napi_string => {
-            Ok(serde_json::Value::String(js_string_to_owned(raw_env, raw_val)?))
-        }
-        napi::sys::ValueType::napi_object => {
-            if depth >= MAX_JS_CONTEXT_DEPTH {
-                return Err(Error::from_reason(
-                    "context object nesting exceeds maximum depth (256)",
-                ));
-            }
-            let mut is_arr = false;
-            check_napi(
-                unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) },
-                "failed to check JS array",
-            )?;
-            if is_arr {
-                let mut len = 0u32;
-                check_napi(
-                    unsafe { napi::sys::napi_get_array_length(raw_env, raw_val, &mut len) },
-                    "failed to read JS array length",
-                )?;
-                #[cfg(feature = "fast-json")]
-                if len >= 8 {
-                    if let Some(v) = try_js_value_via_json_stringify(raw_env, raw_val)? {
-                        return Ok(v);
-                    }
-                }
-                let mut vec = Vec::with_capacity(len as usize);
-                for i in 0..len {
-                    let mut elem = std::ptr::null_mut();
-                    check_napi(
-                        unsafe { napi::sys::napi_get_element(raw_env, raw_val, i, &mut elem) },
-                        "failed to read JS array element",
-                    )?;
-                    vec.push(js_value_to_serde_inner(raw_env, elem, depth + 1)?);
-                }
-                return Ok(serde_json::Value::Array(vec));
-            }
+        napi::sys::ValueType::napi_string => Ok(Some(serde_json::Value::String(
+            js_string_to_owned(raw_env, raw_val)?,
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Converts a JS context value to `serde_json::Value` with consistent `JSON.stringify` semantics:
+/// - Fast direct `napi::sys` path for primitives and small flat plain objects (`< 16` keys,
+///   `Object.prototype` or `null` prototype, no `toJSON`, all primitive property values).
+/// - `JSON.stringify` + Rust JSON parse (`simd-json` / `serde_json`) for nested objects/arrays,
+///   custom prototypes, `toJSON` hooks, or larger objects — ensuring identical semantics regardless
+///   of object size.
+fn js_value_to_serde(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+) -> napi::Result<serde_json::Value> {
+    let _ = MAX_JS_CONTEXT_DEPTH;
+    let mut ty = 0;
+    check_napi(
+        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut ty) },
+        "failed to inspect JS value type",
+    )?;
+    if ty == napi::sys::ValueType::napi_undefined {
+        return Err(Error::from_reason(
+            "undefined cannot be represented as a serde_json::Value",
+        ));
+    }
+    if let Some(prim) = js_primitive_to_serde(raw_env, raw_val, ty)? {
+        return Ok(prim);
+    }
+    if ty == napi::sys::ValueType::napi_object {
+        let mut is_arr = false;
+        check_napi(
+            unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_arr) },
+            "failed to check JS array",
+        )?;
+        if !is_arr && is_plain_object_without_to_json(raw_env, raw_val) {
             let mut keys = std::ptr::null_mut();
             check_napi(
-                unsafe {
-                    napi::sys::napi_get_property_names(raw_env, raw_val, &mut keys)
-                },
+                unsafe { napi::sys::napi_get_property_names(raw_env, raw_val, &mut keys) },
                 "failed to enumerate JS object keys",
             )?;
             let mut len = 0u32;
@@ -1001,45 +1051,59 @@ fn js_value_to_serde_inner(
                 unsafe { napi::sys::napi_get_array_length(raw_env, keys, &mut len) },
                 "failed to read JS object keys length",
             )?;
-            #[cfg(feature = "fast-json")]
-            if len >= 16 {
-                if let Some(v) = try_js_value_via_json_stringify(raw_env, raw_val)? {
-                    return Ok(v);
+            if len == 0 {
+                return Ok(serde_json::Value::Object(serde_json::Map::new()));
+            }
+            if len < 16 {
+                let mut map = serde_json::Map::new();
+                let mut all_primitive = true;
+                for i in 0..len {
+                    let mut key_val = std::ptr::null_mut();
+                    check_napi(
+                        unsafe { napi::sys::napi_get_element(raw_env, keys, i, &mut key_val) },
+                        "failed to read JS object key",
+                    )?;
+                    let mut prop_val = std::ptr::null_mut();
+                    check_napi(
+                        unsafe {
+                            napi::sys::napi_get_property(raw_env, raw_val, key_val, &mut prop_val)
+                        },
+                        "failed to read JS object property",
+                    )?;
+                    let mut prop_ty = 0;
+                    check_napi(
+                        unsafe { napi::sys::napi_typeof(raw_env, prop_val, &mut prop_ty) },
+                        "failed to inspect JS property type",
+                    )?;
+                    if prop_ty == napi::sys::ValueType::napi_undefined
+                        || prop_ty == napi::sys::ValueType::napi_function
+                        || prop_ty == napi::sys::ValueType::napi_symbol
+                    {
+                        continue;
+                    }
+                    if let Some(v) = js_primitive_to_serde(raw_env, prop_val, prop_ty)? {
+                        let key_str = js_string_to_owned(raw_env, key_val)?;
+                        map.insert(key_str, v);
+                    } else {
+                        all_primitive = false;
+                        break;
+                    }
+                }
+                if all_primitive {
+                    return Ok(serde_json::Value::Object(map));
                 }
             }
-            let mut map = serde_json::Map::new();
-            for i in 0..len {
-                let mut key_val = std::ptr::null_mut();
-                check_napi(
-                    unsafe { napi::sys::napi_get_element(raw_env, keys, i, &mut key_val) },
-                    "failed to read JS object key",
-                )?;
-                let mut prop_val = std::ptr::null_mut();
-                check_napi(
-                    unsafe { napi::sys::napi_get_property(raw_env, raw_val, key_val, &mut prop_val) },
-                    "failed to read JS object property",
-                )?;
-                let mut prop_ty = 0;
-                check_napi(
-                    unsafe { napi::sys::napi_typeof(raw_env, prop_val, &mut prop_ty) },
-                    "failed to inspect JS property type",
-                )?;
-                if prop_ty == napi::sys::ValueType::napi_undefined {
-                    continue;
-                }
-                let key_str = js_string_to_owned(raw_env, key_val)?;
-                let val = js_value_to_serde_inner(raw_env, prop_val, depth + 1)?;
-                map.insert(key_str, val);
-            }
-            Ok(serde_json::Value::Object(map))
         }
-        napi::sys::ValueType::napi_function => Err(Error::from_reason(
-            "JS functions cannot be represented as a serde_json::Value",
-        )),
-        _ => Err(Error::from_reason(
-            "Unknown JS variables cannot be represented as a serde_json::Value",
-        )),
+        return js_value_via_json_stringify(raw_env, raw_val);
     }
+    if ty == napi::sys::ValueType::napi_function {
+        return Err(Error::from_reason(
+            "JS functions cannot be represented as a serde_json::Value",
+        ));
+    }
+    Err(Error::from_reason(
+        "Unknown JS variables cannot be represented as a serde_json::Value",
+    ))
 }
 
 #[napi]
@@ -1297,10 +1361,6 @@ impl JsTemplate {
         env: Env,
         #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<String> {
-        let inner = self
-            .env
-            .lock()
-            .map_err(|e| Error::from_reason(e.to_string()))?;
         if let Some(src) = &self.src {
             let ast = {
                 let mut g = self
@@ -1310,6 +1370,10 @@ impl JsTemplate {
                 if let Some(ref a) = *g {
                     Arc::clone(a)
                 } else {
+                    let inner = self
+                        .env
+                        .lock()
+                        .map_err(|e| Error::from_reason(e.to_string()))?;
                     let a = inner
                         .parse_or_cached_inline(src)
                         .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
@@ -1321,7 +1385,13 @@ impl JsTemplate {
                 validate_context_for_static_fast_path(env.raw(), context.raw())?;
                 return Ok(static_text.to_owned());
             }
+            // Convert JS context before locking `self.env` so getters calling back into this
+            // Environment cannot deadlock on the mutex.
             let ctx = js_value_to_serde(env.raw(), context.raw())?;
+            let inner = self
+                .env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
             return with_render_napi_env(env.raw(), || {
                 inner
                     .render_parsed(ast.as_ref(), ctx)
@@ -1329,14 +1399,24 @@ impl JsTemplate {
             });
         }
         if let Some(name) = &self.name {
-            let ast = inner
-                .load_named_ast(name)
-                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
+            let ast = {
+                let inner = self
+                    .env
+                    .lock()
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+                inner
+                    .load_named_ast(name)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+            };
             if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
                 validate_context_for_static_fast_path(env.raw(), context.raw())?;
                 return Ok(static_text.to_owned());
             }
             let ctx = js_value_to_serde(env.raw(), context.raw())?;
+            let inner = self
+                .env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
             return with_render_napi_env(env.raw(), || {
                 inner
                     .render_loaded_template(name, ast.as_ref(), ctx)
@@ -1376,19 +1456,26 @@ impl JsEnvironment {
         #[napi(ts_arg_type = "string")] template: Unknown,
         #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|e| Error::from_reason(e.to_string()))?;
         with_js_str(env.raw(), template.raw(), |tpl| {
-            let ast = inner
-                .parse_or_cached_inline(tpl)
-                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
+            let ast = {
+                let inner = self
+                    .inner
+                    .lock()
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+                inner
+                    .parse_or_cached_inline(tpl)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+            };
             if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
                 validate_context_for_static_fast_path(env.raw(), context.raw())?;
                 return Ok(static_text.to_owned());
             }
+            // Convert JS context outside the Environment lock so re-entrant getters cannot deadlock.
             let ctx = js_value_to_serde(env.raw(), context.raw())?;
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
             with_render_napi_env(env.raw(), || {
                 inner
                     .render_parsed(ast.as_ref(), ctx)
@@ -1685,19 +1772,26 @@ impl JsEnvironment {
         #[napi(ts_arg_type = "string")] name: Unknown,
         #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|e| Error::from_reason(e.to_string()))?;
         with_js_str(env.raw(), name.raw(), |tpl_name| {
-            let ast = inner
-                .load_named_ast(tpl_name)
-                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
+            let ast = {
+                let inner = self
+                    .inner
+                    .lock()
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+                inner
+                    .load_named_ast(tpl_name)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+            };
             if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
                 validate_context_for_static_fast_path(env.raw(), context.raw())?;
                 return Ok(static_text.to_owned());
             }
+            // Convert JS context outside the Environment lock so re-entrant getters cannot deadlock.
             let ctx = js_value_to_serde(env.raw(), context.raw())?;
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
             with_render_napi_env(env.raw(), || {
                 inner
                     .render_loaded_template(tpl_name, ast.as_ref(), ctx)
@@ -1818,18 +1912,24 @@ pub fn render_named_template(
     env: Env,
 ) -> Result<String> {
     let env_arc = global_env();
-    let inner = env_arc
-        .lock()
-        .map_err(|e| Error::from_reason(e.to_string()))?;
     with_js_str(env.raw(), name.raw(), |tpl_name| {
-        let ast = inner
-            .load_named_ast(tpl_name)
-            .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
+        let ast = {
+            let inner = env_arc
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            inner
+                .load_named_ast(tpl_name)
+                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+        };
         if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
             validate_context_for_static_fast_path(env.raw(), context.raw())?;
             return Ok(static_text.to_owned());
         }
+        // Convert JS context outside the Environment lock so re-entrant getters cannot deadlock.
         let ctx = js_value_to_serde(env.raw(), context.raw())?;
+        let inner = env_arc
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         with_render_napi_env(env.raw(), || {
             inner
                 .render_loaded_template(tpl_name, ast.as_ref(), ctx)
