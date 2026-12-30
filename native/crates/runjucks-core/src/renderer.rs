@@ -4381,7 +4381,7 @@ pub(crate) fn render_loop_into(
                 if let Some(Value::Array(items)) = root.get(key.as_ref()) {
                     let len = items.len();
                     if len == 0 {
-                        stack.stale_loop_lens.insert(body.as_ptr() as usize, 0);
+                        stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, 0);
                         return if let Some(eb) = else_body {
                             // The else body keeps the enclosing loop's metadata, but its
                             // assignments stay local like any other loop body.
@@ -4397,7 +4397,7 @@ pub(crate) fn render_loop_into(
                     }
                     stack.push_frame_with_capacity(1);
                     out.reserve(len.saturating_mul(16));
-                    stack.stale_loop_lens.insert(body.as_ptr() as usize, len);
+                    stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, len);
                     stack.push_loop_frame(len);
                     stack.note_loop_targets(vars);
                     let mut res = Ok(());
@@ -4445,7 +4445,7 @@ pub(crate) fn render_loop_into(
             "Cannot read properties of null (reading 'length')",
         )),
         crate::render_common::LoopSource::Empty { run_else, stale_len } => {
-            let key = body.as_ptr() as usize;
+            let key = iter_expr as *const Expr as usize;
             let mut run_else = run_else;
             if stale_len {
                 if let Some(prev) = stack.stale_loop_lens.get(&key).copied() {
@@ -4473,7 +4473,7 @@ pub(crate) fn render_loop_into(
         }
         crate::render_common::LoopSource::Rows { items, raw_len } => {
             let len = items.len();
-            stack.stale_loop_lens.insert(body.as_ptr() as usize, len);
+            stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, len);
             stack.push_frame();
             out.reserve(len.saturating_mul(16));
             stack.push_loop_frame(len);
@@ -4504,7 +4504,7 @@ pub(crate) fn render_loop_into(
             run_else_after,
         } => {
             let len = pairs.len();
-            stack.stale_loop_lens.insert(body.as_ptr() as usize, len);
+            stack.stale_loop_lens.insert(iter_expr as *const Expr as usize, len);
             stack.push_frame();
             out.reserve(len.saturating_mul(16));
             stack.push_loop_frame(len);

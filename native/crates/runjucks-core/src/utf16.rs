@@ -47,6 +47,15 @@ pub(crate) fn push_plain(out: &mut String, s: &str) {
     }
 }
 
+/// Append ordinary, HTML-escaped text to a rendered output buffer.
+#[cfg(feature = "async")]
+#[inline]
+pub(crate) fn push_escaped_plain(out: &mut String, s: &str) {
+    let start = out.len();
+    crate::filters::push_escaped_html(out, s);
+    escape_appended(out, start);
+}
+
 /// Escape ordinary text that was just appended to a rendered output buffer.
 #[inline]
 pub(crate) fn escape_appended(out: &mut String, start: usize) {

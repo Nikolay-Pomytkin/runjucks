@@ -241,3 +241,41 @@ describe('callback return values and repeated caller invocations', () => {
     assert.equal(await rj.renderStringAsync(outer, {}), await njAsync(nj, outer, {}));
   });
 });
+
+describe('empty loop bodies and autoescaped filter fast paths', () => {
+  const cases = [
+    ["{% for x in [1] %}{% endfor %}{% for y in none %}{% else %}E{% endfor %}", {}],
+    ["{% for x in xs %}{% endfor %}{% for y in missing %}{% else %}E{% endfor %}", {"xs": [1]}],
+    ["{% for x in [1] %}{% endfor %}{% for y in [2] %}{% endfor %}{% for z in none %}{% else %}E{% endfor %}", {}],
+    ["{% for i in [[1],none] %}{% for x in i %}{% else %}E{% endfor %}{% endfor %}", {}],
+    ["{% for i in [1,2] %}{% for x in i %}{% endfor %}{% for y in none %}{% else %}E{% endfor %}{% endfor %}", {}],
+    ["{% for k,x in {'a':1} %}{% endfor %}{% for k,y in none %}{% else %}E{% endfor %}", {}],
+    ["{% macro m() %}{% for x in [1] %}{% endfor %}{% for y in none %}{% else %}E{% endfor %}{% endmacro %}{{m()}}", {}],
+    ["{{ '\ue000<&\ue7ff\ue800\ue801 a'|upper }}", {}],
+    ["{{ x|upper }}", {"x": "\ue000<&\ue7ff\ue800\ue801 a"}],
+    ["{{ '\ue000<&\ue7ff\ue800\ue801 a'|lower }}", {}],
+    ["{{ x|lower }}", {"x": "\ue000<&\ue7ff\ue800\ue801 a"}],
+    ["{{ '\ue000<&\ue7ff\ue800\ue801 a'|capitalize }}", {}],
+    ["{{ x|capitalize }}", {"x": "\ue000<&\ue7ff\ue800\ue801 a"}],
+    ["{{ '\ue000<&\ue7ff\ue800\ue801 a'|title }}", {}],
+    ["{{ x|title }}", {"x": "\ue000<&\ue7ff\ue800\ue801 a"}],
+    ["{{ '\ue000<&\ue7ff\ue800\ue801 a'|trim }}", {}],
+    ["{{ x|trim }}", {"x": "\ue000<&\ue7ff\ue800\ue801 a"}],
+    ["{{ ' \ue000\ue800<'|trim|upper|lower }}|{{ '\ue800'|length }}", {}],
+    ["{% for c in emoji %}{{ '\ue000<'|upper }}{{c}}{{ '\ue800'|lower }}{% endfor %}", {"emoji": "\ud83d\ude00"}]
+  ];
+  for (const autoescape of [true, false]) {
+    const nj = new nunjucks.Environment(null, { autoescape });
+    const rj = new Environment(null, { autoescape });
+    // Compare HTML escaping with autoescape enabled; retain private-use coverage in both modes.
+    const selected = autoescape ? cases : JSON.parse(JSON.stringify(cases).replace(/[<&]/g, ':'));
+    for (const [src, ctx] of selected) {
+      it(JSON.stringify(src) + ' (autoescape: ' + autoescape + ')', async () => {
+        assert.deepEqual(await outcome(() => rj.renderString(src, structuredClone(ctx))),
+          await outcome(() => nj.renderString(src, structuredClone(ctx))), 'sync output');
+        assert.deepEqual(await outcome(() => rj.renderStringAsync(src, structuredClone(ctx))),
+          await outcome(() => njAsync(nj, src, ctx)), 'async output');
+      });
+    }
+  }
+});

@@ -1846,7 +1846,7 @@ async fn eval_for_output_into_inner(
                                     "length" => {
                                         let s = crate::filters::str_utf16_len(&current).to_string();
                                         if env.autoescape {
-                                            crate::filters::push_escaped_html(out, &s);
+                                            crate::utf16::push_escaped_plain(out, &s);
                                         } else {
                                             crate::utf16::push_plain(out, &s);
                                         }
@@ -1856,7 +1856,7 @@ async fn eval_for_output_into_inner(
                                 }
                             }
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &current);
+                                crate::utf16::push_escaped_plain(out, &current);
                             } else {
                                 crate::utf16::push_plain(out, &current);
                             }
@@ -1882,7 +1882,7 @@ async fn eval_for_output_into_inner(
                             let s =
                                 crate::filters::case_filter_input(input_v.as_ref()).to_uppercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &s);
+                                crate::utf16::push_escaped_plain(out, &s);
                             } else {
                                 crate::utf16::push_plain(out, &s);
                             }
@@ -1892,7 +1892,7 @@ async fn eval_for_output_into_inner(
                             let s =
                                 crate::filters::case_filter_input(input_v.as_ref()).to_lowercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &s);
+                                crate::utf16::push_escaped_plain(out, &s);
                             } else {
                                 crate::utf16::push_plain(out, &s);
                             }
@@ -1927,7 +1927,7 @@ async fn eval_for_output_into_inner(
                         "upper" => {
                             let r = s.to_uppercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &r);
+                                crate::utf16::push_escaped_plain(out, &r);
                             } else {
                                 crate::utf16::push_plain(out, &r);
                             }
@@ -1936,7 +1936,7 @@ async fn eval_for_output_into_inner(
                         "lower" => {
                             let r = s.to_lowercase();
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &r);
+                                crate::utf16::push_escaped_plain(out, &r);
                             } else {
                                 crate::utf16::push_plain(out, &r);
                             }
@@ -1950,7 +1950,7 @@ async fn eval_for_output_into_inner(
                         "capitalize" => {
                             let r = crate::filters::capitalize_string_slice(s);
                             if env.autoescape {
-                                crate::filters::push_escaped_html(out, &r);
+                                crate::utf16::push_escaped_plain(out, &r);
                             } else {
                                 crate::utf16::push_plain(out, &r);
                             }
