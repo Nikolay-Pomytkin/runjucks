@@ -400,3 +400,41 @@ describe('mixed surrogate values in reverse and sort filters', () => {
     }
   }
 });
+
+describe('code-point iteration of SafeStrings containing lone surrogates', () => {
+  const cases = [
+  "{% for c in s %}{% for x in (c ~ s)|safe %}{{loop.length}}:{{x|length}}:{{x|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% macro m(c) %}{% asyncEach x in (c ~ s)|safe %}{{x|length}}:{{x|dump|safe}};{% endeach %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% macro m(c) %}{% asyncAll x in (c ~ s)|safe %}{{x|length}}:{{x|dump|safe}};{% endall %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% for c in s %}{% for x,y in (c ~ s)|safe %}{{x|dump|safe}},{{y|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% for c in s %}{% for x in (s ~ c)|safe %}{{loop.length}}:{{x|length}}:{{x|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% macro m(c) %}{% asyncEach x in (s ~ c)|safe %}{{x|length}}:{{x|dump|safe}};{% endeach %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% macro m(c) %}{% asyncAll x in (s ~ c)|safe %}{{x|length}}:{{x|dump|safe}};{% endall %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% for c in s %}{% for x,y in (s ~ c)|safe %}{{x|dump|safe}},{{y|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% for c in s %}{% for x in (c ~ '' ~ s ~ c ~ 'a')|safe %}{{loop.length}}:{{x|length}}:{{x|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% macro m(c) %}{% asyncEach x in (c ~ '' ~ s ~ c ~ 'a')|safe %}{{x|length}}:{{x|dump|safe}};{% endeach %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% macro m(c) %}{% asyncAll x in (c ~ '' ~ s ~ c ~ 'a')|safe %}{{x|length}}:{{x|dump|safe}};{% endall %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% for c in s %}{% for x,y in (c ~ '' ~ s ~ c ~ 'a')|safe %}{{x|dump|safe}},{{y|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% for c in s %}{% for x in (c ~ s) %}{{loop.length}}:{{x|length}}:{{x|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% macro m(c) %}{% asyncEach x in (c ~ s) %}{{x|length}}:{{x|dump|safe}};{% endeach %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% macro m(c) %}{% asyncAll x in (c ~ s) %}{{x|length}}:{{x|dump|safe}};{% endall %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% for c in s %}{% for x,y in (c ~ s) %}{{x|dump|safe}},{{y|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% for c in s %}{% for x in s|safe %}{{loop.length}}:{{x|length}}:{{x|dump|safe}};{% endfor %}|{% endfor %}",
+  "{% macro m(c) %}{% asyncEach x in s|safe %}{{x|length}}:{{x|dump|safe}};{% endeach %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% macro m(c) %}{% asyncAll x in s|safe %}{{x|length}}:{{x|dump|safe}};{% endall %}{% endmacro %}{% for c in s %}{{m(c)}}|{% endfor %}",
+  "{% for c in s %}{% for x,y in s|safe %}{{x|dump|safe}},{{y|dump|safe}};{% endfor %}|{% endfor %}"
+];
+  for (const autoescape of [true, false]) {
+    const nj = new nunjucks.Environment(null, { autoescape });
+    const rj = new Environment(null, { autoescape });
+    for (const src of cases) {
+      it(JSON.stringify(src) + ' (autoescape: ' + autoescape + ')', async () => {
+        const ctx = { s: String.fromCharCode(0xd83d, 0xde00) };
+        assert.deepEqual(await outcome(() => rj.renderString(src, structuredClone(ctx))),
+          await outcome(() => nj.renderString(src, structuredClone(ctx))), 'sync output');
+        assert.deepEqual(await outcome(() => rj.renderStringAsync(src, structuredClone(ctx))),
+          await outcome(() => njAsync(nj, src, ctx)), 'async output');
+      });
+    }
+  }
+});

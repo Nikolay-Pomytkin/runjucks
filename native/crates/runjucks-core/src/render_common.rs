@@ -1481,6 +1481,16 @@ fn utf16_units(text: &str) -> Vec<Value> {
 /// Iteration units for strings: UTF-16 code units for primitive strings, code points for
 /// SafeString objects. `None` for non-strings.
 fn string_loop_units(v: &Value) -> Option<Vec<Value>> {
+    if let Some((text, true)) = crate::utf16::payload(v) {
+        return Some(
+            char::decode_utf16(crate::utf16::decode(text))
+                .map(|c| match c {
+                    Ok(c) => Value::String(c.to_string()),
+                    Err(e) => crate::utf16::unit_value(e.unpaired_surrogate()),
+                })
+                .collect(),
+        );
+    }
     if let Some(units) = crate::utf16::iteration_units(v) {
         return Some(units);
     }
