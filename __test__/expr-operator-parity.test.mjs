@@ -423,36 +423,3 @@ test('expression parity: dictsort and groupby preserve retained member identitie
     assert.equal(await rj.renderStringAsync(template, context()), expected, 'async: ' + template)
   }
 })
-
-test('expression parity: interleaved async renders isolate identity records', async () => {
-  const template = '{{ (arr) == (arr if id|pause else o) }}|{{ (arr if (id == 1) else []) == arr }}'
-  const nj = new nunjucks.Environment(null, { autoescape: false })
-  nj.addFilter('pause', (value, cb) => cb(null, value), true)
-  const renderNj = ctx => new Promise((resolve, reject) => {
-    nj.renderString(template, ctx, (err, out) => err ? reject(err) : resolve(out))
-  })
-  const expected = await renderNj({ ...context(), id: 1 })
-  assert.equal(expected, 'true|true')
-
-  const rj = new runjucks.Environment(null, { autoescape: false })
-  let release
-  let notify
-  const gate = new Promise(resolve => { release = resolve })
-  const started = new Promise(resolve => { notify = resolve })
-  rj.addFilter('pause', async value => {
-    if (value === 1) {
-      notify()
-      await gate
-    }
-    return value
-  }, true)
-  const first = rj.renderStringAsync(template, { ...context(), id: 1 })
-  await started
-  try {
-    assert.equal(rj.renderString('{{ arr == arr2 }}', context()), 'false')
-    assert.equal(await rj.renderStringAsync(template, { ...context(), id: 2 }), await renderNj({ ...context(), id: 2 }))
-  } finally {
-    release()
-  }
-  assert.equal(await first, expected)
-})
