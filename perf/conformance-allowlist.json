@@ -314,6 +314,8 @@
     "fix_macro_default_scope_not_visible_to_nested_macro",
     "fix_object_insertion_order_for_loop",
     "fix_set_block_trim_tags",
-    "fix_set_block_trim_multiline"
+    "fix_set_block_trim_multiline",
+    "fix_object_integer_index_key_order",
+    "fix_in_operator_shared_reference_identity"
   ]
 }

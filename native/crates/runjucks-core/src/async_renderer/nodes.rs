@@ -135,9 +135,26 @@ async fn render_node_into_inner(
             body,
         } => {
             if let Some(expr) = value {
-                let v = eval_to_value_async(env, state, expr, stack).await?;
+                let shared_binding = if let Expr::Variable(src) = expr {
+                    if !state.macro_namespaces.contains_key(src)
+                        && !state.macro_namespace_values.contains_key(src)
+                        && !(src == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some())
+                    {
+                        stack.get_binding(src)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let binding = match shared_binding {
+                    Some(b) => b,
+                    None => crate::renderer::Binding::Owned(std::sync::Arc::new(
+                        eval_to_value_async(env, state, expr, stack).await?,
+                    )),
+                };
                 for t in targets {
-                    stack.set(t, v.clone());
+                    stack.set_binding(t, binding.clone());
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();

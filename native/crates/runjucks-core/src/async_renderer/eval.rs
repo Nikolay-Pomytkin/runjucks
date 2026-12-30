@@ -413,6 +413,68 @@ fn eval_pure_sync(
                 eval_pure_sync(env, state, right, stack)
             }
             BinOp::In => {
+                if let Expr::List(elems) = right.as_ref() {
+                    let key_owned = match resolve_plain_value_or_attr_chain_ref(
+                        env,
+                        stack,
+                        left,
+                        |root_name| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        },
+                    )? {
+                        Some(_) => None,
+                        None => Some(eval_pure_sync(env, state, left, stack)?),
+                    };
+                    let mut found = false;
+                    for elem_expr in elems {
+                        let skip_root = |root_name: &str| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        };
+                        if let Some(elem_cow) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, elem_expr, skip_root)?
+                        {
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
+                                {
+                                    found = crate::render_common::js_in_array_eq(
+                                        elem_cow.as_ref(),
+                                        key_cow.as_ref(),
+                                    );
+                                }
+                            }
+                        } else {
+                            let ev = eval_pure_sync(env, state, elem_expr, stack)?;
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(&ev, kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    })?
+                                {
+                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Bool(found));
+                }
+                let skip_root = |root_name: &str| {
+                    state.macro_namespaces.contains_key(root_name)
+                        || state.macro_namespace_values.contains_key(root_name)
+                };
+                if let (Some(k), Some(c)) = (
+                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?,
+                    resolve_plain_value_or_attr_chain_ref(env, stack, right, skip_root)?,
+                ) {
+                    return Ok(Value::Bool(eval_in(k.as_ref(), c.as_ref())?));
+                }
                 let key = eval_pure_sync(env, state, left, stack)?;
                 let container = eval_pure_sync(env, state, right, stack)?;
                 Ok(Value::Bool(eval_in(&key, &container)?))
@@ -798,6 +860,68 @@ async fn eval_to_value_inner(
                 eval_to_value_async(env, state, right, stack).await
             }
             BinOp::In => {
+                if let Expr::List(elems) = right.as_ref() {
+                    let key_owned = match resolve_plain_value_or_attr_chain_ref(
+                        env,
+                        stack,
+                        left,
+                        |root_name| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        },
+                    )? {
+                        Some(_) => None,
+                        None => Some(eval_to_value_async(env, state, left, stack).await?),
+                    };
+                    let mut found = false;
+                    for elem_expr in elems {
+                        let skip_root = |root_name: &str| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        };
+                        if let Some(elem_cow) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, elem_expr, skip_root)?
+                        {
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
+                                {
+                                    found = crate::render_common::js_in_array_eq(
+                                        elem_cow.as_ref(),
+                                        key_cow.as_ref(),
+                                    );
+                                }
+                            }
+                        } else {
+                            let ev = eval_to_value_async(env, state, elem_expr, stack).await?;
+                            if !found {
+                                if let Some(ref kv) = key_owned {
+                                    found = crate::render_common::js_in_array_eq(&ev, kv);
+                                } else if let Some(key_cow) =
+                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    })?
+                                {
+                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Value::Bool(found));
+                }
+                let skip_root = |root_name: &str| {
+                    state.macro_namespaces.contains_key(root_name)
+                        || state.macro_namespace_values.contains_key(root_name)
+                };
+                if let (Some(k), Some(c)) = (
+                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?,
+                    resolve_plain_value_or_attr_chain_ref(env, stack, right, skip_root)?,
+                ) {
+                    return Ok(Value::Bool(eval_in(k.as_ref(), c.as_ref())?));
+                }
                 let key = eval_to_value_async(env, state, left, stack).await?;
                 let container = eval_to_value_async(env, state, right, stack).await?;
                 Ok(Value::Bool(eval_in(&key, &container)?))
