@@ -57,7 +57,7 @@ pub(crate) use template::is_reserved_tag_keyword;
 /// use runjucks_core::ast::Expr;
 ///
 /// match parse_expr("foo").unwrap() {
-///     Expr::Variable(name) => assert_eq!(name, "foo"),
+///     Expr::Variable(ref name) => assert_eq!(name, "foo"),
 ///     _ => panic!("expected variable"),
 /// }
 /// ```

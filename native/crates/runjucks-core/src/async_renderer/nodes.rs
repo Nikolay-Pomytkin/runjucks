@@ -43,7 +43,7 @@ pub(super) fn render_node_into_async<'a>(
     stack: &'a mut CtxStack,
     out: &'a mut String,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    Box::pin(render_node_into_inner(env, state, n, stack, out))
+    crate::stack_guard::grow_future(Box::pin(render_node_into_inner(env, state, n, stack, out)))
 }
 
 async fn render_node_into_inner(
@@ -278,9 +278,8 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(
-                &eval_to_value_async(env, state, template, stack).await?,
-            );
+            let name_val = eval_to_value_async(env, state, template, stack).await?;
+            let name = crate::renderer::require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -314,9 +313,8 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(
-                &eval_to_value_async(env, state, template, stack).await?,
-            );
+            let name_val = eval_to_value_async(env, state, template, stack).await?;
+            let name = crate::renderer::require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -372,9 +370,10 @@ async fn render_node_into_inner(
         Node::Extends { parent } => {
             if state.track_extends {
                 if state.block_function_depth == 0 {
-                    let parent_name = crate::value::value_to_string(
-                        &super::eval::eval_to_value_async(env, state, parent, stack).await?,
-                    );
+                    let parent_val =
+                        super::eval::eval_to_value_async(env, state, parent, stack).await?;
+                    let parent_name =
+                        crate::renderer::require_template_name_string(&parent_val)?.to_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())

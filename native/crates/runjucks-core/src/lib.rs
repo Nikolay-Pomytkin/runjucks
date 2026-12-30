@@ -34,6 +34,7 @@ pub mod extension;
 pub mod filters;
 pub mod globals;
 mod js_regex;
+pub(crate) mod stack_guard;
 pub mod lexer;
 pub mod loader;
 pub mod parser;

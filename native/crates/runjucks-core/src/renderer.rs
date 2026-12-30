@@ -1370,7 +1370,9 @@ pub struct RenderState<'a> {
     /// supplied the referring template.
     pub resolved_paths: HashMap<String, String>,
     /// Cycle-detection identities parallel to `stack`, captured when each frame is pushed.
-    cycle_ids: Vec<String>,
+    /// `Some(id)` for root / `include` / `import` / `from` frames; `None` for `extends`
+    /// ancestor frames (whose inheritance cycles are tracked per-extends-chain via `visited`).
+    cycle_ids: Vec<Option<String>>,
     /// Identity of the root template, when the loader reports one.
     root_identity: Option<String>,
     /// Loader path captured for each pushed frame, so nested loads of the same
@@ -1560,6 +1562,23 @@ impl<'a> RenderState<'a> {
         name.to_string()
     }
 
+    /// Cycle identity of the currently executing template (top of `stack`, or `root_template`).
+    pub(crate) fn current_template_cycle_id(&self) -> Option<String> {
+        if let Some(last_name) = self.stack.last() {
+            if let Some(Some(id)) = self.cycle_ids.last() {
+                return Some(id.clone());
+            }
+            return Some(self.cycle_identity(last_name));
+        }
+        if !self.inline_root {
+            if let Some(root_id) = self.root_identity.as_ref() {
+                return Some(root_id.clone());
+            }
+            return self.root_template.map(|name| self.cycle_identity(name));
+        }
+        None
+    }
+
     fn is_cycle(&self, name: &str) -> bool {
         let id = self.cycle_identity(name);
         let root_hit = if !self.inline_root {
@@ -1571,9 +1590,7 @@ impl<'a> RenderState<'a> {
         } else {
             false
         };
-        root_hit
-            || self.cycle_ids.iter().any(|s| s == &id)
-            || (self.cycle_ids.is_empty() && self.stack.iter().any(|s| s == name))
+        root_hit || self.cycle_ids.iter().flatten().any(|s| s == &id)
     }
 
     pub fn push_template(&mut self, name: &str) -> Result<()> {
@@ -1585,7 +1602,7 @@ impl<'a> RenderState<'a> {
         let id = self.cycle_identity(name);
         let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
-        self.cycle_ids.push(id);
+        self.cycle_ids.push(Some(id));
         self.frame_paths.push(frame_path);
         Ok(())
     }
@@ -1596,18 +1613,14 @@ impl<'a> RenderState<'a> {
         self.frame_paths.pop();
     }
 
-    /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
-    /// extends visitor). Returns whether a frame was pushed.
-    pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if self.is_cycle(name) {
-            return false;
-        }
-        let id = self.cycle_identity(name);
+    /// Pushes an `extends` ancestor frame onto `stack` and `frame_paths` without adding it to
+    /// `cycle_ids` (inheritance cycles are tracked per-extends-chain via `visited`, so an
+    /// imported or included template may independently extend or include the same parent).
+    pub fn push_extends_template(&mut self, name: &str) {
         let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
-        self.cycle_ids.push(id);
+        self.cycle_ids.push(None);
         self.frame_paths.push(frame_path);
-        true
     }
 
     /// Records the loader-reported path for `name`, if any.
@@ -2016,6 +2029,15 @@ fn collect_blocks_into(
     nested_out: &mut HashMap<String, bool>,
     nested: bool,
 ) {
+    crate::stack_guard::grow(|| collect_blocks_into_deep(nodes, out, nested_out, nested))
+}
+
+fn collect_blocks_into_deep(
+    nodes: &[Node],
+    out: &mut HashMap<String, Vec<Node>>,
+    nested_out: &mut HashMap<String, bool>,
+    nested: bool,
+) {
     for n in nodes {
         match n {
             Node::Block { name, body } => {
@@ -2060,6 +2082,10 @@ fn collect_blocks_into(
 }
 
 fn expr_contains_super(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_super_deep(expr))
+}
+
+fn expr_contains_super_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -2112,10 +2138,18 @@ fn expr_contains_super(expr: &Expr) -> bool {
 
 /// Whether Nunjucks' `liftSuper` walk would find a `super()` call in these nodes.
 pub(crate) fn nodes_contain_super(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_super_deep(nodes))
+}
+
+pub(crate) fn nodes_contain_super_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(node_contains_super)
 }
 
 fn node_contains_super(node: &Node) -> bool {
+    crate::stack_guard::grow(|| node_contains_super_deep(node))
+}
+
+fn node_contains_super_deep(node: &Node) -> bool {
     match node {
         Node::Root(children) => nodes_contain_super(children),
         Node::Output(exprs) => exprs.iter().any(expr_contains_super),
@@ -2196,6 +2230,10 @@ fn node_contains_super(node: &Node) -> bool {
 }
 
 pub(crate) fn nodes_contain_extends(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_extends_deep(nodes))
+}
+
+pub(crate) fn nodes_contain_extends_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| match n {
         Node::Extends { .. } => true,
         Node::Root(c) => nodes_contain_extends(c),
@@ -2381,6 +2419,7 @@ fn build_block_chains(
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
+    push_frame: bool,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
@@ -2394,7 +2433,9 @@ fn build_block_chains(
         )));
     }
 
-    let pushed = state.push_template_lenient(parent_name);
+    if push_frame {
+        state.push_extends_template(parent_name);
+    }
     let result = (|| {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let local_nested = collect_block_nesting_in_root(parent_ast.as_ref());
@@ -2462,6 +2503,7 @@ fn build_block_chains(
                 &local_blocks,
                 loader,
                 visited,
+                true,
                 env,
                 state,
                 ctx_stack,
@@ -2526,7 +2568,7 @@ fn build_block_chains(
         Ok((out, owners_out, root_ast, inherited_rendered))
     })();
 
-    if pushed {
+    if push_frame {
         state.pop_template();
     }
     visited.remove(&visit_key);
@@ -2633,20 +2675,20 @@ fn render_extends(
     let loader = state
         .loader
         .ok_or_else(|| RunjucksError::new("`extends` requires a template loader"))?;
+    let child_name = state
+        .current_template()
+        .map(str::to_string)
+        .unwrap_or_default();
+    let child_cycle_id = state.current_template_cycle_id();
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.note_loaded_template(parent_name);
-    state.push_template(parent_name)?;
+    state.push_extends_template(parent_name);
     let mut visited = HashSet::new();
+    if let Some(child_id) = child_cycle_id {
+        visited.insert(child_id);
+    }
     let macro_base = state.macro_scopes.len();
     let saved_descendants = std::mem::take(&mut state.descendant_overrides);
-    // The root named template is stored separately; when the first stack entry is its
-    // parent, the child overriding these blocks is that root template.
-    let child_name = match state.stack.len() {
-        1 => state.root_template.map(str::to_string),
-        len if len >= 2 => Some(state.stack[len - 2].clone()),
-        _ => None,
-    }
-    .unwrap_or_default();
     let leaf_nested = state.pending_child_nested.clone();
     for (name, body) in &blocks {
         state.descendant_overrides.entry(name.clone()).or_default().push((
@@ -2662,6 +2704,7 @@ fn render_extends(
         &blocks,
         loader,
         &mut visited,
+        false,
         env,
         state,
         ctx_stack,
@@ -2792,11 +2835,35 @@ fn collect_top_level_macros_cached_inner(
 /// typical macro libraries; dynamic names are not traced here).
 /// Detects `{% extends "x" %}` cycles using **string-literal** parents only (same idea as
 /// [`scan_literal_import_graph`]; dynamic `{% extends expr %}` is checked at render time).
+pub(crate) fn require_template_name_string(val: &Value) -> Result<&str> {
+    match val {
+        Value::String(s) => Ok(s.as_str()),
+        _ => Err(RunjucksError::new(format!(
+            "template names must be a string: {}",
+            crate::value::value_to_string(val)
+        ))),
+    }
+}
+
 pub(crate) fn scan_literal_extends_graph(
     env: &Environment,
     state: &mut RenderState<'_>,
     root: &Node,
     loader: &(dyn TemplateLoader + Send + Sync),
+) -> Result<()> {
+    let mut visited = HashSet::new();
+    if let Some(root_id) = state.current_template_cycle_id() {
+        visited.insert(root_id);
+    }
+    scan_literal_extends_graph_inner(env, state, root, loader, &mut visited)
+}
+
+fn scan_literal_extends_graph_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    root: &Node,
+    loader: &(dyn TemplateLoader + Send + Sync),
+    visited: &mut HashSet<String>,
 ) -> Result<()> {
     let Some(expr) = extends_parent_expr(root) else {
         return Ok(());
@@ -2809,9 +2876,16 @@ pub(crate) fn scan_literal_extends_graph(
     // Load before checking cycle identity so relative names resolve to this load's path.
     let nested = env.load_and_parse_named(path, loader)?;
     state.note_loaded_template(path);
-    state.push_template(path)?;
-    let r = scan_literal_extends_graph(env, state, nested.as_ref(), loader);
+    let visit_key = state.cycle_identity(path);
+    if !visited.insert(visit_key.clone()) {
+        return Err(RunjucksError::new(format!(
+            "circular `{{% extends %}}` involving `{path}`"
+        )));
+    }
+    state.push_extends_template(path);
+    let r = scan_literal_extends_graph_inner(env, state, nested.as_ref(), loader, visited);
     state.pop_template();
+    visited.remove(&visit_key);
     r
 }
 
@@ -2862,6 +2936,16 @@ fn render_node(
 }
 
 fn render_node_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    n: &Node,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| render_node_into_deep(env, state, n, stack, out))
+}
+
+fn render_node_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     n: &Node,
@@ -3065,7 +3149,8 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            let name = require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -3097,7 +3182,8 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            let name = require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -3151,8 +3237,8 @@ fn render_node_into(
         Node::Extends { parent } => {
             if state.track_extends {
                 if state.block_function_depth == 0 {
-                    let parent_name =
-                        crate::value::value_to_string(&eval_to_value(env, state, parent, stack)?);
+                    let parent_val = eval_to_value(env, state, parent, stack)?;
+                    let parent_name = require_template_name_string(&parent_val)?.to_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())
@@ -3607,6 +3693,10 @@ fn render_switch_into(
 }
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -3660,6 +3750,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -3754,6 +3848,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),
@@ -4196,6 +4294,15 @@ fn eval_is_truthy(
     expr: &Expr,
     stack: &mut CtxStack,
 ) -> Result<bool> {
+    crate::stack_guard::grow(|| eval_is_truthy_deep(env, state, expr, stack))
+}
+
+fn eval_is_truthy_deep(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<bool> {
     match expr {
         Expr::Literal(v) => Ok(is_truthy(v)),
         Expr::Variable(_) | Expr::GetAttr { .. } => {
@@ -4240,6 +4347,16 @@ fn eval_is_truthy(
 }
 
 fn eval_for_output_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| eval_for_output_into_deep(env, state, e, stack, out))
+}
+
+fn eval_for_output_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -4796,6 +4913,10 @@ fn render_macro_body_with_owner(
 
 /// Returns true if the expression contains any call, which may run caller() indirectly.
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -5255,6 +5376,15 @@ pub(crate) fn macro_function_marker() -> Value {
 }
 
 fn eval_to_value(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
+    crate::stack_guard::grow(|| eval_to_value_deep(env, state, e, stack))
+}
+
+fn eval_to_value_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -6214,7 +6344,7 @@ fn eval_to_value(
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             use serde_json::Map;
@@ -6229,7 +6359,7 @@ fn eval_to_value(
                 };
                 m.insert(crate::value::escape_user_key(&key).into_owned(), eval_to_value(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -6596,6 +6726,14 @@ pub(crate) fn attach_module_scope(
 }
 
 fn attach_module_scope_in_value(
+    state: &mut RenderState<'_>,
+    module: &Arc<ModuleScope>,
+    v: &mut Value,
+) {
+    crate::stack_guard::grow(|| attach_module_scope_in_value_deep(state, module, v))
+}
+
+fn attach_module_scope_in_value_deep(
     state: &mut RenderState<'_>,
     module: &Arc<ModuleScope>,
     v: &mut Value,

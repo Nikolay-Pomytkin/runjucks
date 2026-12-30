@@ -39,7 +39,26 @@ declare module './index' {
     getGlobal(name: string): any
     addTest(name: string, func: unknown): this
     getTest(name: string): (...args: any[]) => boolean
+    /** Nunjucks-style addExtension(name, extension) with an extension object (tags, parse). */
     addExtension(name: string, extension: unknown): this
+    /**
+     * Runjucks declarative extension form: tags, optional blocks map (opening tag -> end tag),
+     * and process(context, args, body). Returns this environment.
+     */
+    addExtension(
+      extensionName: string,
+      tags: Array<string>,
+      blocks: Record<string, string> | undefined | null,
+      process: unknown,
+      options?: unknown | undefined | null,
+    ): this
+    /**
+     * Nunjucks object-style extensions return the registered extension object, or undefined
+     * when missing. Declarative registrations return an introspection descriptor, or null.
+     */
+    getExtension(name: string): any
+    /** Returns undefined for Nunjucks object-style extensions; otherwise true if it existed. */
+    removeExtension(name: string): boolean | undefined
     on(event: string, listener: (...args: any[]) => void): this
     emit(event: string, ...args: any[]): boolean
     /** Nunjucks `Environment.express(app)`: render Express views with this environment. */
@@ -147,13 +166,25 @@ export declare function compile(
   eagerCompile?: boolean | undefined | null,
 ): Template
 
-export declare function render(name: string | Template, context?: any): string
+// Callback overloads come before the context?: any overload so callback parameters get
+// contextual types (any would otherwise match a callback first).
 export declare function render(name: string | Template, callback: RenderCallback): null
 export declare function render(name: string | Template, context: any, callback: RenderCallback): null
+export declare function render(name: string | Template, context?: any): string
 
-export declare function renderString(template: string, context?: any): string
 export declare function renderString(template: string, callback: RenderCallback): null
 export declare function renderString(template: string, context: any, callback: RenderCallback): null
+export declare function renderString(
+  template: string,
+  context: any,
+  options: RenderStringOptions | null | undefined,
+  callback: RenderCallback,
+): null
+export declare function renderString(
+  template: string,
+  context?: any,
+  options?: RenderStringOptions | null,
+): string
 
 declare module './index' {
   interface Environment {
@@ -179,13 +210,12 @@ declare module './index' {
     ): undefined
 
     /** Renders a named template with Nunjucks callback overloads. */
-    render(name: string | Template, context?: any): string
     render(name: string | Template, callback: RenderCallback): null
     render(name: string | Template, context: any, callback: RenderCallback): null
+    render(name: string | Template, context?: any): string
 
     renderTemplate(name: string, context?: any): string
 
-    renderString(template: string, context?: any, options?: RenderStringOptions | null): string
     renderString(template: string, callback: RenderCallback): null
     renderString(template: string, context: any, callback: RenderCallback): null
     renderString(
@@ -194,12 +224,14 @@ declare module './index' {
       options: RenderStringOptions | null | undefined,
       callback: RenderCallback,
     ): null
+    renderString(template: string, context?: any, options?: RenderStringOptions | null): string
   }
 
   interface Template {
-    render(context?: any): string
     render(callback: RenderCallback): null
     render(context: any, callback: RenderCallback): null
     render(context: any, parentFrame: null | undefined, callback: RenderCallback): null
+    render(context?: any): string
+    render(context: any, parentFrame: null | undefined): string
   }
 }
