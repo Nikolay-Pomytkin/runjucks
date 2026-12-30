@@ -37,7 +37,11 @@ pub(super) async fn render_for_async_into(
                 let len = items.len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
-                        render_children_into_async(env, state, eb, stack, out).await
+                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                        stack.push_frame();
+                        let res = render_children_into_async(env, state, eb, stack, out).await;
+                        stack.pop_frame();
+                        res
                     } else {
                         Ok(())
                     };
@@ -64,7 +68,11 @@ pub(super) async fn render_for_async_into(
             let it = iterable_from_value(v);
             if iterable_empty(&it) {
                 return if let Some(eb) = else_body {
-                    render_children_into_async(env, state, eb, stack, out).await
+                    // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                    stack.push_frame();
+                    let res = render_children_into_async(env, state, eb, stack, out).await;
+                    stack.pop_frame();
+                    res
                 } else {
                     Ok(())
                 };
@@ -122,7 +130,11 @@ pub(super) async fn render_for_async_into(
                 (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
                     stack.pop_frame();
                     return if let Some(eb) = else_body {
-                        render_children_into_async(env, state, eb, stack, out).await
+                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                        stack.push_frame();
+                        let res = render_children_into_async(env, state, eb, stack, out).await;
+                        stack.pop_frame();
+                        res
                     } else {
                         Ok(())
                     };
@@ -142,7 +154,11 @@ pub(super) async fn render_for_async_into(
             };
             if empty {
                 return if let Some(eb) = else_body {
-                    render_children_into_async(env, state, eb, stack, out).await
+                    // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                    stack.push_frame();
+                    let res = render_children_into_async(env, state, eb, stack, out).await;
+                    stack.pop_frame();
+                    res
                 } else {
                     Ok(())
                 };
@@ -211,7 +227,11 @@ pub(super) async fn render_for_async_into(
                 (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
                     stack.pop_frame();
                     return if let Some(eb) = else_body {
-                        render_children_into_async(env, state, eb, stack, out).await
+                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                        stack.push_frame();
+                        let res = render_children_into_async(env, state, eb, stack, out).await;
+                        stack.pop_frame();
+                        res
                     } else {
                         Ok(())
                     };

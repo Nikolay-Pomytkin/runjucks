@@ -314,7 +314,13 @@ impl CtxStack {
     /// and remember where to write assignments back.
     pub(crate) fn begin_caller_sync(&mut self, frame: &CallerFrame) {
         let caller_depth = self.frames.len() - 1;
-        let names: Vec<String> = frame.params.iter().map(|p| p.name.clone()).collect();
+        // Defaulted caller parameters are bound only in the runtime frame, not as JS locals.
+        let names: Vec<String> = frame
+            .params
+            .iter()
+            .filter(|p| p.default.is_none())
+            .map(|p| p.name.clone())
+            .collect();
         self.mark_top_frame(FrameRole::Caller, names);
         let mut locals = Vec::new();
         for (name, idx) in &frame.defining_locals {
@@ -3321,7 +3327,11 @@ fn render_for_into(
                 let len = items.len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
-                        render_children_into(env, state, eb, stack, out)
+                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                        stack.push_frame();
+                        let res = render_children_into(env, state, eb, stack, out);
+                        stack.pop_frame();
+                        res
                     } else {
                         Ok(())
                     };
@@ -3347,7 +3357,11 @@ fn render_for_into(
             let it = iterable_from_value(v);
             if iterable_empty(&it) {
                 return if let Some(eb) = else_body {
-                    render_children_into(env, state, eb, stack, out)
+                    // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                    stack.push_frame();
+                    let res = render_children_into(env, state, eb, stack, out);
+                    stack.pop_frame();
+                    res
                 } else {
                     Ok(())
                 };
@@ -3405,7 +3419,11 @@ fn render_for_into(
                 (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
                     stack.pop_frame();
                     return if let Some(eb) = else_body {
-                        render_children_into(env, state, eb, stack, out)
+                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                        stack.push_frame();
+                        let res = render_children_into(env, state, eb, stack, out);
+                        stack.pop_frame();
+                        res
                     } else {
                         Ok(())
                     };
@@ -3423,7 +3441,11 @@ fn render_for_into(
             };
             if empty {
                 return if let Some(eb) = else_body {
-                    render_children_into(env, state, eb, stack, out)
+                    // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                    stack.push_frame();
+                    let res = render_children_into(env, state, eb, stack, out);
+                    stack.pop_frame();
+                    res
                 } else {
                     Ok(())
                 };
@@ -3492,7 +3514,11 @@ fn render_for_into(
                 (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
                     stack.pop_frame();
                     return if let Some(eb) = else_body {
-                        render_children_into(env, state, eb, stack, out)
+                        // Nunjucks renders the else body inside the loop's `frame.push()` frame.
+                        stack.push_frame();
+                        let res = render_children_into(env, state, eb, stack, out);
+                        stack.pop_frame();
+                        res
                     } else {
                         Ok(())
                     };

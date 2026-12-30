@@ -166,3 +166,40 @@ fn macro_called_from_caller_body_keeps_its_own_parameter_in_nested_call() {
         "outer"
     );
 }
+
+#[test]
+fn defaulted_caller_parameter_is_not_written_back_by_nested_call() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% call(x='d') w() %}{% call w() %}{% set x='new' %}{% endcall %}{{ x }}{% endcall %}"
+        ),
+        "d"
+    );
+    // A caller parameter without a default is a compile-time local and is written back.
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% call(x) w() %}{% call w() %}{% set x='new' %}{% endcall %}{{ x }}{% endcall %}"
+        ),
+        "new"
+    );
+}
+
+#[test]
+fn empty_loop_else_in_block_writes_through_to_outer_binding() {
+    let env = Environment::default();
+    for tpl in [
+        "{% set x='old' %}{% block b %}{% for i in [] %}{% else %}{% set x='new' %}{% endfor %}{% endblock %}{{ x }}",
+        "{% set x='old' %}{% block b %}{% for k, v in obj %}{% else %}{% set x='new' %}{% endfor %}{% endblock %}{{ x }}",
+        "{% set x='old' %}{% block b %}{% for i in n %}{% else %}{% set x='new' %}{% endfor %}{% endblock %}{{ x }}",
+    ] {
+        assert_eq!(
+            env.render_string(tpl.to_string(), json!({"obj": {}, "n": 5}))
+                .expect("render"),
+            "new",
+            "{tpl}"
+        );
+    }
+}

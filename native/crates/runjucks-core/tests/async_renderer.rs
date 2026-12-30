@@ -916,3 +916,26 @@ mod nested_caller_macro_boundary {
         assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "inner");
     }
 }
+
+#[cfg(feature = "async")]
+mod codex_review_followups {
+    use runjucks_core::Environment;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn defaulted_caller_parameter_and_empty_loop_else_match_nunjucks() {
+        let env = Environment::default();
+        let tpl = "{% macro w() %}{{ caller() }}{% endmacro %}{% call(x='d') w() %}{% call w() %}{% set x='new' %}{% endcall %}{{ x }}{% endcall %}";
+        assert_eq!(env.render_string(tpl.into(), json!({})).unwrap(), "d");
+        assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "d");
+
+        let tpl = "{% set x='old' %}{% block b %}{% for i in [] %}{% else %}{% set x='new' %}{% endfor %}{% endblock %}{{ x }}";
+        assert_eq!(env.render_string(tpl.into(), json!({})).unwrap(), "new");
+        assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "new");
+
+        let tpl = "{% set x='old' %}{% block b %}{% asyncAll i in [] %}{% else %}{% set x='new' %}{% endall %}{% endblock %}{{ x }}";
+        assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "new");
+        let tpl = "{% set x='old' %}{% block b %}{% asyncEach i in [] %}{% else %}{% set x='new' %}{% endeach %}{% endblock %}{{ x }}";
+        assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "new");
+    }
+}
