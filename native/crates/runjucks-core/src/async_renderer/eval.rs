@@ -403,7 +403,10 @@ fn eval_pure_sync(
                 })?;
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
-                        return Ok(Value::Bool(stack.defined(n)));
+                        let defined = stack.defined(n)
+                            || (!env.globals.contains_key(n)
+                                && crate::globals::jinja_compat_value(n).is_some());
+                        return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
@@ -506,8 +509,10 @@ fn eval_pure_sync(
                         }
                         match cur.as_ref() {
                             Value::Object(o) => {
-                                cur =
-                                    Cow::Owned(o.get(*a).cloned().unwrap_or_else(undefined_value));
+                                let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
+                                    .or_else(|| o.get(*a).cloned())
+                                    .unwrap_or_else(undefined_value);
+                                cur = Cow::Owned(next);
                             }
                             _ => return Ok(undefined_value()),
                         }
@@ -518,6 +523,9 @@ fn eval_pure_sync(
             let b = eval_pure_sync(env, state, base, stack)?;
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
+            }
+            if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
+                return Ok(v);
             }
             match b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
@@ -546,11 +554,7 @@ fn eval_pure_sync(
             Ok(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
-            let mut m = Map::new();
-            m.insert(crate::value::RJ_REGEXP.to_string(), Value::Bool(true));
-            m.insert("pattern".to_string(), Value::String(pattern.clone()));
-            m.insert("flags".to_string(), Value::String(flags.clone()));
-            Ok(Value::Object(m))
+            crate::js_regex::literal_value(state, pattern, flags)
         }
         // Indexing and filters are excluded by expr_is_pure_sync_pub.
         Expr::GetItem { .. } | Expr::Filter { .. } => {
@@ -584,6 +588,8 @@ async fn eval_to_binding_async(
             if let Some(b) = stack.get_binding(name) {
                 Ok(b)
             } else if let Some(v) = env.globals.get(name) {
+                Ok(Binding::Owned(std::sync::Arc::new(v.clone())))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Binding::Owned(std::sync::Arc::new(v.clone())))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
