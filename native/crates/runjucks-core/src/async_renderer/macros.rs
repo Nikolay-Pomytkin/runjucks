@@ -722,6 +722,14 @@ pub(super) async fn render_extends_async(
         _ => None,
     }
     .unwrap_or_default();
+    let leaf_nested = state.pending_child_nested.clone();
+    for (name, body) in &blocks {
+        state.descendant_overrides.entry(name.clone()).or_default().push((
+            body.clone(),
+            child_name.clone(),
+            leaf_nested.get(name).copied().unwrap_or(false),
+        ));
+    }
     let (chains, owners, root_ast, pre_rendered) = match build_block_chains_async(
         parent_name,
         &child_name,
@@ -815,18 +823,6 @@ async fn build_block_chains_inner(
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let local_nested = crate::renderer::collect_block_nesting_in_root(parent_ast.as_ref());
         let child_nested = std::mem::take(&mut state.pending_child_nested);
-        for (name, body) in immediate_child_overrides {
-            state
-                .descendant_overrides
-                .entry(name.clone())
-                .or_insert_with(|| {
-                    (
-                        body.clone(),
-                        child_name.to_string(),
-                        child_nested.get(name).copied().unwrap_or(false),
-                    )
-                });
-        }
         let mut rendered_here: Option<String> = None;
         let gp_parent = if matches!(parent_ast.as_ref(), Node::Root(children) if crate::renderer::nodes_contain_extends(children)) {
                 // Render this parent fully, exactly once (see sync build_block_chains).
@@ -866,13 +862,11 @@ async fn build_block_chains_inner(
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 state.note_loaded_template(&gp_name);
                 for (name, body) in &local_blocks {
-                    state.descendant_overrides.entry(name.clone()).or_insert_with(|| {
-                        (
-                            body.clone(),
-                            parent_name.to_string(),
-                            local_nested.get(name).copied().unwrap_or(false),
-                        )
-                    });
+                    state.descendant_overrides.entry(name.clone()).or_default().push((
+                        body.clone(),
+                        parent_name.to_string(),
+                        local_nested.get(name).copied().unwrap_or(false),
+                    ));
                 }
                 state.pending_child_nested = local_nested.clone();
                 build_block_chains_async(

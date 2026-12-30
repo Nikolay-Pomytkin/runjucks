@@ -796,7 +796,7 @@ pub struct RenderState<'a> {
     pub(crate) track_extends: bool,
     /// Innermost block overrides from all descendants of the parent currently being
     /// processed by chain building, with the template and nesting flag of each override.
-    pub(crate) descendant_overrides: HashMap<String, (Vec<Node>, String, bool)>,
+    pub(crate) descendant_overrides: HashMap<String, Vec<(Vec<Node>, String, bool)>>,
     /// Parent chosen by the last executed `{% extends %}` outside blocks.
     pub(crate) dynamic_parent: Option<String>,
     /// Macro definitions declared while a `{% block %}` function was executing.
@@ -1458,7 +1458,7 @@ pub(crate) fn partial_block_chains(
     child_name: &str,
     local_blocks: &HashMap<String, Vec<Node>>,
     local_nested: &HashMap<String, bool>,
-    descendants: &HashMap<String, (Vec<Node>, String, bool)>,
+    descendants: &HashMap<String, Vec<(Vec<Node>, String, bool)>>,
 ) -> (
     HashMap<String, Vec<Vec<Node>>>,
     HashMap<String, Vec<String>>,
@@ -1474,10 +1474,12 @@ pub(crate) fn partial_block_chains(
         let mut chain = Vec::new();
         let mut owner = Vec::new();
         let mut flags = Vec::new();
-        if let Some((c, o, n)) = descendants.get(&name) {
-            chain.push(c.clone());
-            owner.push(o.clone());
-            flags.push(*n);
+        if let Some(layers) = descendants.get(&name) {
+            for (c, o, n) in layers {
+                chain.push(c.clone());
+                owner.push(o.clone());
+                flags.push(*n);
+            }
         }
         if let Some(l) = local_blocks.get(&name) {
             chain.push(l.clone());
@@ -1516,18 +1518,6 @@ fn build_block_chains(
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let local_nested = collect_block_nesting_in_root(parent_ast.as_ref());
         let child_nested = std::mem::take(&mut state.pending_child_nested);
-        for (name, body) in immediate_child_overrides {
-            state
-                .descendant_overrides
-                .entry(name.clone())
-                .or_insert_with(|| {
-                    (
-                        body.clone(),
-                        child_name.to_string(),
-                        child_nested.get(name).copied().unwrap_or(false),
-                    )
-                });
-        }
         let mut rendered_here: Option<String> = None;
         let gp_parent = if matches!(parent_ast.as_ref(), Node::Root(children) if nodes_contain_extends(children))
         {
@@ -1574,13 +1564,12 @@ fn build_block_chains(
                 state
                     .descendant_overrides
                     .entry(name.clone())
-                    .or_insert_with(|| {
-                        (
-                            body.clone(),
-                            parent_name.to_string(),
-                            local_nested.get(name).copied().unwrap_or(false),
-                        )
-                    });
+                    .or_default()
+                    .push((
+                        body.clone(),
+                        parent_name.to_string(),
+                        local_nested.get(name).copied().unwrap_or(false),
+                    ));
             }
             state.pending_child_nested = local_nested.clone();
             build_block_chains(
@@ -1768,6 +1757,14 @@ fn render_extends(
         _ => None,
     }
     .unwrap_or_default();
+    let leaf_nested = state.pending_child_nested.clone();
+    for (name, body) in &blocks {
+        state.descendant_overrides.entry(name.clone()).or_default().push((
+            body.clone(),
+            child_name.clone(),
+            leaf_nested.get(name).copied().unwrap_or(false),
+        ));
+    }
     let (chains, owners, root_ast, pre_rendered) = match build_block_chains(
         parent_name,
         &child_name,

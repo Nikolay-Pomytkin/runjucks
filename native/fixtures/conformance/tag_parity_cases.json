@@ -1744,5 +1744,33 @@
       ]
     },
     "expected": "true|false|true|true|false|true,true,|true"
+  },
+  {
+    "id": "codex_conditional_root_keeps_intermediate_super_layers",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% extends 'mid.njk' %}{% block b %}L({{ super() }}){% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "mid.njk": "{% extends 'root.njk' %}{% block b %}M({{ super() }}){% endblock %}",
+        "root.njk": "{% if false %}{% extends 'unused.njk' %}{% endif %}{% block b %}R{% endblock %}"
+      }
+    },
+    "expected": "L(M(R))"
+  },
+  {
+    "id": "codex_conditional_root_five_level_super_chain",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% extends 'm1.njk' %}{% block b %}0({{ super() }}){% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "m1.njk": "{% extends 'm2.njk' %}{% block b %}1({{ super() }}){% endblock %}",
+        "m2.njk": "{% extends 'm3.njk' %}{% block b %}2({{ super() }}){% endblock %}",
+        "m3.njk": "{% extends 'root.njk' %}{% block b %}3({{ super() }}){% endblock %}",
+        "root.njk": "{% if false %}{% extends 'unused.njk' %}{% endif %}{% block b %}R{% endblock %}"
+      }
+    },
+    "expected": "0(1(2(3(R))))"
   }
 ]

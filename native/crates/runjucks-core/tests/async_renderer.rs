@@ -779,6 +779,28 @@ mod codex_review_regressions {
         assert_eq!(async_out, r#"AL"#, r#"codex_conditional_root_ancestor_four_levels async"#);
 
         templates.clear();
+        templates.insert(r#"mid.njk"#.into(), r#"{% extends 'root.njk' %}{% block b %}M({{ super() }}){% endblock %}"#.into());
+        templates.insert(r#"root.njk"#.into(), r#"{% if false %}{% extends 'unused.njk' %}{% endif %}{% block b %}R{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'mid.njk' %}{% block b %}L({{ super() }}){% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'mid.njk' %}{% block b %}L({{ super() }}){% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"L(M(R))"#, r#"codex_conditional_root_keeps_intermediate_super_layers sync"#);
+        assert_eq!(async_out, r#"L(M(R))"#, r#"codex_conditional_root_keeps_intermediate_super_layers async"#);
+
+        templates.clear();
+        templates.insert(r#"m1.njk"#.into(), r#"{% extends 'm2.njk' %}{% block b %}1({{ super() }}){% endblock %}"#.into());
+        templates.insert(r#"m2.njk"#.into(), r#"{% extends 'm3.njk' %}{% block b %}2({{ super() }}){% endblock %}"#.into());
+        templates.insert(r#"m3.njk"#.into(), r#"{% extends 'root.njk' %}{% block b %}3({{ super() }}){% endblock %}"#.into());
+        templates.insert(r#"root.njk"#.into(), r#"{% if false %}{% extends 'unused.njk' %}{% endif %}{% block b %}R{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'm1.njk' %}{% block b %}0({{ super() }}){% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'm1.njk' %}{% block b %}0({{ super() }}){% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"0(1(2(3(R))))"#, r#"codex_conditional_root_five_level_super_chain sync"#);
+        assert_eq!(async_out, r#"0(1(2(3(R))))"#, r#"codex_conditional_root_five_level_super_chain async"#);
+
+        templates.clear();
         templates.insert(r#"mid.njk"#.into(), r#"{% block b %}MIDBLOCK{% endblock %}|{% if false %}{% extends 'base.njk' %}{% endif %}|{{ c.next() }}"#.into());
         templates.insert(r#"base.njk"#.into(), r#"BASE{% block b %}{% endblock %}"#.into());
         let mut env = Environment::default();
