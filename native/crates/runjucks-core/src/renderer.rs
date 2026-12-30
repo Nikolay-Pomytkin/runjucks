@@ -2296,16 +2296,13 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-                    keys.sort_unstable();
-                    let len = keys.len();
+                    let len = obj.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
-                    for (i, k) in keys.into_iter().enumerate() {
+                    for (i, (k, v)) in obj.iter().enumerate() {
                         stack.set_loop_index(i);
-                        let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                        stack.set_local(&names[0], Value::String(k.to_string()));
-                        stack.set_local(&names[1], v);
+                        stack.set_local(&names[0], Value::String(k.clone()));
+                        stack.set_local(&names[1], v.clone());
                         render_children_into(env, state, body, stack, out)?;
                     }
                     stack.pop_loop_frame();

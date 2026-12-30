@@ -690,17 +690,9 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             ))
         }
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    format!(
-                        "{}={}",
-                        encode_uri_component(k),
-                        enc(o.get(k).unwrap_or(&Value::Null))
-                    )
-                })
+            let parts: Vec<String> = o
+                .iter()
+                .map(|(k, v)| format!("{}={}", encode_uri_component(k), enc(v)))
                 .collect();
             Value::String(parts.join("&"))
         }
@@ -1144,14 +1136,12 @@ fn filter_list(input: &Value) -> Result<Value> {
             Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
         }
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
-            let out: Vec<Value> = keys
-                .into_iter()
-                .map(|k| {
+            let out: Vec<Value> = o
+                .iter()
+                .map(|(k, v)| {
                     json!({
                         "key": k,
-                        "value": o.get(k).cloned().unwrap_or(Value::Null)
+                        "value": v.clone()
                     })
                 })
                 .collect();

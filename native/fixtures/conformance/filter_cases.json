@@ -601,5 +601,18 @@
       ]
     },
     "expected": ", , |A|B||C"
+  },
+  {
+    "id": "fix_object_insertion_order_list_dump_dictsort",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{{ obj | list | dump }}|{{ obj | dump }}|{% for k, v in obj | dictsort %}{{ k }}={{ v }},{% endfor %}|{% for k, v in obj | dictsort(false, 'value') %}{{ k }}={{ v }},{% endfor %}",
+    "context": {
+      "obj": {
+        "b": 3,
+        "a": 1,
+        "c": 2
+      }
+    },
+    "expected": "[{&quot;key&quot;:&quot;b&quot;,&quot;value&quot;:3},{&quot;key&quot;:&quot;a&quot;,&quot;value&quot;:1},{&quot;key&quot;:&quot;c&quot;,&quot;value&quot;:2}]|{&quot;b&quot;:3,&quot;a&quot;:1,&quot;c&quot;:2}|a=1,b=3,c=2,|a=1,c=2,b=3,"
   }
 ]

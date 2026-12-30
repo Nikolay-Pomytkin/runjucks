@@ -97,16 +97,43 @@ pub fn json_num(x: f64) -> Value {
     }
 }
 
-/// Implements membership test: array element (strict equality), string substring
-/// (needle coerced with ToString), object key (coerced with ToString, plus `Object.prototype` keys).
+/// JavaScript `Array.prototype.indexOf` element equality (`===` with reference identity for
+/// non-primitives). Primitives (`undefined`, `null`, `bool`, numbers including `±Infinity` with
+/// `NaN !== NaN`, and `string`) compare by value; arrays, plain objects, `SafeString`, and
+/// `RegExp` values never match by structural equality (matching Nunjucks 3.2.4 `[1] in [[1]]`
+/// -> `false`).
+fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
+    if is_undefined_value(elem) || is_undefined_value(key) {
+        return is_undefined_value(elem) && is_undefined_value(key);
+    }
+    match (
+        crate::value::nonfinite_kind(elem),
+        crate::value::nonfinite_kind(key),
+    ) {
+        (Some(a), Some(b)) => return a == b && a != crate::value::NonFinite::Nan,
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    match (elem, key) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::String(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Implements membership test: array element (`Array.prototype.indexOf` semantics), string
+/// substring (needle coerced with ToString), object key (coerced with ToString, plus
+/// `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
-    if is_undefined_value(container) {
+    if is_undefined_value(container) || crate::value::nonfinite_kind(container).is_some() {
         return Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
         ));
     }
     match container {
-        Value::Array(a) => Ok(a.iter().any(|v| js_strict_eq(v, key))),
+        Value::Array(a) => Ok(a.iter().any(|v| js_in_array_eq(v, key))),
         Value::String(s) => {
             let frag = crate::value::js_to_string(key);
             Ok(s.contains(&frag))
@@ -225,18 +252,7 @@ pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
-        Value::Object(o) => {
-            let mut keys: Vec<String> = o.keys().cloned().collect();
-            keys.sort();
-            let pairs: Vec<(String, Value)> = keys
-                .into_iter()
-                .map(|k| {
-                    let val = o.get(&k).cloned().unwrap_or(Value::Null);
-                    (k, val)
-                })
-                .collect();
-            Iterable::Pairs(pairs)
-        }
+        Value::Object(o) => Iterable::Pairs(o.into_iter().collect()),
         _ => Iterable::Rows(vec![]),
     }
 }

@@ -592,6 +592,21 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         Ok(Token::Expression(expr))
     }
 
+    /// Returns `true` for block-capture `{% set name %}` tags (as opposed to `{% set name = expr %}`).
+    ///
+    /// In Nunjucks 3.2.4, `parseSet` uses `skip(TOKEN_BLOCK_END)` rather than `advanceAfterBlockEnd`
+    /// for block-capture `set`, so a closing `-%}` on `{% set x -%}` does not strip leading
+    /// whitespace from the captured body (though `trimBlocks` still strips a single newline).
+    fn is_block_set_tag(body: &str) -> bool {
+        let Some(rest) = body.strip_prefix("set") else {
+            return false;
+        };
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return false;
+        }
+        !rest.contains('=')
+    }
+
     fn consume_tag_at_position(&mut self) -> Result<String> {
         let start = self.position;
         let rest = self.rest();
@@ -600,7 +615,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             Err(e) => return Err(locate_lexer_error(e, self.input, start)),
         };
         self.position += total;
-        if trim_close {
+        if trim_close && !Self::is_block_set_tag(&body) {
             self.strip_leading_next_text = true;
         } else if self.opts.trim_blocks {
             self.trim_block_newline = true;

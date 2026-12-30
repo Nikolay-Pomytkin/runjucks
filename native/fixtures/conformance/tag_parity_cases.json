@@ -1422,5 +1422,32 @@
     "template": "{% set a=9 %}{% macro n() %}{{a}}{% endmacro %}{% macro m(a=3,b=n()) %}{{b}}{% endmacro %}{{m()}}|{% macro q(x, y=x) %}{{y}}{% endmacro %}{% macro r(a=3,b=q(a)) %}{{b}}{% endmacro %}{{r()}}",
     "context": {},
     "expected": "9|3"
+  },
+  {
+    "id": "fix_object_insertion_order_for_loop",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% for k, v in obj %}{{ k }}={{ v }},{% endfor %}|{% for k, v in { z: 9, m: 5, a: 1 } %}{{ k }}={{ v }},{% endfor %}",
+    "context": {
+      "obj": {
+        "b": 1,
+        "a": 2,
+        "c": 3
+      }
+    },
+    "expected": "b=1,a=2,c=3,|z=9,m=5,a=1,"
+  },
+  {
+    "id": "fix_set_block_trim_tags",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set a -%}  hi  {%- endset %}[{{ a }}]|{% set b %}  hi  {%- endset %}[{{ b }}]|{% set c -%}  hi  {% endset %}[{{ c }}]|{% set d %}  hi  {% endset %}[{{ d }}]|before  {%- set e -%}  hi  {%- endset -%}  after[{{ e }}]|{% set f = 'x' -%}  after[{{ f }}]",
+    "context": {},
+    "expected": "[  hi]|[  hi]|[  hi  ]|[  hi  ]|beforeafter[  hi]|after[x]"
+  },
+  {
+    "id": "fix_set_block_trim_multiline",
+    "source": "nunjucks 3.2.4 conformance fix vector",
+    "template": "{% set a -%}\n  hi\n{%- endset %}[{{ a }}]",
+    "context": {},
+    "expected": "[\n  hi]"
   }
 ]
