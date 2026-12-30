@@ -28,7 +28,7 @@ pub async fn render_entry_async(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks, _)) = extract_layout_if_any(root)? {
+    if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
         let macro_base = state.macro_scopes.len();
         let result = async {
             let mut parent_value = None;
