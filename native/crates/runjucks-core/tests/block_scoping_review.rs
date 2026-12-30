@@ -1,0 +1,105 @@
+//! Regression tests for Codex review findings on block scoping, caller, and extends parity.
+
+use runjucks_core::loader::map_loader;
+use runjucks_core::Environment;
+use serde_json::json;
+use std::collections::HashMap;
+
+fn env_with(pairs: &[(&str, &str)]) -> Environment {
+    let mut m = HashMap::new();
+    for (k, v) in pairs {
+        m.insert((*k).to_string(), (*v).to_string());
+    }
+    let mut env = Environment::default();
+    env.loader = Some(map_loader(m));
+    env
+}
+
+fn render(env: &Environment, src: &str) -> String {
+    env.render_string(src.to_string(), json!({})).expect("render")
+}
+
+#[test]
+fn loop_local_import_is_visible_to_included_template() {
+    let env = env_with(&[
+        ("lib", "{% macro m() %}M{% endmacro %}"),
+        ("part", "{{ m() }}"),
+    ]);
+    assert_eq!(
+        render(
+            &env,
+            "{% for i in [1] %}{% from 'lib' import m %}{% include 'part' %}{% endfor %}"
+        ),
+        "M"
+    );
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% call w() %}{% for i in [1] %}{% from 'lib' import m %}{% include 'part' %}{% endfor %}{% endcall %}"
+        ),
+        "M"
+    );
+    // The loop-local import does not leak past the loop.
+    assert!(env
+        .render_string(
+            "{% for i in [1] %}{% from 'lib' import m %}{% endfor %}{{ m is defined }}".to_string(),
+            json!({})
+        )
+        .unwrap()
+        .ends_with("false"));
+}
+
+#[test]
+fn caller_body_updates_defining_macro_parameter_from_loop() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{% for i in [1] %}{% set x='new' %}{% endfor %}{{ x }}{% endcall %}{% endmacro %}{{ m('old') }}"
+        ),
+        "new"
+    );
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{% set x='new' %}{% endcall %}{{ x }}{% endmacro %}{{ m('old') }}"
+        ),
+        "new"
+    );
+}
+
+#[test]
+fn caller_body_in_block_uses_block_frame() {
+    let env = env_with(&[("b", "{% block c %}P{% endblock %}")]);
+    assert_eq!(
+        render(
+            &env,
+            "{% extends 'b' %}{% macro w() %}{% set x = 'wx' %}{{ caller() }}{% endmacro %}{% block c %}{% set x = 'blk' %}{% call w() %}[{{ x }}]{% endcall %}{% endblock %}"
+        ),
+        "[blk]"
+    );
+}
+
+#[test]
+fn macro_is_not_defined_before_its_declaration_executes() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{{ m is defined }}|{% macro m() %}M{% endmacro %}{{ m is defined }}"
+        ),
+        "false|true"
+    );
+}
+
+#[test]
+fn explicit_caller_parameter_keeps_argument_in_call_block() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro m(caller) %}{{ caller }}{% endmacro %}{% call m('x') %}B{% endcall %}"
+        ),
+        "x"
+    );
+}

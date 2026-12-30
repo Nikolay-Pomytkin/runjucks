@@ -55,18 +55,20 @@ async fn render_node_into_inner(
 ) -> Result<()> {
     match n {
         Node::Root(nodes) => {
+            let prev_owner = stack.enter_template_owner();
             let defs = nodes
                 .iter()
                 .any(|child| matches!(child, Node::MacroDef(_)))
                 .then(|| collect_top_level_macros_cached(state, n));
             let scope_base = state.macro_scopes.len();
             if let Some(defs) = defs {
+                state.cached_macro_scopes.push(Arc::clone(&defs));
                 state.push_macros(defs);
             }
             state.push_lex_macros(false);
             for child in nodes.iter() {
                 if let Node::MacroDef(def) = child {
-                    state.declare_macro(def);
+                    state.declare_macro(def, stack.current_owner());
                     continue;
                 }
                 if matches!(child, Node::Extends { .. }) {
@@ -84,6 +86,7 @@ async fn render_node_into_inner(
                     state.pop_macros();
                 }
             }
+            stack.leave_template_owner(prev_owner);
             Ok(())
         }
         Node::Text(s) => {
@@ -130,6 +133,7 @@ async fn render_node_into_inner(
             else_body,
         } => {
             state.push_lex_macros(true);
+            let scope_base = state.macro_scopes.len();
             let res = render_for_async_into(
                 env,
                 state,
@@ -141,6 +145,7 @@ async fn render_node_into_inner(
                 out,
             )
             .await;
+            state.macro_scopes.truncate(scope_base);
             state.pop_lex_macros();
             res
         }
@@ -324,11 +329,11 @@ async fn render_node_into_inner(
                     state.context_macros.insert(local.clone(), mdef.clone());
                 }
             }
-            // Imports in loop or caller-body scopes live only in that lexical frame.
-            let scoped = state.lex_macros.last().is_some_and(|frame| frame.has_parent);
-            if !scoped {
-                state.push_macros(Arc::new(scope));
-            }
+            // Imports in loop or caller-body scopes live in that lexical frame, and are also
+            // pushed as a runtime scope so included templates (whose own root scope hides the
+            // includer's lexical frames) can still call them. The loop / caller body drops the
+            // runtime scope when it ends.
+            state.push_macros(Arc::new(scope));
             Ok(())
         }
         Node::Extends { parent } => {
@@ -365,7 +370,9 @@ async fn render_node_into_inner(
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+            stack.enter_block_owner();
             stack.push_isolated_frame();
+            stack.mark_top_frame(crate::renderer::FrameRole::Block, Vec::new());
             state.block_function_depth += 1;
             state.push_lex_macros(false);
             state.super_visible.push(if nested { 0 } else { 1 });
@@ -387,6 +394,7 @@ async fn render_node_into_inner(
             state.pop_lex_macros();
             state.block_function_depth -= 1;
             stack.pop_frame();
+            stack.leave_block_owner();
             state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
@@ -477,6 +485,8 @@ async fn render_node_into_inner(
                 params: std::sync::Arc::clone(caller_params),
                 super_visible: state.super_visible.last().copied(),
                 lex_macros: state.lex_macros.clone(),
+                frame_owner: stack.current_owner(),
+                        defining_locals: stack.defining_locals(),
             };
             state.caller_stack.push(frame);
             state.next_macro_has_caller = true;
@@ -540,6 +550,7 @@ async fn render_node_into_inner(
             else_body,
         } => {
             state.push_lex_macros(true);
+            let scope_base = state.macro_scopes.len();
             let res = render_for_async_into(
                 env,
                 state,
@@ -551,6 +562,7 @@ async fn render_node_into_inner(
                 out,
             )
             .await;
+            state.macro_scopes.truncate(scope_base);
             state.pop_lex_macros();
             res
         }
@@ -561,6 +573,7 @@ async fn render_node_into_inner(
             else_body,
         } => {
             state.push_lex_macros(true);
+            let scope_base = state.macro_scopes.len();
             let res = render_for_async_into(
                 env,
                 state,
@@ -572,6 +585,7 @@ async fn render_node_into_inner(
                 out,
             )
             .await;
+            state.macro_scopes.truncate(scope_base);
             state.pop_lex_macros();
             res
         }
@@ -600,7 +614,7 @@ async fn render_node_into_inner(
             Ok(())
         }
         Node::MacroDef(def) => {
-            state.declare_macro(def);
+            state.declare_macro(def, stack.current_owner());
             Ok(())
         }
     }

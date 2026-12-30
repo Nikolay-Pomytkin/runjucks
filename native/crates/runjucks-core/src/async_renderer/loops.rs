@@ -45,6 +45,7 @@ pub(super) async fn render_for_async_into(
                 stack.push_frame_with_capacity(1);
                 out.reserve(len.saturating_mul(16));
                 stack.push_loop_frame(len);
+                stack.mark_top_frame_loop(vars);
                 for i in 0..len {
                     stack.set_loop_index(i);
                     stack.set_local_root_array_elem(x, &root, &key, i);
@@ -76,6 +77,7 @@ pub(super) async fn render_for_async_into(
                     let len = items.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for (i, item) in items.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(x, item);
@@ -87,6 +89,7 @@ pub(super) async fn render_for_async_into(
                     let len = rows.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for (i, row) in rows.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         if let Value::Array(cols) = row {
@@ -107,6 +110,7 @@ pub(super) async fn render_for_async_into(
                     let len = pairs.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for (i, (k, v)) in pairs.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(&names[0], Value::String(k));
@@ -151,6 +155,7 @@ pub(super) async fn render_for_async_into(
                     let len = items.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for i in 0..len {
                         stack.set_loop_index(i);
                         stack.set_local_array_elem(x, &arc_v, i);
@@ -162,6 +167,7 @@ pub(super) async fn render_for_async_into(
                     let len = rows.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for (i, row) in rows.iter().enumerate() {
                         stack.set_loop_index(i);
                         if let Value::Array(cols) = row {
@@ -182,6 +188,7 @@ pub(super) async fn render_for_async_into(
                     let len = obj.len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
                         for (i, (k, v)) in obj.iter().enumerate() {
                             stack.set_loop_index(i);

@@ -1,0 +1,59 @@
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { Environment } from '../index.js';
+
+const nunjucks = require('nunjucks');
+
+function njEnv(map) {
+  const L = nunjucks.Loader.extend({
+    getSource(name) {
+      const src = map[name];
+      return src === undefined ? null : { src, path: name, noCache: true };
+    },
+  });
+  return new nunjucks.Environment(new L(), { autoescape: true });
+}
+
+const cases = [
+  {
+    name: 'loop-local import visible to include',
+    t: "{% for i in [1] %}{% from 'lib' import m %}{% include 'part' %}{% endfor %}",
+    m: { lib: '{% macro m() %}M{% endmacro %}', part: '{{ m() }}' },
+  },
+  {
+    name: 'caller body updates defining macro parameter from loop',
+    t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{% for i in [1] %}{% set x='new' %}{% endfor %}{{ x }}{% endcall %}{% endmacro %}{{ m('old') }}",
+  },
+  {
+    name: 'caller body updates defining macro parameter directly',
+    t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{% set x='new' %}{% endcall %}{{ x }}{% endmacro %}{{ m('old') }}",
+  },
+  {
+    name: 'caller body in block reads block set',
+    t: "{% extends 'b' %}{% macro w() %}{% set x = 'wx' %}{{ caller() }}{% endmacro %}{% block c %}{% set x = 'blk' %}{% call w() %}[{{ x }}]{% endcall %}{% endblock %}",
+    m: { b: '{% block c %}P{% endblock %}' },
+  },
+  {
+    name: 'macro not defined before declaration',
+    t: "{{ m is defined }}|{% macro m() %}M{% endmacro %}{{ m is defined }}",
+  },
+  {
+    name: 'explicit caller parameter in call block',
+    t: "{% macro m(caller) %}{{ caller }}{% endmacro %}{% call m('x') %}B{% endcall %}",
+  },
+];
+
+describe('block scoping review regressions', () => {
+  for (const c of cases) {
+    it(c.name, async () => {
+      const nj = njEnv(c.m || {});
+      const expected = nj.renderString(c.t, {});
+      const env = new Environment();
+      if (c.m) env.setTemplateMap(c.m);
+      assert.equal(env.renderString(c.t, {}), expected);
+      assert.equal(await env.renderStringAsync(c.t, {}), expected);
+    });
+  }
+});

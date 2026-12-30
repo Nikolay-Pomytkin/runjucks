@@ -330,7 +330,9 @@ async fn render_macro_body_with_owner_into_async(
         .block_defined_macros
         .contains(&(m as *const crate::ast::MacroDef as usize));
     state.super_visible.push(if hides_super { 0 } else { -1 });
+    stack.enter_macro_function();
     let res = render_children_into_async(env, state, &m.body, stack, out).await;
+    stack.leave_macro_function();
     state.super_visible.pop();
     state.pop_lex_macros();
     if let Some(prev) = prev_defining {
@@ -396,7 +398,7 @@ async fn render_macro_body_bindings_scoped_into_async(
         .iter()
         .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
 
-    if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
+    if has_caller || (!defaults_may_mutate && !macro_may_mutate_outer(state, &m.body)) {
         let mut frame = ahash::AHashMap::with_capacity(cap);
         populate_macro_frame_async(
             env,
@@ -410,6 +412,8 @@ async fn render_macro_body_bindings_scoped_into_async(
         )
         .await?;
         outer.push_macro_frame(frame);
+        outer.set_top_frame_owner(state.macro_frame_owner(m));
+        outer.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
         let hidden = if has_caller {
             outer.bind_caller();
             Vec::new()
@@ -437,6 +441,8 @@ async fn render_macro_body_bindings_scoped_into_async(
     )
     .await?;
     stack.push_macro_frame(frame);
+    stack.set_top_frame_owner(state.macro_frame_owner(m));
+    stack.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
     if has_caller {
         stack.bind_caller();
     } else {
@@ -578,7 +584,14 @@ async fn render_macro_body_shared_scoped_async(
         outer.restore_default_scope(saved);
     }
     bind_res?;
+    // A wrapper invoked from {% call %} must run on the caller's stack so assignments made by
+    // its caller() body to the defining scope's compile-time locals are not lost with a fork.
+    if has_caller {
+        stack = std::mem::replace(outer, CtxStack::from_root(Default::default()));
+    }
     stack.push_macro_frame(frame);
+    stack.set_top_frame_owner(state.macro_frame_owner(m));
+    stack.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
     if has_caller {
         stack.bind_caller();
     } else {
@@ -595,11 +608,17 @@ async fn render_macro_body_shared_scoped_async(
         .block_defined_macros
         .contains(&(m as *const crate::ast::MacroDef as usize));
     state.super_visible.push(if hides_super { 0 } else { -1 });
+    stack.enter_macro_function();
     let res = render_children_async(env, state, &m.body, &mut stack).await;
+    stack.leave_macro_function();
     state.super_visible.pop();
     state.pop_lex_macros();
     if let Some(prev) = prev_defining {
         state.defining_template = prev;
+    }
+    if has_caller {
+        stack.pop_frame();
+        *outer = stack;
     }
     res
 }
@@ -616,8 +635,12 @@ pub(super) async fn render_caller_invocation_async(
     // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
+    let scope_base = state.macro_scopes.len();
+    let detached = stack.enter_caller_body(frame.frame_owner);
     let res =
         render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+    stack.reattach_frames(detached);
+    state.macro_scopes.truncate(scope_base);
     stack.restore_default_scope(hidden_default_scope);
     res
 }
@@ -632,6 +655,7 @@ async fn render_caller_invocation_scoped_async(
 ) -> Result<String> {
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
+    stack.begin_caller_sync(frame);
     // The call body closes over the `{% call %}` site, not the wrapper macro.
     let saved_lex_macros = std::mem::replace(&mut state.lex_macros, frame.lex_macros.clone());
     state.push_lex_macros(true);
@@ -641,6 +665,7 @@ async fn render_caller_invocation_scoped_async(
             state.super_visible.pop();
             state.pop_lex_macros();
             state.lex_macros = saved_lex_macros;
+            stack.end_caller_sync();
             stack.pop_frame();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
@@ -649,7 +674,8 @@ async fn render_caller_invocation_scoped_async(
         state.pop_lex_macros();
             state.lex_macros = saved_lex_macros;
         state.defining_template = prev_defining;
-        stack.pop_frame();
+        stack.end_caller_sync();
+            stack.pop_frame();
         state.super_visible.pop();
         return res;
     }
@@ -674,7 +700,8 @@ async fn render_caller_invocation_scoped_async(
                     state.pop_lex_macros();
                     state.lex_macros = saved_lex_macros;
                     state.super_visible.pop();
-                    stack.pop_frame();
+                    stack.end_caller_sync();
+            stack.pop_frame();
                     return Err(e);
                 }
             }
@@ -689,7 +716,8 @@ async fn render_caller_invocation_scoped_async(
             state.lex_macros = saved_lex_macros;
     state.defining_template = prev_defining;
     let out = out?;
-    stack.pop_frame();
+    stack.end_caller_sync();
+            stack.pop_frame();
     state.super_visible.pop();
     Ok(out)
 }

@@ -486,7 +486,7 @@ fn eval_pure_sync(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
-                            || state.lookup_macro(n).is_some()
+                            || state.lookup_defined_macro(n)
                             || (!env.globals.contains_key(n)
                                 && crate::globals::jinja_compat_value(n).is_some());
                         return Ok(Value::Bool(defined));
@@ -930,7 +930,7 @@ async fn eval_to_value_inner(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
-                            || state.lookup_macro(n).is_some()
+                            || state.lookup_defined_macro(n)
                             || (!env.globals.contains_key(n)
                                 && crate::globals::jinja_compat_value(n).is_some());
                         return Ok(Value::Bool(defined));
@@ -1253,13 +1253,16 @@ async fn eval_to_value_inner(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     // The parent block is its own block function: `frame.push(true)`.
+                    stack.enter_block_owner();
                     stack.push_isolated_frame();
+                    stack.mark_top_frame(crate::renderer::FrameRole::Block, Vec::new());
                     state.block_function_depth += 1;
                     state.push_lex_macros(false);
                     let s = render_children_async(env, state, &body_to_render, stack).await;
                     state.pop_lex_macros();
                     state.block_function_depth -= 1;
                     stack.pop_frame();
+                    stack.leave_block_owner();
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
@@ -1954,7 +1957,9 @@ async fn render_parent_block_async(
     let prev = state.super_context.replace((block_name.to_string(), next));
     let owner = state.block_owner(block_name, next);
     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+    stack.enter_block_owner();
     stack.push_isolated_frame();
+    stack.mark_top_frame(crate::renderer::FrameRole::Block, Vec::new());
     state.block_function_depth += 1;
     state.push_lex_macros(false);
     state.super_visible.push(if nested { 0 } else { 1 });
@@ -1979,6 +1984,7 @@ async fn render_parent_block_async(
     state.pop_lex_macros();
     state.block_function_depth -= 1;
     stack.pop_frame();
+    stack.leave_block_owner();
     state.defining_template = prev_defining;
     state.super_context = prev;
     res
