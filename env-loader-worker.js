@@ -100,27 +100,128 @@ function encodeArgs(args) {
 }
 
 
+function contextRpc(type, id, key) {
+  const res = rpc({ type, id, key })
+  if (res.error) throw new Error(res.error)
+  const value = require('node:v8').deserialize(Buffer.from(res.serialized, 'base64'))
+  return reviveWorkerSafeStrings(value)
+}
+
+function workerOwns(value, key) {
+  return Object.prototype.hasOwnProperty.call(value, key)
+}
+
+function workerEncoding(value) {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value) &&
+      workerOwns(value, '__rj_worker_encoded')) return value.__rj_worker_encoded
+  return null
+}
+
 function reviveWorkerSafeStrings(value, seen) {
   if (value === null || typeof value !== 'object') return value
   seen = seen || new Map()
   if (seen.has(value)) return seen.get(value)
-  if (Object.prototype.hasOwnProperty.call(value, '__rj_worker_safe') && typeof value.__rj_worker_safe === 'string') {
-    const SafeString = api.runtime && api.runtime.SafeString
-    const safe = typeof SafeString === 'function' ? new SafeString(value.__rj_worker_safe) : value
-    seen.set(value, safe)
-    for (const key of Object.keys(value)) {
-      if (key === '__rj_worker_safe') continue
-      safe[key] = reviveWorkerSafeStrings(value[key], seen)
+
+  function copyProperties(source, target, skip) {
+    const keys = Array.isArray(source) ? source.map((_, i) => String(i)) : Object.keys(source)
+    for (const key of keys) {
+      if (skip && skip(key)) continue
+      const child = source[key]
+      const info = workerEncoding(child)
+      if (info && info.kind === 'getter') {
+        Object.defineProperty(target, key, {
+          enumerable: true,
+          configurable: true,
+          get() { return contextRpc('context-property', info.id) },
+        })
+      } else {
+        const revived = reviveWorkerSafeStrings(child, seen)
+        if (key === '__proto__') {
+          Object.defineProperty(target, key, { value: revived, writable: true, enumerable: true, configurable: true })
+        } else {
+          target[key] = revived
+        }
+      }
     }
-    return safe
+    return target
   }
-  seen.set(value, value)
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) value[i] = reviveWorkerSafeStrings(value[i], seen)
-    return value
+
+  // Preserve the existing revival behavior for ordinary values in place.
+  function revive(value, literal = false) {
+    if (value === null || typeof value !== 'object') return value
+    if (seen.has(value)) return seen.get(value)
+    const info = literal ? null : workerEncoding(value)
+    if (info) {
+      if (info.kind === 'symbol') {
+        const sym = info.registered ? Symbol.for(info.globalKey)
+          : info.description === undefined ? Symbol() : Symbol(info.description)
+        seen.set(value, sym)
+        return sym
+      }
+      let target
+      const source = info.value
+      if (info.date) {
+        target = new Date(info.date.getTime())
+        seen.set(value, target)
+        copyProperties(source, target)
+      } else if (info.boxed) {
+        const b = info.boxed
+        const C = b.type === 'string' ? String : b.type === 'number' ? Number : Boolean
+        target = new C(b.value)
+        seen.set(value, target)
+        copyProperties(source, target)
+        const override = (name, result) => Object.defineProperty(target, name, {
+          configurable: true, writable: true, value() { return result },
+        })
+        if (workerOwns(b, 'stringConversion')) override('toString', b.stringConversion)
+        if (workerOwns(b, 'numberConversion')) override('valueOf', b.numberConversion)
+        if (workerOwns(b, 'booleanDisplay')) override('valueOf', b.booleanDisplay)
+      } else {
+        target = revive(source, Boolean(info.literal))
+        seen.set(value, target)
+      }
+      if (info.hook !== undefined) {
+        const descriptor = { configurable: true, enumerable: info.enumerableHook }
+        if (info.hookThrew) {
+          descriptor.get = () => {
+            contextRpc('context-tojson-lookup', info.hook)
+            return function toJSON(key) { return contextRpc('context-tojson', info.hook, key) }
+          }
+        } else {
+          descriptor.writable = true
+          descriptor.value = function toJSON(key) { return contextRpc('context-tojson', info.hook, key) }
+        }
+        Object.defineProperty(target, 'toJSON', descriptor)
+      } else if (info.disabledDate) {
+        Object.defineProperty(target, 'toJSON', {
+          configurable: true,
+          writable: true,
+          enumerable: info.enumerableHook,
+          value: revive(info.disabledValue),
+        })
+      }
+      if (info.keyOrder && !(target instanceof String)) {
+        const saved = info.keyOrder.filter((key) => workerOwns(target, key)).map((key) => [key, Object.getOwnPropertyDescriptor(target, key)])
+        for (const [key, descriptor] of saved) {
+          if (descriptor.configurable) delete target[key]
+        }
+        for (const [key, descriptor] of saved) {
+          if (descriptor.configurable) Object.defineProperty(target, key, descriptor)
+        }
+      }
+      return target
+    }
+    if (!literal && workerOwns(value, '__rj_worker_safe') && typeof value.__rj_worker_safe === 'string') {
+      const SafeString = api.runtime && api.runtime.SafeString
+      const safe = typeof SafeString === 'function' ? new SafeString(value.__rj_worker_safe) : value
+      seen.set(value, safe)
+      copyProperties(value, safe, (key) => key === '__rj_worker_safe')
+      return safe
+    }
+    seen.set(value, value)
+    return copyProperties(value, value)
   }
-  for (const key of Object.keys(value)) value[key] = reviveWorkerSafeStrings(value[key], seen)
-  return value
+  return revive(value)
 }
 
 const port = workerData.port

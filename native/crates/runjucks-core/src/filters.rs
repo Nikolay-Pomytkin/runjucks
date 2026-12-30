@@ -1636,7 +1636,7 @@ fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, Strin
                 if crate::value::is_inherited_key(v, k) {
                     continue;
                 }
-                m.insert(k.clone(), resolve_tojson_refs(val, k)?);
+                m.insert(k.clone(), resolve_tojson_refs(val, crate::value::public_key(k))?);
             }
             Ok(Value::Object(m))
         }

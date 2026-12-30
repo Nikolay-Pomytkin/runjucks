@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const nunjucks = require('nunjucks')
+const rj = require('../api.js')
+
+const callback = (fn) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('callback timed out')), 5000)
+  const done = (err, value) => {
+    clearTimeout(timer)
+    if (err) reject(err)
+    else resolve(value)
+  }
+  try { fn(done) } catch (err) { done(err) }
+})
+
+async function renderAll(template, make) {
+  const results = []
+  const direct = new rj.Environment(null, { autoescape: false })
+  results.push(['sync', () => Promise.resolve().then(() => direct.renderString(template, make()))])
+  results.push(['async', () => direct.renderStringAsync(template, make())])
+  for (const mode of ['async loader', 'async filter']) {
+    const env = mode === 'async loader'
+      ? new rj.Environment({
+          async: true,
+          getSource(name, cb) { setTimeout(() => cb(null, { src: template, path: name }), 1) },
+        }, { autoescape: false })
+      : new rj.Environment(null, { autoescape: false })
+    if (mode === 'async filter') {
+      env.addFilter('unusedAsyncFilter', (value, cb) => setTimeout(() => cb(null, value), 1), true)
+    }
+    results.push([mode, () => callback((cb) => mode === 'async loader'
+      ? env.render('main', make(), cb)
+      : env.renderString(template, make(), cb))])
+  }
+  const out = []
+  for (const [mode, run] of results) {
+    try {
+      out.push({ mode, ok: true, value: await run() })
+    } catch (err) {
+      out.push({ mode, ok: false, error: String(err && err.message) })
+    }
+  }
+  return out
+}
+
+async function compare(cases) {
+  const reference = new nunjucks.Environment(null, { autoescape: false })
+  for (const [template, make] of cases) {
+    let expected
+    let failed = false
+    try {
+      expected = reference.renderString(template, make())
+    } catch {
+      failed = true
+    }
+    for (const actual of await renderAll(template, make)) {
+      if (failed) {
+        assert.equal(actual.ok, false, actual.mode + ': ' + template + ' should fail')
+      } else {
+        assert.equal(actual.ok, true, actual.mode + ': ' + template + ': ' + actual.error)
+        assert.equal(actual.value, expected, actual.mode + ': ' + template)
+      }
+    }
+  }
+}
+
+test('worker contexts preserve symbols in objects, arrays, and serialization', async () => {
+  await compare([
+    ['ok', () => ({ unused: Symbol('s') })],
+    ['{{ x | dump }}|{{ y | dump }}|[{{ z | dump }}]', () => ({
+      x: { a: Symbol('a'), b: 1 }, y: [Symbol('b'), 2], z: Symbol('c'),
+    })],
+  ])
+})
+
+test('worker contexts preserve boxed String, Number, and Boolean values', async () => {
+  class MyString extends String {}
+  await compare([
+    ['{{ x }}|{{ x + 1 }}|{{ x | dump }}|{{ x.label }}', () => ({ x: Object.assign(new Number(5), { label: 'n' }) })],
+    ['{{ x }}|{{ x | length }}|{{ x | upper }}|{{ x | dump }}|{{ x.label }}', () => ({ x: Object.assign(new String('ab'), { label: 's' }) })],
+    ['{{ x | dump }}|{{ y | dump }}|{% if y %}yes{% else %}no{% endif %}', () => ({ x: new Boolean(true), y: new Boolean(false) })],
+    ['{{ x | dump }}', () => ({ x: [new Number(NaN), new String(''), new Boolean(false)] })],
+    ['{{ x }}|{{ x | dump }}', () => ({ x: new MyString('sub') })],
+  ])
+})
+
+test('worker contexts call custom serialization hooks only when dumping', async () => {
+  await compare([
+    ['{{ x.a }}|{{ x | dump }}', () => ({ x: { a: 1, toJSON(key) { return { b: key } } } })],
+    ['{{ x | dump }}', () => ({ x: [Object.defineProperty({ a: 1 }, 'toJSON', {
+      value(key) { return { key, nested: { toJSON(k) { return k } } } },
+    })] })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(Object.create({ toJSON(key) { return 'inherited:' + key } }), { a: 1 }) })],
+    ['{{ x | dump }}|{{ x | length }}', () => ({ x: Object.assign([1, 2], { toJSON(key) { return [key] } }) })],
+    ['[{{ x | dump }}]|{{ y | dump }}', () => ({ x: { toJSON() { return undefined } }, y: { toJSON() { return undefined }, a: 1 } })],
+    ['{{ x | dump }}', () => ({ x: { toJSON() { return { toJSON() { return 9 } } } } })],
+    ['{{ x | dump }}', () => ({ x: { a: 1, toJSON() { return this } } })],
+    ['{{ x | dump }}', () => ({ x: { toJSON() { return new Date(0) } } })],
+    ['{{ x | dump }}', () => ({ x: { toJSON() { return new Number(4) } } })],
+    ['{{ x | dump }}', () => ({ x: { toJSON() { return NaN } } })],
+    ['[{{ x | dump }}]', () => ({ x: { toJSON() { return Symbol('z') } } })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toJSON: null, a: 1 }) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Number(3), { toJSON() { return 'number' } }) })],
+    ['{{ x | dump }}', () => ({ x: { get ignored() { throw new Error('must not run') }, toJSON() { return 7 } } })],
+    ['{{ x.ignored }}', () => ({ x: { get ignored() { return 4 }, toJSON() { throw new Error('unused hook') } } })],
+    ['{{ x.a }}', () => ({ x: { a: 1, toJSON() { throw new Error('unused hook') } } })],
+    ['{{ x | dump }}', () => ({ x: { toJSON() { throw new Error('hook failed') } } })],
+    ['{{ x.a }}', () => ({ x: { a: 1, get toJSON() { throw new Error('bad accessor') } } })],
+    ['{{ x | dump }}', () => ({ x: { a: 1, get toJSON() { throw new Error('bad accessor') } } })],
+  ])
+
+  const reference = new nunjucks.Environment(null, { autoescape: false })
+  const actual = new rj.Environment(null, { autoescape: false })
+  actual.addFilter('unusedAsyncFilter', (value, cb) => cb(null, value), true)
+  const runCounts = async (render) => {
+    let calls = 0
+    const x = { toJSON(key) { calls++; return key } }
+    const output = await render('{{ x | dump }}|{{ x | dump }}', { x })
+    return { calls, output }
+  }
+  assert.deepEqual(
+    await runCounts((t, c) => callback((cb) => actual.renderString(t, c, cb))),
+    await runCounts((t, c) => reference.renderString(t, c)),
+  )
+})
+
+test('nested serialization hooks receive public property names', async () => {
+  const make = () => ({
+    x: {
+      __runjucks_user: { toJSON(key) { return key } },
+      '__runjucks_u:nested': [{ toJSON(key) { return key } }, { __runjucks_safe: { toJSON(key) { return key } } }],
+      __rj_worker_encoded: { kind: 'symbol', description: 'plain' },
+      __rj_worker_safe: 'plain',
+    },
+  })
+  await compare([
+    ['{{ x | dump }}', make],
+    ['{{ x | dump(2) }}', make],
+    ['{{ { __runjucks_user: x.__runjucks_user } | dump }}', make],
+    ['{{ x.__rj_worker_encoded.kind }}|{{ x.__rj_worker_safe }}', make],
+  ])
+})
+
+test('worker contexts print symbols with autoescape enabled', async () => {
+  const template = '{{ x }}|{{ y }}|{{ z }}'
+  const make = () => ({ x: Symbol('s'), y: Symbol(), z: Symbol.for('registered') })
+  const expected = new nunjucks.Environment(null, { autoescape: true }).renderString(template, make())
+  const env = new rj.Environment(null, { autoescape: true })
+  env.addFilter('unusedAsyncFilter', (value, cb) => cb(null, value), true)
+  assert.equal(env.renderString(template, make()), expected)
+  assert.equal(await env.renderStringAsync(template, make()), expected)
+  assert.equal(await callback((cb) => env.renderString(template, make(), cb)), expected)
+})

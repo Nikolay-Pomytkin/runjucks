@@ -234,65 +234,192 @@ function markSafeStrings(value, seen) {
   return out
 }
 
-// Worker contexts cross a structured-clone boundary, so normalize them with the same
-// JSON semantics as the native context converter: Date -> ISO string, toJSON hooks,
-// functions and undefined properties dropped, undefined array elements -> null,
-// shared references preserved, cycles rejected.
-function normalizeWorkerContext(value) {
-  if (value === null || typeof value !== 'object') return value
-  // Worker messages use structured clone. Preserve Dates, undefined, and object
-  // identity, but drop own function properties (clone rejects them) and rewrite
-  // SafeStrings to the internal safe marker because clone drops their prototype.
+const WORKER_ENCODED = '__rj_worker_encoded'
+
+function defineWorkerProperty(obj, key, value) {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
+  } else {
+    obj[key] = value
+  }
+}
+
+function workerBoxedType(v) {
+  const proto = Object.getPrototypeOf(v)
+  if (proto === null || proto === Object.prototype) return null
+  let c = proto === String.prototype ? String
+    : proto === Number.prototype ? Number
+    : proto === Boolean.prototype ? Boolean
+    : null
+  if (!c) {
+    switch (Object.prototype.toString.call(v)) {
+      case '[object String]': c = String; break
+      case '[object Number]': c = Number; break
+      case '[object Boolean]': c = Boolean; break
+      default: return null
+    }
+  }
+  try {
+    c.prototype.valueOf.call(v)
+    return c === String ? 'string' : c === Number ? 'number' : 'boolean'
+  } catch {
+    return null
+  }
+}
+
+function isWorkerAccessor(v, key) {
+  for (let cur = v; cur !== null && (typeof cur === 'object' || typeof cur === 'function'); cur = Object.getPrototypeOf(cur)) {
+    const d = Object.getOwnPropertyDescriptor(cur, key)
+    if (d) return d.get !== undefined || d.set !== undefined
+  }
+  return false
+}
+
+// Worker contexts cross a structured-clone boundary. Preserve Date, undefined,
+// symbols, boxed primitives, and shared identity. Serialization hooks and their
+// lazy accessors remain on the main thread and are called through RPC on demand.
+function normalizeWorkerContext(value, bridge) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'symbol')) return value
   const seen = new Map()
   const stack = new Set()
-  function copy(v) {
+  const encode = (info) => ({ [WORKER_ENCODED]: info })
+
+  function copy(v, root = false) {
+    if (typeof v === 'symbol') {
+      const globalKey = Symbol.keyFor(v)
+      return encode(globalKey !== undefined
+        ? { kind: 'symbol', registered: true, globalKey }
+        : { kind: 'symbol', description: v.description })
+    }
     if (v === null || typeof v !== 'object') return v
     if (stack.has(v)) {
       throw new TypeError('Converting circular structure to JSON')
     }
     if (seen.has(v)) return seen.get(v)
     stack.add(v)
-    let out
-    if (isSafeStringShape(v)) {
-      out = { __rj_worker_safe: v.val }
-      seen.set(v, out)
-      for (const key of Object.keys(v)) {
-        if (key === 'val') continue
-        const child = v[key]
-        if (typeof child === 'function') continue
-        out[key] = copy(child)
+
+    const safe = isSafeStringShape(v)
+    const boxedType = safe || Array.isArray(v) ? null : workerBoxedType(v)
+    let meta = null
+    let defer = false
+    if (bridge && !root) {
+      let hook
+      let threw = false
+      try {
+        hook = v.toJSON
+      } catch {
+        threw = true
       }
+      const defaultDate = v instanceof Date && hook === Date.prototype.toJSON
+      if (threw || (typeof hook === 'function' && !defaultDate)) {
+        const id = bridge.hooks.push(v) - 1
+        const d = Object.getOwnPropertyDescriptor(v, 'toJSON')
+        meta = { hook: id, hookThrew: threw, enumerableHook: Boolean(d && d.enumerable) }
+        defer = true
+      } else if (v instanceof Date && typeof hook !== 'function') {
+        const d = Object.getOwnPropertyDescriptor(v, 'toJSON')
+        meta = {
+          disabledDate: true,
+          disabledValue: hook,
+          enumerableHook: Boolean(d && d.enumerable),
+        }
+      }
+    }
+
+    let out
+    if (safe) {
+      out = { __rj_worker_safe: v.val }
     } else if (v instanceof Date) {
       out = new Date(v.getTime())
-      seen.set(v, out)
-      for (const key of Object.keys(v)) {
-        const child = v[key]
-        if (typeof child === 'function') continue
-        out[key] = copy(child)
-      }
     } else if (Array.isArray(v)) {
       out = []
-      seen.set(v, out)
+    } else if (v instanceof RegExp) {
+      out = new RegExp(v.source, v.flags)
+    } else {
+      out = {}
+    }
+
+    if (boxedType) {
+      const C = boxedType === 'string' ? String : boxedType === 'number' ? Number : Boolean
+      const boxed = { type: boxedType, value: C.prototype.valueOf.call(v) }
+      if (Object.getPrototypeOf(v) === C.prototype) {
+        try {
+          if (boxedType === 'string' && v.toString !== String.prototype.toString) {
+            const converted = v.toString()
+            if (typeof converted === 'string') boxed.stringConversion = converted
+          } else if (boxedType === 'number' && v.valueOf !== Number.prototype.valueOf) {
+            const converted = v.valueOf()
+            if (typeof converted === 'number') boxed.numberConversion = converted
+          } else if (boxedType === 'boolean' && v.valueOf !== Boolean.prototype.valueOf) {
+            const converted = v.valueOf()
+            if (typeof converted === 'boolean') boxed.booleanDisplay = converted
+          }
+        } catch {}
+      }
+      meta = Object.assign(meta || {}, { boxed })
+    }
+
+    // User-owned keys matching transport markers must remain ordinary data.
+    if (!safe && !Array.isArray(v)) {
+      if (Object.prototype.hasOwnProperty.call(v, WORKER_ENCODED) ||
+          Object.prototype.hasOwnProperty.call(v, '__rj_worker_safe')) {
+        meta = Object.assign(meta || {}, { literal: true })
+      }
+    }
+
+    // Structured clone drops custom properties attached to Date objects.
+    if (v instanceof Date && Object.keys(v).some((key) => key !== 'toJSON' || !meta)) {
+      out = {}
+      meta = Object.assign(meta || {}, { date: new Date(v.getTime()) })
+    }
+
+    if (meta && (meta.hook !== undefined || meta.disabledDate) && meta.enumerableHook && !Array.isArray(v)) {
+      meta.keyOrder = Object.keys(v)
+    }
+    const encoded = meta ? encode(Object.assign({ kind: 'object', value: out }, meta)) : out
+    seen.set(v, encoded)
+
+    // A disabled Date hook can itself be an object or symbol.
+    if (meta && meta.disabledDate) {
+      meta.disabledValue = copy(meta.disabledValue)
+    }
+
+    const deferred = (key) => {
+      const id = bridge.properties.push({ obj: v, key }) - 1
+      return encode({ kind: 'getter', id })
+    }
+
+    if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) {
+        if (defer && isWorkerAccessor(v, String(i))) {
+          out[i] = deferred(String(i))
+          continue
+        }
         const child = v[i]
         out[i] = typeof child === 'function' ? undefined : copy(child)
       }
-    } else if (v instanceof RegExp) {
-      out = new RegExp(v.source, v.flags)
-      seen.set(v, out)
-    } else {
-      out = {}
-      seen.set(v, out)
+    } else if (!(v instanceof RegExp)) {
       for (const key of Object.keys(v)) {
+        if (safe && key === 'val') continue
+        if (boxedType === 'string') {
+          const primitive = meta.boxed.value
+          const index = Number(key)
+          if (Number.isInteger(index) && index >= 0 && index < primitive.length && String(index) === key) continue
+        }
+        if (meta && (meta.hook !== undefined || meta.disabledDate) && key === 'toJSON') continue
+        if (defer && isWorkerAccessor(v, key)) {
+          defineWorkerProperty(out, key, deferred(key))
+          continue
+        }
         const child = v[key]
         if (typeof child === 'function') continue
-        out[key] = copy(child)
+        defineWorkerProperty(out, key, copy(child))
       }
     }
     stack.delete(v)
-    return out
+    return encoded
   }
-  return copy(value)
+  return copy(value, true)
 }
 
 // Contexts reach the renderer through JSON conversion, which drops the SafeString
@@ -846,6 +973,7 @@ const runtime = { SafeString, markSafe, copySafeness }
     })
     const { setup, fns } = setupFor(env)
     let finished = false
+    const contextBridge = { hooks: [], properties: [] }
 
     function respond(obj) {
       const bytes = encoder.encode(JSON.stringify(obj))
@@ -880,6 +1008,36 @@ const runtime = { SafeString, markSafe, copySafeness }
             respond({ error: e.message })
           }
         })
+        return
+      }
+      if (msg.type === 'context-tojson' || msg.type === 'context-tojson-lookup' || msg.type === 'context-property') {
+        try {
+          let result
+          if (msg.type === 'context-property') {
+            const prop = contextBridge.properties[msg.id]
+            if (!prop) throw new Error('context property not found')
+            result = prop.obj[prop.key]
+          } else {
+            const obj = contextBridge.hooks[msg.id]
+            if (!obj) throw new Error('context serialization hook not found')
+            const hook = obj.toJSON
+            if (msg.type !== 'context-tojson-lookup') {
+              if (typeof hook !== 'function') throw new Error('context serialization hook is no longer callable')
+              result = hook.call(obj, msg.key)
+            }
+          }
+          if (typeof result === 'function') result = undefined
+          // Normalize as a nested value so hooks on a returned property are retained.
+          const holder = normalizeWorkerContext({ result }, contextBridge)
+          const serialized = require('node:v8').serialize(holder.result).toString('base64')
+          const response = { serialized }
+          if (encoder.encode(JSON.stringify(response)).length > data.length) {
+            throw new Error('runjucks worker RPC payload too large')
+          }
+          respond(response)
+        } catch (e) {
+          respond({ error: e && e.message ? e.message : String(e) })
+        }
         return
       }
       if (msg.type === 'extension') {
@@ -980,7 +1138,7 @@ const runtime = { SafeString, markSafe, copySafeness }
     let ctx = context
     if (ctx == null) ctx = {}
     try {
-      ctx = normalizeWorkerContext(ctx)
+      ctx = normalizeWorkerContext(ctx, contextBridge)
       port1.postMessage({ type: 'render', kind, source, context: ctx, setup, path: path == null ? null : path })
     } catch (err) {
       worker.terminate()
