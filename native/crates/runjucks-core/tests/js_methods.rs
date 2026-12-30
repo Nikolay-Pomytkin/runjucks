@@ -1127,6 +1127,16 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% set m = '2'.match(r/2/) %}{{ m * 3 }}", "{}", true, Some("6")),
     ("{% set s = '😀a'.slice(1) %}{{ s.length }}|{{ s | length }}", "{}", true, Some("2|2")),
     ("{% set s = 'a😀'.slice(0, 2) %}{{ s | length }}|{{ s.length }}", "{}", true, Some("2|2")),
+    ("{{ ['banana'.match(r/a/)] | dump }}", "{}", false, Some("[[\"a\"]]")),
+    ("{{ {m: 'banana'.match(r/a/)} | dump }}", "{}", false, Some("{\"m\":[\"a\"]}")),
+    ("{{ [['banana'.match(r/a/)]] | dump }}", "{}", false, Some("[[[\"a\"]]]")),
+    ("{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", false, None),
+    ("{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", false, None),
+    ("{{ ['banana'.match(r/a/)] | dump }}", "{}", true, Some("[[&quot;a&quot;]]")),
+    ("{{ {m: 'banana'.match(r/a/)} | dump }}", "{}", true, Some("{&quot;m&quot;:[&quot;a&quot;]}")),
+    ("{{ [['banana'.match(r/a/)]] | dump }}", "{}", true, Some("[[[&quot;a&quot;]]]")),
+    ("{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", true, None),
+    ("{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", "{}", true, None),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

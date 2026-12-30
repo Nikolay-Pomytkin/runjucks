@@ -1108,6 +1108,13 @@ fn dump_normalize(v: &Value) -> Value {
             if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
                 return Value::Null;
             }
+            if let Some(items) = crate::value::match_items(v) {
+                // Non-global match results serialize as plain arrays, even when nested.
+                return dump_normalize(&Value::Array(items.to_vec()));
+            }
+            if let Some(units) = crate::value::utf16_units_value(v) {
+                return Value::String(String::from_utf16_lossy(&units));
+            }
             if is_marked_safe(v) {
                 let inner = value_to_string_raw(v);
                 let mut m = serde_json::Map::new();

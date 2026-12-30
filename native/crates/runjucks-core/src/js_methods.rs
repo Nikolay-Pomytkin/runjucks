@@ -1685,6 +1685,16 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let default_min = if currency { currency_digits } else { 0 };
     let mut max_frac = option_usize(opts, "maximumFractionDigits").unwrap_or(default_max);
     let mut min_frac = option_usize(opts, "minimumFractionDigits").unwrap_or(default_min);
+    if let (Some(lo), Some(hi)) = (
+        option_usize(opts, "minimumFractionDigits"),
+        option_usize(opts, "maximumFractionDigits"),
+    ) {
+        if lo > hi {
+            return Err(RunjucksError::new(
+                "RangeError: maximumFractionDigits value is out of range.",
+            ));
+        }
+    }
     if option_usize(opts, "minimumFractionDigits").is_none()
         && option_usize(opts, "maximumFractionDigits").is_some()
         && min_frac > max_frac

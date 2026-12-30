@@ -1129,6 +1129,16 @@ const cases = [
   ["{% set m = '2'.match(r/2/) %}{{ m * 3 }}", {}, true],
   ["{% set s = '😀a'.slice(1) %}{{ s.length }}|{{ s | length }}", {}, true],
   ["{% set s = 'a😀'.slice(0, 2) %}{{ s | length }}|{{ s.length }}", {}, true],
+  ["{{ ['banana'.match(r/a/)] | dump }}", {}, false],
+  ["{{ {m: 'banana'.match(r/a/)} | dump }}", {}, false],
+  ["{{ [['banana'.match(r/a/)]] | dump }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", {}, false],
+  ["{{ ['banana'.match(r/a/)] | dump }}", {}, true],
+  ["{{ {m: 'banana'.match(r/a/)} | dump }}", {}, true],
+  ["{{ [['banana'.match(r/a/)]] | dump }}", {}, true],
+  ["{{ (1).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", {}, true],
+  ["{{ (1).toLocaleString('en-US', {style:'currency', currency:'USD', minimumFractionDigits: 3, maximumFractionDigits: 1}) }}", {}, true],
 ]
 
 function attempt(fn) {
