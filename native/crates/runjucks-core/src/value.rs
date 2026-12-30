@@ -337,6 +337,28 @@ pub fn contains_internal_encoding(v: &Value) -> bool {
         }
 }
 
+/// Decode internal strings in an extension callback's context, preserving safe-string wrappers.
+pub fn decode_extension_context(mut ctx: Map<String, Value>) -> Value {
+    fn decode(v: &mut Value) {
+        if encoded_output_of(v).is_some() || surrogate_unit_of(v).is_some() {
+            let decoded = decoded_surrogate_string(v).unwrap_or_default();
+            *v = if is_marked_safe(v) {
+                mark_safe(decoded)
+            } else {
+                Value::String(decoded)
+            };
+            return;
+        }
+        match v {
+            Value::Array(items) => items.iter_mut().for_each(decode),
+            Value::Object(obj) => obj.values_mut().for_each(decode),
+            _ => {}
+        }
+    }
+    ctx.values_mut().for_each(decode);
+    Value::Object(ctx)
+}
+
 /// Decode positional and keyword arguments for a registered global callback.
 pub fn decode_custom_global_args(
     args: Vec<Value>,

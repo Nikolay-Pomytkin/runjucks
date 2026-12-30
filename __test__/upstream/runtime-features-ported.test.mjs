@@ -693,4 +693,49 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('imports replace existing macro parameters and local bindings', async () => {
+    const mains = [
+      "{% macro outer(x) %}{% import 'lib.njk' as x %}{{ x.m() }}{% endmacro %}{{ outer('X') }}",
+      "{% macro outer(m) %}{% from 'lib.njk' import m %}{{ m() }}{% endmacro %}{{ outer('X') }}",
+      "{% macro outer() %}{% set x='X' %}{% import 'lib.njk' as x %}{{ x.m() }}{% endmacro %}{{ outer() }}",
+      "{% macro outer(m) %}{% macro m() %}INNER{% endmacro %}{{ m() }}{% endmacro %}{{ outer('X') }}",
+      "{% for x in [1] %}{% macro outer() %}{% import 'lib.njk' as x %}{{ x.m() }}{% endmacro %}{{ outer() }}|{{ x }}{% endfor %}",
+    ]
+    for (const main of mains) {
+      const map = { 'lib.njk': "{% macro m() %}LIB{% endmacro %}", 'main.njk': main }
+      const L = nunjucks.Loader.extend({
+        getSource(name) {
+          const src = map[name]
+          return src === undefined ? null : { src, path: name, noCache: false }
+        },
+      })
+      const expected = new nunjucks.Environment(new L()).getTemplate('main.njk').render({})
+      const env = new runjucks.Environment()
+      env.setTemplateMap(map)
+      assert.equal(env.renderTemplate('main.njk', {}), expected, main)
+      assert.equal(await env.renderTemplateAsync('main.njk', {}), expected, 'async ' + main)
+    }
+  })
+
+  test('extension contexts decode captured strings and preserve containers', async () => {
+    const env = new runjucks.Environment()
+    const seen = []
+    env.addExtension('typ', ['typ'], { typ: 'endtyp' }, (ctx) => {
+      seen.push({ x: ctx.x, items: ctx.items })
+      return String(typeof ctx.x === 'string')
+    })
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      seen.length = 0
+      const t = '{% set x %}{{ icon }}{% endset %}{% set items=[x, {\'a\':x}] %}' +
+        '{% typ %}{% endtyp %}|{% typ %}{% endtyp %}'
+      assert.equal(env.renderString(t, { icon }), 'true|true')
+      assert.equal(await env.renderStringAsync(t, { icon }), 'true|true')
+      assert.equal(seen.length, 4)
+      for (const ctx of seen) {
+        assert.equal(ctx.x, icon)
+        assert.deepEqual(ctx.items, [icon, { a: icon }])
+      }
+    }
+  })
+
 })

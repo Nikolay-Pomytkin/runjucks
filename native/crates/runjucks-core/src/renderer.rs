@@ -105,6 +105,11 @@ pub(crate) fn assign_macro_binding(
             stack.assign_root_var(name, value);
             state.note_export(name);
         }
+    } else if let Some(frame) = stack.frames.iter_mut().rev().find(|f| f.contains_key(name)) {
+        // Replace the visible macro parameter or local binding; writing only the root would
+        // leave this frame shadowing the new import or macro.
+        Arc::make_mut(frame).insert(name.to_string(), Binding::Owned(Arc::new(value)));
+        stack.bump_revision();
     } else {
         stack.assign_root_var(name, value);
         state.note_export(name);
@@ -1897,7 +1902,7 @@ fn render_node_into(
             let rev = stack.revision();
             let ctx_for_handler = match state.extension_context_cache.take() {
                 Some((cached_sid, r, v)) if cached_sid == sid && r == rev => v,
-                _ => Value::Object(stack.flatten()),
+                _ => crate::value::decode_extension_context(stack.flatten()),
             };
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();
