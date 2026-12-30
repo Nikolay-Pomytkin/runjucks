@@ -459,6 +459,40 @@ impl FilterCodec {
     }
 
     pub(crate) fn decode(&self, v: Value) -> Value {
+        // Splitting a valid supplementary character can create tagged results
+        // containing placeholders for surrogates that were already in the input.
+        if let Some((s, safe)) = payload(&v) {
+            let mut units = Vec::new();
+            let mut fallback_text = String::new();
+            for c in char::decode_utf16(decode(s)) {
+                match c {
+                    Ok(c) if self.fallback => fallback_text.push(c),
+                    Ok(c) => {
+                        if let Some(u) = self.decode.get(&c) {
+                            units.push(*u);
+                        } else {
+                            let mut buf = [0u16; 2];
+                            units.extend_from_slice(c.encode_utf16(&mut buf));
+                        }
+                    }
+                    Err(e) => {
+                        if self.fallback {
+                            units.extend(decode(&fallback_text));
+                            fallback_text.clear();
+                        }
+                        units.push(e.unpaired_surrogate());
+                    }
+                }
+            }
+            if self.fallback {
+                units.extend(decode(&fallback_text));
+            }
+            return match String::from_utf16(&units) {
+                Ok(text) if safe => crate::value::mark_safe(text),
+                Ok(text) => Value::String(text),
+                Err(_) => value_from_units_with_safety(units, safe),
+            };
+        }
         if self.fallback {
             return decode_value(v);
         }
@@ -628,6 +662,10 @@ pub(crate) fn value_units(v: &Value) -> Vec<u16> {
     } else {
         crate::value::js_to_string(v).encode_utf16().collect()
     }
+}
+
+fn value_from_units_with_safety(units: Vec<u16>, safe: bool) -> Value {
+    from_encoded(encode_units(&units), safe)
 }
 
 pub(crate) fn value_from_units(units: Vec<u16>) -> Value {

@@ -16,6 +16,10 @@ use super::eval::eval_to_value_async;
 use super::nodes::{render_children_async, render_children_into_async};
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -69,6 +73,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -111,6 +119,10 @@ fn expr_contains_call(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -172,6 +184,10 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),
@@ -799,18 +815,20 @@ pub(super) async fn render_extends_async(
     let loader = state
         .loader
         .ok_or_else(|| RunjucksError::new("`extends` requires a template loader"))?;
+    let child_name = state
+        .current_template()
+        .map(str::to_string)
+        .unwrap_or_default();
+    let child_cycle_id = state.current_template_cycle_id();
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.note_loaded_template(parent_name);
-    state.push_template(parent_name)?;
+    state.push_extends_template(parent_name);
     let mut visited = HashSet::new();
+    if let Some(child_id) = child_cycle_id {
+        visited.insert(child_id);
+    }
     let macro_base = state.macro_scopes.len();
     let saved_descendants = std::mem::take(&mut state.descendant_overrides);
-    let child_name = match state.stack.len() {
-        1 => state.root_template.map(str::to_string),
-        len if len >= 2 => Some(state.stack[len - 2].clone()),
-        _ => None,
-    }
-    .unwrap_or_default();
     let leaf_nested = state.pending_child_nested.clone();
     for (name, body) in &blocks {
         state.descendant_overrides.entry(name.clone()).or_default().push((
@@ -826,6 +844,7 @@ pub(super) async fn render_extends_async(
         &blocks,
         loader,
         &mut visited,
+        false,
         env,
         state,
         ctx_stack,
@@ -873,6 +892,7 @@ fn build_block_chains_async<'a>(
     immediate_child_overrides: &'a HashMap<String, Vec<Node>>,
     loader: &'a (dyn TemplateLoader + Send + Sync),
     visited: &'a mut HashSet<String>,
+    push_frame: bool,
     env: &'a Environment,
     state: &'a mut RenderState<'_>,
     ctx_stack: &'a mut CtxStack,
@@ -885,6 +905,7 @@ fn build_block_chains_async<'a>(
         immediate_child_overrides,
         loader,
         visited,
+        push_frame,
         env,
         state,
         ctx_stack,
@@ -899,6 +920,7 @@ async fn build_block_chains_inner(
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
+    push_frame: bool,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
@@ -912,7 +934,9 @@ async fn build_block_chains_inner(
         )));
     }
 
-    let pushed = state.push_template_lenient(parent_name);
+    if push_frame {
+        state.push_extends_template(parent_name);
+    }
     let result = async {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let local_nested = crate::renderer::collect_block_nesting_in_root(parent_ast.as_ref());
@@ -972,6 +996,7 @@ async fn build_block_chains_inner(
                     &local_blocks,
                     loader,
                     visited,
+                    true,
                     env,
                     state,
                     ctx_stack,
@@ -1041,7 +1066,7 @@ async fn build_block_chains_inner(
     }
     .await;
 
-    if pushed {
+    if push_frame {
         state.pop_template();
     }
     visited.remove(&visit_key);

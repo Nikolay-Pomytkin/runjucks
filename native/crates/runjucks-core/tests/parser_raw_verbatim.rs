@@ -58,7 +58,7 @@ fn parse_raw_nested_literal_matches_nunjucks() {
     let tpl = "{% raw %}{% raw %}{{ x }}{% endraw %}{% endraw %}";
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     assert_eq!(nodes.len(), 1);
@@ -73,7 +73,7 @@ fn parse_raw_empty_body() {
     let tpl = "{% raw %}{% endraw %}";
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     assert_eq!(nodes.len(), 1);
@@ -86,7 +86,7 @@ fn parse_raw_with_comment_lookalike_inside() {
     let tpl = "{% raw %}{# test {% endraw %}";
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::Text(s) = &nodes[0] else {

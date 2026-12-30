@@ -370,3 +370,33 @@ describe('surrogate strings in regular expressions and async loops', () => {
     }
   }
 });
+
+describe('mixed surrogate values in reverse and sort filters', () => {
+  const cases = [
+  "{% for c in s %}{{ (c ~ s)|reverse|dump|safe }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ s)|reverse }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ s)|sort|join('') }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ 'z😀A')|sort(false, true)|join('') }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ 'z😀A')|sort(true, false)|join('') }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ 'z😀A')|sort(true, true)|dump|safe }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ 'z😀A')|sort|reverse|dump|safe }};{% endfor %}",
+  "{% for c in s %}{{ (c ~ s)|first }}{{ (c ~ s)|last }}{{ ('😀' ~ c)|last }};{% endfor %}",
+  "{% for c in s %}{{ ((c ~ s)|reverse ~ s)|reverse|dump|safe }};{% endfor %}",
+  "{% for c in s %}{{ dictsort({'a': c, 'b': 'z'})|dump|safe }};{% endfor %}",
+  "{{ s|reverse|dump|safe }}{{ s|sort|join('') }}{{ ('x' ~ s)|reverse }}",
+  "{% for c in s %}{{ (c ~ s)|reverse|safe|dump|safe }}{{ (c ~ s)|sort(false,false,'')|join(',') }};{% endfor %}"
+];
+  for (const autoescape of [true, false]) {
+    const nj = new nunjucks.Environment(null, { autoescape });
+    const rj = new Environment(null, { autoescape });
+    for (const src of cases) {
+      it(JSON.stringify(src) + ' (autoescape: ' + autoescape + ')', async () => {
+        const ctx = { s: String.fromCharCode(0xd83d, 0xde00) };
+        assert.deepEqual(await outcome(() => rj.renderString(src, structuredClone(ctx))),
+          await outcome(() => nj.renderString(src, structuredClone(ctx))), 'sync output');
+        assert.deepEqual(await outcome(() => rj.renderStringAsync(src, structuredClone(ctx))),
+          await outcome(() => njAsync(nj, src, ctx)), 'async output');
+      });
+    }
+  }
+});

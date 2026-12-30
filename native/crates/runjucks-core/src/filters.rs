@@ -1174,6 +1174,12 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     let sort_map = active_filter_sort_map();
     order.sort_by(|&i, &j| {
         if let Some(map) = sort_map.as_deref() {
+            if (crate::utf16::is_string(keys[i]) && crate::utf16::is_string(keys[j]))
+                && (!(keys[i].is_string() && keys[j].is_string()))
+            {
+                let ord = mapped_filter_value_cmp(map, keys[i], keys[j], case_sensitive);
+                return if reversed { ord.reverse() } else { ord };
+            }
             if let (Value::String(x), Value::String(y)) = (keys[i], keys[j]) {
                 let ord = match (lowered.get(i), lowered.get(j)) {
                     (Some(Some(lx)), Some(Some(ly))) => mapped_filter_cmp(map, lx, ly),
@@ -1245,8 +1251,52 @@ fn mapped_filter_cmp(map: &FilterSortMap, a: &str, b: &str) -> std::cmp::Orderin
         .cmp(&b.chars().flat_map(units).collect::<Vec<_>>())
 }
 
+fn mapped_filter_value_cmp(
+    map: &FilterSortMap,
+    a: &Value,
+    b: &Value,
+    case_sensitive: bool,
+) -> std::cmp::Ordering {
+    fn key(map: &FilterSortMap, v: &Value, case_sensitive: bool) -> Vec<u16> {
+        let mut out = Vec::new();
+        let mut plain = String::new();
+        let flush = |plain: &mut String, out: &mut Vec<u16>| {
+            if case_sensitive {
+                out.extend(plain.encode_utf16());
+            } else {
+                out.extend(plain.to_lowercase().encode_utf16());
+            }
+            plain.clear();
+        };
+        for c in char::decode_utf16(crate::utf16::value_units(v)) {
+            match c {
+                Ok(c) => {
+                    if let Some(u) = map.get(&c) {
+                        flush(&mut plain, &mut out);
+                        out.push(*u);
+                    } else {
+                        plain.push(c);
+                    }
+                }
+                Err(e) => {
+                    flush(&mut plain, &mut out);
+                    out.push(e.unpaired_surrogate());
+                }
+            }
+        }
+        flush(&mut plain, &mut out);
+        out
+    }
+    key(map, a, case_sensitive).cmp(&key(map, b, case_sensitive))
+}
+
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
     use crate::ast::CompareOp;
+    if crate::utf16::is_string(a) && crate::utf16::is_string(b) && !(a.is_string() && b.is_string()) {
+        if let Some(map) = active_filter_sort_map() {
+            return mapped_filter_value_cmp(&map, a, b, case_sensitive);
+        }
+    }
     if let (Some(map), Value::String(x), Value::String(y)) = (active_filter_sort_map(), a, b) {
         return if case_sensitive {
             mapped_filter_cmp(&map, x, y)
@@ -1417,6 +1467,10 @@ fn filter_dump(input: &Value, args: &[Value]) -> Value {
 
 /// Serialize like `JSON.stringify`, keeping SafeString key order (`val`, `length`).
 fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
+    crate::stack_guard::grow(|| dump_write_deep(v, indent, depth, out))
+}
+
+fn dump_write_deep(v: &Value, indent: &str, depth: usize, out: &mut String) {
     let newline_indent = |out: &mut String, depth: usize| {
         if !indent.is_empty() {
             out.push('\n');
@@ -1476,6 +1530,10 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
 /// NaN/Infinity become `null`; `undefined` object properties are omitted; SafeString
 /// serializes as `{ val, length }`; RegExp as `{}`.
 fn dump_normalize(v: &Value) -> Value {
+    crate::stack_guard::grow(|| dump_normalize_deep(v))
+}
+
+fn dump_normalize_deep(v: &Value) -> Value {
     if let Some((text, safe)) = crate::utf16::payload(v) {
         if safe {
             let mut m = serde_json::Map::new();

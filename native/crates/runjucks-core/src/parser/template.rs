@@ -504,7 +504,9 @@ fn find_keyword_outside_quotes(rest: &str, needle: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if rest[i..].starts_with(needle) {
+        // `i` advances byte-wise and may sit inside a multi-byte character (e.g. U+FEFF);
+        // such a position can never start the ASCII `needle`.
+        if rest.as_bytes()[i..].starts_with(needle.as_bytes()) {
             return Some(i);
         }
         i += 1;
@@ -1257,6 +1259,10 @@ fn parse_if_async_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
 }
 
 fn parse_node(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Node> {
+    crate::stack_guard::grow(|| parse_node_inner(tokens, i, ctx))
+}
+
+fn parse_node_inner(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result<Node> {
     match &tokens[*i] {
         Token::Text(s) => {
             *i += 1;

@@ -374,6 +374,16 @@ fn apply_var_trim(body: &str, trim_open: bool, trim_close: bool) -> String {
     s.to_string()
 }
 
+/// `s` without leading JavaScript whitespace (`/^\s*/`, which includes U+FEFF and excludes U+0085).
+fn trim_js_whitespace_start(s: &str) -> &str {
+    s.trim_start_matches(is_js_whitespace)
+}
+
+/// `s` without trailing JavaScript whitespace (`/\s*$/`).
+fn trim_js_whitespace_end(s: &str) -> &str {
+    s.trim_end_matches(is_js_whitespace)
+}
+
 /// JavaScript `/\s/` character class (WhiteSpace + LineTerminator).
 fn is_js_whitespace(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | ' ')
@@ -521,9 +531,10 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             ));
         };
         let inner = &after_cs[..end_rel_after_cs];
-        if inner.ends_with('-') {
-            self.strip_leading_next_text = true;
-        }
+        // Nunjucks assigns `dropLeadingWhitespace` from the comment's own close marker, so a
+        // comment without `-#}` cancels a `-` inherited from a preceding tag/variable/comment.
+        self.strip_leading_next_text = inner.ends_with('-');
+        self.strip_only_adjacent_text = false;
         self.position += cs.len() + end_rel_after_cs + ce.len();
         Ok(())
     }
@@ -549,9 +560,9 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         let body = &after_open[..body_end];
         let expr = apply_var_trim(body, trim_open, trim_close);
         self.position += body_end + close_len;
-        if trim_close {
-            self.strip_leading_next_text = true;
-        }
+        // Nunjucks assigns `dropLeadingWhitespace` from this variable's own end marker.
+        self.strip_leading_next_text = trim_close;
+        self.strip_only_adjacent_text = false;
         Ok(Token::Expression(expr))
     }
 
@@ -578,9 +589,11 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
             Err(e) => return Err(locate_lexer_error(e, self.input, start)),
         };
         self.position += total;
-        if trim_close && !Self::is_block_set_tag(&body) {
-            self.strip_leading_next_text = true;
-        }
+        // Nunjucks clears `dropLeadingWhitespace` at every block start and sets it again only
+        // from this tag's own closing `- %}`. Block-capture `{% set x -%}` uses `skip` and never
+        // sets it.
+        self.strip_leading_next_text = trim_close && !Self::is_block_set_tag(&body);
+        self.strip_only_adjacent_text = false;
         // Nunjucks skips the newline after every block end when `trimBlocks` is on, even for `-%}`
         // (for `-%}` the later leading-whitespace strip subsumes it, except inside raw bodies).
         if self.opts.trim_blocks {
@@ -735,6 +748,32 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         Ok(Some(Token::Tag(end_name.to_string())))
     }
 
+    /// Byte offset (within `text`, an emitted text token) of a stray comment end delimiter.
+    ///
+    /// Nunjucks scans template text for `commentEnd` outside comments and throws
+    /// "unexpected end of comment". Comment bodies never become text tokens, and delimiters inside
+    /// tags/variables are consumed by those regions, so only emitted text needs this check.
+    fn stray_comment_end(&self, text: &str) -> Option<usize> {
+        let ce = self.tags.comment_end.as_str();
+        if ce.is_empty() {
+            return None;
+        }
+        let at = text.find(ce)?;
+        // Leading-strip may have removed characters before `at`; the offset is only used for
+        // diagnostics, so report it relative to the emitted text.
+        Some(at)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unexpected_comment_end_error(&self, offset: usize) -> RunjucksError {
+        locate_lexer_error(
+            RunjucksError::new("unexpected end of comment"),
+            self.input,
+            offset,
+        )
+    }
+
     /// A raw/verbatim opening '-' strip only affects text directly after the raw end tag.
     fn cancel_nonadjacent_raw_strip(&mut self) {
         if self.strip_only_adjacent_text {
@@ -758,7 +797,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
     /// Apply `trim_blocks` (strip leading `\n`) and `strip_leading_next_text` (`-%}` / `-}}`) to a text fragment.
     fn apply_leading_strip(&mut self, text: &mut String) {
         if self.strip_leading_next_text {
-            let keep_from = text.len() - text.trim_start().len();
+            let keep_from = text.len() - trim_js_whitespace_start(text).len();
             text.drain(..keep_from);
             self.strip_leading_next_text = false;
             self.strip_only_adjacent_text = false;
@@ -828,6 +867,9 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     let start = self.position;
                     let mut text = rest.to_owned();
                     self.apply_leading_strip(&mut text);
+                    if let Some(at) = self.stray_comment_end(&text) {
+                        return Err(self.unexpected_comment_end_error(start + at));
+                    }
                     self.position = self.input.len();
                     self.record_start(start);
                     return Ok(Some(Token::Text(text)));
@@ -867,6 +909,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                     return Ok(Some(t));
                 }
                 Some((idx, kind)) => {
+                    let start = self.position;
                     let mut text = rest[..idx].to_owned();
                     let opener_pos = self.position + idx;
                     self.apply_lstrip_trailing(&mut text, kind, opener_pos);
@@ -878,10 +921,13 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                             | OpenKind::Comment { trim_open: true }
                     );
                     if trim_open {
-                        let keep = text.trim_end().len();
+                        let keep = trim_js_whitespace_end(&text).len();
                         text.truncate(keep);
                     }
-                    let start = self.position;
+                    // A stray comment end delimiter in template text is an error in Nunjucks.
+                    if let Some(at) = self.stray_comment_end(&text) {
+                        return Err(self.unexpected_comment_end_error(start + at));
+                    }
                     self.position += idx;
                     if text.is_empty() {
                         continue;
