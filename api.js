@@ -367,11 +367,19 @@ function normalizeWorkerContext(value, bridge) {
       }
     }
 
+    const inheritedKeys = []
+    if (!Array.isArray(v) && (safe || boxedType || v instanceof Date || v instanceof RegExp)) {
+      for (const key in v) {
+        if (key !== 'toJSON' && !Object.prototype.hasOwnProperty.call(v, key)) inheritedKeys.push(key)
+      }
+      if (inheritedKeys.length) meta = meta || {}
+    }
+
     // Structured clone drops custom properties attached to Date and RegExp objects.
-    if (v instanceof RegExp && Object.keys(v).length > 0) {
+    if (v instanceof RegExp && (Object.keys(v).length > 0 || inheritedKeys.length > 0)) {
       out = {}
       meta = Object.assign(meta || {}, { regexp: new RegExp(v.source, v.flags) })
-    } else if (v instanceof Date && Object.keys(v).some((key) => key !== 'toJSON' || !meta)) {
+    } else if (v instanceof Date && (inheritedKeys.length > 0 || Object.keys(v).some((key) => key !== 'toJSON' || !meta))) {
       out = {}
       meta = Object.assign(meta || {}, { date: new Date(v.getTime()) })
     }
@@ -418,6 +426,19 @@ function normalizeWorkerContext(value, bridge) {
         if (typeof child === 'function') continue
         defineWorkerProperty(out, key, copy(child))
       }
+    }
+    if (inheritedKeys.length) {
+      const inherited = {}
+      for (const key of inheritedKeys) {
+        if (defer && isWorkerAccessor(v, key)) {
+          defineWorkerProperty(inherited, key, deferred(key))
+          continue
+        }
+        const child = v[key]
+        if (typeof child === 'function') continue
+        defineWorkerProperty(inherited, key, copy(child))
+      }
+      encoded[WORKER_ENCODED].inherited = inherited
     }
     stack.delete(v)
     return encoded

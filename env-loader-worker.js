@@ -118,20 +118,21 @@ function encodeArgs(args) {
     seen.delete(v)
     return found
   }
-  function pack(v, ancestors) {
+  function pack(v, ancestors, key = '', skipHook = false) {
     if (typeof v === 'symbol') return { t: 'symbol', description: v.description }
     if (v === null || typeof v !== 'object') return { t: 'primitive', v }
     if (ancestors.has(v)) throw new TypeError('Converting circular structure to JSON')
     ancestors.add(v)
     const kind = special(v)
     let node
-    if (!kind && typeof v.toJSON === 'function') {
+    if (!kind && !skipHook && typeof v.toJSON === 'function') {
       ancestors.delete(v)
-      const replaced = v.toJSON('')
-      return pack(replaced, ancestors)
+      const replaced = v.toJSON(key)
+      // JSON serialization does not invoke toJSON again on the replacement.
+      return pack(replaced, ancestors, key, true)
     }
     if (Array.isArray(v)) {
-      node = { t: 'array', items: v.map((item) => pack(item, ancestors)) }
+      node = { t: 'array', items: v.map((item, i) => pack(item, ancestors, String(i))) }
     } else {
       node = { t: kind || 'object', props: [] }
       if (kind === 'safe') node.v = v.val
@@ -148,7 +149,7 @@ function encodeArgs(args) {
         if (kind === 'string' && /^(0|[1-9][0-9]*)$/.test(k) && Number(k) < v.length) continue
         const child = v[k]
         if (child === undefined || typeof child === 'function') continue
-        node.props.push([k, pack(child, ancestors)])
+        node.props.push([k, pack(child, ancestors, k)])
       }
     }
     ancestors.delete(v)
@@ -265,6 +266,11 @@ function reviveWorkerSafeStrings(value, seen) {
           enumerable: info.enumerableHook,
           value: revive(info.disabledValue),
         })
+      }
+      if (info.inherited) {
+        const parent = Object.create(Object.getPrototypeOf(target))
+        copyProperties(info.inherited, parent)
+        Object.setPrototypeOf(target, parent)
       }
       if (info.keyOrder && !(target instanceof String)) {
         const saved = info.keyOrder.filter((key) => workerOwns(target, key)).map((key) => [key, Object.getOwnPropertyDescriptor(target, key)])

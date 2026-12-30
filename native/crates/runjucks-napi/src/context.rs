@@ -986,8 +986,7 @@ impl Converter {
         };
         let env = self.env;
         let is_safe = m.contains_key(runjucks_core::value::RJ_SAFE);
-        let is_date = m.contains_key(RJ_DATE);
-        let mut inherited: Vec<Value> = Vec::new();
+            let mut inherited: Vec<Value> = Vec::new();
         let boxed_string = matches!(m.get(RJ_BOXED), Some(Value::String(_)));
         let mut names = ptr::null_mut();
         if unsafe { sys::napi_get_property_names(env, obj, &mut names) } != sys::Status::napi_ok {
@@ -1010,7 +1009,7 @@ impl Converter {
                 unsafe { coerce_to_string(env, k) }.unwrap_or_default()
             };
             // Skip before reading, so e.g. a SafeString `val` getter is not invoked again.
-            if m.contains_key(&key) {
+            if m.contains_key(runjucks_core::value::escape_user_key(&key).as_ref()) {
                 continue;
             }
             // `val` is the payload marker itself. A SafeString's own `length` is kept as
@@ -1042,7 +1041,7 @@ impl Converter {
                 }
                 unsafe { self.convert(val, false) }?
             };
-            if is_date {
+            {
                 let mut own = true;
                 if unsafe { sys::napi_has_own_property(env, obj, k, &mut own) } != sys::Status::napi_ok {
                     unsafe { clear_exception(env) };

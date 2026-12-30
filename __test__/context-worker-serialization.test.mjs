@@ -209,3 +209,65 @@ test('groupby preserves group names with the internal marker prefix', async () =
     ["{% for k, v in xs | groupby('kind') %}{{ k }}:{{ v | length }};{% endfor %}", make],
   ])
 })
+
+test('worker callbacks pack self-returning serialization hooks without recursion', async () => {
+  const template = '{{ x | packedForTest }}'
+  const make = () => ({ x: { d: new Date(0), nested: { a: 1 }, toJSON() { return this } } })
+  const setup = (lib, worker = false) => {
+    const env = new lib.Environment(worker ? {
+      async: true,
+      getSource(name, cb) { setTimeout(() => cb(null, { src: template, path: name }), 1) },
+    } : null, { autoescape: false })
+    env.addFilter('packedForTest', (v) => v.d instanceof Date ? 'ok' : 'missing date')
+    return env
+  }
+  const expected = setup(nunjucks).renderString(template, make())
+  const direct = setup(rj)
+  assert.equal(direct.renderString(template, make()), expected)
+  assert.equal(await direct.renderStringAsync(template, make()), expected)
+  const worker = setup(rj, true)
+  assert.equal(await callback((cb) => worker.render('main', make(), cb)), expected)
+
+  const replacementEnv = setup(rj, true)
+  const ctx = {
+    x: {
+      toJSON() { return { d: new Date(0), child: { toJSON(key) { return key } } } },
+    },
+  }
+  replacementEnv.addFilter('packedForTest', (v) => v.child)
+  assert.equal(await callback((cb) => replacementEnv.render('main', ctx, cb)), 'child')
+})
+
+test('dump omits inherited properties of exotic objects', async () => {
+  const inherit = (target) => Object.setPrototypeOf(target,
+    Object.assign(Object.create(Object.getPrototypeOf(target)), {
+      inherited: 7,
+      hiddenHook: { toJSON() { throw new Error('inherited hook must not run') } },
+    }))
+  for (const [name, create] of [
+    ['regexp', () => /a/],
+    ['date', () => new Date(0)],
+  ]) {
+    await compare([
+      ['{{ x.inherited }}|{{ x | dump }}', () => ({ x: Object.assign(inherit(create()), { own: 1 }) })],
+      ['{% for k, v in x %}{{ x[k] is defined }};{% endfor %}{{ x | length }}', () => ({ x: inherit(create()) })],
+    ]).catch((e) => { throw new Error(name + ': ' + e.message, { cause: e }) })
+  }
+  const safeTemplate = '{{ x.inherited }}|{{ x | dump }}'
+  const makeSafe = (lib) => {
+    const s = new lib.runtime.SafeString('safe')
+    s.own = 1
+    return { x: inherit(s) }
+  }
+  const expected = new nunjucks.Environment(null, { autoescape: false }).renderString(safeTemplate, makeSafe(nunjucks))
+  const env = new rj.Environment(null, { autoescape: false })
+  assert.equal(env.renderString(safeTemplate, makeSafe(rj)), expected)
+  assert.equal(await env.renderStringAsync(safeTemplate, makeSafe(rj)), expected)
+})
+
+test('RegExp attribute lookup reads public prefixed properties', async () => {
+  const make = () => ({ x: Object.assign(/a/g, { __runjucks_user: 42, '__runjucks_regexp': 'custom', normal: 3 }) })
+  await compare([
+    ["{{ x.__runjucks_user }}|{{ x['__runjucks_user'] }}|{{ x.normal }}|{{ x.source }}|{{ x.flags }}|{{ x | dump }}", make],
+  ])
+})
