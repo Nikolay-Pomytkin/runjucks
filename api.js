@@ -123,7 +123,59 @@ if (Environment && Environment.prototype && typeof Environment.prototype.express
   })
 }
 
+
+// Nunjucks-compatible `runtime.SafeString` / `runtime.markSafe` (drop-in for
+// `nunjucks.runtime`). Instances passed in a render context, or returned from JS
+// filters/globals, are not autoescaped. Detection in the native layer relies on
+// `SafeString.prototype` inheriting from `String.prototype` with an own string `val`.
+function SafeString(val) {
+  if (typeof val !== 'string') {
+    return val
+  }
+  this.val = val
+  this.length = val.length
+}
+SafeString.prototype = Object.create(String.prototype, {
+  length: {
+    writable: true,
+    configurable: true,
+    value: 0,
+  },
+})
+SafeString.prototype.valueOf = function valueOf() {
+  return this.val
+}
+SafeString.prototype.toString = function toString() {
+  return this.val
+}
+
+function copySafeness(dest, target) {
+  if (dest instanceof SafeString) {
+    return new SafeString(target)
+  }
+  return target.toString()
+}
+
+function markSafe(val) {
+  const type = typeof val
+  if (type === 'string') {
+    return new SafeString(val)
+  } else if (type !== 'function') {
+    return val
+  }
+  return function wrapSafe() {
+    const ret = val.apply(this, arguments)
+    if (typeof ret === 'string') {
+      return new SafeString(ret)
+    }
+    return ret
+  }
+}
+
+const runtime = { SafeString, markSafe, copySafeness }
+
 module.exports = api
+api.runtime = runtime
 // Explicit assignments keep named ESM imports (`import { Environment } from '@zneep/runjucks'`) working.
 module.exports.Environment = api.Environment
 module.exports.JsEnvironment = api.JsEnvironment
@@ -136,3 +188,4 @@ module.exports.renderString = api.renderString
 module.exports.renderStringFromJson = api.renderStringFromJson
 module.exports.renderStringFromJsonBuffer = api.renderStringFromJsonBuffer
 module.exports.reset = api.reset
+module.exports.runtime = runtime

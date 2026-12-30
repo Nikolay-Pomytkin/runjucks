@@ -493,8 +493,12 @@ async fn eval_to_value_inner(
                         }
                         match cur.as_ref() {
                             Value::Object(o) => {
-                                cur =
-                                    Cow::Owned(o.get(*a).cloned().unwrap_or_else(undefined_value));
+                                cur = Cow::Owned(
+                                    o.get(*a)
+                                        .cloned()
+                                        .or_else(|| crate::value::safe_string_attr(cur.as_ref(), a))
+                                        .unwrap_or_else(undefined_value),
+                                );
                             }
                             _ => return Ok(undefined_value()),
                         }
@@ -507,7 +511,11 @@ async fn eval_to_value_inner(
                 return Ok(undefined_value());
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => Ok(o
+                    .get(attr)
+                    .cloned()
+                    .or_else(|| crate::value::safe_string_attr(&b, attr))
+                    .unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
         }
@@ -559,8 +567,12 @@ async fn eval_to_value_inner(
                             }
                         }
                         Expr::Literal(Value::String(k)) => match base_val.as_ref() {
-                            Value::Object(o) => {
-                                return Ok(o.get(k).cloned().unwrap_or_else(undefined_value));
+                            Value::Object(ref o) => {
+                                return Ok(o
+                                    .get(k)
+                                    .cloned()
+                                    .or_else(|| crate::value::safe_string_attr(base_val.as_ref(), k))
+                                    .unwrap_or_else(undefined_value));
                             }
                             _ => return Ok(undefined_value()),
                         },
@@ -580,9 +592,11 @@ async fn eval_to_value_inner(
                             .unwrap_or(0) as usize;
                         Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
                     }
-                    (Value::Object(o), Value::String(k)) => {
-                        Ok(o.get(k).cloned().unwrap_or_else(undefined_value))
-                    }
+                    (Value::Object(o), Value::String(k)) => Ok(o
+                        .get(k)
+                        .cloned()
+                        .or_else(|| crate::value::safe_string_attr(&b, k))
+                        .unwrap_or_else(undefined_value)),
                     _ => Ok(undefined_value()),
                 }
             }

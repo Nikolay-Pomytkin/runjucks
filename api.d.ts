@@ -26,3 +26,25 @@ declare module './index' {
     express(app: unknown): Environment
   }
 }
+
+/**
+ * Nunjucks-compatible safe string: output is not autoescaped. Instances of
+ * `nunjucks.runtime.SafeString` are recognized the same way in render contexts and
+ * filter/global return values.
+ */
+export declare class SafeString {
+  constructor(val: string)
+  val: string
+  length: number
+  valueOf(): string
+  toString(): string
+}
+
+/** Nunjucks `runtime` subset. */
+export declare const runtime: {
+  SafeString: typeof SafeString
+  /** Wraps strings in a `SafeString`; returns non-strings (except functions) unchanged; wraps function results. */
+  markSafe<T>(val: T): T extends string ? SafeString : T
+  copySafeness(dest: unknown, target: { toString(): string }): string | SafeString
+}
+

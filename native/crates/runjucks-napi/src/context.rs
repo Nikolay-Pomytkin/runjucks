@@ -1,0 +1,527 @@
+//! JS render-context → [`serde_json::Value`] conversion with Nunjucks-style handling of
+//! values that JSON cannot represent: `SafeString`, `undefined`, `NaN` / `±Infinity`,
+//! `Date`, `RegExp`, boxed primitives, and functions.
+
+use napi::bindgen_prelude::FromNapiValue;
+use napi::{sys, Error, Result, Status};
+use runjucks_core::value::{mark_safe, nonfinite_value, undefined_value, RJ_REGEXP};
+use serde_json::{Map, Value};
+use std::ptr;
+
+/// Internal marker for a JS `Date` passed in the render context.
+/// Shape: `{ "__runjucks_date": <Date.prototype.toString()>, "iso": <toISOString() | null> }`.
+pub const RJ_DATE: &str = "__runjucks_date";
+
+/// Render context argument. Accepts any JS value and converts it like Nunjucks would see it.
+pub struct JsContext(pub Value);
+
+impl FromNapiValue for JsContext {
+    unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
+        let mut c = Converter {
+            env,
+            stack: Vec::new(),
+            string_proto: ptr::null_mut(),
+            regexp_proto: ptr::null_mut(),
+            date_proto: ptr::null_mut(),
+            object_proto: ptr::null_mut(),
+            number_proto: ptr::null_mut(),
+            boolean_proto: ptr::null_mut(),
+        };
+        let v = unsafe { c.convert(napi_val, true) }?;
+        Ok(JsContext(v))
+    }
+}
+
+const MAX_DEPTH: usize = 512;
+
+struct Converter {
+    env: sys::napi_env,
+    /// Ancestors on the current path (cycle detection).
+    stack: Vec<sys::napi_value>,
+    string_proto: sys::napi_value,
+    regexp_proto: sys::napi_value,
+    date_proto: sys::napi_value,
+    object_proto: sys::napi_value,
+    number_proto: sys::napi_value,
+    boolean_proto: sys::napi_value,
+}
+
+fn err(msg: impl Into<String>) -> Error {
+    Error::new(Status::InvalidArg, msg.into())
+}
+
+unsafe fn typeof_(env: sys::napi_env, v: sys::napi_value) -> Result<i32> {
+    let mut t = 0i32;
+    if unsafe { sys::napi_typeof(env, v, &mut t) } != sys::Status::napi_ok {
+        return Err(err("Failed to get JS value type"));
+    }
+    Ok(t)
+}
+
+unsafe fn named(env: sys::napi_env, obj: sys::napi_value, name: &str) -> Option<sys::napi_value> {
+    let mut out = ptr::null_mut();
+    let key: &std::ffi::CStr = match name {
+        "val" => c"val",
+        "prototype" => c"prototype",
+        "String" => c"String",
+        "RegExp" => c"RegExp",
+        "Date" => c"Date",
+        "Number" => c"Number",
+        "Boolean" => c"Boolean",
+        "Object" => c"Object",
+        "source" => c"source",
+        "flags" => c"flags",
+        "toString" => c"toString",
+        "toISOString" => c"toISOString",
+        "valueOf" => c"valueOf",
+        _ => return None,
+    };
+    if unsafe { sys::napi_get_named_property(env, obj, key.as_ptr(), &mut out) }
+        != sys::Status::napi_ok
+    {
+        return None;
+    }
+    Some(out)
+}
+
+unsafe fn global_proto(env: sys::napi_env, ctor: &str) -> sys::napi_value {
+    let mut global = ptr::null_mut();
+    if unsafe { sys::napi_get_global(env, &mut global) } != sys::Status::napi_ok {
+        return ptr::null_mut();
+    }
+    unsafe { named(env, global, ctor) }
+        .and_then(|c| unsafe { named(env, c, "prototype") })
+        .unwrap_or(ptr::null_mut())
+}
+
+unsafe fn proto_of(env: sys::napi_env, obj: sys::napi_value) -> sys::napi_value {
+    let mut p = ptr::null_mut();
+    if unsafe { sys::napi_get_prototype(env, obj, &mut p) } != sys::Status::napi_ok {
+        return ptr::null_mut();
+    }
+    p
+}
+
+unsafe fn strict_eq(env: sys::napi_env, a: sys::napi_value, b: sys::napi_value) -> bool {
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let mut eq = false;
+    unsafe { sys::napi_strict_equals(env, a, b, &mut eq) == sys::Status::napi_ok && eq }
+}
+
+unsafe fn clear_exception(env: sys::napi_env) {
+    let mut ignored = ptr::null_mut();
+    unsafe { sys::napi_get_and_clear_last_exception(env, &mut ignored) };
+}
+
+unsafe fn read_js_string(env: sys::napi_env, v: sys::napi_value) -> Result<String> {
+    let mut len = 0usize;
+    if unsafe { sys::napi_get_value_string_utf8(env, v, ptr::null_mut(), 0, &mut len) }
+        != sys::Status::napi_ok
+    {
+        return Err(err("Failed to read JS string length"));
+    }
+    let mut buf = vec![0u8; len + 1];
+    let mut written = 0usize;
+    if unsafe {
+        sys::napi_get_value_string_utf8(env, v, buf.as_mut_ptr().cast(), len + 1, &mut written)
+    } != sys::Status::napi_ok
+    {
+        return Err(err("Failed to read JS string"));
+    }
+    buf.truncate(written);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+unsafe fn coerce_to_string(env: sys::napi_env, v: sys::napi_value) -> Option<String> {
+    let mut s = ptr::null_mut();
+    if unsafe { sys::napi_coerce_to_string(env, v, &mut s) } == sys::Status::napi_ok {
+        unsafe { read_js_string(env, s) }.ok()
+    } else {
+        unsafe { clear_exception(env) };
+        None
+    }
+}
+
+/// Calls `obj[method]()` and returns the string result (`None` if it throws or is not a function).
+unsafe fn call_string_method(
+    env: sys::napi_env,
+    obj: sys::napi_value,
+    method: &str,
+) -> Option<String> {
+    let f = unsafe { named(env, obj, method) }?;
+    if unsafe { typeof_(env, f) }.ok()? != 7 {
+        return None;
+    }
+    let mut ret = ptr::null_mut();
+    let status = unsafe { sys::napi_call_function(env, obj, f, 0, ptr::null(), &mut ret) };
+    if status != sys::Status::napi_ok {
+        // e.g. RangeError from `toISOString` on an Invalid Date.
+        unsafe { clear_exception(env) };
+        return None;
+    }
+    if unsafe { typeof_(env, ret) }.ok()? != 4 {
+        return None;
+    }
+    unsafe { read_js_string(env, ret) }.ok()
+}
+
+/// Calls `obj.valueOf()` and returns the raw result.
+unsafe fn call_value_of(env: sys::napi_env, obj: sys::napi_value) -> Option<sys::napi_value> {
+    let f = unsafe { named(env, obj, "valueOf") }?;
+    if unsafe { typeof_(env, f) }.ok()? != 7 {
+        return None;
+    }
+    let mut ret = ptr::null_mut();
+    if unsafe { sys::napi_call_function(env, obj, f, 0, ptr::null(), &mut ret) }
+        != sys::Status::napi_ok
+    {
+        unsafe { clear_exception(env) };
+        return None;
+    }
+    Some(ret)
+}
+
+/// JS `String(sym)` for a symbol (`Symbol(description)`), via the global `String` function.
+unsafe fn symbol_to_string(env: sys::napi_env, v: sys::napi_value) -> Option<String> {
+    let mut global = ptr::null_mut();
+    if unsafe { sys::napi_get_global(env, &mut global) } != sys::Status::napi_ok {
+        return None;
+    }
+    let f = unsafe { named(env, global, "String") }?;
+    if unsafe { typeof_(env, f) }.ok()? != 7 {
+        return None;
+    }
+    let mut undef = ptr::null_mut();
+    unsafe { sys::napi_get_undefined(env, &mut undef) };
+    let mut ret = ptr::null_mut();
+    if unsafe { sys::napi_call_function(env, undef, f, 1, &v, &mut ret) } != sys::Status::napi_ok {
+        unsafe { clear_exception(env) };
+        return None;
+    }
+    if unsafe { typeof_(env, ret) }.ok()? != 4 {
+        return None;
+    }
+    unsafe { read_js_string(env, ret) }.ok()
+}
+
+fn number_value(n: f64) -> Value {
+    if let Some(v) = nonfinite_value(n) {
+        return v;
+    }
+    // Same integer normalization as napi-rs' serde_json conversion.
+    if n.trunc() == n {
+        if (0.0..=u32::MAX as f64).contains(&n) {
+            return Value::Number((n as u32).into());
+        } else if n < 0.0 && n >= i32::MIN as f64 {
+            return Value::Number((n as i32).into());
+        }
+    }
+    serde_json::Number::from_f64(n)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+impl Converter {
+    fn string_proto(&mut self) -> sys::napi_value {
+        if self.string_proto.is_null() {
+            self.string_proto = unsafe { global_proto(self.env, "String") };
+        }
+        self.string_proto
+    }
+
+    fn regexp_proto(&mut self) -> sys::napi_value {
+        if self.regexp_proto.is_null() {
+            self.regexp_proto = unsafe { global_proto(self.env, "RegExp") };
+        }
+        self.regexp_proto
+    }
+
+    fn date_proto(&mut self) -> sys::napi_value {
+        if self.date_proto.is_null() {
+            self.date_proto = unsafe { global_proto(self.env, "Date") };
+        }
+        self.date_proto
+    }
+
+    fn object_proto(&mut self) -> sys::napi_value {
+        if self.object_proto.is_null() {
+            self.object_proto = unsafe { global_proto(self.env, "Object") };
+        }
+        self.object_proto
+    }
+
+    fn number_proto(&mut self) -> sys::napi_value {
+        if self.number_proto.is_null() {
+            self.number_proto = unsafe { global_proto(self.env, "Number") };
+        }
+        self.number_proto
+    }
+
+    fn boolean_proto(&mut self) -> sys::napi_value {
+        if self.boolean_proto.is_null() {
+            self.boolean_proto = unsafe { global_proto(self.env, "Boolean") };
+        }
+        self.boolean_proto
+    }
+
+    /// Walks the prototype chain (bounded) looking for `target`.
+    unsafe fn proto_chain_has(&self, obj: sys::napi_value, target: sys::napi_value) -> bool {
+        let env = self.env;
+        let mut p = unsafe { proto_of(env, obj) };
+        for _ in 0..4 {
+            if p.is_null() || unsafe { typeof_(env, p) }.ok() != Some(6) {
+                return false;
+            }
+            if unsafe { strict_eq(env, p, target) } {
+                return true;
+            }
+            p = unsafe { proto_of(env, p) };
+        }
+        false
+    }
+
+    /// Nunjucks `SafeString`: own string `val`, and a prototype chain reaching `String.prototype`
+    /// (Nunjucks sets `SafeString.prototype = Object.create(String.prototype)`). Plain objects
+    /// with a `val` key do not match.
+    unsafe fn is_safe_string(&mut self, obj: sys::napi_value) -> bool {
+        let env = self.env;
+        let mut key = ptr::null_mut();
+        if unsafe { sys::napi_create_string_utf8(env, c"val".as_ptr(), 3, &mut key) }
+            != sys::Status::napi_ok
+        {
+            return false;
+        }
+        let mut has_val = false;
+        if unsafe { sys::napi_has_own_property(env, obj, key, &mut has_val) }
+            != sys::Status::napi_ok
+            || !has_val
+        {
+            return false;
+        }
+        let Some(val) = (unsafe { named(env, obj, "val") }) else {
+            return false;
+        };
+        if unsafe { typeof_(env, val) }.ok() != Some(4) {
+            return false;
+        }
+        let sp = self.string_proto();
+        unsafe { self.proto_chain_has(obj, sp) }
+    }
+
+    fn enter(&mut self, obj: sys::napi_value) -> Result<()> {
+        if self.stack.len() >= MAX_DEPTH {
+            return Err(err(
+                "Render context is nested too deeply (limit 512 levels)",
+            ));
+        }
+        if self
+            .stack
+            .iter()
+            .any(|&a| unsafe { strict_eq(self.env, a, obj) })
+        {
+            return Err(err(
+                "Render context contains a circular reference, which cannot be converted",
+            ));
+        }
+        self.stack.push(obj);
+        Ok(())
+    }
+
+    /// Convert a JS value. At the root, `undefined` / `null` mean "no context" (`{}`) like Nunjucks.
+    unsafe fn convert(&mut self, v: sys::napi_value, root: bool) -> Result<Value> {
+        let env = self.env;
+        let t = unsafe { typeof_(env, v) }?;
+        match t {
+            0 | 1 if root => Ok(Value::Object(Map::new())),
+            0 => Ok(undefined_value()),
+            1 => Ok(Value::Null),
+            2 => {
+                let mut b = false;
+                unsafe { sys::napi_get_value_bool(env, v, &mut b) };
+                Ok(Value::Bool(b))
+            }
+            3 => {
+                let mut n = 0f64;
+                unsafe { sys::napi_get_value_double(env, v, &mut n) };
+                Ok(number_value(n))
+            }
+            4 => Ok(Value::String(unsafe { read_js_string(env, v) }?)),
+            5 => {
+                // Symbol: `ToString` throws, but JS `String(sym)` yields `Symbol(desc)`.
+                Ok(unsafe { symbol_to_string(env, v) }
+                    .map(Value::String)
+                    .unwrap_or_else(undefined_value))
+            }
+            9 => {
+                // BigInt: stringify like JS `String(x)`.
+                Ok(unsafe { coerce_to_string(env, v) }
+                    .map(Value::String)
+                    .unwrap_or_else(undefined_value))
+            }
+            7 => {
+                // Functions in context are not callable (JSON-shaped context); expose `undefined`
+                // instead of failing the whole render.
+                Ok(undefined_value())
+            }
+            6 => unsafe { self.convert_object(v) },
+            _ => Ok(undefined_value()),
+        }
+    }
+
+    unsafe fn convert_object(&mut self, obj: sys::napi_value) -> Result<Value> {
+        let env = self.env;
+        let mut is_arr = false;
+        unsafe { sys::napi_is_array(env, obj, &mut is_arr) };
+        if is_arr {
+            self.enter(obj)?;
+            let mut len = 0u32;
+            unsafe { sys::napi_get_array_length(env, obj, &mut len) };
+            let mut out = Vec::with_capacity(len as usize);
+            let mut failure = None;
+            for i in 0..len {
+                let mut el = ptr::null_mut();
+                if unsafe { sys::napi_get_element(env, obj, i, &mut el) } != sys::Status::napi_ok {
+                    failure = Some(err("Failed to read JS array element"));
+                    break;
+                }
+                match unsafe { self.convert(el, false) } {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            self.stack.pop();
+            return match failure {
+                Some(e) => Err(e),
+                None => Ok(Value::Array(out)),
+            };
+        }
+
+        let proto = unsafe { proto_of(env, obj) };
+        let plain_proto = proto.is_null()
+            || unsafe { typeof_(env, proto) }.ok() != Some(6)
+            || unsafe { strict_eq(env, proto, self.object_proto()) };
+        if !plain_proto {
+            if let Some(v) = unsafe { self.convert_exotic(obj) }? {
+                return Ok(v);
+            }
+        }
+
+        self.enter(obj)?;
+        let result = unsafe { self.convert_plain_object(obj) };
+        self.stack.pop();
+        result
+    }
+
+    /// Handles SafeString, Date, RegExp, and boxed primitives. Returns Ok(None) for ordinary objects.
+    unsafe fn convert_exotic(&mut self, obj: sys::napi_value) -> Result<Option<Value>> {
+        let env = self.env;
+        // SafeString (Nunjucks `runtime.SafeString` or runjucks `runtime.SafeString`).
+        if unsafe { self.is_safe_string(obj) } {
+            let val = unsafe { named(env, obj, "val") }.unwrap();
+            return Ok(Some(mark_safe(unsafe { read_js_string(env, val) }?)));
+        }
+
+        let dp = self.date_proto();
+        if unsafe { self.proto_chain_has(obj, dp) } {
+            let display = unsafe { call_string_method(env, obj, "toString") }.unwrap_or_default();
+            let iso = unsafe { call_string_method(env, obj, "toISOString") };
+            let mut m = Map::new();
+            m.insert(RJ_DATE.to_string(), Value::String(display));
+            m.insert(
+                "iso".to_string(),
+                iso.map(Value::String).unwrap_or(Value::Null),
+            );
+            return Ok(Some(Value::Object(m)));
+        }
+
+        let rp = self.regexp_proto();
+        if unsafe { self.proto_chain_has(obj, rp) } {
+            let read = |name: &str| {
+                unsafe { named(env, obj, name) }
+                    .filter(|s| unsafe { typeof_(env, *s) }.ok() == Some(4))
+                    .and_then(|s| unsafe { read_js_string(env, s) }.ok())
+                    .unwrap_or_default()
+            };
+            let source = read("source");
+            let flags = read("flags");
+            let mut m = Map::new();
+            m.insert(RJ_REGEXP.to_string(), Value::Bool(true));
+            m.insert("pattern".to_string(), Value::String(source));
+            m.insert("flags".to_string(), Value::String(flags));
+            return Ok(Some(Value::Object(m)));
+        }
+
+        // Boxed primitives (`new String`, `new Number`, `new Boolean`).
+        let proto = unsafe { proto_of(env, obj) };
+        if !proto.is_null() && unsafe { typeof_(env, proto) }.ok() == Some(6) {
+            let sp = self.string_proto();
+            if unsafe { strict_eq(env, proto, sp) } {
+                if let Some(s) = unsafe { call_string_method(env, obj, "toString") } {
+                    return Ok(Some(Value::String(s)));
+                }
+            }
+            let np = self.number_proto();
+            if unsafe { strict_eq(env, proto, np) } {
+                if let Some(ret) = unsafe { call_value_of(env, obj) } {
+                    if unsafe { typeof_(env, ret) }.ok() == Some(3) {
+                        let mut n = 0f64;
+                        unsafe { sys::napi_get_value_double(env, ret, &mut n) };
+                        return Ok(Some(number_value(n)));
+                    }
+                }
+            }
+            let bp = self.boolean_proto();
+            if unsafe { strict_eq(env, proto, bp) } {
+                if let Some(ret) = unsafe { call_value_of(env, obj) } {
+                    if unsafe { typeof_(env, ret) }.ok() == Some(2) {
+                        let mut b = false;
+                        unsafe { sys::napi_get_value_bool(env, ret, &mut b) };
+                        return Ok(Some(Value::Bool(b)));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+
+    unsafe fn convert_plain_object(&mut self, obj: sys::napi_value) -> Result<Value> {
+        let env = self.env;
+        let mut names = ptr::null_mut();
+        if unsafe { sys::napi_get_property_names(env, obj, &mut names) } != sys::Status::napi_ok {
+            return Err(err("Failed to get property names of given object"));
+        }
+        let mut len = 0u32;
+        unsafe { sys::napi_get_array_length(env, names, &mut len) };
+        let mut map = Map::new();
+        for i in 0..len {
+            let mut k = ptr::null_mut();
+            unsafe { sys::napi_get_element(env, names, i, &mut k) };
+            let mut val = ptr::null_mut();
+            if unsafe { sys::napi_get_property(env, obj, k, &mut val) } != sys::Status::napi_ok {
+                return Err(Error::from_reason("Failed to read JS object property"));
+            }
+            let vt = unsafe { typeof_(env, val) }?;
+            if vt == 0 || vt == 7 {
+                // Nunjucks: a key whose value is undefined is not "defined" when read as a
+                // top-level variable, so omit it (missing keys read as undefined). Functions in
+                // context are not callable here (JSON-shaped context) and are omitted the same way.
+                continue;
+            }
+            let converted = unsafe { self.convert(val, false) }?;
+            let key = if unsafe { typeof_(env, k) }? == 4 {
+                unsafe { read_js_string(env, k) }?
+            } else {
+                unsafe { coerce_to_string(env, k) }.unwrap_or_default()
+            };
+            map.insert(key, converted);
+        }
+        Ok(Value::Object(map))
+    }
+}

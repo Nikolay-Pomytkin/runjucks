@@ -4,6 +4,8 @@ use napi::bindgen_prelude::ToNapiValue;
 use napi::bindgen_prelude::{FromNapiValue, JsValue, Object, Uint8Array, Unknown};
 use napi::{check_pending_exception, check_status, sys, Env, Error, Result, Status, ValueType};
 use napi_derive::napi;
+mod context;
+use context::JsContext;
 use runjucks_core::ast::Node;
 use runjucks_core::value::value_to_string;
 use runjucks_core::{
@@ -637,8 +639,8 @@ fn wrap_result_as_promise(
 }
 
 #[napi]
-pub fn render_string(template: String, context: serde_json::Value) -> napi::Result<String> {
-    render_with_env(&Environment::default(), template, context)
+pub fn render_string(template: String, #[napi(ts_arg_type = "any")] context: JsContext) -> napi::Result<String> {
+    render_with_env(&Environment::default(), template, context.0)
 }
 
 fn render_with_env(
@@ -869,7 +871,7 @@ impl JsTemplate {
     }
 
     #[napi]
-    pub fn render(&self, env: Env, context: serde_json::Value) -> Result<String> {
+    pub fn render(&self, env: Env, #[napi(ts_arg_type = "any")] context: JsContext) -> Result<String> {
         let inner = self
             .env
             .lock()
@@ -892,14 +894,14 @@ impl JsTemplate {
             };
             return with_render_napi_env(env.raw(), || {
                 inner
-                    .render_parsed(ast.as_ref(), context)
+                    .render_parsed(ast.as_ref(), context.0)
                     .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
             });
         }
         if let Some(name) = &self.name {
             return with_render_napi_env(env.raw(), || {
                 inner
-                    .render_template(name, context)
+                    .render_template(name, context.0)
                     .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
             });
         }
@@ -934,13 +936,13 @@ impl JsEnvironment {
         &self,
         env: Env,
         template: String,
-        context: serde_json::Value,
+        #[napi(ts_arg_type = "any")] context: JsContext,
     ) -> Result<String> {
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        with_render_napi_env(env.raw(), || render_with_env(&inner, template, context))
+        with_render_napi_env(env.raw(), || render_with_env(&inner, template, context.0))
     }
 
     /// Same as [`render_string`], but context is a JSON string (see [`render_string_from_json`]).
@@ -1229,7 +1231,7 @@ impl JsEnvironment {
         &self,
         env: Env,
         name: String,
-        context: serde_json::Value,
+        #[napi(ts_arg_type = "any")] context: JsContext,
     ) -> Result<String> {
         let inner = self
             .inner
@@ -1237,7 +1239,7 @@ impl JsEnvironment {
             .map_err(|e| Error::from_reason(e.to_string()))?;
         with_render_napi_env(env.raw(), || {
             inner
-                .render_template(&name, context)
+                .render_template(&name, context.0)
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         })
     }
@@ -1286,14 +1288,14 @@ impl JsEnvironment {
         &self,
         env: Env,
         template: String,
-        context: serde_json::Value,
+        #[napi(ts_arg_type = "any")] context: JsContext,
     ) -> Result<Unknown<'static>> {
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         let result = with_render_napi_env(env.raw(), || {
-            block_on_render(inner.render_string_async(template, context))
+            block_on_render(inner.render_string_async(template, context.0))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
         wrap_result_as_promise(env.raw(), result)
@@ -1306,14 +1308,14 @@ impl JsEnvironment {
         &self,
         env: Env,
         name: String,
-        context: serde_json::Value,
+        #[napi(ts_arg_type = "any")] context: JsContext,
     ) -> Result<Unknown<'static>> {
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         let result = with_render_napi_env(env.raw(), || {
-            block_on_render(inner.render_template_async(&name, context))
+            block_on_render(inner.render_template_async(&name, context.0))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
         wrap_result_as_promise(env.raw(), result)
@@ -1346,14 +1348,14 @@ pub fn compile(
 
 /// Top-level `render(name, ctx)` using the environment from [`configure_default`].
 #[napi(js_name = "render")]
-pub fn render_named_template(name: String, context: serde_json::Value, env: Env) -> Result<String> {
+pub fn render_named_template(name: String, #[napi(ts_arg_type = "any")] context: JsContext, env: Env) -> Result<String> {
     let env_arc = global_env();
     let inner = env_arc
         .lock()
         .map_err(|e| Error::from_reason(e.to_string()))?;
     with_render_napi_env(env.raw(), || {
         inner
-            .render_template(&name, context)
+            .render_template(&name, context.0)
             .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
     })
 }

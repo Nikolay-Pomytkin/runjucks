@@ -1112,6 +1112,13 @@ fn dump_normalize(v: &Value) -> Value {
             if crate::value::is_regexp_value(v) {
                 return Value::Object(serde_json::Map::new());
             }
+            if crate::value::date_display(v).is_some() {
+                // JSON.stringify(date) is the ISO string, or null for an Invalid Date.
+                return match v.get("iso").and_then(|x| x.as_str()) {
+                    Some(iso) => Value::String(iso.to_string()),
+                    None => Value::Null,
+                };
+            }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
                 if is_undefined_value(val) {

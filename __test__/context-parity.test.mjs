@@ -1,0 +1,180 @@
+
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const nunjucks = require('nunjucks')
+const rj = require('../api.js')
+
+const NjSafe = nunjucks.runtime.SafeString
+const RjSafe = rj.runtime.SafeString
+
+function njEnv(autoescape = true) {
+  return new nunjucks.Environment(null, { autoescape })
+}
+function rjEnv(autoescape = true) {
+  const e = new rj.Environment()
+  e.setAutoescape(autoescape)
+  return e
+}
+
+function capture(fn) {
+  try {
+    return { ok: true, value: fn() }
+  } catch (e) {
+    return { ok: false, error: String(e && e.message) }
+  }
+}
+
+for (const autoescape of [true, false]) {
+  for (const [label, Safe] of [
+    ['nunjucks.runtime.SafeString', NjSafe],
+    ['runjucks.runtime.SafeString', RjSafe],
+    ['runjucks.runtime.markSafe', function (v) { return rj.runtime.markSafe(v) }],
+  ]) {
+    test(`context SafeString (${label}) matches nunjucks, autoescape=${autoescape}`, async () => {
+      const ctx = () => ({
+        x: new Safe('<b>hi</b>'),
+        nested: { y: new Safe(' <i>n</i> ') },
+        arr: [new Safe('<u>a</u>'), '<u>b</u>'],
+        plain: { val: '<b>plain</b>' },
+      })
+      const njCtx = () => ({
+        x: new NjSafe('<b>hi</b>'),
+        nested: { y: new NjSafe(' <i>n</i> ') },
+        arr: [new NjSafe('<u>a</u>'), '<u>b</u>'],
+        plain: { val: '<b>plain</b>' },
+      })
+      const templates = [
+        '{{ x }}',
+        '{{ nested.y }}',
+        '{{ nested.y | trim }}|{{ (nested.y | trim) is escaped }}',
+        '{{ x | capitalize }}|{{ x | upper }}',
+        '{{ arr[0] }}|{{ arr[1] }}|{{ arr }}',
+        '{% for i in arr %}{{ i }};{% endfor %}',
+        '{{ x is escaped }}|{{ x is string }}|{{ x is iterable }}|{{ x is mapping }}',
+        '{{ x == "<b>hi</b>" }}|{{ x === "<b>hi</b>" }}',
+        '{{ x | length }}|{{ x.length }}|{{ x.val }}|{{ x["val"] }}',
+        '{% set y = x %}{{ y }}|{{ y.val }}',
+        '{{ x ~ "z" }}|{{ "z" ~ x }}',
+        '{{ x | dump }}',
+        '{{ plain }}|{{ plain.val }}',
+        '{{ x | escape }}|{{ x | safe }}',
+      ]
+      const e = rjEnv(autoescape)
+      const n = njEnv(autoescape)
+      e.setTemplateMap({ 'safe.njk': '{{ x }}|{{ nested.y }}|{{ arr[0] }}' })
+      n.addGlobal('noop', () => '')
+      for (const tpl of templates) {
+        assert.equal(e.renderString(tpl, ctx()), n.renderString(tpl, njCtx()), `sync ${tpl}`)
+        assert.equal(
+          await e.renderStringAsync(tpl, ctx()),
+          n.renderString(tpl, njCtx()),
+          `async ${tpl}`,
+        )
+      }
+      assert.equal(e.renderTemplate('safe.njk', ctx()), n.renderString('{{ x }}|{{ nested.y }}|{{ arr[0] }}', njCtx()))
+      assert.equal(
+        await e.renderTemplateAsync('safe.njk', ctx()),
+        n.renderString('{{ x }}|{{ nested.y }}|{{ arr[0] }}', njCtx()),
+      )
+      assert.equal(rj.compile('{{ x }}', e).render(ctx()), n.renderString('{{ x }}', njCtx()))
+    })
+  }
+}
+
+test('runtime export mirrors nunjucks.runtime SafeString / markSafe basics', () => {
+  assert.equal(typeof rj.runtime.SafeString, 'function')
+  assert.equal(typeof rj.runtime.markSafe, 'function')
+  const s = new RjSafe('<b>')
+  assert.equal(s.val, '<b>')
+  assert.equal(s.length, 3)
+  assert.equal(String(s), '<b>')
+  assert.equal(s.valueOf(), '<b>')
+  assert.equal(rj.runtime.markSafe(5), 5)
+  assert.ok(rj.runtime.markSafe('x') instanceof RjSafe)
+  const wrapped = rj.runtime.markSafe(() => '<i>')
+  assert.ok(wrapped() instanceof RjSafe)
+})
+
+const edgeCases = [
+  ['undefined top-level', '{{ a is defined }}|{{ a is undefined }}|{{ a | default("D") }}|{{ a | default("D", true) }}|[{{ a }}]', { a: undefined }],
+  ['undefined nested', '{{ n.b is defined }}|{{ n.b is undefined }}|{{ n.b | default("D") }}|[{{ n.b }}]', { n: { b: undefined } }],
+  ['undefined in array', '{{ x[0] is defined }}|{{ x[0] | default("D") }}|[{{ x[0] }}]|{{ x | length }}|{{ x | dump }}', { x: [undefined, 1] }],
+  ['NaN', '{{ x }}|{{ x | float(7) }}|{{ x | int }}|{{ x == x }}|{{ x is number }}|{{ x + 1 }}|{{ x | abs }}|{{ x | round }}|{{ x < 1 }}|{{ x | dump }}', { x: NaN }],
+  ['Infinity', '{{ x }}|{{ x | float(7) }}|{{ x > 1 }}|{{ x | abs }}|{{ -x }}|{{ x | dump }}', { x: Infinity }],
+  ['-Infinity', '{{ x }}|{{ x | float(7) }}|{{ x < 1 }}|{{ x | abs }}', { x: -Infinity }],
+  ['nested NaN', '{{ o.n }}|{{ a[1] }}|{{ o | dump }}', { o: { n: NaN }, a: [1, Infinity] }],
+  ['Date', '{{ x }}|{{ x | dump }}|{% for k in x %}{{ k }},{% endfor %}|{{ x is mapping }}|{{ x | string }}|{{ [x] | dump }}', { x: new Date(0) }],
+  ['Invalid Date', '{{ x }}|{{ x | dump }}', { x: new Date(NaN) }],
+  ['RegExp', '{{ x }}|{{ x | dump }}|{{ x is mapping }}|{{ x.test("abbc") }}', { x: /ab+c/i }],
+  ['toJSON method', '{{ x }}|{{ x.a }}', { x: { a: 1, toJSON() { return { a: 2 } } } }],
+  ['Number object', '{{ x }}|{{ x + 1 }}', { x: new Number(5) }],
+  ['Boolean object', '{{ x }}|{{ x is defined }}', { x: new Boolean(false) }],
+  ['BigInt', '{{ x }}', { x: 10n }],
+  ['null prototype', '{{ x.a }}', { x: Object.assign(Object.create(null), { a: 1 }) }],
+  ['getter', '{{ x.a }}', { x: { get a() { return '<i>' } } }],
+  ['undefined context', '[{{ x }}]', undefined],
+  ['null context', '[{{ x }}]', null],
+]
+
+for (const autoescape of [true, false]) {
+  test(`JS context edge cases match nunjucks 3.2.4, autoescape=${autoescape}`, async () => {
+    const e = rjEnv(autoescape)
+    const n = njEnv(autoescape)
+    for (const [name, tpl, ctx] of edgeCases) {
+      const expected = capture(() => n.renderString(tpl, ctx))
+      const actual = capture(() => e.renderString(tpl, ctx))
+      assert.deepEqual(actual, expected, `${name}: ${tpl}`)
+      const actualAsync = await e.renderStringAsync(tpl, ctx).then(
+        (value) => ({ ok: true, value }),
+        (err) => ({ ok: false, error: String(err && err.message) }),
+      )
+      assert.deepEqual(actualAsync, expected, `async ${name}: ${tpl}`)
+    }
+  })
+}
+
+test('top-level render(name, ctx) accepts SafeString and NaN contexts', () => {
+  rj.reset()
+  const env = rj.configure(null, { autoescape: true })
+  env.setTemplateMap({ 'top.njk': '{{ x }}|{{ y }}' })
+  const n = njEnv(true)
+  const ctx = { x: new RjSafe('<b>'), y: NaN }
+  assert.equal(rj.render('top.njk', ctx), n.renderString('{{ x }}|{{ y }}', { x: new NjSafe('<b>'), y: NaN }))
+  rj.reset()
+})
+
+test('circular and very deep contexts fail with an error instead of crashing', () => {
+  const e = rjEnv()
+  const c = {}
+  c.self = c
+  assert.throws(() => e.renderString('x', { c }), /circular/)
+  let deep = {}
+  let cur = deep
+  for (let i = 0; i < 2000; i++) {
+    cur.n = {}
+    cur = cur.n
+  }
+  assert.throws(() => e.renderString('x', { deep }), /nested too deeply/)
+  const shared = { a: 1 }
+  assert.equal(e.renderString('{{ x.a }}{{ y.a }}', { x: shared, y: shared }), '11')
+})
+
+test('Map / Set in context keep the documented JSON-shaped behavior', () => {
+  const e = rjEnv()
+  assert.equal(e.renderString('[{{ x }}]|{{ x | dump }}', { x: new Map([['a', 1]]) }), '[[object Object]]|{}')
+  assert.equal(e.renderString('[{{ x }}]|{{ x | dump }}', { x: new Set([1, 2]) }), '[[object Object]]|{}')
+})
+
+test('symbols in context render as String(sym) instead of failing conversion', async () => {
+  // Nunjucks prints `Symbol(s)` with autoescape on, but throws
+  // "Cannot convert a Symbol value to a string" with autoescape off; runjucks prints it in both modes.
+  for (const autoescape of [true, false]) {
+    const e = rjEnv(autoescape)
+    assert.equal(e.renderString('[{{ x }}]|{{ x is defined }}|{{ x.s }}', { x: Symbol('s') }), '[Symbol(s)]|true|')
+    assert.equal(await e.renderStringAsync('[{{ x.s }}]|[{{ y }}]', { x: { s: Symbol('nested') }, y: Symbol() }), '[Symbol(nested)]|[Symbol()]')
+  }
+  assert.equal(njEnv(true).renderString('[{{ x }}]', { x: Symbol('s') }), '[Symbol(s)]')
+})

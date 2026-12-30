@@ -36,6 +36,43 @@ pub fn is_undefined_value(v: &Value) -> bool {
     )
 }
 
+/// Internal marker for a JS Date passed in the render context.
+/// Shape: { "__runjucks_date": Date.prototype.toString(), "iso": toISOString() | null }.
+pub const RJ_DATE: &str = "__runjucks_date";
+
+/// Display string (Date.prototype.toString()) if `v` is a Date marker.
+pub fn date_display(v: &Value) -> Option<&str> {
+    match v {
+        Value::Object(o) if o.len() == 2 => o.get(RJ_DATE).and_then(|x| x.as_str()),
+        _ => None,
+    }
+}
+
+/// Dump form of a Date marker: the ISO string, or null for an invalid date.
+pub fn date_dump_json(v: &Value) -> Option<String> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    if o.len() != 2 || !o.get(RJ_DATE).is_some_and(|x| x.is_string()) {
+        return None;
+    }
+    Some(match o.get("iso").and_then(|x| x.as_str()) {
+        Some(iso) => serde_json::to_string(iso).unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    })
+}
+
+/// Attribute lookup on a SafeString marker: .val is the inner string and .length its
+/// UTF-16 length (Nunjucks SafeString exposes both).
+pub fn safe_string_attr(v: &Value, attr: &str) -> Option<Value> {
+    let inner = safe_payload(v)?;
+    match attr {
+        "val" => Some(Value::String(inner.to_string())),
+        "length" => Some(Value::Number(inner.encode_utf16().count().into())),
+        _ => None,
+    }
+}
+
 /// `true` if `v` is a regex literal value (`r/…/…`).
 pub fn is_regexp_value(v: &Value) -> bool {
     matches!(
@@ -239,6 +276,10 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
             }
             if let Some(safe_s) = o.get(RJ_SAFE).and_then(|x| x.as_str()) {
                 out.push_str(safe_s);
+                return;
+            }
+            if let Some(d) = date_display(v) {
+                out.push_str(d);
                 return;
             }
             if let Some((p, f)) = regexp_pattern_flags(v) {

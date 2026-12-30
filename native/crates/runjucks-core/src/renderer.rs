@@ -2476,6 +2476,10 @@ fn eval_for_output_into(
                         (Value::Object(o), Expr::Literal(Value::String(k))) => {
                             if let Some(item) = o.get(k) {
                                 push_value_for_output(out, item, env.autoescape);
+                            } else if let Some(item) =
+                                crate::value::safe_string_attr(base_val.as_ref(), k)
+                            {
+                                push_value_for_output(out, &item, env.autoescape);
                             }
                             return Ok(());
                         }
@@ -3370,7 +3374,11 @@ fn eval_to_value(
                 return Ok(undefined_value());
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) => Ok(o
+                    .get(attr)
+                    .cloned()
+                    .or_else(|| crate::value::safe_string_attr(&b, attr))
+                    .unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
             }
         }
@@ -3422,8 +3430,12 @@ fn eval_to_value(
                             }
                         }
                         Expr::Literal(Value::String(k)) => match base_val.as_ref() {
-                            Value::Object(o) => {
-                                return Ok(o.get(k).cloned().unwrap_or_else(undefined_value));
+                            Value::Object(ref o) => {
+                                return Ok(o
+                                    .get(k)
+                                    .cloned()
+                                    .or_else(|| crate::value::safe_string_attr(base_val.as_ref(), k))
+                                    .unwrap_or_else(undefined_value));
                             }
                             _ => return Ok(undefined_value()),
                         },
@@ -3443,9 +3455,11 @@ fn eval_to_value(
                             .unwrap_or(0) as usize;
                         Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
                     }
-                    (Value::Object(o), Value::String(k)) => {
-                        Ok(o.get(k).cloned().unwrap_or_else(undefined_value))
-                    }
+                    (Value::Object(o), Value::String(k)) => Ok(o
+                        .get(k)
+                        .cloned()
+                        .or_else(|| crate::value::safe_string_attr(&b, k))
+                        .unwrap_or_else(undefined_value)),
                     _ => Ok(undefined_value()),
                 }
             }
@@ -3812,24 +3826,48 @@ fn eval_to_value(
                 crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
             let missing;
+            let shared_path: Option<Cow<'_, Value>>;
             let input_v = if let Some(shared) = shared_input.as_ref() {
-                fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<&'v Value> {
+                fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<Cow<'v, Value>> {
                     match e {
                         Expr::GetAttr { base, attr } => {
                             let parent = get_path(v, base)?;
-                            if is_undefined_value(parent) || parent.is_null() {
-                                return None;
-                            }
+                            let missing = |p: &Value, attr: &str| {
+                                crate::value::safe_string_attr(p, attr).map(Cow::Owned)
+                            };
                             match parent {
-                                Value::Object(o) => o.get(attr),
-                                _ => None,
+                                Cow::Borrowed(p) => {
+                                    if is_undefined_value(p) || p.is_null() {
+                                        return None;
+                                    }
+                                    match p {
+                                        Value::Object(o) => match o.get(attr) {
+                                            Some(found) => Some(Cow::Borrowed(found)),
+                                            None => missing(p, attr),
+                                        },
+                                        _ => None,
+                                    }
+                                }
+                                Cow::Owned(p) => {
+                                    if is_undefined_value(&p) || p.is_null() {
+                                        return None;
+                                    }
+                                    match &p {
+                                        Value::Object(o) => match o.get(attr) {
+                                            Some(found) => Some(Cow::Owned(found.clone())),
+                                            None => missing(&p, attr),
+                                        },
+                                        _ => None,
+                                    }
+                                }
                             }
                         }
-                        _ => Some(v),
+                        _ => Some(Cow::Borrowed(v)),
                     }
                 }
-                match get_path(shared.as_ref(), input) {
-                    Some(v) => v,
+                shared_path = get_path(shared.as_ref(), input);
+                match shared_path.as_ref() {
+                    Some(v) => v.as_ref(),
                     None => {
                         missing = undefined_value();
                         &missing

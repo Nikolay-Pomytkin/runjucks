@@ -225,6 +225,7 @@ pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
+        Value::Object(_) if crate::value::date_display(&v).is_some() => Iterable::Pairs(vec![]),
         Value::Object(o) => {
             let mut keys: Vec<String> = o.keys().cloned().collect();
             keys.sort();
@@ -415,7 +416,7 @@ where
                 return Ok(Some(Cow::Owned(crate::value::undefined_value())));
             }
 
-            let mut cur = if let Some(v) = stack.get_ref(root_name) {
+            let cur = if let Some(v) = stack.get_ref(root_name) {
                 v
             } else if let Some(v) = env.globals.get(root_name) {
                 v
@@ -427,34 +428,83 @@ where
                 return Ok(Some(Cow::Owned(crate::value::undefined_value())));
             };
 
-            #[inline]
-            fn step<'v>(cur: &'v Value, attr: &str) -> Option<&'v Value> {
-                if is_undefined_value(cur) || cur.is_null() {
-                    return None;
-                }
-                match cur {
-                    Value::Object(obj) => obj.get(attr),
-                    _ => None,
-                }
-            }
-
-            if overflow_attrs.is_empty() {
-                for &attr in inline_attrs[..inline_len].iter().rev() {
-                    let Some(next) = step(cur, attr) else {
-                        return Ok(Some(Cow::Owned(crate::value::undefined_value())));
-                    };
-                    cur = next;
-                }
+            // Fast path: plain borrowed lookups with no allocation (unchanged from before).
+            let mut plain: &Value = cur;
+            let mut plain_ok = true;
+            let attrs_rev: &[&str] = if overflow_attrs.is_empty() {
+                &inline_attrs[..inline_len]
             } else {
-                for &attr in overflow_attrs.iter().rev() {
-                    let Some(next) = step(cur, attr) else {
-                        return Ok(Some(Cow::Owned(crate::value::undefined_value())));
-                    };
-                    cur = next;
+                &overflow_attrs[..]
+            };
+            for &attr in attrs_rev.iter().rev() {
+                if is_undefined_value(plain) || plain.is_null() {
+                    plain_ok = false;
+                    break;
+                }
+                match plain {
+                    Value::Object(obj) => match obj.get(attr) {
+                        Some(v) => plain = v,
+                        None => {
+                            plain_ok = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        plain_ok = false;
+                        break;
+                    }
                 }
             }
+            if plain_ok {
+                return Ok(Some(Cow::Borrowed(plain)));
+            }
 
-            Ok(Some(Cow::Borrowed(cur)))
+            // Slow path: a lookup missed, which may be a SafeString `.val` / `.length`.
+            let mut cur: Cow<'a, Value> = Cow::Borrowed(cur);
+            for &attr in attrs_rev.iter().rev() {
+                cur = match cur {
+                    Cow::Borrowed(c) => {
+                        if is_undefined_value(c) || c.is_null() {
+                            return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                        }
+                        match c {
+                            Value::Object(obj) => match obj.get(attr) {
+                                Some(v) => Cow::Borrowed(v),
+                                None => match crate::value::safe_string_attr(c, attr) {
+                                    Some(v) => Cow::Owned(v),
+                                    None => {
+                                        return Ok(Some(Cow::Owned(
+                                            crate::value::undefined_value(),
+                                        )));
+                                    }
+                                },
+                            },
+                            _ => return Ok(Some(Cow::Owned(crate::value::undefined_value()))),
+                        }
+                    }
+                    Cow::Owned(c) => {
+                        if is_undefined_value(&c) || c.is_null() {
+                            return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                        }
+                        match &c {
+                            Value::Object(obj) => match obj.get(attr) {
+                                Some(v) => Cow::Owned(v.clone()),
+                                None => match crate::value::safe_string_attr(&c, attr) {
+                                    Some(v) => Cow::Owned(v),
+                                    None => {
+                                        return Ok(Some(Cow::Owned(
+                                            crate::value::undefined_value(),
+                                        )));
+                                    }
+                                },
+                            },
+                            _ => return Ok(Some(Cow::Owned(crate::value::undefined_value()))),
+                        }
+                    }
+                };
+            }
+
+            Ok(Some(cur))
         }
         _ => Ok(None),
     }
