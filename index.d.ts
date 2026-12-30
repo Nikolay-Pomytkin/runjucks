@@ -145,13 +145,23 @@ export interface ExtensionDescriptor {
 }
 
 /** Top-level `render(name, ctx)` using the environment from [`configure_default`]. */
-export declare function render(name: string | Template, context?: any): string
 export declare function render(name: string | Template, callback: RenderCallback): null
 export declare function render(name: string | Template, context: any, callback: RenderCallback): null
+export declare function render(name: string | Template, context?: any): string
 
-export declare function renderString(template: string, context?: any): string
 export declare function renderString(template: string, callback: RenderCallback): null
 export declare function renderString(template: string, context: any, callback: RenderCallback): null
+export declare function renderString(
+  template: string,
+  context: any,
+  options: RenderStringOptions | null | undefined,
+  callback: RenderCallback,
+): null
+export declare function renderString(
+  template: string,
+  context?: any,
+  options?: RenderStringOptions | null,
+): string
 
 /**
  * Like [`render_string`], but the context is **JSON text** (e.g. from `JSON.stringify(ctx)` in JS).
@@ -218,13 +228,12 @@ export interface Environment {
   ): undefined
 
   /** Renders a named template with Nunjucks callback overloads. */
-  render(name: string | Template, context?: any): string
   render(name: string | Template, callback: RenderCallback): null
   render(name: string | Template, context: any, callback: RenderCallback): null
+  render(name: string | Template, context?: any): string
 
   renderTemplate(name: string, context?: any): string
 
-  renderString(template: string, context?: any, options?: RenderStringOptions | null): string
   renderString(template: string, callback: RenderCallback): null
   renderString(template: string, context: any, callback: RenderCallback): null
   renderString(
@@ -233,12 +242,14 @@ export interface Environment {
     options: RenderStringOptions | null | undefined,
     callback: RenderCallback,
   ): null
+  renderString(template: string, context?: any, options?: RenderStringOptions | null): string
 }
 
 export interface Template {
-  render(context?: any): string
   render(callback: RenderCallback): null
   render(context: any, callback: RenderCallback): null
   render(context: any, parentFrame: null | undefined, callback: RenderCallback): null
+  render(context?: any): string
+  render(context: any, parentFrame: null | undefined): string
 }
 // END Nunjucks compatibility declarations
