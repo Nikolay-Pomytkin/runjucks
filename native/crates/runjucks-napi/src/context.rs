@@ -29,6 +29,7 @@ impl FromNapiValue for JsContext {
             number_proto: ptr::null_mut(),
             boolean_proto: ptr::null_mut(),
             callback_return: false,
+            object_to_string: ptr::null_mut(),
         };
         let v = unsafe { c.convert(napi_val, true) }?;
         Ok(JsContext(v))
@@ -48,6 +49,7 @@ struct Converter {
     number_proto: sys::napi_value,
     boolean_proto: sys::napi_value,
     callback_return: bool,
+    object_to_string: sys::napi_value,
 }
 
 /// Convert a JS callback result, preserving the same special values as render contexts.
@@ -66,6 +68,7 @@ pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> 
         number_proto: ptr::null_mut(),
         boolean_proto: ptr::null_mut(),
         callback_return: true,
+        object_to_string: ptr::null_mut(),
     };
     unsafe { c.convert(v, false) }
 }
@@ -98,6 +101,11 @@ unsafe fn named(env: sys::napi_env, obj: sys::napi_value, name: &str) -> Option<
         "toString" => c"toString",
         "toISOString" => c"toISOString",
         "valueOf" => c"valueOf",
+        "getTime" => c"getTime",
+        "constructor" => c"constructor",
+        "name" => c"name",
+        "getOwnPropertyDescriptor" => c"getOwnPropertyDescriptor",
+        "get" => c"get",
         _ => return None,
     };
     if unsafe { sys::napi_get_named_property(env, obj, key.as_ptr(), &mut out) }
@@ -267,6 +275,27 @@ unsafe fn boxed_from_napi(env: sys::napi_env, v: sys::napi_value, expected: i32)
     }
 }
 
+unsafe fn try_call(
+    env: sys::napi_env,
+    f: Option<sys::napi_value>,
+    this: sys::napi_value,
+    args: &[sys::napi_value],
+) -> Option<sys::napi_value> {
+    let f = f?;
+    if f.is_null() || unsafe { typeof_(env, f) }.ok()? != 7 {
+        return None;
+    }
+    let mut out = ptr::null_mut();
+    let argv = if args.is_empty() { ptr::null() } else { args.as_ptr() };
+    if unsafe { sys::napi_call_function(env, this, f, args.len(), argv, &mut out) }
+        != sys::Status::napi_ok
+    {
+        unsafe { clear_exception(env) };
+        return None;
+    }
+    Some(out)
+}
+
 impl Converter {
     fn string_proto(&mut self) -> sys::napi_value {
         if self.string_proto.is_null() {
@@ -310,6 +339,105 @@ impl Converter {
         self.boolean_proto
     }
 
+    unsafe fn object_tag(&mut self, obj: sys::napi_value) -> String {
+        let env = self.env;
+        let op = self.object_proto();
+        if self.object_to_string.is_null() && !op.is_null() {
+            self.object_to_string = unsafe { named(env, op, "toString") }.unwrap_or(ptr::null_mut());
+        }
+        unsafe { try_call(env, Some(self.object_to_string), obj, &[]) }
+            .filter(|v| unsafe { typeof_(env, *v) }.ok() == Some(4))
+            .and_then(|v| unsafe { read_js_string(env, v) }.ok())
+            .unwrap_or_default()
+    }
+
+    /// Foreign-realm SafeString objects inherit from that realm's String.prototype.
+    unsafe fn foreign_string_ancestry(&mut self, obj: sys::napi_value) -> bool {
+        let env = self.env;
+        let mut p = unsafe { proto_of(env, obj) };
+        for _ in 0..4 {
+            if p.is_null() || unsafe { typeof_(env, p) }.ok() != Some(6) {
+                return false;
+            }
+            if unsafe { self.object_tag(p) } == "[object String]" {
+                if let Some(ctor) = unsafe { named(env, p, "constructor") } {
+                    if unsafe { typeof_(env, ctor) }.ok() == Some(7) {
+                        let proto = unsafe { named(env, ctor, "prototype") }.unwrap_or(ptr::null_mut());
+                        let name = unsafe { named(env, ctor, "name") }
+                            .filter(|v| unsafe { typeof_(env, *v) }.ok() == Some(4))
+                            .and_then(|v| unsafe { read_js_string(env, v) }.ok());
+                        if unsafe { strict_eq(env, proto, p) } && name.as_deref() == Some("String") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            p = unsafe { proto_of(env, p) };
+        }
+        false
+    }
+
+    /// Recognize built-in objects from other JS realms using intrinsic brand checks.
+    unsafe fn convert_cross_realm(&mut self, obj: sys::napi_value) -> Option<Value> {
+        let env = self.env;
+        let tag = unsafe { self.object_tag(obj) };
+        match tag.as_str() {
+            "[object Date]" => {
+                let dp = self.date_proto();
+                let f = unsafe { named(env, dp, "getTime") };
+                let time = unsafe { try_call(env, f, obj, &[]) }?;
+                if unsafe { typeof_(env, time) }.ok()? != 3 {
+                    return None;
+                }
+                let display = unsafe { call_string_method(env, obj, "toString") }.unwrap_or_default();
+                let iso = unsafe { call_string_method(env, obj, "toISOString") };
+                let mut m = Map::new();
+                m.insert(RJ_DATE.to_string(), Value::String(display));
+                m.insert("iso".to_string(), iso.map(Value::String).unwrap_or(Value::Null));
+                Some(Value::Object(m))
+            }
+            "[object RegExp]" => {
+                let mut global = ptr::null_mut();
+                if unsafe { sys::napi_get_global(env, &mut global) } != sys::Status::napi_ok {
+                    return None;
+                }
+                let object = unsafe { named(env, global, "Object") }?;
+                let descriptor_fn = unsafe { named(env, object, "getOwnPropertyDescriptor") };
+                let rp = self.regexp_proto();
+                let mut key = ptr::null_mut();
+                if unsafe { sys::napi_create_string_utf8(env, c"source".as_ptr(), 6, &mut key) }
+                    != sys::Status::napi_ok
+                {
+                    return None;
+                }
+                let descriptor = unsafe { try_call(env, descriptor_fn, object, &[rp, key]) }?;
+                let getter = unsafe { named(env, descriptor, "get") };
+                let source = unsafe { try_call(env, getter, obj, &[]) }?;
+                let source = unsafe { read_js_string(env, source) }.ok()?;
+                let flags = unsafe { named(env, obj, "flags") }
+                    .filter(|s| unsafe { typeof_(env, *s) }.ok() == Some(4))
+                    .and_then(|s| unsafe { read_js_string(env, s) }.ok())
+                    .unwrap_or_default();
+                let mut m = Map::new();
+                m.insert(RJ_REGEXP.to_string(), Value::Bool(true));
+                m.insert("pattern".to_string(), Value::String(source));
+                m.insert("flags".to_string(), Value::String(flags));
+                Some(Value::Object(m))
+            }
+            "[object String]" | "[object Number]" | "[object Boolean]" => {
+                let (base, primitive_type) = match tag.as_str() {
+                    "[object String]" => (self.string_proto(), 4),
+                    "[object Number]" => (self.number_proto(), 3),
+                    _ => (self.boolean_proto(), 2),
+                };
+                let f = unsafe { named(env, base, "valueOf") };
+                let value = unsafe { try_call(env, f, obj, &[]) }?;
+                unsafe { boxed_from_napi(env, value, primitive_type) }.map(mark_boxed)
+            }
+            _ => None,
+        }
+    }
+
     /// Walks the prototype chain (bounded) looking for `target`.
     unsafe fn proto_chain_has(&self, obj: sys::napi_value, target: sys::napi_value) -> bool {
         let env = self.env;
@@ -347,7 +475,9 @@ impl Converter {
         }
         // Check ancestry first so ordinary objects read their `val` getter only once.
         let sp = self.string_proto();
-        if !unsafe { self.proto_chain_has(obj, sp) } {
+        if !unsafe { self.proto_chain_has(obj, sp) }
+            && !unsafe { self.foreign_string_ancestry(obj) }
+        {
             return None;
         }
         // Boxed strings (including subclasses) also inherit from String.prototype.
@@ -578,7 +708,7 @@ impl Converter {
             }
         }
 
-        Ok(None)
+        Ok(unsafe { self.convert_cross_realm(obj) })
     }
 
     /// Copies user-defined enumerable properties of an exotic object (Date, RegExp, boxed

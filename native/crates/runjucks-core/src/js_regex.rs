@@ -363,7 +363,11 @@ pub(crate) fn property(state: &RenderState<'_>, v: &Value, attr: &str) -> Option
         "unicode" => Value::Bool(flags.contains('u')),
         "hasIndices" => Value::Bool(flags.contains('d')),
         "unicodeSets" => Value::Bool(flags.contains('v')),
-        _ => crate::value::undefined_value(),
+        "__runjucks_regexp" | "pattern" => crate::value::undefined_value(),
+        _ => v
+            .get(attr)
+            .cloned()
+            .unwrap_or_else(crate::value::undefined_value),
     })
 }
 

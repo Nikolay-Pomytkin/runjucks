@@ -267,10 +267,21 @@ fn get_attr_value(v: &Value, attr: &str) -> Value {
         return v.clone();
     }
     let mut cur = v;
-    for part in attr.split('.') {
+    let mut parts = attr.split('.');
+    while let Some(part) = parts.next() {
         match cur {
             Value::Object(o) => {
-                cur = o.get(part).unwrap_or(&Value::Null);
+                if let Some(next) = o.get(part) {
+                    cur = next;
+                } else if let Some(next) = crate::value::safe_string_attr(cur, part) {
+                    let remaining: Vec<&str> = parts.collect();
+                    if remaining.is_empty() {
+                        return next;
+                    }
+                    return get_attr_value(&next, &remaining.join("."));
+                } else {
+                    return Value::Null;
+                }
             }
             Value::Array(a) => {
                 cur = part
@@ -284,7 +295,6 @@ fn get_attr_value(v: &Value, attr: &str) -> Value {
     }
     cur.clone()
 }
-
 fn filter_default(input: &Value, args: &[Value]) -> Value {
     let def = args.first().cloned().unwrap_or(Value::Null);
     let use_or = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1342,6 +1352,7 @@ fn is_truthy_filter(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
         && !(matches!(v, Value::String(s) if s.is_empty()))
         && !is_undefined_value(v)
+        && crate::value::nonfinite_kind(v) != Some(crate::value::NonFinite::Nan)
         && !v.as_f64().is_some_and(|x| x == 0.0 || x.is_nan())
 }
 

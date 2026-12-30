@@ -766,3 +766,98 @@ test('builtin filters handle boxed strings and related primitive values like Nun
     }
   }
 })
+
+test('attribute-based filters read SafeString and boxed string attributes', async () => {
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  for (const Safe of [NjSafe, RjSafe]) {
+    const xs = [{ safe: new Safe('abc') }, { safe: new Safe('a') }, { safe: new Safe('') }]
+    const values = xs.map(x => x.safe)
+    const templates = [
+      '{{ xs | selectattr("length") | length }}',
+      '{{ xs | rejectattr("length") | length }}',
+      '{{ xs | join(",", "val") }}',
+      '{{ xs | sort(false, false, "val") }}',
+      '{{ xs | groupby("length") | dump }}',
+    ]
+    for (const arr of [values, [new String('abc'), new String('a'), new String('')]]) {
+      for (const tpl of templates) {
+        const expected = n.renderString(tpl, { xs: arr })
+        assert.equal(e.renderString(tpl, { xs: arr }), expected, tpl)
+        assert.equal(await e.renderStringAsync(tpl, { xs: arr }), expected, 'async ' + tpl)
+      }
+    }
+    const tpl = '{{ xs | join(",", "safe.val") }}'
+    assert.equal(e.renderString(tpl, { xs }), 'abc,a,')
+    assert.equal(await e.renderStringAsync(tpl, { xs }), 'abc,a,')
+  }
+})
+
+test('attribute-selection filters treat NaN as falsy', async () => {
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  const ctx = { xs: [{ v: NaN }, { v: 1 }, { v: Infinity }, { v: -Infinity }, { v: new Number(NaN) }] }
+  for (const name of ['selectattr', 'rejectattr']) {
+    const tpl = '{{ xs | ' + name + '("v") | dump }}'
+    assert.equal(e.renderString(tpl, ctx), n.renderString(tpl, ctx), tpl)
+    assert.equal(await e.renderStringAsync(tpl, ctx), n.renderString(tpl, ctx), 'async ' + tpl)
+  }
+})
+
+test('exotic context values from another JavaScript realm retain their semantics', async () => {
+  const vm = require('node:vm')
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  const expressions = [
+    'new Date(0)',
+    'new Date(NaN)',
+    'new Number(5)',
+    'new Number(NaN)',
+    "new String('<b>')",
+    'new Boolean(false)',
+    "(() => { class N extends Number {}; return new N(8); })()",
+    "(() => { class D extends Date {}; return new D(1000); })()",
+  ]
+  for (const expr of expressions) {
+    for (const tpl of ['{{ x }}', '{{ x | dump }}', '{{ x + 1 }}', '{% if x %}yes{% else %}no{% endif %}']) {
+      const make = () => ({ x: vm.runInNewContext(expr) })
+      const expected = n.renderString(tpl, make())
+      assert.equal(e.renderString(tpl, make()), expected, expr + ': ' + tpl)
+      assert.equal(await e.renderStringAsync(tpl, make()), expected, 'async ' + expr + ': ' + tpl)
+    }
+  }
+
+  const foreignSafe = () => {
+    const prototype = vm.runInNewContext(
+      'Object.create(String.prototype)'
+    )
+    const x = Object.create(prototype)
+    x.val = '<b>'
+    return x
+  }
+  const plain = rjEnv(false)
+  plain.addFilter('foreignState', x => JSON.stringify(
+    x instanceof RjSafe ? { safe: x.val } :
+    x instanceof Date ? { date: x.toISOString() } :
+    x instanceof RegExp ? { regex: x.source, flags: x.flags } :
+    { type: Object.prototype.toString.call(x), value: x.valueOf() }
+  ))
+  for (const [value, expected] of [
+    [foreignSafe(), { safe: '<b>' }],
+    [vm.runInNewContext('new Date(0)'), { date: '1970-01-01T00:00:00.000Z' }],
+    [vm.runInNewContext('/ab/g'), { regex: 'ab', flags: 'g' }],
+    [vm.runInNewContext('new Number(3)'), { type: '[object Number]', value: 3 }],
+  ]) {
+    assert.deepEqual(JSON.parse(plain.renderString('{{ x | foreignState }}', { x: value })), expected)
+    assert.deepEqual(JSON.parse(await plain.renderStringAsync('{{ x | foreignState }}', { x: value })), expected)
+  }
+  assert.equal(e.renderString('{{ x }}', { x: foreignSafe() }), '<b>')
+
+  // A user-defined tag alone does not turn an ordinary object into a built-in.
+  class Custom {}
+  for (const tag of ['Date', 'RegExp', 'String', 'Number', 'Boolean']) {
+    const x = Object.assign(new Custom(), { label: 'custom', [Symbol.toStringTag]: tag })
+    assert.equal(plain.renderString('{{ x.label }}|{{ x | dump }}', { x }), 'custom|{"label":"custom"}')
+    assert.equal(await e.renderStringAsync('{{ x.label }}', { x }), 'custom')
+  }
+})
