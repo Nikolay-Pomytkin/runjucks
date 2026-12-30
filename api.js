@@ -445,6 +445,11 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     return Boolean(s && s.loaders.some((l) => l && l.async))
   }
 
+  function hasDeferredAsyncFilter(env) {
+    const r = apiRegs.regs.get(env)
+    return Boolean(r && r.asyncFilters && Object.keys(r.asyncFilters).length)
+  }
+
   const njRuntime = (() => {
     try {
       return null
@@ -469,15 +474,22 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
 
   function setupFor(env) {
     const r = apiRegs.regs.get(env)
-    const setup = { opts: env.opts, filters: [], globals: [] }
-    const fns = { filters: new Map(), globals: new Map() }
+    const setup = { opts: env.opts, filters: [], globals: [], tests: [] }
+    const fns = { filters: new Map(), globals: new Map(), tests: new Map() }
     if (r) {
       let id = 0
       for (const [name, fn] of Object.entries(r.filters)) {
         if (typeof fn !== 'function') continue
         const fid = id++
-        setup.filters.push({ name, id: fid })
-        fns.filters.set(fid, fn)
+        setup.filters.push({ name, id: fid, async: Boolean(r.asyncFilters && r.asyncFilters[name]) })
+        fns.filters.set(fid, { fn, async: Boolean(r.asyncFilters && r.asyncFilters[name]) })
+      }
+      id = 0
+      for (const [name, fn] of Object.entries(r.tests)) {
+        if (typeof fn !== 'function') continue
+        const tid = id++
+        setup.tests.push({ name, id: tid })
+        fns.tests.set(tid, fn)
       }
       id = 0
       for (const [name, box] of Object.entries(r.globals)) {
@@ -494,7 +506,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     return { setup, fns }
   }
 
-  function runInWorker(env, kind, source, context, cb) {
+  function runInWorker(env, kind, source, context, cb, path) {
     const state = managedState(env)
     const sabControl = new SharedArrayBuffer(8)
     const sabData = new SharedArrayBuffer(32 * 1024 * 1024)
@@ -535,13 +547,28 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
         })
         return
       }
-      if (msg.type === 'filter' || msg.type === 'global') {
-        const fn = msg.type === 'filter' ? fns.filters.get(msg.id) : fns.globals.get(msg.id)
+      if (msg.type === 'filter' || msg.type === 'global' || msg.type === 'test') {
+        const entry = msg.type === 'filter' ? fns.filters.get(msg.id) : msg.type === 'test' ? fns.tests.get(msg.id) : fns.globals.get(msg.id)
+        const fn = msg.type === 'filter' && entry ? entry.fn : entry
         const args = decodeArgs(msg.args)
         if (typeof fn !== 'function') return respond({ error: 'callback not found' })
-        // Async Nunjucks filters receive a callback as the last argument.
-        const r = apiRegs.regs.get(env)
-        const isAsyncFilter = false
+        if (msg.type === 'filter' && entry && entry.async) {
+          let settled = false
+          try {
+            fn.call(null, ...args, (err, res) => {
+              if (settled) return
+              settled = true
+              if (err) respond({ error: err.message || String(err) })
+              else respond({ value: encodeReturn(res) })
+            })
+          } catch (e) {
+            if (!settled) {
+              settled = true
+              respond({ error: e.message })
+            }
+          }
+          return
+        }
         try {
           const value = fn.apply(null, args)
           respond({ value: encodeReturn(value) })
@@ -599,7 +626,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     worker.on('error', (err) => finish(err))
     let ctx = context
     if (ctx == null) ctx = {}
-    port1.postMessage({ type: 'render', kind, source, context: ctx, setup })
+    port1.postMessage({ type: 'render', kind, source, context: ctx, setup, path: path == null ? null : path })
     waitForSignal()
   }
 
@@ -611,7 +638,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       cb = ctx
       ctx = {}
     }
-    if (typeof cb === 'function' && usesAsyncLoader(this)) {
+    if (typeof cb === 'function' && (usesAsyncLoader(this) || hasDeferredAsyncFilter(this))) {
       if (name instanceof api.Template) {
         const stored = templateSources.get(name)
         if (stored) {
@@ -632,8 +659,9 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     if (typeof ctx === 'function') callback = ctx
     else if (typeof opts === 'function') callback = opts
     else if (typeof cb === 'function') callback = cb
-    if (callback && usesAsyncLoader(this)) {
-      runInWorker(this, 'string', src, typeof ctx === 'function' ? {} : ctx, callback)
+    const path = opts && typeof opts === 'object' ? opts.path : undefined
+    if (callback && (usesAsyncLoader(this) || hasDeferredAsyncFilter(this))) {
+      runInWorker(this, 'string', src, typeof ctx === 'function' ? {} : ctx, callback, path)
       return null
     }
     return prevRenderString.call(this, src, ctx, opts, cb)
@@ -656,12 +684,47 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       const env = stored && stored.env
       const state = env && loadersLib.states.get(env)
       const asyncLoader = state && state.managed && state.loaders.some((l) => l && l.async)
-      if (cb && asyncLoader && stored && typeof api.__runInWorkerForTemplate === 'function') {
+      const regs = require('./env-api.js').regs.get(env)
+      const asyncFilter = regs && regs.asyncFilters && Object.keys(regs.asyncFilters).length
+      if (cb && (asyncLoader || asyncFilter) && stored && typeof api.__runInWorkerForTemplate === 'function') {
         const ctx = typeof context === 'function' ? {} : context
         api.__runInWorkerForTemplate(env, stored.src, ctx == null ? {} : ctx, cb)
         return null
       }
       return prev.apply(this, arguments)
+    }
+  }
+}
+
+
+// Nunjucks returns null from sync APIs when an async filter has not completed synchronously.
+{
+  const P = NativeEnvironment.prototype
+  const isDeferredFilter = (err) => Boolean(err && typeof err.message === 'string' && err.message.includes('async filter did not complete synchronously'))
+  for (const method of ['render', 'renderString', 'renderTemplate']) {
+    const prev = P[method]
+    if (typeof prev !== 'function') continue
+    P[method] = function (...args) {
+      const hasCb = args.some((a) => typeof a === 'function')
+      try {
+        return prev.apply(this, args)
+      } catch (err) {
+        if (!hasCb && isDeferredFilter(err)) return null
+        throw err
+      }
+    }
+  }
+  const tp = api.Template && api.Template.prototype
+  if (tp && typeof tp.render === 'function') {
+    const prev = tp.render
+    tp.render = function (...args) {
+      const hasCb = args.some((a) => typeof a === 'function')
+      try {
+        return prev.apply(this, args)
+      } catch (err) {
+        if (!hasCb && isDeferredFilter(err)) return null
+        throw err
+      }
     }
   }
 }

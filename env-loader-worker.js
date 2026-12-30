@@ -62,6 +62,13 @@ function buildEnv(setup) {
       return decodeValue(res.value)
     })
   }
+  for (const t of setup.tests || []) {
+    env.addTest(t.name, function (...args) {
+      const res = rpc({ type: 'test', id: t.id, args: encodeArgs(args) })
+      if (res.error) throw new Error(res.error)
+      return decodeValue(res.value)
+    })
+  }
   for (const g of setup.globals || []) {
     if (g.callable) {
       env.addGlobal(g.name, function (...args) {
@@ -88,7 +95,12 @@ port.on('message', (msg) => {
       const env = buildEnv(msg.setup)
       let html
       if (msg.kind === 'string') {
-        html = env.renderString(msg.source, msg.context == null ? {} : msg.context)
+        if (msg.path) {
+          const tmpl = api.compile(msg.source, env, msg.path)
+          html = tmpl.render(msg.context == null ? {} : msg.context)
+        } else {
+          html = env.renderString(msg.source, msg.context == null ? {} : msg.context)
+        }
       } else {
         html = env.render(msg.source, msg.context == null ? {} : msg.context)
       }

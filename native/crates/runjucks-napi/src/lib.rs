@@ -310,11 +310,14 @@ struct JsTemplateLoader {
     nunjucks_mode: bool,
     /// `path` reported by the callback for each loaded name (`{ src, path }`).
     paths: Mutex<HashMap<String, String>>,
+    /// Cycle identity for each loaded name: loader path, otherwise the resolved lookup name.
+    identities: Mutex<HashMap<String, String>>,
 }
 
 impl JsTemplateLoader {
     fn clear_path(&self, name: &str) {
         self.paths.lock().unwrap().remove(name);
+        self.identities.lock().unwrap().remove(name);
     }
 }
 
@@ -358,13 +361,31 @@ impl TemplateLoader for JsTemplateLoader {
                     ));
                 };
                 let mut paths = self.paths.lock().unwrap();
-                match o.get("path") {
+                let path = match o.get("path") {
                     // Nunjucks permits both absolute and logical relative path metadata.
                     Some(serde_json::Value::String(p)) if !p.is_empty() => {
                         paths.insert(name.to_string(), p.clone());
+                        Some(p.clone())
                     }
                     _ => {
                         paths.remove(name);
+                        None
+                    }
+                };
+                drop(paths);
+                if self.nunjucks_mode {
+                    let identity = path.or_else(|| match o.get("resolvedName") {
+                        Some(serde_json::Value::String(r)) => Some(r.clone()),
+                        _ => None,
+                    });
+                    let mut ids = self.identities.lock().unwrap();
+                    match identity {
+                        Some(id) => {
+                            ids.insert(name.to_string(), id);
+                        }
+                        None => {
+                            ids.remove(name);
+                        }
                     }
                 }
                 Ok(src.clone())
@@ -388,6 +409,10 @@ impl TemplateLoader for JsTemplateLoader {
 
     fn handles_relative_resolution(&self) -> bool {
         self.nunjucks_mode
+    }
+
+    fn loaded_identity(&self, name: &str) -> Option<String> {
+        self.identities.lock().unwrap().get(name).cloned()
     }
 }
 
@@ -2166,6 +2191,7 @@ impl JsEnvironment {
                 get_source: js,
                 nunjucks_mode: false,
                 paths: Mutex::new(HashMap::new()),
+                identities: Mutex::new(HashMap::new()),
             });
         let mut inner = self
             .inner
@@ -2186,6 +2212,7 @@ impl JsEnvironment {
             get_source: js,
             nunjucks_mode: true,
             paths: Mutex::new(HashMap::new()),
+            identities: Mutex::new(HashMap::new()),
         });
         let mut inner = self
             .inner

@@ -25,6 +25,7 @@ function reg(env) {
   if (!r) {
     r = {
       filters: Object.create(null),
+      asyncFilters: Object.create(null),
       globals: Object.create(null),
       tests: Object.create(null),
       extensions: Object.create(null),
@@ -124,8 +125,16 @@ function install(P, helpers) {
       r.builtinFilters[name] = function (...args) {
         const call = args.length > 1 || (args.length === 1 && name !== 'abs')
         const argSrc = args.slice(1).map((_, i) => literal(i + 1)).join(', ')
-        const src = '{{ __rj_args[0] | ' + name + (call ? '(' + argSrc + ')' : '') + ' | safe }}'
-        return env.renderString(src, { __rj_args: args })
+        const src = '{{ __rj_args[0] | ' + name + (call ? '(' + argSrc + ')' : '') + ' | dump | safe }}'
+        const dumped = env.renderString(src, { __rj_args: args })
+        if (dumped === '') return undefined
+        const parsed = JSON.parse(dumped)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.val === 'string' && Object.keys(parsed).length === 2 && 'length' in parsed) {
+          const safe = new String(parsed.val)
+          safe.val = parsed.val
+          return safe
+        }
+        return parsed
       }
     }
     return r.builtinFilters[name]
@@ -183,6 +192,8 @@ function install(P, helpers) {
       origAddFilter.call(this, name, func)
     }
     reg(this).filters[name] = func
+    if (async) reg(this).asyncFilters[name] = true
+    else delete reg(this).asyncFilters[name]
     return this
   }
 

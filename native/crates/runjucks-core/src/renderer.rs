@@ -637,6 +637,10 @@ pub struct RenderState<'a> {
     /// it. Relative references resolve against this path so they stay in the search root that
     /// supplied the referring template.
     pub resolved_paths: HashMap<String, String>,
+    /// Cycle-detection identities parallel to `stack`, captured when each frame is pushed.
+    cycle_ids: Vec<String>,
+    /// Identity of the root template, when the loader reports one.
+    root_identity: Option<String>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
     pub super_context: Option<(String, usize)>,
     /// Innermost `{% call %}` frame for `caller()` / `caller(args…)` inside macro execution.
@@ -678,6 +682,8 @@ impl<'a> RenderState<'a> {
             defining_template: None,
             macro_owners: HashMap::new(),
             resolved_paths: HashMap::new(),
+            cycle_ids: Vec::new(),
+            root_identity: None,
             super_context: None,
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
@@ -715,31 +721,60 @@ impl<'a> RenderState<'a> {
         self.stack.last().map(|s| s.as_str()).or(self.root_template)
     }
 
-    pub fn push_template(&mut self, name: &str) -> Result<()> {
-        if (!self.inline_root && self.root_template == Some(name))
-            || self.stack.iter().any(|s| s == name)
+    fn cycle_identity(&self, name: &str) -> String {
+        if self
+            .loader
+            .is_some_and(|loader| loader.handles_relative_resolution())
         {
+            if let Some(id) = self.loader.and_then(|loader| loader.loaded_identity(name)) {
+                return id;
+            }
+        }
+        name.to_string()
+    }
+
+    fn is_cycle(&self, name: &str) -> bool {
+        let id = self.cycle_identity(name);
+        let root_hit = if !self.inline_root {
+            if let Some(root_id) = self.root_identity.as_deref() {
+                root_id == id
+            } else {
+                self.root_template == Some(name)
+            }
+        } else {
+            false
+        };
+        root_hit
+            || self.cycle_ids.iter().any(|s| s == &id)
+            || (self.cycle_ids.is_empty() && self.stack.iter().any(|s| s == name))
+    }
+
+    pub fn push_template(&mut self, name: &str) -> Result<()> {
+        if self.is_cycle(name) {
             return Err(RunjucksError::new(format!(
                 "circular template reference: {name}"
             )));
         }
+        let id = self.cycle_identity(name);
         self.stack.push(name.to_string());
+        self.cycle_ids.push(id);
         Ok(())
     }
 
     pub fn pop_template(&mut self) {
         self.stack.pop();
+        self.cycle_ids.pop();
     }
 
     /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
     /// extends visitor). Returns whether a frame was pushed.
     pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if (!self.inline_root && self.root_template == Some(name))
-            || self.stack.iter().any(|s| s == name)
-        {
+        if self.is_cycle(name) {
             return false;
         }
+        let id = self.cycle_identity(name);
         self.stack.push(name.to_string());
+        self.cycle_ids.push(id);
         true
     }
 
@@ -748,6 +783,11 @@ impl<'a> RenderState<'a> {
         if let Some(loader) = self.loader {
             if let Some(path) = loader.resolved_path(name) {
                 self.resolved_paths.insert(name.to_string(), path);
+            }
+            if self.root_template == Some(name) && self.root_identity.is_none() {
+                if let Some(id) = loader.loaded_identity(name) {
+                    self.root_identity = Some(id);
+                }
             }
         }
     }

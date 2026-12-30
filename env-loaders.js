@@ -173,6 +173,7 @@ function lookupSync(state, name, parentName) {
     if (src) {
       src.loader = loader
       found = src
+      found.resolvedName = current
       break
     }
   }
@@ -207,6 +208,7 @@ function lookupAsync(state, name, parentName, cb) {
       if (err) finish(err)
       else if (src) {
         src.loader = loader
+        src.resolvedName = current
         finish(null, src)
       } else next()
     }
@@ -239,6 +241,7 @@ function sourceResult(info) {
   }
   const out = { src }
   if (typeof info.path === 'string' && info.path !== '') out.path = info.path
+  if (typeof info.resolvedName === 'string') out.resolvedName = info.resolvedName
   return out
 }
 

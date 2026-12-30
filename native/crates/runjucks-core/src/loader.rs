@@ -51,6 +51,14 @@ pub trait TemplateLoader: Send + Sync {
         false
     }
 
+    /// Identity used for cycle detection after the most recent load of `name`.
+    /// Nunjucks loaders may resolve the same relative reference to different files
+    /// depending on the parent, so the unresolved name is not a stable identity.
+    fn loaded_identity(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+
     /// Path exposed as metadata on a loaded template. Does not affect relative reference resolution.
     fn template_path(&self, name: &str) -> Option<String> {
         self.resolved_path(name)

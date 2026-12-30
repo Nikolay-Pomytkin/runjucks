@@ -343,3 +343,55 @@ test('async loader errors and Template.render callbacks match Nunjucks', async (
     assert.deepEqual(await renderTmpl(runjucks), await renderTmpl(nunjucks), 'template callback delay ' + delay)
   }
 })
+
+test('relative references to same-named templates in different directories are not cycles', () => {
+  const files = { main: 'A{% include "./sub/main" %}', '/v/sub/main': 'B{% include "./sub/main" %}', '/v/sub/sub/main': 'C' }
+  const mk = (lib) => Object.assign(new lib.Loader(), { getSource(name) { return name in files ? { src: files[name], path: name.startsWith('/') ? name : '/v/' + name } : null } })
+  assert.equal(new runjucks.Environment(mk(runjucks)).render('main'), new nunjucks.Environment(mk(nunjucks)).render('main'))
+  assert.equal(new runjucks.Environment(mk(runjucks)).render('main'), 'ABC')
+})
+
+test('builtin filter getters return native values', () => {
+  const n = new nunjucks.Environment()
+  const r = new runjucks.Environment()
+  assert.equal(r.getFilter('length')([1, 2]), n.getFilter('length')([1, 2]))
+  assert.deepEqual(r.getFilter('list')('ab'), n.getFilter('list')('ab'))
+  assert.equal(r.getFilter('safe')('<b>').val, n.getFilter('safe')('<b>').val)
+})
+
+test('async loaders preserve tests, renderString paths, and deferred async filters in callbacks', async () => {
+  const files = { '/v/child': 'CHILD' }
+  const mk = (lib) => Object.assign(new lib.Loader(), { async: true, getSource(name, cb) { setTimeout(() => cb(null, name in files ? { src: files[name], path: name } : null), 3) } })
+  const withTest = (lib) => {
+    const env = new lib.Environment(mk(lib))
+    env.addTest('custom', (v) => v === 42)
+    return env
+  }
+  assert.deepEqual(
+    await cbOutcome((cb) => withTest(runjucks).renderString('{{ 42 is custom }}', {}, cb)),
+    await cbOutcome((cb) => withTest(nunjucks).renderString('{{ 42 is custom }}', {}, cb)),
+  )
+  assert.deepEqual(
+    await cbOutcome((cb) => new runjucks.Environment(mk(runjucks)).renderString('{% include "./child" %}', {}, { path: '/v/main' }, cb)),
+    await cbOutcome((cb) => new nunjucks.Environment(mk(nunjucks)).renderString('{% include "./child" %}', {}, { path: '/v/main' }, cb)),
+  )
+  const deferred = (lib) => {
+    const env = new lib.Environment()
+    env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 5), true)
+    return env
+  }
+  assert.deepEqual(
+    await cbOutcome((cb) => deferred(runjucks).renderString('{{ "a"|later }}', {}, cb)),
+    await cbOutcome((cb) => deferred(nunjucks).renderString('{{ "a"|later }}', {}, cb)),
+  )
+  assert.equal(deferred(runjucks).renderString('{{ "a"|later }}'), deferred(nunjucks).renderString('{{ "a"|later }}'))
+  const immediate = (lib) => {
+    const env = new lib.Environment(mk(lib))
+    env.addFilter('later', (v, cb) => cb(null, v + '!'), true)
+    return env
+  }
+  assert.deepEqual(
+    await cbOutcome((cb) => immediate(runjucks).renderString('{{ "a"|later }}', {}, cb)),
+    await cbOutcome((cb) => immediate(nunjucks).renderString('{{ "a"|later }}', {}, cb)),
+  )
+})
