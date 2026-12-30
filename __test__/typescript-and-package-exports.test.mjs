@@ -136,6 +136,30 @@ test('ESM: namespace, default, and named imports work for the main entry and eve
   }
 })
 
+test('top-level renderString forwards { path } options, with and without a callback', async () => {
+  const os = await import('node:os')
+  const api = require(pkg.name)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runjucks-top-opts-'))
+  try {
+    fs.mkdirSync(path.join(dir, 'sub'))
+    fs.writeFileSync(path.join(dir, 'sub', 'part.njk'), 'SUB')
+    fs.writeFileSync(path.join(dir, 'part.njk'), 'ROOT')
+    api.reset()
+    api.configure(dir)
+    const src = '{% include "./part.njk" %}'
+    const opts = { path: path.join(dir, 'sub', 'x.njk') }
+    assert.equal(api.renderString(src, {}), 'ROOT')
+    assert.equal(api.renderString(src, {}, opts), 'SUB')
+    const viaCallback = await new Promise((resolve) => {
+      api.renderString(src, {}, opts, (err, html) => resolve(err ? err : html))
+    })
+    assert.equal(viaCallback, 'SUB')
+  } finally {
+    api.reset()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 function declaredNames(dts) {
   const names = new Set()
   const re = /^export\s+(?:declare\s+)?(?:abstract\s+)?(class|function|const|let|var|interface|type|namespace|enum)\s+([A-Za-z_$][\w$]*)/gm
