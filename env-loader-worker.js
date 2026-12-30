@@ -95,21 +95,24 @@ function encodeArgs(args) {
 }
 
 const port = workerData.port
-port.on('message', (msg) => {
+port.on('message', async (msg) => {
   if (msg.type === 'render') {
     let result
     try {
       const env = buildEnv(msg.setup)
+      const ctx = msg.context == null ? {} : msg.context
+      // Callback rendering uses the async renderer, so async-only tags
+      // (asyncEach, asyncAll, ifAsync) keep working inside the worker.
       let html
       if (msg.kind === 'string') {
         if (msg.path) {
           const tmpl = api.compile(msg.source, env, msg.path)
-          html = tmpl.render(msg.context == null ? {} : msg.context)
+          html = await tmpl.renderAsync(ctx)
         } else {
-          html = env.renderString(msg.source, msg.context == null ? {} : msg.context)
+          html = await env.renderStringAsync(msg.source, ctx)
         }
       } else {
-        html = env.render(msg.source, msg.context == null ? {} : msg.context)
+        html = await env.renderTemplateAsync(msg.source, ctx)
       }
       result = { ok: true, html }
     } catch (err) {

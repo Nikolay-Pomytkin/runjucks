@@ -206,19 +206,25 @@ function normalizeTemplateSource(src) {
 function normalizeWorkerContext(value, seen) {
   if (typeof value === 'function') return undefined
   if (value === null || typeof value !== 'object') return value
+  // 'seen' holds only the ancestors of the current value, so repeated (shared)
+  // references are normalized independently and only true cycles become null.
   seen = seen || new Set()
   if (seen.has(value)) return null
   seen.add(value)
-  if (Array.isArray(value)) return value.map((v) => {
-    const n = normalizeWorkerContext(v, seen)
-    return n === undefined ? null : n
-  })
-  const out = {}
-  for (const key of Object.keys(value)) {
-    const n = normalizeWorkerContext(value[key], seen)
-    if (n !== undefined) out[key] = n
+  try {
+    if (Array.isArray(value)) return value.map((v) => {
+      const n = normalizeWorkerContext(v, seen)
+      return n === undefined ? null : n
+    })
+    const out = {}
+    for (const key of Object.keys(value)) {
+      const n = normalizeWorkerContext(value[key], seen)
+      if (n !== undefined) out[key] = n
+    }
+    return out
+  } finally {
+    seen.delete(value)
   }
-  return out
 }
 
 let configuredDefaultEnv = null
@@ -305,6 +311,30 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     return name
   }
 
+  // Templates loaded through the native loaders (setTemplateMap, setLoaderRoot,
+  // setLoaderCallback) are remembered so Template.render callbacks can dispatch
+  // them to the worker by their loading identity.
+  function recordNativeTemplate(env, args, result) {
+    const remember = (tmpl) => {
+      if (tmpl && typeof tmpl === 'object' && !templateSources.has(tmpl)) {
+        const name = typeof tmpl.path === 'string' && tmpl.path !== '' ? tmpl.path : null
+        if (name) templateSources.set(tmpl, { env, named: name })
+      }
+      return tmpl
+    }
+    const cbIndex = args.findIndex((a) => typeof a === 'function')
+    if (cbIndex !== -1) {
+      const cb = args[cbIndex]
+      const wrapped = args.slice()
+      wrapped[cbIndex] = function (err, tmpl) {
+        if (!err) remember(tmpl)
+        return cb.apply(this, arguments)
+      }
+      return compatGetTemplate.apply(env, wrapped)
+    }
+    return remember(result)
+  }
+
   function templateFromInfo(env, info, eagerCompile) {
     const src = info.src
     let text
@@ -336,7 +366,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
 
   P.getTemplate = function getTemplate(...args) {
     const state = managedState(this)
-    if (!state) return compatGetTemplate.apply(this, args)
+    if (!state) {
+      if (args.some((a) => typeof a === 'function')) return recordNativeTemplate(this, args, undefined)
+      return recordNativeTemplate(this, args, compatGetTemplate.apply(this, args))
+    }
     const a = normalizeGetTemplateArgs(args)
     let name = a.name
     if (name instanceof TemplateClass) {
@@ -744,6 +777,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   }
 
   api.__runInWorkerForTemplate = (env, src, ctx, cb, path) => runInWorker(env, 'string', src, ctx, cb, path)
+  api.__runInWorkerForNamedTemplate = (env, name, ctx, cb) => runInWorker(env, 'named', name, ctx, cb)
 
   const prevRender = P.render
   P.render = function render(name, ctx, cb) {
@@ -754,7 +788,11 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     if (typeof cb === 'function' && (usesAsyncLoader(this) || hasDeferredAsyncFilter(this))) {
       if (name instanceof api.Template) {
         const stored = templateSources.get(name)
-        if (stored) {
+        if (stored && stored.named) {
+          runInWorker(this, 'named', stored.named, ctx, cb)
+          return null
+        }
+        if (stored && stored.src !== undefined) {
           runInWorker(this, 'string', stored.src, ctx, cb, stored.path)
           return null
         }
@@ -801,6 +839,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       const asyncFilter = regs && regs.asyncFilters && Object.keys(regs.asyncFilters).length
       if (cb && (asyncLoader || asyncFilter) && stored && typeof api.__runInWorkerForTemplate === 'function') {
         const ctx = typeof context === 'function' ? {} : context
+        if (stored.named) {
+          api.__runInWorkerForNamedTemplate(env, stored.named, ctx == null ? {} : ctx, cb)
+          return null
+        }
         api.__runInWorkerForTemplate(env, stored.src, ctx == null ? {} : ctx, cb, stored.path)
         return null
       }

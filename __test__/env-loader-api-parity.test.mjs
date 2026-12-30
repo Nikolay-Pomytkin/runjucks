@@ -426,3 +426,74 @@ test('callback rendering keeps template paths, compiled templates, extensions, a
   mapped.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 5), true)
   assert.deepEqual(await cbOutcome((cb) => mapped.render('main', {}, cb)), { value: 'a!' })
 })
+
+test('worker callback rendering keeps shared context references', async () => {
+  const x = { v: 'VALUE' }
+  const ctx = { a: x, b: x, l: [x, x], o: { p: x, q: x } }
+  const src = '{{ a.v }}|{{ b.v }}|{{ l[0].v }}{{ l[1].v }}|{{ o.p.v }}{{ o.q.v }}'
+  const asyncLoader = (lib) => new lib.Environment({ async: true, getSource(n, cb) { setTimeout(() => cb(null, { src, path: n }), 1) } })
+  assert.deepEqual(
+    await cbOutcome((cb) => asyncLoader(runjucks).render('t', ctx, cb)),
+    await cbOutcome((cb) => asyncLoader(nunjucks).render('t', ctx, cb)),
+  )
+  const withFilter = (lib) => {
+    const env = new lib.Environment(null)
+    env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+    return env
+  }
+  assert.deepEqual(
+    await cbOutcome((cb) => withFilter(runjucks).renderString(src, ctx, cb)),
+    await cbOutcome((cb) => withFilter(nunjucks).renderString(src, ctx, cb)),
+  )
+  assert.equal((await cbOutcome((cb) => withFilter(runjucks).renderString(src, ctx, cb))).value, 'VALUE|VALUE|VALUEVALUE|VALUEVALUE')
+})
+
+test('worker callback rendering supports async-only tags', async () => {
+  const src = '{% asyncEach i in xs %}{{ i }}{% endeach %}|{% asyncAll i in xs %}{{ i }}{% endall %}|{% ifAsync true %}Y{% endif %}'
+  const ctx = { xs: [1, 2] }
+  const withFilter = (lib) => {
+    const env = new lib.Environment(null)
+    env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+    return env
+  }
+  assert.deepEqual(
+    await cbOutcome((cb) => withFilter(runjucks).renderString(src, ctx, cb)),
+    await cbOutcome((cb) => withFilter(nunjucks).renderString(src, ctx, cb)),
+  )
+  const asyncLoader = (lib) => new lib.Environment({ async: true, getSource(n, cb) { setTimeout(() => cb(null, { src, path: n }), 1) } })
+  assert.deepEqual(
+    await cbOutcome((cb) => asyncLoader(runjucks).render('t', ctx, cb)),
+    await cbOutcome((cb) => asyncLoader(nunjucks).render('t', ctx, cb)),
+  )
+  assert.deepEqual(
+    await cbOutcome((cb) => withFilter(runjucks).renderString('{% asyncEach i in xs %}{{ i | later }}{% endeach %}', { xs: ['a', 'b'] }, cb)),
+    { value: 'a!b!' },
+  )
+})
+
+test('native-loader getTemplate results render through callbacks with async filters', async (t) => {
+  const dir = tmpdir(t)
+  write(dir, 'sub/main', 'S{% include "./child" %}|{{ "a" | later }}')
+  write(dir, 'sub/child', 'C')
+  const setups = {
+    setTemplateMap: (e) => e.setTemplateMap({ 'sub/main': 'S{% include "./child" %}|{{ "a" | later }}', 'sub/child': 'C' }),
+    setLoaderRoot: (e) => e.setLoaderRoot(dir),
+    setLoaderCallback: (e) => e.setLoaderCallback((n) => ({ 'sub/main': 'S{% include "./child" %}|{{ "a" | later }}', 'sub/child': 'C' })[n] ?? null),
+  }
+  for (const [label, setup] of Object.entries(setups)) {
+    const env = new runjucks.Environment(null)
+    setup(env)
+    env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+    const direct = await cbOutcome((cb) => env.render('sub/main', {}, cb))
+    assert.deepEqual(direct, { value: 'SC|a!' }, label)
+    assert.deepEqual(await cbOutcome((cb) => env.getTemplate('sub/main').render({}, cb)), direct, label + ' getTemplate')
+    assert.deepEqual(await cbOutcome((cb) => env.render(env.getTemplate('sub/main'), {}, cb)), direct, label + ' env.render(template)')
+    const viaCb = await new Promise((resolve) => {
+      env.getTemplate('sub/main', (err, tmpl) => {
+        if (err) return resolve({ error: err.message })
+        tmpl.render({}, (e, html) => resolve(e ? { error: e.message } : { value: html }))
+      })
+    })
+    assert.deepEqual(viaCb, direct, label + ' getTemplate callback')
+  }
+})
