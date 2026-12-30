@@ -4,7 +4,9 @@
 
 use napi::bindgen_prelude::FromNapiValue;
 use napi::{sys, Error, Result, Status};
-use runjucks_core::value::{mark_boxed, RJ_BOXED, mark_safe, nonfinite_value, undefined_value, RJ_REGEXP};
+use runjucks_core::value::{
+    mark_boxed, mark_safe, nonfinite_value, undefined_value, RJ_BOXED, RJ_REGEXP,
+};
 use serde_json::{Map, Value};
 use std::ptr;
 
@@ -26,6 +28,7 @@ impl FromNapiValue for JsContext {
             object_proto: ptr::null_mut(),
             number_proto: ptr::null_mut(),
             boolean_proto: ptr::null_mut(),
+            callback_return: false,
         };
         let v = unsafe { c.convert(napi_val, true) }?;
         Ok(JsContext(v))
@@ -44,6 +47,23 @@ struct Converter {
     object_proto: sys::napi_value,
     number_proto: sys::napi_value,
     boolean_proto: sys::napi_value,
+    callback_return: bool,
+}
+
+/// Convert a JS callback result, preserving the same special values as render contexts.
+pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> Result<Value> {
+    let mut c = Converter {
+        env,
+        stack: Vec::new(),
+        string_proto: ptr::null_mut(),
+        regexp_proto: ptr::null_mut(),
+        date_proto: ptr::null_mut(),
+        object_proto: ptr::null_mut(),
+        number_proto: ptr::null_mut(),
+        boolean_proto: ptr::null_mut(),
+        callback_return: true,
+    };
+    unsafe { c.convert(v, false) }
 }
 
 fn err(msg: impl Into<String>) -> Error {
@@ -351,6 +371,7 @@ impl Converter {
                 Ok(number_value(n))
             }
             4 => Ok(Value::String(unsafe { read_js_string(env, v) }?)),
+            5 if self.callback_return => Value::from_napi_value(env, v),
             5 => {
                 // Symbol: `ToString` throws, but JS `String(sym)` yields `Symbol(desc)`.
                 Ok(unsafe { symbol_to_string(env, v) }
@@ -358,11 +379,19 @@ impl Converter {
                     .unwrap_or_else(undefined_value))
             }
             9 => {
-                // BigInt: stringify like JS `String(x)`.
-                Ok(unsafe { coerce_to_string(env, v) }
-                    .map(Value::String)
-                    .unwrap_or_else(undefined_value))
+                // BigInt: preserve numeric semantics for values representable by serde_json.
+                let Some(s) = (unsafe { coerce_to_string(env, v) }) else {
+                    return Ok(undefined_value());
+                };
+                if let Ok(n) = s.parse::<i64>() {
+                    Ok(Value::Number(n.into()))
+                } else if let Ok(n) = s.parse::<u64>() {
+                    Ok(Value::Number(n.into()))
+                } else {
+                    Ok(Value::String(s))
+                }
             }
+            7 if self.callback_return => Value::from_napi_value(env, v),
             7 => {
                 // Functions in context are not callable (JSON-shaped context); expose `undefined`
                 // instead of failing the whole render.
@@ -495,7 +524,6 @@ impl Converter {
         Ok(None)
     }
 
-
     /// Copies user-defined enumerable properties of an exotic object (Date, RegExp, boxed
     /// primitive, SafeString) onto its marker so `{{ x.label }}` and `for` still see them.
     /// Marker keys and a boxed string's own character indices are skipped.
@@ -565,7 +593,7 @@ impl Converter {
                 return Err(Error::from_reason("Failed to read JS object property"));
             }
             let vt = unsafe { typeof_(env, val) }?;
-            if vt == 0 || vt == 7 {
+            if vt == 0 || (vt == 7 && !self.callback_return) {
                 // Nunjucks: a key whose value is undefined is not "defined" when read as a
                 // top-level variable, so omit it (missing keys read as undefined). Functions in
                 // context are not callable here (JSON-shaped context) and are omitted the same way.

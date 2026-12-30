@@ -1,9 +1,9 @@
 #![deny(clippy::all)]
 
-use napi::bindgen_prelude::ToNapiValue;
 use napi::bindgen_prelude::{FromNapiValue, JsValue, Object, Uint8Array, Unknown};
 use napi::{check_pending_exception, check_status, sys, Env, Error, Result, Status, ValueType};
 use napi_derive::napi;
+mod callback_value;
 mod context;
 use context::JsContext;
 use runjucks_core::ast::Node;
@@ -83,7 +83,8 @@ impl JsFnRef {
             )?;
             let mut raw_args: Vec<sys::napi_value> = Vec::with_capacity(args.len());
             for a in args {
-                raw_args.push(serde_json::Value::to_napi_value(self.env, a.clone())?);
+                let markers = callback_value::contains_markers(a);
+                raw_args.push(callback_value::to_napi(self.env, a, markers)?);
             }
             let mut ret = ptr::null_mut();
             check_pending_exception!(
@@ -111,10 +112,11 @@ impl JsFnRef {
                      rendering mode, not the callback itself.",
                 ));
             }
+            // Preserve restored special values when a callback returns them to the renderer.
             if let Some(v) = Self::convert_special_return(self.env, ret)? {
                 return Ok(v);
             }
-            serde_json::Value::from_napi_value(self.env, ret)
+            context::callback_return(self.env, ret)
         }
     }
 

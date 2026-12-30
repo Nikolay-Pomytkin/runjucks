@@ -368,3 +368,156 @@ test('boxed primitives compare as objects against other objects', async () => {
     assert.equal(await e.renderStringAsync(tpl, mk()), n.renderString(tpl, mk()), `async ${tpl}`)
   }
 })
+
+for (const asyncMode of [false, true]) {
+  const mode = asyncMode ? 'async' : 'sync'
+  for (const [label, Safe] of [
+    ['nunjucks', NjSafe],
+    ['runjucks', RjSafe],
+  ]) {
+    test(label + ' context SafeString is restored for ' + mode + ' JS callbacks', async () => {
+      const e = rjEnv(true)
+      let received
+      const inspect = (x) => {
+        received = x
+        assert.equal(x.val, '<b>😀</b>')
+        assert.equal(x.length, '<b>😀</b>'.length)
+        assert.ok(x instanceof RjSafe)
+        assert.equal(String(x), '<b>😀</b>')
+        assert.equal(x.toString(), '<b>😀</b>')
+        return x.val
+      }
+      const payload = (x) => x.val
+      if (asyncMode) {
+        e.addAsyncFilter('inspect', inspect)
+        e.addAsyncFilter('payload', payload)
+        e.addAsyncGlobal('globalInspect', (x, options) =>
+          [x, ...Object.values(options || {})].every((v) => v instanceof RjSafe) ? 'global-ok' : 'bad',
+        )
+      } else {
+        e.addFilter('inspect', inspect)
+        e.addFilter('payload', payload)
+        e.addGlobal('globalInspect', (x, options) =>
+          [x, ...Object.values(options || {})].every((v) => v instanceof RjSafe) ? 'global-ok' : 'bad',
+        )
+      }
+      const add = asyncMode ? 'addAsyncFilter' : 'addFilter'
+      e[add]('nested', (x) => {
+        assert.ok(x.list[0] instanceof RjSafe)
+        assert.equal(x.list[0].val, '<b>😀</b>')
+        return x.list[0].val
+      })
+      e[add]('identity', (x) => x)
+      e.addTest('safeValue', (x, other) => x instanceof RjSafe && (!other || other instanceof RjSafe))
+      const x = new Safe('<b>😀</b>')
+      x.custom = new Safe('extra')
+      const render = async (tpl) =>
+        asyncMode ? await e.renderStringAsync(tpl, { x, nested: { list: [x] } }) : e.renderString(tpl, { x, nested: { list: [x] } })
+
+      assert.equal(await render('{{ x | payload }}'), '&lt;b&gt;😀&lt;/b&gt;')
+      assert.equal(await render('{{ x | inspect }}'), '&lt;b&gt;😀&lt;/b&gt;')
+      assert.ok(received.custom instanceof RjSafe)
+      assert.equal(received.custom.val, 'extra')
+      assert.equal(await render('{{ nested | nested }}'), '&lt;b&gt;😀&lt;/b&gt;')
+      assert.equal(await render('{{ globalInspect(x, other=x) }}'), 'global-ok')
+      assert.equal(await render('{{ x is safeValue(x) }}'), 'true')
+      assert.equal(await render('{{ x | identity }}'), '<b>😀</b>')
+    })
+  }
+
+  test(mode + ' JS callbacks receive restored special context values', async () => {
+    const e = rjEnv(false)
+    const add = asyncMode ? 'addAsyncFilter' : 'addFilter'
+    let received
+    e[add]('inspect', (x) => {
+      received = x
+      return ''
+    })
+    e[add]('identity', (x) => x)
+    const render = async (tpl, ctx) => (asyncMode ? await e.renderStringAsync(tpl, ctx) : e.renderString(tpl, ctx))
+
+    const date = Object.assign(new Date(0), { label: 'when' })
+    const ctx = {
+      values: [
+        undefined,
+        NaN,
+        Infinity,
+        -Infinity,
+        date,
+        new Date(NaN),
+        Object.assign(/ab+c/gi, { label: 'rx' }),
+        new String('abc'),
+        new Number(NaN),
+        new Boolean(false),
+        { val: 'plain' },
+      ],
+    }
+    await render('{{ values | inspect }}', ctx)
+    const v = received
+    assert.equal(v[0], undefined)
+    assert.ok(Number.isNaN(v[1]))
+    assert.equal(v[2], Infinity)
+    assert.equal(v[3], -Infinity)
+    assert.ok(v[4] instanceof Date)
+    assert.equal(v[4].toISOString(), date.toISOString())
+    assert.equal(v[4].label, 'when')
+    assert.ok(v[5] instanceof Date && Number.isNaN(v[5].getTime()))
+    assert.ok(v[6] instanceof RegExp)
+    assert.equal(String(v[6]), '/ab+c/gi')
+    assert.equal(v[6].label, 'rx')
+    assert.ok(v[7] instanceof String)
+    assert.equal(String(v[7]), 'abc')
+    assert.ok(v[8] instanceof Number && Number.isNaN(v[8].valueOf()))
+    assert.ok(v[9] instanceof Boolean)
+    assert.equal(v[9].valueOf(), false)
+    assert.deepEqual(v[10], { val: 'plain' })
+
+    await render('{{ missing | inspect }}', {})
+    assert.equal(received, undefined)
+
+    for (const value of [new Date(0), /a/g, new String('abc'), NaN]) {
+      assert.equal(await render('{{ x | identity }}', { x: value }), String(value))
+    }
+    e[add]('first', (x) => x[0])
+    assert.equal(await render('{{ [missing] | first | default("D") }}', {}), 'D')
+  })
+
+  test(mode + ' BigInt context values retain numeric semantics', async () => {
+    const e = rjEnv(false)
+    const n = njEnv(false)
+    const render = async (tpl, ctx) => (asyncMode ? await e.renderStringAsync(tpl, ctx) : e.renderString(tpl, ctx))
+    const ctx = { x: 10n, y: 2n }
+    for (const [tpl, expected] of [
+      ['{{ x + y }}', '12'],
+      ['{{ x - y }}', '8'],
+      ['{{ x * y }}', '20'],
+      ['{{ x / y }}', '5'],
+      ['{{ x > y }}', 'true'],
+      ['{{ x < y }}', 'false'],
+    ]) {
+      assert.equal(await render(tpl, ctx), expected, tpl)
+      assert.equal(await render(tpl, ctx), n.renderString(tpl, ctx), 'nunjucks ' + tpl)
+    }
+    assert.equal(await render('{{ x + y }}|{{ x < y }}|{{ z }}', { x: -10n, y: -2n, z: 0n }), '-12|true|0')
+    assert.equal(await render('{% if z %}yes{% else %}no{% endif %}', { z: 0n }), 'no')
+
+    for (const value of [
+      -(2n ** 63n),
+      2n ** 63n - 1n,
+      2n ** 63n,
+      2n ** 64n - 1n,
+      -(2n ** 63n) - 1n,
+      2n ** 64n,
+    ]) {
+      assert.equal(await render('{{ x }}', { x: value }), String(value))
+    }
+    assert.equal(
+      await render('{{ x > y }}|{{ x is number }}|{{ y is number }}', {
+        x: 2n ** 64n - 1n,
+        y: -(2n ** 63n),
+      }),
+      'true|true|true',
+    )
+    assert.equal(await render('{{ items[0] + obj.n }}', { items: [10n], obj: { n: 2n } }), '12')
+  })
+}

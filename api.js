@@ -172,6 +172,9 @@ function markSafe(val) {
   }
 }
 
+native.__registerSafeString(SafeString)
+delete api.__registerSafeString
+
 const runtime = { SafeString, markSafe, copySafeness }
 
 module.exports = api
