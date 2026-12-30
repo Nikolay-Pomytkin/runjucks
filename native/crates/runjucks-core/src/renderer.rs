@@ -2134,7 +2134,9 @@ fn render_for_into(
             if crate::value::date_display(&arc).is_some()
                 || crate::value::boxed_primitive(&arc).is_some()
                 || crate::value::is_regexp_value(&arc)
-                || crate::value::is_marked_safe(&arc) =>
+                || crate::value::is_marked_safe(&arc)
+                || crate::value::is_undefined_value(&arc)
+                || crate::value::nonfinite_kind(&arc).is_some() =>
         {
             Ok((*arc).clone())
         }

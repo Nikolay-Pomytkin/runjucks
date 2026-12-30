@@ -185,14 +185,6 @@ impl JsFnRef {
         {
             return false;
         }
-        let Some(val) = Self::get_named(env, obj, "val") else {
-            return false;
-        };
-        let mut vtype = 0i32;
-        // napi_string = 4
-        if sys::napi_typeof(env, val, &mut vtype) != sys::Status::napi_ok || vtype != 4 {
-            return false;
-        }
         let mut proto = ptr::null_mut();
         if sys::napi_get_prototype(env, obj, &mut proto) != sys::Status::napi_ok {
             return false;
@@ -216,7 +208,18 @@ impl JsFnRef {
             return false;
         };
         let mut eq = false;
-        sys::napi_strict_equals(env, proto2, string_proto, &mut eq) == sys::Status::napi_ok && eq
+        if sys::napi_strict_equals(env, proto2, string_proto, &mut eq) != sys::Status::napi_ok || !eq {
+            return false;
+        }
+        let Some(val) = Self::get_named(env, obj, "val") else {
+            return false;
+        };
+        let mut vtype = 0i32;
+        // napi_string = 4
+        if sys::napi_typeof(env, val, &mut vtype) != sys::Status::napi_ok || vtype != 4 {
+            return false;
+        }
+        true
     }
 
     /// Calls the promise's `catch` with a no-op so a rejected Promise is not reported as unhandled.

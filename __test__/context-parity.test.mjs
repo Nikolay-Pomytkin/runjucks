@@ -560,3 +560,59 @@ test('object-enumerating filters do not expose exotic context markers', async ()
     }
   }
 })
+
+test('ordinary class instances read their val getter only once', async () => {
+  const e = rjEnv(false)
+  class C {
+    constructor() {
+      this.label = 'ok'
+    }
+  }
+  const make = () => {
+    const o = new C()
+    let reads = 0
+    Object.defineProperty(o, 'val', {
+      enumerable: true,
+      get() {
+        if (++reads > 1) throw new Error('second read')
+        return 'x'
+      },
+    })
+    return { o, reads: () => reads }
+  }
+  for (const asyncMode of [false, true]) {
+    const a = make()
+    const tpl = '{{ x.label }}|{{ x.val }}'
+    const out = asyncMode ? await e.renderStringAsync(tpl, { x: a.o }) : e.renderString(tpl, { x: a.o })
+    assert.equal(out, 'ok|x')
+    assert.equal(a.reads(), 1)
+
+    const b = make()
+    e.addFilter('getterReturn', () => b.o)
+    e.addAsyncFilter('getterReturnAsync', () => b.o)
+    const rt = asyncMode ? '{{ 1 | getterReturnAsync | dump }}' : '{{ 1 | getterReturn | dump }}'
+    const ro = asyncMode ? await e.renderStringAsync(rt, {}) : e.renderString(rt, {})
+    assert.deepEqual(JSON.parse(ro), { label: 'ok', val: 'x' })
+    assert.equal(b.reads(), 1)
+  }
+})
+
+test('non-finite and undefined values have no loop entries or length', async () => {
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  const templates = [
+    '{% for a in x %}[{{ a }}]{% else %}empty{% endfor %}',
+    '{% for k, v in x %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}',
+    '{% set y = x %}{% for k, v in y %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}',
+    '{% for a in arr %}{% for k, v in a %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}{% endfor %}',
+    '{{ x | length }}|{{ x.length }}',
+  ]
+  for (const x of [NaN, Infinity, -Infinity, undefined]) {
+    for (const tpl of templates) {
+      const ctx = { x, arr: [x] }
+      const expected = n.renderString(tpl, ctx)
+      assert.equal(e.renderString(tpl, ctx), expected, tpl)
+      assert.equal(await e.renderStringAsync(tpl, ctx), expected, 'async ' + tpl)
+    }
+  }
+})

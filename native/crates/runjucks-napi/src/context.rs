@@ -325,12 +325,13 @@ impl Converter {
         {
             return None;
         }
-        let val = unsafe { named(env, obj, "val") }?;
-        if unsafe { typeof_(env, val) }.ok() != Some(4) {
+        // Check ancestry first so ordinary objects read their `val` getter only once.
+        let sp = self.string_proto();
+        if !unsafe { self.proto_chain_has(obj, sp) } {
             return None;
         }
-        let sp = self.string_proto();
-        if unsafe { self.proto_chain_has(obj, sp) } {
+        let val = unsafe { named(env, obj, "val") }?;
+        if unsafe { typeof_(env, val) }.ok() == Some(4) {
             Some(val)
         } else {
             None

@@ -226,6 +226,12 @@ pub fn iterable_from_value(v: Value) -> Iterable {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
         Value::Object(_)
+            if crate::value::is_undefined_value(&v)
+                || crate::value::nonfinite_kind(&v).is_some() =>
+        {
+            Iterable::Rows(vec![])
+        }
+        Value::Object(_)
             if crate::value::is_regexp_value(&v)
                 || crate::value::is_marked_safe(&v)
                 || crate::value::date_display(&v).is_some()

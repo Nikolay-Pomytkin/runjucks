@@ -103,8 +103,11 @@ pub(crate) fn case_filter_input(input: &Value) -> String {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
-    if crate::value::date_display(input).is_some() || crate::value::is_regexp_value(input) {
-        // Date / RegExp objects have no `length`.
+    if crate::value::date_display(input).is_some()
+        || crate::value::is_regexp_value(input)
+        || crate::value::nonfinite_kind(input).is_some()
+    {
+        // Date / RegExp objects and non-finite numbers have no `length`.
         return None;
     }
     if let Some(inner) = crate::value::boxed_primitive(input) {
