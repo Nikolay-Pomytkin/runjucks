@@ -538,7 +538,7 @@ pub(super) async fn render_children_into_async(
         // every node on every render.
         match child {
             Node::Text(t) => {
-                out.push_str(t);
+                crate::value::push_genuine_output(out, t);
                 continue;
             }
             Node::Output(exprs) => {

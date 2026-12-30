@@ -1241,6 +1241,21 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('async child rendering preserves literal output-escape characters', async () => {
+    const lit = 'A\u0001\u0002ZB'
+    for (const t of [
+      lit,
+      '{% if true %}' + lit + '{% endif %}',
+      '{% for i in [1] %}' + lit + '{% endfor %}',
+      '{% macro m() %}' + lit + '{% endmacro %}{{ m() }}',
+      '{% if true %}{% if true %}' + lit + '{% endif %}{% endif %}',
+      '{% set x %}' + lit + '{% endset %}{{ x }}',
+      '{% if true %}A\uE000\u0001B{% endif %}',
+    ]) {
+      await assertSame(t)
+    }
+  })
+
   test('dynamic template loading decodes captured template names', async () => {
     for (const icon of ['\uE000', '\u0001', '\uE7FF', 'plain']) {
       const capture = '{% set name %}{{ icon }}.njk{% endset %}'
