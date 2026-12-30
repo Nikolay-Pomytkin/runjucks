@@ -284,7 +284,7 @@ async fn render_node_into_inner(
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into_async(env, state, body, stack, &mut captured).await?;
-            let captured = crate::value::decode_surrogate_markers(captured);
+            let captured = crate::value::filter_block_capture_value(captured);
             let mut arg_vals: Vec<Value> = {
                 let mut v = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
                 for a in args {
@@ -301,7 +301,8 @@ async fn render_node_into_inner(
             }
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
-                let v = af(&Value::String(captured), &arg_vals).await?;
+                let input = crate::value::decode_custom_filter_value(captured);
+                let v = af(&input, &arg_vals).await?;
                 crate::value::push_value_for_output(out, &v, env.autoescape);
                 return Ok(());
             }
@@ -309,7 +310,7 @@ async fn render_node_into_inner(
                 env,
                 state.rng(),
                 name,
-                &Value::String(captured),
+                &captured,
                 &arg_vals,
             )?;
             crate::value::push_value_for_output(out, &v, env.autoescape);

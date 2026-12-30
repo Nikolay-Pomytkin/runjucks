@@ -945,4 +945,60 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('context objects with invalid surrogate tags remain ordinary objects', async () => {
+    for (const value of [0, 65, 53248, 0xd7ff, 0xe000, 65536 + 0xd800, -1, 1.5]) {
+      const x = { __runjucks_u16: value }
+      await assertSame('{{ x }}|{{ x is mapping }}|{{ x is string }}|{{ x|dump }}', { x })
+    }
+    const env = new runjucks.Environment()
+    const context = { x: { __runjucks_u16: 53248 } }
+    assert.equal(env.renderString('{{ x }}', context), '[object Object]')
+    assert.equal(await env.renderStringAsync('{{ x }}', context), '[object Object]')
+    await assertSame("{% for c in '😀' %}{{ c }}{% endfor %}")
+  })
+
+  test('filter blocks preserve unpaired UTF-16 units', async () => {
+    for (const autoescape of [false, true]) {
+      for (const filter of [
+        'upper',
+        'lower',
+        'capitalize',
+        'title',
+        'trim',
+        'string',
+        'escape',
+        'safe',
+        'length',
+        'reverse',
+        'first',
+        'last',
+      ]) {
+        await assertSame(
+          "{% for c in '😀' %}{% filter " + filter + " %}{{ c }}{% endfilter %}{% endfor %}",
+          {},
+          { autoescape },
+        )
+      }
+      await assertSame(
+        "{% filter upper %}{% for c in '😀' %}{{ c }}{% endfor %} <a>{{ icon }}{% endfilter %}",
+        { icon: '\uE000' },
+        { autoescape },
+      )
+      await assertSame(
+        "{% for c in '😀' %}{% filter replace('z', c) %}{{ c }}{% endfilter %}{% endfor %}",
+        {},
+        { autoescape },
+      )
+    }
+    await assertSame("{% filter upper %}{{ nested }}{% endfilter %}", { nested: 'plain' })
+    await assertSame(
+      "{% filter replace('z', 'c') %}{% for c in '😀' %}{{ c }}{% endfor %}<z>{% endfilter %}",
+      {},
+      { autoescape: false },
+    )
+    await assertSame(
+      "{% filter replace('z', 'c') %}<z>{% for c in '😀' %}{{ c }}{% endfor %}>{% endfilter %}",
+    )
+  })
+
 })

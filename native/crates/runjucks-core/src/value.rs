@@ -52,7 +52,11 @@ pub fn utf16_unit_value(unit: u16) -> Value {
 
 pub fn surrogate_unit_of(v: &Value) -> Option<u16> {
     match v {
-        Value::Object(o) if o.len() == 1 => o.get(RJ_U16).and_then(|x| x.as_u64()).map(|x| x as u16),
+        Value::Object(o) if o.len() == 1 => o
+            .get(RJ_U16)
+            .and_then(|x| x.as_u64())
+            .filter(|x| (0xD800..=0xDFFF).contains(x))
+            .map(|x| x as u16),
         _ => None,
     }
 }
@@ -191,6 +195,25 @@ pub fn captured_output_value(captured: String) -> Value {
         encoded_value(captured)
     } else {
         Value::String(captured)
+    }
+}
+
+/// Filter-block input: retain unpaired UTF-16 units until the filter and final output process them.
+pub fn filter_block_capture_value(captured: String) -> Value {
+    let encoded = captured_output_value(captured);
+    if has_unpaired_surrogates(&encoded) {
+        return encoded;
+    }
+    match encoded {
+        Value::Object(o) => {
+            let text = o
+                .get(RJ_ENC)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Value::String(decode_surrogate_markers(text))
+        }
+        plain => plain,
     }
 }
 

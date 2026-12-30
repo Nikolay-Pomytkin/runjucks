@@ -1795,7 +1795,7 @@ fn render_node_into(
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into(env, state, body, stack, &mut captured)?;
-            let captured = crate::value::decode_surrogate_markers(captured);
+            let captured = crate::value::filter_block_capture_value(captured);
             let mut arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -1811,7 +1811,7 @@ fn render_node_into(
                 env,
                 state.rng(),
                 name,
-                &Value::String(captured),
+                &captured,
                 &arg_vals,
             )?;
             crate::value::push_value_for_output(out, &v, env.autoescape);
