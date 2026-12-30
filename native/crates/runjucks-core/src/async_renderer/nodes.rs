@@ -476,6 +476,7 @@ async fn render_node_into_inner(
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
                 super_visible: state.super_visible.last().copied(),
+                lex_macros: state.lex_macros.clone(),
             };
             state.caller_stack.push(frame);
             state.next_macro_has_caller = true;

@@ -632,18 +632,22 @@ async fn render_caller_invocation_scoped_async(
 ) -> Result<String> {
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
+    // The call body closes over the `{% call %}` site, not the wrapper macro.
+    let saved_lex_macros = std::mem::replace(&mut state.lex_macros, frame.lex_macros.clone());
     state.push_lex_macros(true);
     state.super_visible.push(frame.super_visible.unwrap_or(1));
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             state.super_visible.pop();
             state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
             stack.pop_frame();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         let res = render_children_async(env, state, &frame.body, stack).await;
         state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
         state.defining_template = prev_defining;
         stack.pop_frame();
         state.super_visible.pop();
@@ -664,7 +668,16 @@ async fn render_caller_invocation_scoped_async(
         {
             Arc::new((*v).clone())
         } else if let Some(ref d) = p.default {
-            Arc::new(eval_to_value_async(env, state, d, stack).await?)
+            match eval_to_value_async(env, state, d, stack).await {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    state.pop_lex_macros();
+                    state.lex_macros = saved_lex_macros;
+                    state.super_visible.pop();
+                    stack.pop_frame();
+                    return Err(e);
+                }
+            }
         } else {
             Arc::new(Value::Null)
         };
@@ -673,6 +686,7 @@ async fn render_caller_invocation_scoped_async(
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     let out = render_children_async(env, state, &frame.body, stack).await;
     state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
     state.defining_template = prev_defining;
     let out = out?;
     stack.pop_frame();

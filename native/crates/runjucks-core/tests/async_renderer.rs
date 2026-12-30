@@ -836,6 +836,26 @@ mod codex_review_regressions {
         assert_eq!(sync_out, r#"new|false"#, r#"codex_caller_body_from_import_does_not_leak sync"#);
         assert_eq!(async_out, r#"new|false"#, r#"codex_caller_body_from_import_does_not_leak async"#);
 
+        let sync_out = Environment::default().render_string(r#"{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}"#.into(), json!({})).unwrap();
+        let async_out = Environment::default().render_string_async(r#"{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"old"#, r#"codex_caller_body_uses_call_site_lexical_macros sync"#);
+        assert_eq!(async_out, r#"old"#, r#"codex_caller_body_uses_call_site_lexical_macros async"#);
+
+        let sync_out = Environment::default().render_string(r#"{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}"#.into(), json!({})).unwrap();
+        let async_out = Environment::default().render_string_async(r#"{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"inner"#, r#"codex_caller_body_sees_wrapper_macro_when_not_shadowed sync"#);
+        assert_eq!(async_out, r#"inner"#, r#"codex_caller_body_sees_wrapper_macro_when_not_shadowed async"#);
+
+        let sync_out = Environment::default().render_string(r#"{% for i in [1] %}{% macro m() %}loop{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}{% endfor %}"#.into(), json!({})).unwrap();
+        let async_out = Environment::default().render_string_async(r#"{% for i in [1] %}{% macro m() %}loop{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}{% endfor %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"loop"#, r#"codex_caller_body_in_loop_uses_loop_macro sync"#);
+        assert_eq!(async_out, r#"loop"#, r#"codex_caller_body_in_loop_uses_loop_macro async"#);
+
+        let sync_out = Environment::default().render_string(r#"{% macro outer() %}{% macro m() %}outer{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}{% endmacro %}{{ outer() }}"#.into(), json!({})).unwrap();
+        let async_out = Environment::default().render_string_async(r#"{% macro outer() %}{% macro m() %}outer{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}{% endmacro %}{{ outer() }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"outer"#, r#"codex_caller_body_inside_macro_uses_enclosing_macro_scope sync"#);
+        assert_eq!(async_out, r#"outer"#, r#"codex_caller_body_inside_macro_uses_enclosing_macro_scope async"#);
+
         templates.clear();
         templates.insert(r#"mid.njk"#.into(), r#"{% block b %}MIDBLOCK{% endblock %}|{% if false %}{% extends 'base.njk' %}{% endif %}|{{ c.next() }}"#.into());
         templates.insert(r#"base.njk"#.into(), r#"BASE{% block b %}{% endblock %}"#.into());

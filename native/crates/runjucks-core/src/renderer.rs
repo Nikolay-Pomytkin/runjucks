@@ -716,6 +716,9 @@ pub struct CallerFrame {
     pub defining: Option<String>,
     /// `super()` visibility at the `{% call %}` site, restored while the body renders.
     pub super_visible: Option<i8>,
+    /// Lexical macro scopes at the `{% call %}` site. The caller body closes over that
+    /// scope, not over macros declared inside the wrapper macro.
+    pub lex_macros: Vec<LexMacroFrame>,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -804,7 +807,7 @@ pub struct RenderState<'a> {
 }
 
 /// One compile-time scope for macro declarations.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct LexMacroFrame {
     pub(crate) names: HashMap<String, Arc<MacroDef>>,
     /// Whether this scope is nested in another function scope (`for` loops, caller bodies).
@@ -2434,6 +2437,7 @@ fn render_node_into(
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
                         super_visible: state.super_visible.last().copied(),
+                        lex_macros: state.lex_macros.clone(),
                     };
                     let module_closure_owned =
                         if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -3927,19 +3931,22 @@ fn render_caller_invocation_scoped_into(
 ) -> Result<()> {
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
-    state.push_lex_macros(true);
     // The call body closes over the `{% call %}` site, not the wrapper macro.
+    let saved_lex_macros = std::mem::replace(&mut state.lex_macros, frame.lex_macros.clone());
+    state.push_lex_macros(true);
     state.super_visible.push(frame.super_visible.unwrap_or(1));
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             state.super_visible.pop();
             state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
             stack.pop_frame();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         let res = render_children_into(env, state, &frame.body, stack, out);
         state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
         state.defining_template = prev_defining;
         stack.pop_frame();
         state.super_visible.pop();
@@ -3951,7 +3958,16 @@ fn render_caller_invocation_scoped_into(
         } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
             Arc::clone(v)
         } else if let Some(ref d) = p.default {
-            Arc::new(eval_to_value(env, state, d, stack)?)
+            match eval_to_value(env, state, d, stack) {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    state.pop_lex_macros();
+                    state.lex_macros = saved_lex_macros;
+                    state.super_visible.pop();
+                    stack.pop_frame();
+                    return Err(e);
+                }
+            }
         } else {
             Arc::new(Value::Null)
         };
@@ -3960,6 +3976,7 @@ fn render_caller_invocation_scoped_into(
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     let res = render_children_into(env, state, &frame.body, stack, out);
     state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
     state.defining_template = prev_defining;
     stack.pop_frame();
     state.super_visible.pop();

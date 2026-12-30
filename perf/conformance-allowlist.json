@@ -347,6 +347,10 @@
     "codex_loop_from_import_shadows_outer_macro",
     "codex_loop_from_import_alias_shadows_outer_macro",
     "codex_loop_from_import_does_not_leak",
-    "codex_caller_body_from_import_does_not_leak"
+    "codex_caller_body_from_import_does_not_leak",
+    "codex_caller_body_uses_call_site_lexical_macros",
+    "codex_caller_body_sees_wrapper_macro_when_not_shadowed",
+    "codex_caller_body_in_loop_uses_loop_macro",
+    "codex_caller_body_inside_macro_uses_enclosing_macro_scope"
   ]
 }

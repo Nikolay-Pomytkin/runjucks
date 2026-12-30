@@ -1820,5 +1820,33 @@
       }
     },
     "expected": "new|false"
+  },
+  {
+    "id": "codex_caller_body_uses_call_site_lexical_macros",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% macro m() %}old{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}",
+    "context": {},
+    "expected": "old"
+  },
+  {
+    "id": "codex_caller_body_sees_wrapper_macro_when_not_shadowed",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}",
+    "context": {},
+    "expected": "inner"
+  },
+  {
+    "id": "codex_caller_body_in_loop_uses_loop_macro",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% for i in [1] %}{% macro m() %}loop{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}{% endfor %}",
+    "context": {},
+    "expected": "loop"
+  },
+  {
+    "id": "codex_caller_body_inside_macro_uses_enclosing_macro_scope",
+    "source": "nunjucks 3.2.4 Codex review regression (tag parity)",
+    "template": "{% macro outer() %}{% macro m() %}outer{% endmacro %}{% macro wrap() %}{% macro m() %}inner{% endmacro %}{{ caller() }}{% endmacro %}{% call wrap() %}{{ m() }}{% endcall %}{% endmacro %}{{ outer() }}",
+    "context": {},
+    "expected": "outer"
   }
 ]
