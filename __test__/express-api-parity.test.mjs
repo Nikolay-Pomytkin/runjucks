@@ -863,3 +863,46 @@ test('Jinja compatibility affects functions imported before installation', async
   }
   assert.equal(imported.renderString('{{ True }}', {}), '')
 })
+
+test('cached Express views retain their original names when switching to overlapping roots', async (t) => {
+  const f = fixture(t, {
+    'sub/p.njk': 'nested',
+    'p.njk': 'parent',
+    'sub/other.njk': 'nested-other',
+  })
+  const app = express()
+  app.set('view engine', 'njk')
+  app.set('views', path.join(f.dir, 'sub'))
+  expressEngine(app)
+  app.enable('view cache')
+
+  assert.equal(await output(app, 'p'), 'nested')
+  app.set('views', f.dir)
+  assert.equal(await output(app, 'p'), 'parent')
+  assert.equal(await output(app, 'sub/other'), 'nested-other')
+  app.disable('view cache')
+  assert.equal(await output(app, 'p'), 'parent')
+})
+
+test('Jinja compatibility installations are independent across worker threads', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const env = new runjucks.Environment()
+  const uninstall = installJinjaCompat()
+  try {
+    await new Promise((resolve, reject) => {
+      const worker = new Worker(
+        "const {workerData}=require('node:worker_threads'); require(workerData).installJinjaCompat()();",
+        {
+          eval: true,
+          workerData: path.join(root, 'install-jinja-compat.js'),
+        },
+      )
+      worker.on('error', reject)
+      worker.on('exit', (code) => code === 0 ? resolve() : reject(new Error('worker exit ' + code)))
+    })
+    assert.equal(env.renderString('{{ True }}', {}), 'true')
+  } finally {
+    uninstall()
+  }
+  assert.equal(env.renderString('{{ True }}', {}), '')
+})

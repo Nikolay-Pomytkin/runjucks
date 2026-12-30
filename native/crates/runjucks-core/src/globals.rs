@@ -193,17 +193,19 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
 }
 
 
-static JINJA_COMPAT_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    // Each Node.js worker owns an independent JavaScript isolate and installation count.
+    static JINJA_COMPAT_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Enable or disable Nunjucks-compatible Jinja constants as fallback variable values.
 pub fn set_jinja_compat(enabled: bool) {
-    JINJA_COMPAT_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    JINJA_COMPAT_ENABLED.with(|flag| flag.set(enabled));
 }
 
 /// Resolve True, False, and None when Jinja compatibility is enabled.
 pub(crate) fn jinja_compat_value(name: &str) -> Option<&'static serde_json::Value> {
-    if !JINJA_COMPAT_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    if !JINJA_COMPAT_ENABLED.with(|flag| flag.get()) {
         return None;
     }
     static VALUES: std::sync::OnceLock<[serde_json::Value; 3]> = std::sync::OnceLock::new();

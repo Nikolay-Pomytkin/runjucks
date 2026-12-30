@@ -314,6 +314,7 @@ function expressEngine(app, opts = {}) {
     opts.views == null && typeof app.get === 'function'
       ? followAppViews(env, app, roots)
       : null
+  const activeViews = []
   const engine = (filePath, viewOpts, cb) => {
     let html
     try {
@@ -335,7 +336,33 @@ function expressEngine(app, opts = {}) {
         // Express can retain a previously resolved view in its own view cache.
         mappingRoots = dynamicViews.mappingRoots()
       }
-      const rel = templateNameRelativeToViewsRoots(filePath, mappingRoots)
+      // Keep the relative name originally associated with an Express cached view,
+      // including when the old and new view roots overlap.
+      let mapping = mappingRoots
+      const activeView = activeViews[activeViews.length - 1]
+      if (
+        dynamicViews &&
+        dynamicViews.active() &&
+        activeView &&
+        viewOpts &&
+        viewOpts.cache &&
+        app.cache
+      ) {
+        const cached = app.cache[activeView.name]
+        if (
+          cached &&
+          cached.path === filePath &&
+          cached.engine === engine &&
+          cached.root != null
+        ) {
+          const originalRoots = listViewsRoots(cached.root)
+          const abs = path.resolve(filePath)
+          if (originalRoots.some((root) => containedRelative(root, abs))) {
+            mapping = originalRoots
+          }
+        }
+      }
+      const rel = templateNameRelativeToViewsRoots(filePath, mapping)
       const ctx = templateContextFromViewOpts(viewOpts)
       html = env.renderTemplate(rel, ctx)
     } catch (err) {
@@ -346,6 +373,17 @@ function expressEngine(app, opts = {}) {
     cb(null, html)
   }
   for (const ext of exts) app.engine(ext, engine)
+  if (dynamicViews && typeof app.render === 'function') {
+    const originalRender = app.render
+    app.render = function render(name, ...args) {
+      activeViews.push({ name })
+      try {
+        return originalRender.call(this, name, ...args)
+      } finally {
+        activeViews.pop()
+      }
+    }
+  }
   return env
 }
 
