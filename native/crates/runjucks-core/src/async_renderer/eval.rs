@@ -6,7 +6,7 @@ use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, RJ_CALLABLE};
 use crate::render_common::{
     add_like_js, apply_builtin_filter_chain_on_cow_value, collect_attr_chain_from_getattr,
-    compare_values, eval_in, is_test_parts, is_truthy, jinja_slice_array, js_to_number, json_num,
+    compare_values, eval_in, is_test_parts, is_truthy, js_to_number, json_num,
     peel_builtin_upper_lower_length_chain, resolve_plain_value_or_attr_chain_ref,
 };
 use crate::renderer::{CtxStack, RenderState};
@@ -1239,7 +1239,10 @@ async fn eval_to_value_inner(
                         return Ok(undefined_value());
                     }
                     if let Value::Array(a) = base_val.as_ref() {
-                        return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
+                        let (out, indices) = crate::renderer::clone_slice_with_known_identity(a, start_v, stop_v, step_v);
+                            drop(base_val);
+                            crate::renderer::complete_slice_identities(env, state, stack, base, &out, &indices);
+                            return Ok(Value::Array(out));
                     }
                     return Ok(Value::Null);
                 }
@@ -1250,7 +1253,9 @@ async fn eval_to_value_inner(
                 let Value::Array(a) = &b else {
                     return Ok(Value::Null);
                 };
-                Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
+                Ok(Value::Array(crate::renderer::slice_array_with_identity(
+                    env, state, stack, base, a, start_v, stop_v, step_v,
+                )))
             }
             idx_e => {
                 if let Expr::Variable(name) = base.as_ref() {

@@ -9,7 +9,7 @@ use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState,
 use crate::loader::TemplateLoader;
 use crate::render_common::{
     add_like_js, apply_builtin_filter_chain_on_cow_value, compare_values, eval_in, is_test_parts,
-    is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, js_to_number, json_num,
+    is_truthy, iterable_empty, iterable_from_value, js_to_number, json_num,
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
@@ -5492,7 +5492,10 @@ fn eval_to_value_inner(
                         return Ok(undefined_value());
                     }
                     if let Value::Array(a) = base_val.as_ref() {
-                        return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
+                        let (out, indices) = clone_slice_with_known_identity(a, start_v, stop_v, step_v);
+                        drop(base_val);
+                        complete_slice_identities(env, state, stack, base, &out, &indices);
+                        return Ok(Value::Array(out));
                     }
                     return Ok(Value::Null);
                 }
@@ -5503,7 +5506,9 @@ fn eval_to_value_inner(
                 let Value::Array(a) = &b else {
                     return Ok(Value::Null);
                 };
-                Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
+                Ok(Value::Array(slice_array_with_identity(
+                    env, state, stack, base, a, start_v, stop_v, step_v,
+                )))
             }
             idx_e => {
                 if let Expr::Variable(name) = base.as_ref() {
@@ -6565,6 +6570,8 @@ impl ObjIdScope {
                 clear_eval_records();
                 HEAP_IDS.with(|m| m.borrow_mut().clear());
                 EXPR_IDS.with(|m| m.borrow_mut().clear());
+                RANDOM_INDEX.with(|m| *m.borrow_mut() = None);
+                RANDOM_RESULTS.with(|m| m.borrow_mut().clear());
                 RESULT_META.with(|m| m.borrow_mut().clear());
                 LOGICAL_MEMBERS.with(|m| m.borrow_mut().clear());
                 PENDING_CYCLER_ID.with(|p| *p.borrow_mut() = None);
@@ -7029,6 +7036,71 @@ fn attach_identity(dst: &Value, id: ObjId, src: Option<&Value>) {
     }
 }
 
+/// A slice creates a new array, but retains the identities of its elements.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slice_array_with_identity(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    base: &Expr,
+    source: &[Value],
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+) -> Vec<Value> {
+    let (out, indices) = clone_slice_with_known_identity(source, start, stop, step);
+    complete_slice_identities(env, state, stack, base, &out, &indices);
+    out
+}
+
+pub(crate) fn clone_slice_with_known_identity(
+    source: &[Value],
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+) -> (Vec<Value>, Vec<usize>) {
+    let indices = crate::render_common::jinja_slice_indices(source.len(), start, stop, step);
+    let out: Vec<Value> = indices.iter().map(|&i| source[i].clone()).collect();
+    for (&i, y) in indices.iter().zip(out.iter()) {
+        // A newly allocated element may reuse an address from a dropped value.
+        OBJ_ID_MAP.with(|m| m.borrow_mut().remove(&(y as *const Value as usize)));
+        copy_known_identity(&source[i], y);
+    }
+    (out, indices)
+}
+
+pub(crate) fn complete_slice_identities(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    base: &Expr,
+    out: &[Value],
+    indices: &[usize],
+) {
+    for (&i, y) in indices.iter().zip(out.iter()) {
+        if !is_ref_object(y) || mapped_ptr_id(y).is_some() {
+            continue;
+        }
+        let key = i.to_string();
+        if let Some(id) = filter_input_member_identity(env, state, stack, base, &key) {
+            let src = stored_expr_ref(env, stack, base).and_then(|c| stored_member(c, &key));
+            attach_identity(y, id, src);
+        }
+    }
+}
+
+thread_local! {
+    /// Selected source index of the most recent random filter.
+    static RANDOM_INDEX: std::cell::RefCell<Option<usize>> = const { std::cell::RefCell::new(None) };
+    /// Identity of a random result, keyed by the expression that produced it.
+    static RANDOM_RESULTS: std::cell::RefCell<AHashMap<usize, ObjId>> =
+        std::cell::RefCell::new(AHashMap::new());
+}
+
+pub(crate) fn record_random_index(index: usize) {
+    RANDOM_INDEX.with(|m| *m.borrow_mut() = Some(index));
+}
+
 /// After a container-producing filter runs, give copied elements the identity of the
 /// input element they came from, so `(items | sort)[0] == items[0]` holds.
 pub(crate) fn propagate_filter_member_identities(
@@ -7112,6 +7184,23 @@ pub(crate) fn propagate_filter_member_identities(
             propagate_slice_filter(env, state, stack, input, args, result);
         }
         "batch" => propagate_batch_filter(env, state, stack, input, args, result),
+        "random" => {
+            let index = RANDOM_INDEX.with(|m| m.borrow_mut().take());
+            let key = expr_key(unwrap_group(e));
+            RANDOM_RESULTS.with(|m| m.borrow_mut().remove(&key));
+            if let Some(index) = index {
+                if is_ref_object(result) {
+                    let member = index.to_string();
+                    if let Some(id) = filter_input_member_identity(env, state, stack, input, &member) {
+                        let src = stored_expr_ref(env, stack, input)
+                            .and_then(|c| stored_member(c, &member));
+                        attach_identity(result, id.clone(), src);
+                        record_logical_members(result, &id);
+                        RANDOM_RESULTS.with(|m| m.borrow_mut().insert(key, id));
+                    }
+                }
+            }
+        }
         _ => {
             take_sort_order();
         }
@@ -8420,6 +8509,9 @@ pub(crate) fn prepare_set_identity(
         literal_child_paths(env, state, stack, value, expr, &mut Vec::new(), &mut children);
     }
     reverse_child_paths(env, state, stack, value, expr, &mut children);
+    if matches!(unwrap_group(expr), Expr::GetItem { index, .. } if matches!(index.as_ref(), Expr::Slice { .. })) {
+        collect_known_child_paths(value, &mut Vec::new(), &mut children);
+    }
     let id = if is_ref_object(value) {
         if let Some(id) = recorded_expr_id(expr) {
             Some(id)
@@ -8433,6 +8525,34 @@ pub(crate) fn prepare_set_identity(
         None
     };
     PendingSetIdentity { id, children }
+}
+
+fn collect_known_child_paths(
+    value: &Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<(Vec<String>, ObjId)>,
+) {
+    let mut visit = |key: String, child: &Value, path: &mut Vec<String>| {
+        path.push(key);
+        if let Some(id) = mapped_ptr_id(child) {
+            out.push((path.clone(), id));
+        }
+        collect_known_child_paths(child, path, out);
+        path.pop();
+    };
+    match value {
+        Value::Array(a) => {
+            for (i, child) in a.iter().enumerate() {
+                visit(i.to_string(), child, path);
+            }
+        }
+        Value::Object(o) => {
+            for (k, child) in o.iter() {
+                visit(k.clone(), child, path);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn value_at_path<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
@@ -8656,6 +8776,10 @@ pub(crate) fn note_result_identity(
             .or_else(|| mapped_ptr_id(v))
             .or_else(|| heap_obj_id(v)),
         Expr::Literal(_) => None,
+        Expr::Filter { name, .. } if name == "random" => {
+            RANDOM_RESULTS.with(|m| m.borrow().get(&expr_key(e)).cloned())
+                .or_else(|| object_identity(env, _state, e, stack).ok())
+        }
         _ => object_identity(env, _state, e, stack).ok(),
     };
     if let Some(id) = id {

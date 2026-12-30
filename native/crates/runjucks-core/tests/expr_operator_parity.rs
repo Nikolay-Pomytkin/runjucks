@@ -627,6 +627,24 @@ const CASES: &[(&str, Option<&str>)] = &[
     (r#"{% set data=[[0],[1],[2]] %}{% set picked=data|selectattr(0) %}{{ picked[0]==data[1] }}|{{ picked[1]==data[2] }}|{{ picked[0]==data[0] }}"#, Some(r#"true|true|false"#)),
     (r#"{% set picked=[{k:[o]},{k:n}]|selectattr('k') %}{{ picked[0].k[0]==o }}"#, Some(r#"true"#)),
     (r#"{{ (items|selectattr(0))[2]==items[2] }}|{{ (items|rejectattr('missing'))[1]==items[1] }}"#, Some(r#"true|true"#)),
+    // Codex follow-up: array slice and random identities.
+    (r#"{{ items[:][0]==items[0] }}|{{ items[:] == items }}"#, Some(r#"true|false"#)),
+    (r#"{% set p=items[:] %}{{ p[0]==items[0] }}|{{ p[2]==items[2] }}|{{ p==items }}|{{ p[0]==items[1] }}"#, Some(r#"true|true|false|false"#)),
+    (r#"{{ items[1:][0]==items[1] }}|{{ items[:2][1]==items[1] }}"#, Some(r#"true|true"#)),
+    (r#"{{ items[::2][1]==items[2] }}|{{ items[::-1][0]==items[2] }}|{{ items[::-1][2]==items[0] }}"#, Some(r#"true|true|true"#)),
+    (r#"{{ items[-2:][0]==items[1] }}|{{ items[2:0:-1][1]==items[1] }}"#, Some(r#"true|true"#)),
+    (r#"{{ [arr,o][:][1]==o }}|{{ {x:items}.x[1:][0]==items[1] }}"#, Some(r#"true|true"#)),
+    (r#"{% set p=[arr,o][::-1] %}{{ p[0]==o }}|{{ p[1]==arr }}"#, Some(r#"true|true"#)),
+    (r#"{{ items[::-1][1:][0]==items[1] }}"#, Some(r#"true"#)),
+    (r#"{% set p=items[:] %}{% for x in p %}{{ x==items[loop.index0] }},{% endfor %}"#, Some(r#"true,true,true,"#)),
+    (r#"{{ items[2:1] | length }}"#, Some(r#"0"#)),
+    (r#"{% set p=[arr]|random %}{{ p==arr }}"#, Some(r#"true"#)),
+    (r#"{{ ([o]|random)==o }}"#, Some(r#"true"#)),
+    (r#"{% set data=[o] %}{{ (data|random)==o }}|{{ (data|random)==o2 }}"#, Some(r#"true|false"#)),
+    (r#"{% set c=cycler(arr) %}{% set p=[c.next()]|random %}{{ p==arr }}"#, Some(r#"true"#)),
+    (r#"{{ ([[arr,o]]|random)[1]==o }}"#, Some(r#"true"#)),
+    (r#"{% set data={length:1,'0':o} %}{{ (data|random)==o }}"#, Some(r#"true"#)),
+    (r#"{{ ([]|random) is none }}|{{ 'x'|random }}"#, Some(r#"false|x"#)),
 ];
 
 #[test]

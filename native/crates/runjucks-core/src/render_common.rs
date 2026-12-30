@@ -207,7 +207,20 @@ pub fn jinja_slice_array(
     stop: Option<i64>,
     step: Option<i64>,
 ) -> Vec<Value> {
-    let len = obj.len() as i64;
+    jinja_slice_indices(obj.len(), start, stop, step)
+        .into_iter()
+        .map(|i| obj[i].clone())
+        .collect()
+}
+
+/// Source indices selected by a Jinja-compatible array slice.
+pub fn jinja_slice_indices(
+    len: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+) -> Vec<usize> {
+    let len = len as i64;
     let step = step.unwrap_or(1);
     if step == 0 {
         return vec![];
@@ -243,8 +256,8 @@ pub fn jinja_slice_array(
         if step < 0 && i <= stop {
             break;
         }
-        if let Some(item) = obj.get(i as usize) {
-            results.push(item.clone());
+        if i < len {
+            results.push(i as usize);
         }
         i += step;
     }

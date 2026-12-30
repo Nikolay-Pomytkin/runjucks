@@ -358,3 +358,40 @@ test('expression parity: imported module snapshots keep alias identities', async
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('expression parity: array slices and random preserve element identities', async () => {
+  const { installJinjaCompat } = await import('../install-jinja-compat.js')
+  const uninstallNj = nunjucks.installJinjaCompat()
+  const uninstallRj = installJinjaCompat()
+  try {
+    const cases = [
+      '{{ items[:][0]==items[0] }}|{{ items[:] == items }}',
+      '{% set p=items[:] %}{{ p[0]==items[0] }}|{{ p[2]==items[2] }}|{{ p==items }}|{{ p[0]==items[1] }}',
+      '{{ items[1:][0]==items[1] }}|{{ items[:2][1]==items[1] }}',
+      '{{ items[::2][1]==items[2] }}|{{ items[::-1][0]==items[2] }}|{{ items[::-1][2]==items[0] }}',
+      '{{ items[-2:][0]==items[1] }}|{{ items[2:0:-1][1]==items[1] }}',
+      '{{ [arr,o][:][1]==o }}|{{ {x:items}.x[1:][0]==items[1] }}',
+      '{% set p=[arr,o][::-1] %}{{ p[0]==o }}|{{ p[1]==arr }}',
+      '{{ items[::-1][1:][0]==items[1] }}',
+      '{% set p=items[:] %}{% for x in p %}{{ x==items[loop.index0] }},{% endfor %}',
+      '{{ items[2:1] | length }}',
+      '{% set p=[arr]|random %}{{ p==arr }}',
+      '{{ ([o]|random)==o }}',
+      '{% set data=[o] %}{{ (data|random)==o }}|{{ (data|random)==o2 }}',
+      '{% set c=cycler(arr) %}{% set p=[c.next()]|random %}{{ p==arr }}',
+      '{{ ([[arr,o]]|random)[1]==o }}',
+      '{% set data={length:1,\'0\':o} %}{{ (data|random)==o }}',
+      '{{ ([]|random) is none }}|{{ \'x\'|random }}',
+    ]
+    const nj = new nunjucks.Environment(null, { autoescape: false })
+    const rj = new runjucks.Environment(null, { autoescape: false })
+    for (const template of cases) {
+      const expected = nj.renderString(template, context())
+      assert.equal(rj.renderString(template, context()), expected, 'sync: ' + template)
+      assert.equal(await rj.renderStringAsync(template, context()), expected, 'async: ' + template)
+    }
+  } finally {
+    uninstallRj()
+    uninstallNj()
+  }
+})

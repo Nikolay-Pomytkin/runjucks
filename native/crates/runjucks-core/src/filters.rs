@@ -2003,7 +2003,10 @@ pub fn apply_builtin(
                 return Ok(Value::Null);
             }
             let idx = rng.gen_range(0..arr.len());
-            Ok(arr[idx].clone())
+            crate::renderer::record_random_index(idx);
+            let out = arr[idx].clone();
+            crate::renderer::inherit_identity(&arr[idx], &out);
+            Ok(out)
         }
         "round" => {
             let n = crate::render_common::js_to_number(input);
