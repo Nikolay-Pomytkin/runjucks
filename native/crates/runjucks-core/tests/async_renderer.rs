@@ -902,3 +902,17 @@ mod inheritance_macro_relative_include {
         );
     }
 }
+
+#[cfg(feature = "async")]
+mod nested_caller_macro_boundary {
+    use runjucks_core::Environment;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn macro_called_from_caller_body_keeps_its_own_parameter() {
+        let env = Environment::default();
+        let tpl = "{% macro w() %}{{ caller() }}{% endmacro %}{% macro h(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% for x in ['outer'] %}{% call w() %}{{ h('inner') }}{% endcall %}{% endfor %}";
+        assert_eq!(env.render_string(tpl.into(), json!({})).unwrap(), "inner");
+        assert_eq!(env.render_string_async(tpl.into(), json!({})).await.unwrap(), "inner");
+    }
+}

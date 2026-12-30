@@ -146,3 +146,23 @@ fn macro_called_from_block_keeps_parameter_in_caller_body() {
         "old"
     );
 }
+
+#[test]
+fn macro_called_from_caller_body_keeps_its_own_parameter_in_nested_call() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro h(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% for x in ['outer'] %}{% call w() %}{{ h('inner') }}{% endcall %}{% endfor %}"
+        ),
+        "inner"
+    );
+    // A nested {% call %} written inside the caller body still sees the caller's loop local.
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro v() %}{{ caller() }}{% endmacro %}{% for x in ['outer'] %}{% call w() %}{% call v() %}{{ x }}{% endcall %}{% endcall %}{% endfor %}"
+        ),
+        "outer"
+    );
+}

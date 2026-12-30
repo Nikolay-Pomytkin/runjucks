@@ -419,33 +419,38 @@ impl CtxStack {
         // A {% call %} inside a caller body is compiled inside that caller body, which
         // closes over the same compile-time locals. Wrapper macros invoked from the caller
         // body sit between the caller frame and the call site, so do not stop at them.
-        if let Some(sync) = self.caller_syncs.last() {
-            for idx in (sync.caller_depth + 1..self.frames.len()).rev() {
-                let role = self.frame_roles[idx];
-                if matches!(role, FrameRole::Loop | FrameRole::Caller) {
-                    for n in &self.frame_locals[idx] {
+        // A macro or block entered from the caller body is its own compiled function, so a
+        // {% call %} inside it closes over that function's locals instead; barriers count
+        // those intervening compiled functions.
+        if self.caller_fn_barriers == 0 {
+            if let Some(sync) = self.caller_syncs.last() {
+                for idx in (sync.caller_depth + 1..self.frames.len()).rev() {
+                    let role = self.frame_roles[idx];
+                    if matches!(role, FrameRole::Loop | FrameRole::Caller) {
+                        for n in &self.frame_locals[idx] {
+                            if !out.iter().any(|(m, _)| m == n) {
+                                out.push((n.clone(), idx));
+                            }
+                        }
+                    }
+                    if matches!(role, FrameRole::Block) {
+                        return out;
+                    }
+                }
+                if sync.caller_depth < self.frame_locals.len() {
+                    for n in &self.frame_locals[sync.caller_depth] {
                         if !out.iter().any(|(m, _)| m == n) {
-                            out.push((n.clone(), idx));
+                            out.push((n.clone(), sync.caller_depth));
                         }
                     }
                 }
-                if matches!(role, FrameRole::Block) {
-                    return out;
-                }
-            }
-            if sync.caller_depth < self.frame_locals.len() {
-                for n in &self.frame_locals[sync.caller_depth] {
+                for (n, idx) in &sync.locals {
                     if !out.iter().any(|(m, _)| m == n) {
-                        out.push((n.clone(), sync.caller_depth));
+                        out.push((n.clone(), *idx));
                     }
                 }
+                return out;
             }
-            for (n, idx) in &sync.locals {
-                if !out.iter().any(|(m, _)| m == n) {
-                    out.push((n.clone(), *idx));
-                }
-            }
-            return out;
         }
         for idx in (0..self.frames.len()).rev() {
             let role = self.frame_roles[idx];

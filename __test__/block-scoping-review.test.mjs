@@ -52,6 +52,14 @@ const cases = [
     t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(loop) %}{% call w() %}{% for i in [1] %}{% set loop='new' %}{% endfor %}{{ loop }}{% endcall %}{% endmacro %}{{ m('old') }}",
   },
   {
+    name: 'macro called from caller body keeps its own parameter in nested call',
+    t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro h(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% for x in ['outer'] %}{% call w() %}{{ h('inner') }}{% endcall %}{% endfor %}",
+  },
+  {
+    name: 'nested call inside caller body keeps outer loop local',
+    t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro v() %}{{ caller() }}{% endmacro %}{% for x in ['outer'] %}{% call w() %}{% call v() %}{{ x }}{% endcall %}{% endcall %}{% endfor %}",
+  },
+  {
     name: 'macro called from block keeps parameter in caller body',
     t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% block b %}{{ m('old') }}{% endblock %}",
   },
