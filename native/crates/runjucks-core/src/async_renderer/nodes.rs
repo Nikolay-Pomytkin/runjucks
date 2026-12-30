@@ -382,13 +382,18 @@ async fn render_node_into_inner(
                 crate::value::push_value_for_output(out, &v, env.autoescape);
                 return Ok(());
             }
-            let v = crate::filters::apply_builtin(
-                env,
-                state.rng(),
-                name,
-                &captured,
-                &arg_vals,
-            )?;
+            let regex_result =
+                crate::js_regex::try_stateful_replace(env, state, name, &captured, &arg_vals);
+            let v = match regex_result {
+                Some(result) => result?,
+                None => crate::filters::apply_builtin(
+                    env,
+                    state.rng(),
+                    name,
+                    &captured,
+                    &arg_vals,
+                )?,
+            };
             crate::value::push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }

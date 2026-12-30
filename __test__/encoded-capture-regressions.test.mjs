@@ -516,3 +516,61 @@ test('array-coercing builtin filters preserve unpaired UTF-16 units', async () =
   const replace = "{% for c in '😀' %}{{ [c]|replace('missing', 'x')|dump }}|{% endfor %}"
   await both(rj, replace, ctx, "[&quot;" + String.fromCharCode(92) + "ud83d&quot;]|[&quot;" + String.fromCharCode(92) + "ude00&quot;]|")
 })
+
+test('numeric filter fallbacks preserve captured values and safety', async () => {
+  for (const autoescape of [false, true]) {
+    const rj = new Environment()
+    rj.setAutoescape(autoescape)
+    const nj = new nunjucks.Environment(null, { autoescape })
+    for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1), 'plain']) {
+      const ctx = { icon }
+      for (const call of [
+        'int(f())',
+        'float(f())',
+        'int(x)',
+        'float(x)',
+        'int(default=f())',
+        "int([f()])",
+        "float([f()])",
+      ]) {
+        const t = "{% macro f() %}<b>{{ icon }}</b>{% endmacro %}{% set x %}{{ icon }}{% endset %}{{ 'bad'|" + call + " }}"
+        await both(rj, t, ctx, nj.renderString(t, ctx))
+      }
+    }
+    for (const f of ['int', 'float']) {
+      const t = "{% for c in '😀' %}{{ 'bad'|" + f + "(c) }}{% endfor %}"
+      await both(rj, t, {}, nj.renderString(t, {}))
+      const nested = "{% for c in '😀' %}{{ ('bad'|" + f + "([c]))|string }}{% endfor %}"
+      await both(rj, nested, {}, nj.renderString(nested, {}))
+    }
+  }
+})
+
+test('filter-block regex replacements operate on original UTF-16 units', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  const slash = String.fromCharCode(92)
+  const range = '[' + slash + 'uD800-' + slash + 'uDFFF]'
+  const privateRange = '[' + slash + 'uE800-' + slash + 'uF8FF]'
+  const cases = [
+    [range, 'g', "'X'", 'c'],
+    [range, '', "'X'", 'c'],
+    [privateRange, 'g', "'X'", 'c'],
+    ['.', 'g', "'X'", 'c'],
+    [range, 'g', "'$&'", 'c'],
+    [range, 'g', 'c', 'c'],
+    ['a', 'g', "'<'", "'abc'"],
+    ['a', '', "'X'", "'aaa'"],
+  ]
+  for (const [pattern, flags, replacement, input] of cases) {
+    const suffix = " filter replace(r/" + pattern + "/" + flags + ", " + replacement + ") %}{{ " + input + " }}{% endfilter %}{% endfor %}"
+    const t = "{% for c in '😀' %}{%" + suffix
+    let expected
+    try {
+      expected = nj.renderString(t, {})
+    } catch (e) {
+      throw new Error('Nunjucks failed for ' + t + ': ' + e.message)
+    }
+    await both(rj, t, {}, expected)
+  }
+})

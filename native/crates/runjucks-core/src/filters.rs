@@ -2324,6 +2324,11 @@ fn apply_filter_preserving_surrogates(
     args: &[Value],
 ) -> Option<Result<Value>> {
     use std::collections::{HashMap, HashSet};
+    if name == "replace" {
+        if let Some(result) = crate::js_regex::replace_value(None, input, args) {
+            return Some(result);
+        }
+    }
     let units = crate::value::filter_utf16(input);
     let mut used: HashSet<char> = HashSet::new();
     used.extend(char::decode_utf16(units.iter().copied()).filter_map(|c| c.ok()));
@@ -2574,7 +2579,7 @@ pub fn apply_builtin(
                 }
                 match (name, i) {
                     // Fill values are stored unchanged.
-                    ("batch" | "slice", 1) => a.clone(),
+                    ("batch" | "slice", 1) | ("int" | "float", 0) => a.clone(),
                     ("join", 0) | ("join", 1) | ("replace", 1) | ("truncate", 2) => {
                         coerced_builtin_arg(a)
                     }
@@ -2685,6 +2690,23 @@ fn apply_builtin_with_args(
             }
         }
         let mut decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
+        // Numeric conversion returns its fallback value unchanged.
+        if !custom && matches!(name, "int" | "float") {
+            decoded[0] = args[0].clone();
+            if name == "int" {
+                for (i, arg) in args.iter().enumerate() {
+                    if let Value::Object(kw) = arg {
+                        if kw.get("__keywords") == Some(&Value::Bool(true)) {
+                            if let (Some(original), Value::Object(target)) =
+                                (kw.get("default"), &mut decoded[i])
+                            {
+                                target.insert("default".to_string(), original.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Batch and slice store their fill values unchanged.
         if !custom && matches!(name, "batch" | "slice") && args.len() > 1 {
             decoded[1] = args[1].clone();
