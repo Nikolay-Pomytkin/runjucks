@@ -500,10 +500,6 @@ where
                 v
             } else if let Some(v) = crate::globals::jinja_compat_value(root_name) {
                 v
-            } else if env.throw_on_undefined {
-                return Err(RunjucksError::new(format!(
-                    "undefined variable: `{root_name}`"
-                )));
             } else {
                 return Ok(Some(Cow::Owned(crate::value::undefined_value())));
             };
@@ -1332,4 +1328,29 @@ pub fn js_member_lookup_in_state(
         }
     }
     js_member_lookup(base, key)
+}
+
+/// Nunjucks `runtime.ensureDefined` under `throwOnUndefined`: outputting `null` or `undefined`
+/// is an error. Unbound names themselves are *not* errors; only the final output value is checked.
+#[inline]
+pub fn check_output_defined(env: &crate::Environment, v: &Value) -> Result<()> {
+    if env.throw_on_undefined && (v.is_null() || is_undefined_value(v)) {
+        return Err(crate::errors::RunjucksError::new(
+            "attempted to output null or undefined value",
+        ));
+    }
+    Ok(())
+}
+
+/// [`push_value_for_output`] preceded by [`check_output_defined`].
+#[inline]
+pub fn push_output_value(
+    env: &crate::Environment,
+    out: &mut String,
+    v: &Value,
+    autoescape: bool,
+) -> Result<()> {
+    check_output_defined(env, v)?;
+    crate::value::push_value_for_output(out, v, autoescape);
+    Ok(())
 }

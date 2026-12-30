@@ -696,8 +696,6 @@ async fn eval_to_binding_async(
                 Ok(Binding::Owned(std::sync::Arc::new(v.clone())))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Binding::Owned(std::sync::Arc::new(v.clone())))
-            } else if env.throw_on_undefined {
-                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
                 Ok(Binding::Owned(std::sync::Arc::new(undefined_value())))
             }
@@ -729,8 +727,6 @@ pub(super) async fn eval_to_shared_value_async(
                 Ok(std::sync::Arc::new(v.clone()))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(std::sync::Arc::new(v.clone()))
-            } else if env.throw_on_undefined {
-                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
                 Ok(std::sync::Arc::new(undefined_value()))
             }
@@ -1672,19 +1668,19 @@ fn eval_output_expr_sync(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::value::push_value_for_output(out, v, false);
+            crate::render_common::push_output_value(env, out, v, false)?;
             Ok(())
         }
         Expr::Variable(name) => {
             let v = env.resolve_variable_ref(stack, name)?;
-            crate::value::push_value_for_output(out, v.as_ref(), env.autoescape);
+            crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
             Ok(())
         }
         Expr::GetAttr { .. } => {
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, |r| {
                 skip_namespace_root(state, r)
             })? {
-                crate::value::push_value_for_output(out, v.as_ref(), env.autoescape);
+                crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
             }
             Ok(())
         }
@@ -1699,7 +1695,7 @@ fn eval_output_expr_sync(
                 if rev_names.len() > 1 && rev_names.last() == Some(&"length") {
                     // Preserve the async renderer's UTF-16 length semantics for filter chains.
                     let value = apply_builtin_filter_chain_on_cow_value(v, rev_names)?;
-                    crate::value::push_value_for_output(out, &value, env.autoescape);
+                    crate::render_common::push_output_value(env, out, &value, env.autoescape)?;
                     return Ok(());
                 }
                 return crate::render_common::push_builtin_filter_chain_output(
@@ -1728,7 +1724,7 @@ fn eval_output_expr_sync(
         }
         _ => {
             let v = eval_pure_sync(env, state, e, stack)?;
-            crate::value::push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
     }
@@ -1776,12 +1772,12 @@ async fn eval_for_output_into_inner(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::value::push_value_for_output(out, v, false);
+            crate::render_common::push_output_value(env, out, v, false)?;
             Ok(())
         }
         Expr::Variable(name) => {
             let v = env.resolve_variable_ref(stack, name)?;
-            crate::value::push_value_for_output(out, v.as_ref(), env.autoescape);
+            crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
             Ok(())
         }
         Expr::Filter {
@@ -1803,7 +1799,12 @@ async fn eval_for_output_into_inner(
                     {
                         match apply_builtin_filter_chain_on_cow_value(v, &rev_names) {
                             Ok(val) => {
-                                crate::value::push_value_for_output(out, &val, env.autoescape);
+                                crate::render_common::push_output_value(
+                                    env,
+                                    out,
+                                    &val,
+                                    env.autoescape,
+                                )?;
                                 return Ok(());
                             }
                             Err(e) => return Err(e),
@@ -1895,17 +1896,17 @@ async fn eval_for_output_into_inner(
                         }
                         "capitalize" => {
                             let v = crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
-                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                             return Ok(());
                         }
                         "trim" => {
                             let v = crate::filters::chain_trim_like_builtin(input_v.as_ref());
-                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                             return Ok(());
                         }
                         "title" => {
                             let v = crate::filters::filter_title(input_v.as_ref());
-                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                             return Ok(());
                         }
                         _ => {}
@@ -1948,12 +1949,12 @@ async fn eval_for_output_into_inner(
                         "trim" => {
                             let v =
                                 crate::filters::chain_trim_like_builtin(&Value::String(s.clone()));
-                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                             return Ok(());
                         }
                         "title" => {
                             let v = crate::filters::filter_title(&Value::String(s.clone()));
-                            crate::value::push_value_for_output(out, &v, env.autoescape);
+                            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                             return Ok(());
                         }
                         _ => {}
@@ -1969,11 +1970,11 @@ async fn eval_for_output_into_inner(
             }
             if expr_is_pure_sync_pub(env, e) {
                 let v = eval_pure_sync(env, state, e, stack)?;
-                crate::value::push_value_for_output(out, &v, env.autoescape);
+                crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                 return Ok(());
             }
             let v = eval_to_value_async(env, state, e, stack).await?;
-            crate::value::push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::Call {
@@ -2018,21 +2019,21 @@ async fn eval_for_output_into_inner(
             }
             if expr_is_pure_sync_pub(env, e) {
                 let v = eval_pure_sync(env, state, e, stack)?;
-                crate::value::push_value_for_output(out, &v, env.autoescape);
+                crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                 return Ok(());
             }
             let v = eval_to_value_async(env, state, e, stack).await?;
-            crate::value::push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         _ => {
             if expr_is_pure_sync_pub(env, e) {
                 let v = eval_pure_sync(env, state, e, stack)?;
-                crate::value::push_value_for_output(out, &v, env.autoescape);
+                crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
                 return Ok(());
             }
             let v = eval_to_value_async(env, state, e, stack).await?;
-            crate::value::push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
     }

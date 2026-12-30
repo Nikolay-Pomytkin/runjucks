@@ -1026,8 +1026,9 @@ fn filter_dump(input: &Value, args: &[Value]) -> Value {
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(0) as usize;
     if is_undefined_value(input) {
-        // JSON.stringify(undefined) is undefined, which renders as empty.
-        return Value::String(String::new());
+        // JSON.stringify(undefined) is `undefined` (not a string); keep it undefined so
+        // `throwOnUndefined` rejects it on output and it renders as empty otherwise.
+        return crate::value::undefined_value();
     }
     let cleaned = dump_normalize(input);
     let mut s = String::new();
