@@ -44,8 +44,8 @@ test('lexer errors report 1-based line and column', () => {
     const err = thrown(() => env.renderString(src, {}))
     assert.ok(err.message.startsWith(prefix), `${JSON.stringify(src)}: ${JSON.stringify(err.message)}`)
   }
-  const raw = thrown(() => env.renderString('x\ny {% raw %}abc', {}))
-  assert.ok(raw.message.startsWith('[Line 2, Column 3]\n  unclosed endraw'), raw.message)
+  // Nunjucks parses the remainder of an unclosed `{% raw %}` block as normal template text.
+  assert.equal(env.renderString('x\ny {% raw %}abc', {}), 'x\ny abc')
 })
 
 test('lexer positions count UTF-8 characters, not bytes', () => {
