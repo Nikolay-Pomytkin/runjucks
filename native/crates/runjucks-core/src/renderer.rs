@@ -84,6 +84,8 @@ impl Binding {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LoopFrame {
     pub(crate) frame_depth: usize,
+    // Nunjucks reuses one loop object throughout all iterations of a loop.
+    rid: u64,
     pub(crate) index0: usize,
     pub(crate) len: usize,
 }
@@ -199,7 +201,10 @@ impl CtxStack {
         NEXT_STACK_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn from_root(root: Map<String, Value>) -> Self {
+    pub fn from_root(mut root: Map<String, Value>) -> Self {
+        for v in root.values_mut() {
+            crate::value::tag_refs(v);
+        }
         Self {
             root: Arc::new(root),
             root_overlay: None,
@@ -710,6 +715,7 @@ impl CtxStack {
         let frame_depth = self.frames.len().saturating_sub(1);
         self.loop_stack.push(LoopFrame {
             frame_depth,
+            rid: crate::value::fresh_rid(),
             index0: 0,
             len,
         });
@@ -795,8 +801,10 @@ impl CtxStack {
 
     pub(crate) fn materialize_active_loop(&self) -> Option<Value> {
         let (i, len) = self.active_loop()?;
-        let mut m = Map::with_capacity(7);
+        let mut m = Map::with_capacity(8);
         crate::render_common::fill_loop_object(&mut m, i, len);
+        let rid = self.loop_stack.last()?.rid;
+        m.insert(crate::value::RJ_RID.to_string(), Value::Number(rid.into()));
         Some(Value::Object(m))
     }
 
@@ -1231,8 +1239,9 @@ impl CtxStack {
                 .rev()
                 .find(|lf| lf.frame_depth == depth)
             {
-                let mut lm = Map::with_capacity(7);
+                let mut lm = Map::with_capacity(8);
                 crate::render_common::fill_loop_object(&mut lm, lf.index0, lf.len);
+                lm.insert(crate::value::RJ_RID.to_string(), Value::Number(lf.rid.into()));
                 m.insert("loop".to_string(), Value::Object(lm));
             }
             for (k, v) in f.as_ref() {
@@ -3342,7 +3351,7 @@ fn render_node_into_deep(
                     .collect::<Result<_>>()?;
                 crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
-            let v = crate::filters::apply_builtin(
+            let v = crate::filters::apply_filter_tagged(
                 env,
                 state.rng(),
                 name,
@@ -3502,7 +3511,11 @@ fn render_node_into_deep(
             let rev = stack.revision();
             let ctx_for_handler = match state.extension_context_cache.take() {
                 Some((cached_sid, r, v)) if cached_sid == sid && r == rev => v,
-                _ => Value::Object(stack.flatten()),
+                _ => {
+                    let mut v = Value::Object(stack.flatten());
+                    crate::value::strip_identity_tags(&mut v);
+                    v
+                }
             };
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -3931,7 +3944,7 @@ fn render_for_into(
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
             if let Some(Value::Array(items)) = root.get(key.as_ref()) {
-                let len = items.len();
+                let len = crate::value::array_elems(items).len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
                         // Nunjucks renders the else body inside the loop's `frame.push()` frame.
@@ -3959,6 +3972,9 @@ fn render_for_into(
         }
     }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
+    // A stored non-global `String.prototype.match` result is an array carrying
+    // `index`/`input`/`groups`; iterate its items, not the wrapper's properties.
+    let shared = crate::render_common::normalize_loop_value(shared, vars);
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = iterable_from_value(v);
@@ -3996,7 +4012,7 @@ fn render_for_into(
                     stack.mark_top_frame_loop(vars);
                     for (i, row) in rows.into_iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Some(cols) = crate::value::array_like(&row) {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -4042,8 +4058,8 @@ fn render_for_into(
         }
         Err(arc_v) => {
             let empty = match arc_v.as_ref() {
-                Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
+                Value::Array(a) => crate::value::array_elems(a).is_empty(),
+                Value::Object(o) => crate::value::visible_key_count(o) == 0,
                 _ => true,
             };
             if empty {
@@ -4062,7 +4078,7 @@ fn render_for_into(
 
             match (vars, arc_v.as_ref()) {
                 (ForVars::Single(x), Value::Array(items)) => {
-                    let len = items.len();
+                    let len = crate::value::array_elems(items).len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
@@ -4074,13 +4090,13 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
-                    let len = rows.len();
+                    let len = crate::value::array_elems(rows).len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
-                    for (i, row) in rows.iter().enumerate() {
+                    for (i, row) in crate::value::array_elems(rows).iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Some(cols) = crate::value::array_like(&row) {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -4095,12 +4111,16 @@ fn render_for_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let len = obj.len();
+                    let len = crate::value::visible_key_count(obj);
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
+                        for (i, (k, v)) in obj
+                            .iter()
+                            .filter(|(k, _)| !crate::value::is_rid_key(k))
+                            .enumerate()
+                        {
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());
@@ -5226,8 +5246,8 @@ fn eval_to_binding(
             }
             if let Some(b) = stack.get_binding(name) {
                 Ok(b)
-            } else if let Some(v) = env.globals.get(name) {
-                Ok(Binding::Owned(Arc::new(v.clone())))
+            } else if let Some(v) = env.global_value(name) {
+                Ok(Binding::Owned(Arc::new(v.into_owned())))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Binding::Owned(Arc::new(v.clone())))
             } else {
@@ -5256,8 +5276,8 @@ fn eval_to_shared_value(
             }
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
-            } else if let Some(v) = env.globals.get(name) {
-                Ok(Arc::new(v.clone()))
+            } else if let Some(v) = env.global_value(name) {
+                Ok(Arc::new(v.into_owned()))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
             } else {
@@ -5328,7 +5348,7 @@ pub(crate) fn macro_function_marker() -> Value {
     Value::Object(m)
 }
 
-fn eval_to_value(
+pub(crate) fn eval_to_value(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -5374,9 +5394,12 @@ fn eval_to_value_deep(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc = Value::String(crate::value::js_to_string(&eval_to_value(
-                        env, state, left, stack,
-                    )?));
+                    let left_v = eval_to_value(env, state, left, stack)?;
+                    let mut acc = if crate::value::is_utf16_string(&left_v) {
+                        left_v
+                    } else {
+                        Value::String(crate::value::js_to_string(&left_v))
+                    };
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -5396,9 +5419,7 @@ fn eval_to_value_deep(
                     Ok(acc)
                 } else {
                     eval_binary_pair(env, state, stack, left, right, |a, b| {
-                        let mut s = crate::value::js_to_string(a);
-                        s.push_str(&crate::value::js_to_string(b));
-                        Ok(Value::String(s))
+                        Ok(crate::render_common::concat_strings(a, b))
                     })
                 }
             }
@@ -5697,7 +5718,20 @@ fn eval_to_value_deep(
                 return Ok(v);
             }
             match b {
-                Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
+                Value::Object(ref o) if !crate::value::is_utf16_string(&b) => {
+                    if crate::value::is_rid_key(attr) {
+                        return Ok(undefined_value());
+                    }
+                    Ok(o.get(attr).cloned().unwrap_or_else(undefined_value))
+                }
+                Value::Object(o) => Ok(crate::render_common::js_member_lookup(
+                    &Value::Object(o),
+                    &Value::String(attr.clone()),
+                )),
+                Value::String(_) | Value::Array(_) => Ok(crate::render_common::js_member_lookup(
+                    &b,
+                    &Value::String(attr.clone()),
+                )),
                 _ => Ok(undefined_value()),
             }
         }
@@ -5715,7 +5749,7 @@ fn eval_to_value_deep(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(undefined_value());
                     }
-                    if let Value::Array(a) = base_val.as_ref() {
+                    if let Some(a) = crate::value::array_like(base_val.as_ref()) {
                         return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
                     }
                     return Ok(Value::Null);
@@ -5724,7 +5758,7 @@ fn eval_to_value_deep(
                 if is_undefined_value(&b) || b.is_null() {
                     return Ok(undefined_value());
                 }
-                let Value::Array(a) = &b else {
+                let Some(a) = crate::value::array_like(&b) else {
                     return Ok(Value::Null);
                 };
                 Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
@@ -5816,11 +5850,61 @@ fn eval_to_value_deep(
                     }
                 }
             }
-            // JavaScript (and Nunjucks) evaluate the callee before the arguments.
-            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
-                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
-                    if attr == "test"
-                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
+            // JavaScript evaluates a member-call receiver (and computed key) before the
+            // arguments, so `j().replace(j(), 'x')` runs the receiver's `j()` first.
+            let mut method_base: Option<Value> = None;
+            let mut prepared_member: Option<String> = None;
+            let member_callee = matches!(callee.as_ref(), Expr::GetAttr { .. })
+                || matches!(callee.as_ref(), Expr::GetItem { index, .. }
+                    if !matches!(index.as_ref(), Expr::Slice { .. }));
+            if member_callee {
+                if let Some((base, attr, key_expr)) =
+                    crate::js_methods::member_call_target(env, state, callee, stack)?
+                {
+                    let recv = eval_to_value(env, state, base, stack)?;
+                    let name = match attr {
+                        Some(name) => name,
+                        None => {
+                            let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                            crate::js_methods::member_key_name(&key)
+                        }
+                    };
+                    method_base = Some(recv);
+                    prepared_member = Some(name);
+                }
+            }
+            // Both indirect macro calls and value methods use the receiver and key
+            // evaluated above, before any arguments are evaluated.
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_)) {
+                None
+            } else if let (Some(recv), Some(name)) = (method_base.as_ref(), prepared_member.as_ref()) {
+                let mut namespaced = None;
+                if let Expr::GetAttr { base, attr } = callee.as_ref() {
+                    if let Expr::Variable(ns) = base.as_ref() {
+                        if state.macro_namespaces.contains_key(ns)
+                            || state.macro_namespace_values.contains_key(ns)
+                        {
+                            namespaced = state
+                                .lookup_namespaced_value(ns, attr)
+                                .cloned()
+                                .or_else(|| Some(crate::value::undefined_value()));
+                        }
+                    }
+                }
+                let namespace = match callee.as_ref() {
+                    Expr::GetAttr { attr, .. } => namespace_member(state, recv, attr),
+                    _ => None,
+                };
+                Some(namespace.or(namespaced).unwrap_or_else(|| {
+                    crate::render_common::js_member_lookup_in_state(
+                        state,
+                        recv,
+                        &Value::String(name.clone()),
+                    )
+                }))
+            } else if matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                if attr == "test"
+                    || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
             {
                 None
             } else {
@@ -5836,7 +5920,11 @@ fn eval_to_value_deep(
                 .collect::<Result<_>>()?;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value(env, state, base, stack)?;
+                    let base_v = match method_base.clone() {
+                        Some(v) => v,
+                        None => eval_to_value(env, state, base, stack)?,
+                    };
+                    method_base = Some(base_v.clone());
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -5853,7 +5941,11 @@ fn eval_to_value_deep(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = eval_to_value(env, state, base, stack)?;
+                    let b = match method_base.clone() {
+                        Some(v) => v,
+                        None => eval_to_value(env, state, base, stack)?,
+                    };
+                    method_base = Some(b.clone());
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -5941,7 +6033,10 @@ fn eval_to_value_deep(
                     return r;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
-                    return f(&arg_vals, &kw_vals);
+                    return f(&arg_vals, &kw_vals).map(|mut v| {
+                        crate::value::tag_refs(&mut v);
+                        v
+                    });
                 }
                 #[cfg(feature = "async")]
                 if env.async_custom_globals.contains_key(name) {
@@ -5959,15 +6054,54 @@ fn eval_to_value_deep(
                     if attr == "test"
                         || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
                 if !repeated {
-                    let v = match pre_evaluated_callee.clone() {
-                        Some(v) => v,
-                        None => eval_to_value(env, state, callee, stack)?,
-                    };
-                    if let Some(result) = crate::globals::call_joiner(state, &v) {
-                        return Ok(result);
+                    let member = matches!(callee.as_ref(), Expr::GetAttr { .. })
+                        || matches!(callee.as_ref(), Expr::GetItem { index, .. }
+                            if !matches!(index.as_ref(), Expr::Slice { .. }));
+                    if member {
+                        // Evaluate the receiver once. Evaluating the callee itself would
+                        // run a call in the receiver (`j().concat`) and then run it again.
+                        if let Some((base, attr, key_expr)) =
+                            crate::js_methods::member_call_target(env, state, callee, stack)?
+                        {
+                            let recv = match method_base.take() {
+                                Some(v) => v,
+                                None => eval_to_value(env, state, base, stack)?,
+                            };
+                            let name = match attr {
+                                Some(name) => name,
+                                None => {
+                                    if let Some(prepared) = prepared_member.clone() {
+                                        // Already evaluated during member-call preparation.
+                                        prepared
+                                    } else {
+                                        let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                                        crate::js_methods::member_key_name(&key)
+                                    }
+                                }
+                            };
+                            if let Some(result) = crate::globals::joiner_member_call(state, &recv, &name) {
+                                return Ok(result);
+                            }
+                            // Namespace exports can also refer to joiner instances.
+                            if let Some(v) = pre_evaluated_callee.as_ref() {
+                                if let Some(result) = crate::globals::call_joiner(state, v) {
+                                    return Ok(result);
+                                }
+                            }
+                            method_base = Some(recv);
+                            prepared_member = Some(name);
+                        }
+                    } else {
+                        let v = match pre_evaluated_callee.clone() {
+                            Some(v) => v,
+                            None => eval_to_value(env, state, callee, stack)?,
+                        };
+                        if let Some(result) = crate::globals::call_joiner(state, &v) {
+                            return Ok(result);
+                        }
+                        // Reuse this value below so a stateful callee is not evaluated twice.
+                        joiner_checked_callee = Some(v);
                     }
-                    // Reuse this value below so a stateful callee is not evaluated twice.
-                    joiner_checked_callee = Some(v);
                 }
             }
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
@@ -5988,6 +6122,35 @@ fn eval_to_value_deep(
                         &mut rendered,
                     )?;
                     return Ok(mark_safe(rendered));
+                }
+            }
+            let member_target = if let Some(name) = prepared_member {
+                let base = match callee.as_ref() {
+                    Expr::GetAttr { base, .. } | Expr::GetItem { base, .. } => base.as_ref(),
+                    _ => callee.as_ref(),
+                };
+                Some((base, Some(name), None))
+            } else {
+                crate::js_methods::member_call_target(env, state, callee, stack)?
+            };
+            if let Some((base, attr, key_expr)) = member_target {
+                let recv = match method_base {
+                    Some(v) => v,
+                    None => eval_to_value(env, state, base, stack)?,
+                };
+                let name = match attr {
+                    Some(name) => name,
+                    None => {
+                        let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                        crate::js_methods::member_key_name(&key)
+                    }
+                };
+                let mut call_args = arg_vals;
+                crate::render_common::append_filter_kwargs(&mut call_args, kw_vals);
+                if let Some(result) =
+                    crate::js_methods::call_value_method(state, &recv, &name, &call_args)
+                {
+                    return result;
                 }
             }
             Err(RunjucksError::new(
@@ -6016,6 +6179,9 @@ fn eval_to_value_deep(
             {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
+                    if let Some(v) = crate::filters::utf16_filter(name, input_v.as_ref()) {
+                        return Ok(v);
+                    }
                     match name.as_str() {
                         "upper" => {
                             crate::filters::check_chain_filter_input("upper", input_v.as_ref())?;
@@ -6105,7 +6271,7 @@ fn eval_to_value_deep(
                     }
                     _ => Cow::Owned(eval_to_value(env, state, input, stack)?),
                 };
-                return crate::filters::apply_builtin(
+                return crate::filters::apply_filter_tagged(
                     env,
                     state.rng(),
                     name,
@@ -6130,7 +6296,7 @@ fn eval_to_value_deep(
                 {
                     return result;
                 }
-                return crate::filters::apply_builtin(env, state.rng(), name, lit, &arg_vals);
+                return crate::filters::apply_filter_tagged(env, state.rng(), name, lit, &arg_vals);
             }
             // Literal arguments cannot mutate the input, so it can remain borrowed.
             if !env.throw_on_undefined
@@ -6163,10 +6329,10 @@ fn eval_to_value_deep(
                             env, state, name, &owned, &arg_vals,
                         )
                         .unwrap_or_else(|| {
-                            crate::filters::apply_builtin(env, state.rng(), name, &owned, &arg_vals)
+                            crate::filters::apply_filter_tagged(env, state.rng(), name, &owned, &arg_vals)
                         });
                     }
-                    return crate::filters::apply_builtin(
+                    return crate::filters::apply_filter_tagged(
                         env,
                         state.rng(),
                         name,
@@ -6229,7 +6395,7 @@ fn eval_to_value_deep(
                                 return None;
                             }
                             match parent {
-                                Value::Object(o) => o.get(attr),
+                                Value::Object(o) if !crate::value::is_rid_key(attr) => o.get(attr),
                                 _ => None,
                             }
                         }
@@ -6262,16 +6428,18 @@ fn eval_to_value_deep(
                 {
                     return result;
                 }
-                return crate::filters::apply_builtin(env, state.rng(), name, &owned, &arg_vals);
+                return crate::filters::apply_filter_tagged(env, state.rng(), name, &owned, &arg_vals);
             }
-            crate::filters::apply_builtin(env, state.rng(), name, input_v, &arg_vals)
+            crate::filters::apply_filter_tagged(env, state.rng(), name, input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
-            crate::value::checked_literal(Value::Array(out))
+            let mut v = crate::value::checked_literal(Value::Array(out))?;
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::Dict(pairs) => {
             use serde_json::Map;
@@ -6286,7 +6454,9 @@ fn eval_to_value_deep(
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }
-            crate::value::checked_literal(Value::Object(m))
+            let mut v = crate::value::checked_literal(Value::Object(m))?;
+            crate::value::tag_new_ref(&mut v);
+            Ok(v)
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)

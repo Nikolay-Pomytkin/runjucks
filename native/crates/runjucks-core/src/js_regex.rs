@@ -213,32 +213,35 @@ impl JsRegex {
         }
     }
 
+    #[cfg(test)]
     fn replace(&self, hay: &str, replacement: &str, last_index: &mut usize) -> String {
-        let text = utf16(hay);
+        String::from_utf16_lossy(&self.replace_units(&utf16(hay), &utf16(replacement), last_index))
+    }
+
+    fn replace_units(&self, text: &[u16], replacement: &[u16], last_index: &mut usize) -> Vec<u16> {
         if self.global {
             *last_index = 0;
         }
-        let replacement = utf16(replacement);
         let mut out: Vec<u16> = Vec::with_capacity(text.len());
         let mut end = 0usize;
         let mut matched = false;
-        while let Some(m) = self.exec(&text, last_index) {
+        while let Some(m) = self.exec(text, last_index) {
             matched = true;
             out.extend_from_slice(&text[end..m.start()]);
-            substitute(&mut out, &text, &m, &replacement);
+            substitute(&mut out, text, &m, replacement);
             end = m.end();
             if !self.global {
                 break;
             }
             if m.start() == m.end() {
-                *last_index = self.advance(&text, m.end());
+                *last_index = self.advance(text, m.end());
             }
         }
         if !matched {
-            return hay.to_string();
+            return text.to_vec();
         }
         out.extend_from_slice(&text[end..]);
-        String::from_utf16_lossy(&out)
+        out
     }
 }
 
@@ -320,6 +323,8 @@ pub(crate) fn literal_value(
         state.regex_last_indices.push(0);
         v["rid"] = json!(id);
     }
+    // Every evaluation creates a distinct regex object; aliases retain this identity.
+    crate::value::tag_new_ref(&mut v);
     Ok(v)
 }
 
@@ -377,27 +382,21 @@ pub(crate) fn replace_value(
     let (pattern, flags) = crate::value::regexp_pattern_flags(from)?;
     Some((|| {
         let re = compiled(&pattern, &flags)?;
-        let hay = match input {
-            Value::String(s) => s.clone(),
-            _ if crate::value::is_marked_safe(input) => {
-                crate::value::value_to_string_raw(input).into_owned()
-            }
-            _ => {
-                return Err(RunjucksError::new(
-                    "replace with a regular expression requires a string",
-                ));
-            }
+        let hay = crate::value::value_utf16_units(input).ok_or_else(|| {
+            RunjucksError::new("replace with a regular expression requires a string")
+        })?;
+        let replacement = match args.get(1) {
+            Some(v) => crate::value::value_utf16_units(v)
+                .or_else(|| crate::js_methods::array_js_utf16(v))
+                .unwrap_or_else(|| utf16(&crate::value::js_to_string(v))),
+            None => utf16("undefined"),
         };
-        let replacement = args
-            .get(1)
-            .map(crate::value::js_to_string)
-            .unwrap_or_else(|| "undefined".to_string());
         let mut index = state.as_deref().map(|s| take_index(s, from)).unwrap_or(0);
-        let out = re.replace(&hay, &replacement, &mut index);
+        let out = re.replace_units(&hay, &replacement, &mut index);
         if let Some(state) = state {
             store_index(state, from, index);
         }
-        Ok(Value::String(out))
+        Ok(crate::value::string_from_utf16(&out))
     })())
 }
 
@@ -413,6 +412,175 @@ pub(crate) fn try_stateful_replace(
     } else {
         None
     }
+}
+
+pub(crate) fn regexp_is_global(v: &Value) -> bool {
+    crate::value::regexp_pattern_flags(v).is_some_and(|(_, f)| f.contains('g'))
+}
+
+/// Build a regex value from a string pattern (String.prototype.match/search with a string).
+pub(crate) fn regexp_from_string(pattern: &str) -> Result<Value> {
+    compiled(pattern, "")?;
+    Ok(json!({
+        crate::value::RJ_REGEXP: true,
+        "pattern": pattern,
+        "flags": "",
+    }))
+}
+
+fn find_at_or_after(re: &JsRegex, text: &[u16], start: usize) -> Option<regress::Match> {
+    if start > text.len() {
+        return None;
+    }
+    if re.unicode {
+        re.re.find_from_utf16(text, start).next()
+    } else {
+        re.re.find_from_ucs2(text, start).next()
+    }
+}
+
+fn match_array(text: &[u16], m: &regress::Match) -> Value {
+    let mut out = vec![crate::value::string_from_utf16(&text[m.range()])];
+    for c in &m.captures {
+        out.push(match c {
+            Some(r) => crate::value::string_from_utf16(&text[r.clone()]),
+            None => crate::value::undefined_value(),
+        });
+    }
+    let mut groups = serde_json::Map::new();
+    let mut has_named = false;
+    for (name, range) in m.named_groups() {
+        has_named = true;
+        groups.insert(
+            name.to_string(),
+            match range {
+                Some(r) => crate::value::string_from_utf16(&text[r]),
+                None => crate::value::undefined_value(),
+            },
+        );
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert(crate::value::RJ_MATCH.to_string(), Value::Array(out));
+    obj.insert("index".to_string(), json!(m.start()));
+    obj.insert("input".to_string(), crate::value::string_from_utf16(text));
+    obj.insert(
+        "groups".to_string(),
+        if has_named {
+            Value::Object(groups)
+        } else {
+            crate::value::undefined_value()
+        },
+    );
+    let mut v = Value::Object(obj);
+    crate::value::tag_new_ref(&mut v);
+    v
+}
+
+/// `String.prototype.match`.
+pub(crate) fn regexp_match(state: &mut RenderState<'_>, re_v: &Value, text: &[u16]) -> Result<Value> {
+    let (pattern, flags) = crate::value::regexp_pattern_flags(re_v)
+        .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
+    let re = compiled(&pattern, &flags)?;
+    if !flags.contains('g') {
+        let mut index = take_index(state, re_v);
+        let found = re.exec(&text, &mut index);
+        store_index(state, re_v, index);
+        return Ok(match found {
+            Some(m) => match_array(&text, &m),
+            None => Value::Null,
+        });
+    }
+    store_index(state, re_v, 0);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let sticky = flags.contains('y');
+    while let Some(m) = find_at_or_after(&re, &text, pos) {
+        if sticky && m.start() != pos {
+            break;
+        }
+        out.push(crate::value::string_from_utf16(&text[m.range()]));
+        pos = if m.start() == m.end() {
+            re.advance(&text, m.end())
+        } else {
+            m.end()
+        };
+        if pos > text.len() {
+            break;
+        }
+    }
+    store_index(state, re_v, 0);
+    if out.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Array(out))
+    }
+}
+
+/// `String.prototype.search`.
+pub(crate) fn regexp_search(re_v: &Value, text: &[u16]) -> Result<Value> {
+    let (pattern, flags) = crate::value::regexp_pattern_flags(re_v)
+        .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
+    let re = compiled(&pattern, &flags)?;
+    let found = find_at_or_after(&re, &text, 0).filter(|m| !flags.contains('y') || m.start() == 0);
+    Ok(match found {
+        Some(m) => json!(m.start()),
+        None => json!(-1),
+    })
+}
+
+/// `String.prototype.split` with a regular expression separator.
+pub(crate) fn regexp_split(re_v: &Value, text: &[u16], limit: u32) -> Result<Value> {
+    let (pattern, flags) = crate::value::regexp_pattern_flags(re_v)
+        .ok_or_else(|| RunjucksError::new("invalid regex value"))?;
+    let re = compiled(&pattern, &flags)?;
+    if limit == 0 {
+        return Ok(Value::Array(vec![]));
+    }
+    let size = text.len();
+    if size == 0 {
+        return Ok(if find_at_or_after(&re, &text, 0).is_some() {
+            Value::Array(vec![])
+        } else {
+            Value::Array(vec![Value::String(String::new())])
+        });
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    let mut p = 0usize;
+    let mut q = 0usize;
+    while q < size {
+        let Some(found) = find_at_or_after(&re, &text, q) else {
+            break;
+        };
+        if found.start() >= size {
+            break;
+        }
+        if found.start() > q {
+            q = found.start();
+        }
+        let m = found;
+        let e = m.end();
+        if e == p {
+            q = re.advance(text, q);
+            continue;
+        }
+        parts.push(crate::value::string_from_utf16(&text[p..q]));
+        if parts.len() as u64 >= limit as u64 {
+            return Ok(Value::Array(parts));
+        }
+        for c in &m.captures {
+            parts.push(match c {
+                Some(r) => crate::value::string_from_utf16(&text[r.clone()]),
+                None => crate::value::undefined_value(),
+            });
+            if parts.len() as u64 >= limit as u64 {
+                return Ok(Value::Array(parts));
+            }
+        }
+        p = e;
+        q = p;
+    }
+    parts.push(crate::value::string_from_utf16(&text[p..size]));
+    Ok(Value::Array(parts))
 }
 
 #[cfg(test)]

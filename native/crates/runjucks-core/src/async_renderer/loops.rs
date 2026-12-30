@@ -34,7 +34,7 @@ pub(super) async fn render_for_async_into(
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
             if let Some(Value::Array(items)) = root.get(key.as_ref()) {
-                let len = items.len();
+                let len = crate::value::array_elems(items).len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
                         // Nunjucks renders the else body inside the loop's `frame.push()` frame.
@@ -63,6 +63,9 @@ pub(super) async fn render_for_async_into(
     }
 
     let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
+    // A stored non-global `String.prototype.match` result is an array carrying
+    // `index`/`input`/`groups`; iterate its items, not the wrapper's properties.
+    let shared = crate::render_common::normalize_loop_value(shared, vars);
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = iterable_from_value(v);
@@ -100,7 +103,7 @@ pub(super) async fn render_for_async_into(
                     stack.mark_top_frame_loop(vars);
                     for (i, row) in rows.into_iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Some(cols) = crate::value::array_like(&row) {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -148,8 +151,8 @@ pub(super) async fn render_for_async_into(
             // The iterable is still shared with a context binding: bind array
             // elements by index instead of cloning them.
             let empty = match arc_v.as_ref() {
-                Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
+                Value::Array(a) => crate::value::array_elems(a).is_empty(),
+                Value::Object(o) => crate::value::visible_key_count(o) == 0,
                 _ => true,
             };
             if empty {
@@ -168,7 +171,7 @@ pub(super) async fn render_for_async_into(
 
             match (vars, arc_v.as_ref()) {
                 (ForVars::Single(x), Value::Array(items)) => {
-                    let len = items.len();
+                    let len = crate::value::array_elems(items).len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
@@ -180,13 +183,13 @@ pub(super) async fn render_for_async_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
-                    let len = rows.len();
+                    let len = crate::value::array_elems(rows).len();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
-                    for (i, row) in rows.iter().enumerate() {
+                    for (i, row) in crate::value::array_elems(rows).iter().enumerate() {
                         stack.set_loop_index(i);
-                        if let Value::Array(cols) = row {
+                        if let Some(cols) = crate::value::array_like(&row) {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
@@ -201,12 +204,16 @@ pub(super) async fn render_for_async_into(
                     stack.pop_loop_frame();
                 }
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
-                    let len = obj.len();
+                    let len = crate::value::visible_key_count(obj);
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     stack.mark_top_frame_loop(vars);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().enumerate() {
+                        for (i, (k, v)) in obj
+                            .iter()
+                            .filter(|(k, _)| !crate::value::is_rid_key(k))
+                            .enumerate()
+                        {
                             stack.set_loop_index(i);
                             stack.set_local(&names[0], Value::String(k.clone()));
                             stack.set_local(&names[1], v.clone());

@@ -292,8 +292,37 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
     }
 }
 
+
+fn match_result_property(v: &Value, items: &[Value], attr: &str) -> Value {
+    if attr == "length" {
+        return json!(items.len());
+    }
+    if matches!(attr, "index" | "input" | "groups") {
+        return v
+            .get(attr)
+            .cloned()
+            .unwrap_or_else(crate::value::undefined_value);
+    }
+    if let Some(i) = canonical_match_index(attr) {
+        return items
+            .get(i)
+            .cloned()
+            .unwrap_or_else(crate::value::undefined_value);
+    }
+    crate::value::undefined_value()
+}
+
+fn canonical_match_index(s: &str) -> Option<usize> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok()
+}
+
 pub(crate) fn has_dynamic_property(v: &Value) -> bool {
-    parse_cycler_id(v).is_some() || crate::value::is_regexp_value(v)
+    parse_cycler_id(v).is_some()
+        || crate::value::is_regexp_value(v)
+        || crate::value::match_items(v).is_some()
 }
 
 /// Resolve properties whose values live in per-render state.
@@ -302,6 +331,9 @@ pub(crate) fn dynamic_property(
     v: &Value,
     attr: &str,
 ) -> Option<Value> {
+    if let Some(items) = crate::value::match_items(v) {
+        return Some(match_result_property(v, items, attr));
+    }
     if let Some(id) = parse_cycler_id(v) {
         return Some(match attr {
             "current" => state
@@ -348,6 +380,31 @@ pub(crate) fn call_joiner(
 }
 
 /// Call a joiner stored under a property whose base was already evaluated for method dispatch.
+
+/// If `recv[name]` is a joiner instance, invoke it.
+pub(crate) fn joiner_member_call(
+    state: &mut crate::renderer::RenderState<'_>,
+    recv: &Value,
+    name: &str,
+) -> Option<Value> {
+    if state.joiners.is_empty() {
+        return None;
+    }
+    if let Some(result) = call_joiner_property(state, recv, name) {
+        return Some(result);
+    }
+    if let Value::Array(a) = recv {
+        if let Ok(i) = name.parse::<usize>() {
+            if name == "0" || !name.starts_with('0') {
+                if let Some(v) = a.get(i) {
+                    return call_joiner(state, v);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn call_joiner_property(
     state: &mut crate::renderer::RenderState<'_>,
     base: &Value,

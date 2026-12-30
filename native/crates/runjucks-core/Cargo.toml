@@ -20,7 +20,7 @@ rand = { version = "0.8", features = ["small_rng"] }
 regex = "1"
 regress = { version = "0.12", features = ["utf16"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 stacker = "0.1.25"
 
 [features]

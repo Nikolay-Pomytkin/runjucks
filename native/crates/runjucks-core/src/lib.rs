@@ -32,6 +32,8 @@ pub mod errors;
 pub mod extension;
 pub mod filters;
 pub mod globals;
+mod js_locale;
+mod js_methods;
 mod js_regex;
 pub(crate) mod stack_guard;
 pub mod lexer;

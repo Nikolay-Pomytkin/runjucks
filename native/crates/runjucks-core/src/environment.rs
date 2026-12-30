@@ -183,6 +183,7 @@ pub struct Environment {
     /// Extension name → per-extension autoescape flag. Missing entries mean `true` (Nunjucks default).
     pub(crate) extension_autoescape: HashMap<String, bool>,
     inline_parse_cache: Arc<Mutex<AHashMap<u64, CachedParse>>>,
+    direct_global_cache: Arc<Mutex<HashMap<String, (Value, Value)>>>,
     named_parse_cache: Arc<Mutex<AHashMap<String, CachedParse>>>,
     #[cfg(feature = "async")]
     pub(crate) async_custom_filters: HashMap<String, AsyncCustomFilter>,
@@ -277,6 +278,8 @@ fn is_test_le(value: &Value, arg_vals: &[Value]) -> bool {
 fn string_for_case_test(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
+        // Unpaired-surrogate strings are stored as wrappers but are still strings.
+        _ if crate::value::is_utf16_string(v) => Some(crate::value::js_to_string(v)),
         _ => None,
     }
 }
@@ -284,13 +287,23 @@ fn string_for_case_test(v: &Value) -> Option<String> {
 fn is_test_iterable(v: &Value) -> bool {
     match v {
         Value::String(_) | Value::Array(_) => true,
-        Value::Object(_) if is_marked_safe(v) => true,
+        Value::Object(_)
+            if is_marked_safe(v)
+                || crate::value::match_items(v).is_some()
+                || crate::value::is_utf16_string(v) =>
+        {
+            true
+        }
         _ => false,
     }
 }
 
 fn is_test_mapping(v: &Value) -> bool {
-    if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
+    if is_undefined_value(v)
+        || crate::value::nonfinite_kind(v).is_some()
+        || crate::value::match_items(v).is_some()
+        || crate::value::is_utf16_string(v)
+    {
         return false;
     }
     // Built-in global functions ('range', 'cycler', 'joiner'), registered callable globals and
@@ -311,6 +324,10 @@ pub(crate) fn equalto_sameas_pair(
 ) -> bool {
     if same_template_variable {
         return true;
+    }
+    // Unpaired-surrogate strings are wrappers but compare as string primitives.
+    if crate::value::is_utf16_string(left) || crate::value::is_utf16_string(right) {
+        return crate::render_common::js_strict_eq(left, right);
     }
     match (left, right) {
         (Value::Object(_), Value::Object(_)) | (Value::Array(_), Value::Array(_)) => false,
@@ -339,6 +356,7 @@ impl Default for Environment {
             custom_extensions: HashMap::new(),
             extension_autoescape: HashMap::new(),
             inline_parse_cache: Arc::new(Mutex::new(AHashMap::new())),
+            direct_global_cache: Arc::new(Mutex::new(HashMap::new())),
             named_parse_cache: Arc::new(Mutex::new(AHashMap::new())),
             #[cfg(feature = "async")]
             async_custom_filters: HashMap::new(),
@@ -618,8 +636,9 @@ impl Environment {
     /// Registers or replaces a global value (Nunjucks `addGlobal`). Names still lose to template context keys with the same name.
     ///
     /// Replacing a global with a JSON value clears any registered [`Environment::add_global_callable`] for that name.
-    pub fn add_global(&mut self, name: impl Into<String>, value: Value) -> &mut Self {
+    pub fn add_global(&mut self, name: impl Into<String>, mut value: Value) -> &mut Self {
         let name = name.into();
+        crate::value::tag_refs(&mut value);
         self.custom_globals.remove(&name);
         self.globals.insert(name, value);
         self
@@ -629,6 +648,11 @@ impl Environment {
     ///
     /// The template sees a [`crate::globals::RJ_CALLABLE`] marker for `is callable` / variable resolution; invocation uses `f`.
     pub fn add_global_callable(&mut self, name: impl Into<String>, f: CustomGlobalFn) -> &mut Self {
+        self.register_global_callable(name, callback_values::global(f))
+    }
+
+    #[doc(hidden)]
+    pub fn register_global_callable(&mut self, name: impl Into<String>, f: CustomGlobalFn) -> &mut Self {
         let name = name.into();
         let mut m = Map::new();
         m.insert(RJ_CALLABLE.to_string(), Value::Bool(true));
@@ -639,12 +663,22 @@ impl Environment {
 
     /// Registers or replaces a custom filter (Nunjucks `addFilter`). Overrides a built-in with the same name.
     pub fn add_filter(&mut self, name: impl Into<String>, filter: CustomFilter) -> &mut Self {
+        self.register_filter(name, callback_values::filter(filter))
+    }
+
+    #[doc(hidden)]
+    pub fn register_filter(&mut self, name: impl Into<String>, filter: CustomFilter) -> &mut Self {
         self.custom_filters.insert(name.into(), filter);
         self
     }
 
     /// Registers or replaces a custom `is` test (Nunjucks `addTest`). Used by `x is name` and by `select` / `reject`.
     pub fn add_test(&mut self, name: impl Into<String>, test: CustomTest) -> &mut Self {
+        self.register_test(name, callback_values::test(test))
+    }
+
+    #[doc(hidden)]
+    pub fn register_test(&mut self, name: impl Into<String>, test: CustomTest) -> &mut Self {
         self.custom_tests.insert(name.into(), test);
         self
     }
@@ -789,7 +823,7 @@ impl Environment {
             "falsy" => Ok(!is_truthy_value(value)),
             "truthy" => Ok(is_truthy_value(value)),
             "number" => Ok(value.is_number() || crate::value::nonfinite_kind(value).is_some()),
-            "string" => Ok(value.is_string()),
+            "string" => Ok(value.is_string() || crate::value::is_utf16_string(value)),
             "lower" => {
                 if is_marked_safe(value) {
                     return Ok(false);
@@ -855,6 +889,28 @@ impl Environment {
         }
     }
 
+    /// Return a global value with stable identities, including containers inserted
+    /// directly into the public globals map.
+    pub(crate) fn global_value<'a>(&'a self, name: &str) -> Option<Cow<'a, Value>> {
+        let v = self.globals.get(name)?;
+        if !needs_global_identity(v) {
+            return Some(Cow::Borrowed(v));
+        }
+        let mut cache = self
+            .direct_global_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((original, tagged)) = cache.get(name) {
+            if original == v {
+                return Some(Cow::Owned(tagged.clone()));
+            }
+        }
+        let mut tagged = v.clone();
+        crate::value::tag_refs(&mut tagged);
+        cache.insert(name.to_string(), (v.clone(), tagged.clone()));
+        Some(Cow::Owned(tagged))
+    }
+
     /// Resolves a name: template context first (any frame), then [`Environment::globals`].
     ///
     /// Unbound names yield [`crate::value::undefined_value`] unless [`Environment::throw_on_undefined`] is set.
@@ -872,8 +928,8 @@ impl Environment {
         }
         if let Some(v) = stack.get_ref(name) {
             Ok(Cow::Borrowed(v))
-        } else if let Some(v) = self.globals.get(name) {
-            Ok(Cow::Borrowed(v))
+        } else if let Some(v) = self.global_value(name) {
+            Ok(v)
         } else if let Some(v) = crate::globals::jinja_compat_value(name) {
             Ok(Cow::Borrowed(v))
         } else {
@@ -958,6 +1014,12 @@ impl Environment {
     /// Registers an async filter. Called as `(input, args…) → Promise<Value>`.
     #[cfg(feature = "async")]
     pub fn add_async_filter(&mut self, name: String, filter: AsyncCustomFilter) -> &mut Self {
+        self.register_async_filter(name, callback_values::async_filter(filter))
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "async")]
+    pub fn register_async_filter(&mut self, name: String, filter: AsyncCustomFilter) -> &mut Self {
         self.async_custom_filters.insert(name, filter);
         self
     }
@@ -965,6 +1027,12 @@ impl Environment {
     /// Registers an async global function. Called as `(positional_args…, kwargs) → Promise<Value>`.
     #[cfg(feature = "async")]
     pub fn add_async_global_callable(&mut self, name: String, f: AsyncCustomGlobalFn) -> &mut Self {
+        self.register_async_global_callable(name, callback_values::async_global(f))
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "async")]
+    pub fn register_async_global_callable(&mut self, name: String, f: AsyncCustomGlobalFn) -> &mut Self {
         let mut m = serde_json::Map::new();
         m.insert(RJ_CALLABLE.to_string(), Value::Bool(true));
         self.globals.insert(name.clone(), Value::Object(m));
@@ -1076,4 +1144,136 @@ fn locate_in_source(
 fn with_render_template_name(stack: &[String], entry: &str, err: RunjucksError) -> RunjucksError {
     let name = stack.last().map(String::as_str).unwrap_or(entry);
     with_template_name(name, err)
+}
+
+
+pub(crate) fn needs_global_identity(v: &Value) -> bool {
+    !crate::globals::value_is_callable(v) && crate::value::root_needs_identity(v)
+}
+
+// Public Rust callbacks receive ordinary JSON values without internal identity tags.
+mod callback_values {
+    use super::*;
+
+    fn has_tags(v: &Value) -> bool {
+        match v {
+            Value::Array(a) => a.iter().any(has_tags),
+            Value::Object(o) => {
+                o.contains_key(crate::value::RJ_RID)
+                    || o.contains_key(crate::value::RJ_ARRAY_RID)
+                    || o.values().any(has_tags)
+            }
+            _ => false,
+        }
+    }
+
+    fn clean(v: &Value) -> Cow<'_, Value> {
+        if has_tags(v) {
+            let mut v = v.clone();
+            crate::value::strip_identity_tags(&mut v);
+            Cow::Owned(v)
+        } else {
+            Cow::Borrowed(v)
+        }
+    }
+
+    fn clean_all(v: &[Value]) -> Vec<Value> {
+        v.iter().map(|x| clean(x).into_owned()).collect()
+    }
+
+    // If a callback passes an input value through unchanged, retain its identity.
+    // In particular, filters such as identity filters are expected to return the
+    // same object they received.
+    fn restore(mut result: Value, original: &[&Value], cleaned: &[&Value]) -> Value {
+        if matches!(result, Value::Array(_) | Value::Object(_))
+            || crate::value::root_needs_identity(&result)
+        {
+            for (orig, clean) in original.iter().zip(cleaned) {
+                if result == **clean {
+                    return (*orig).clone();
+                }
+            }
+        }
+        crate::value::tag_refs(&mut result);
+        result
+    }
+
+    pub(super) fn filter(f: CustomFilter) -> CustomFilter {
+        Arc::new(move |input, args| {
+            let ci = clean(input);
+            let ca = clean_all(args);
+            let result = f(ci.as_ref(), &ca)?;
+            let originals: Vec<_> = std::iter::once(input).chain(args.iter()).collect();
+            let cleaned: Vec<_> = std::iter::once(ci.as_ref()).chain(ca.iter()).collect();
+            Ok(restore(result, &originals, &cleaned))
+        })
+    }
+
+    pub(super) fn test(f: CustomTest) -> CustomTest {
+        Arc::new(move |input, args| f(clean(input).as_ref(), &clean_all(args)))
+    }
+
+    fn clean_kwargs(kwargs: &[(String, Value)]) -> Vec<(String, Value)> {
+        kwargs
+            .iter()
+            .map(|(k, v)| (k.clone(), clean(v).into_owned()))
+            .collect()
+    }
+
+    pub(super) fn global(f: CustomGlobalFn) -> CustomGlobalFn {
+        Arc::new(move |args, kwargs| {
+            let ca = clean_all(args);
+            let ck = clean_kwargs(kwargs);
+            let result = f(&ca, &ck)?;
+            let originals: Vec<_> = args.iter().chain(kwargs.iter().map(|(_, v)| v)).collect();
+            let cleaned: Vec<_> = ca.iter().chain(ck.iter().map(|(_, v)| v)).collect();
+            Ok(restore(result, &originals, &cleaned))
+        })
+    }
+
+    #[cfg(feature = "async")]
+    struct Saved {
+        original: Vec<Value>,
+        cleaned: Vec<Value>,
+    }
+
+    #[cfg(feature = "async")]
+    impl Saved {
+        fn finish(self, result: Value) -> Value {
+            let o: Vec<_> = self.original.iter().collect();
+            let c: Vec<_> = self.cleaned.iter().collect();
+            restore(result, &o, &c)
+        }
+    }
+
+    #[cfg(feature = "async")]
+    pub(super) fn async_filter(f: AsyncCustomFilter) -> AsyncCustomFilter {
+        Arc::new(move |input, args| {
+            let ci = clean(input).into_owned();
+            let ca = clean_all(args);
+            let future = f(&ci, &ca);
+            let saved = Saved {
+                original: std::iter::once(input).chain(args.iter()).cloned().collect(),
+                cleaned: std::iter::once(ci.clone()).chain(ca.iter().cloned()).collect(),
+            };
+            // The public async callback future is independent of its borrowed inputs.
+            Box::pin(async move { future.await.map(|v| saved.finish(v)) })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>
+        })
+    }
+
+    #[cfg(feature = "async")]
+    pub(super) fn async_global(f: AsyncCustomGlobalFn) -> AsyncCustomGlobalFn {
+        Arc::new(move |args, kwargs| {
+            let ca = clean_all(args);
+            let ck = clean_kwargs(kwargs);
+            let future = f(&ca, &ck);
+            let saved = Saved {
+                original: args.iter().chain(kwargs.iter().map(|(_, v)| v)).cloned().collect(),
+                cleaned: ca.iter().chain(ck.iter().map(|(_, v)| v)).cloned().collect(),
+            };
+            Box::pin(async move { future.await.map(|v| saved.finish(v)) })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>
+        })
+    }
 }

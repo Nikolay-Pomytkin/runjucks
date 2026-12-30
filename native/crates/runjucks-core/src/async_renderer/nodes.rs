@@ -629,7 +629,11 @@ async fn render_node_into_inner(
             let handler = env.custom_extensions.get(extension_name).ok_or_else(|| {
                 RunjucksError::new(format!("unknown extension `{extension_name}`"))
             })?;
-            let ctx_for_handler = Value::Object(stack.flatten());
+            let ctx_for_handler = {
+                let mut v = Value::Object(stack.flatten());
+                crate::value::strip_identity_tags(&mut v);
+                v
+            };
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
