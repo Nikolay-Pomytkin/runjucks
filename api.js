@@ -904,7 +904,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
           return null
         }
       } else {
-        runInWorker(this, 'named', name, ctx, cb)
+        // Match getTemplate(): Nunjucks also accepts template names as { raw: name }.
+        const normalized = name && typeof name === 'object' && name.raw &&
+          Object.prototype.toString.call(name) === '[object Object]' ? name.raw : name
+        runInWorker(this, 'named', normalized, ctx, cb)
         return null
       }
     }
@@ -998,7 +1001,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     api.compile = function compile(src, env, path, eager) {
       const tmpl = origCompile.apply(this, arguments)
       const owner = env || (tmpl && tmpl.env)
-      if (tmpl && owner) templateSources.set(tmpl, { src: normalizeTemplateSource(src), env: owner, path })
+      if (tmpl && owner) {
+        if (!env && !nativeLoaders.has(owner)) nativeLoaders.set(owner, { method: 'setLoaderRoot', args: ['views'] })
+        templateSources.set(tmpl, { src: normalizeTemplateSource(src), env: owner, path })
+      }
       return tmpl
     }
   }
@@ -1008,7 +1014,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       construct(target, args, newTarget) {
         const tmpl = Reflect.construct(target, args, newTarget === api.Template ? target : newTarget)
         const env = args[1] || tmpl.env
-        if (env) templateSources.set(tmpl, { src: normalizeTemplateSource(args[0]), env, path: args[2] })
+        if (env) {
+          if (!args[1] && !nativeLoaders.has(env)) nativeLoaders.set(env, { method: 'setLoaderRoot', args: ['views'] })
+          templateSources.set(tmpl, { src: normalizeTemplateSource(args[0]), env, path: args[2] })
+        }
         return tmpl
       },
     })
