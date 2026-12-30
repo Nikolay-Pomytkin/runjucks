@@ -35,7 +35,10 @@ const FACTORY: &str = r#"
     for (const k of Object.keys(source)) {
       // Serialization metadata (a toJSON reference) is never a public property.
       if (k === '__runjucks_tojson_ref' || k === '__runjucks_inherited' || k === '__runjucks_boxed_display') continue;
-      if (!skip.includes(k)) set(out, k, restore(source[k]));
+      if (!skip.includes(k)) {
+        const publicKey = k.startsWith('__runjucks_u:') ? k.slice('__runjucks_u:'.length) : k;
+        set(out, publicKey, restore(source[k]));
+      }
     }
     return out;
   }

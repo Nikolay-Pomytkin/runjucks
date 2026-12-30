@@ -154,3 +154,58 @@ test('worker contexts print symbols with autoescape enabled', async () => {
   assert.equal(await env.renderStringAsync(template, make()), expected)
   assert.equal(await callback((cb) => env.renderString(template, make(), cb)), expected)
 })
+
+test('worker contexts preserve RegExp properties and non-callable Date serialization overrides', async () => {
+  await compare([
+    ['{{ x | dump }}|{{ x.label }}|{{ x.test("abc") }}', () => ({ x: Object.assign(/a/, { label: 'hello' }) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(/a/g, { label: Symbol('s'), n: new Number(2) }) })],
+    ['{{ x | dump }}|{{ x.label }}', () => ({ x: Object.assign(/a/, Object.defineProperties({ label: 'r' }, { toJSON: { value() { return { custom: 1 } } } })) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toJSON: Symbol('disabled') }) })],
+    ['{{ x | dump }}', () => ({ x: Object.assign(new Date(0), { toJSON: { disabled: true }, a: 1 }) })],
+    ['{{ x | dump }}|{{ x.label }}', () => ({ x: Object.assign(new Date(0), { label: 'date' }) })],
+  ])
+})
+
+test('callbacks receive public property names on exotic context values', async () => {
+  const template = '{{ d | publicKeysForTest }}|{{ r | publicKeysForTest }}|{{ s | publicKeysForTest }}|{{ n | publicKeysForTest }}|{{ str | publicKeysForTest }}|{{ b | publicKeysForTest }}|{{ d | publicValueForTest }}'
+  const make = (lib) => ({
+    d: Object.assign(new Date(0), { __runjucks_user: 42 }),
+    r: Object.assign(/a/, { __runjucks_user: 42 }),
+    s: Object.assign(new lib.runtime.SafeString('safe'), { __runjucks_user: 42 }),
+    n: Object.assign(new Number(1), { __runjucks_user: 42 }),
+    str: Object.assign(new String('a'), { __runjucks_user: 42 }),
+    b: Object.assign(new Boolean(false), { '__runjucks_u:nested': 42 }),
+  })
+  const setup = (lib, worker = false) => {
+    const env = new lib.Environment(worker ? {
+      async: true,
+      getSource(name, cb) { setTimeout(() => cb(null, { src: template, path: name }), 1) },
+    } : null, { autoescape: false })
+    env.addFilter('publicKeysForTest', (v) => Object.keys(v).join(','))
+    env.addFilter('publicValueForTest', (v) => v.__runjucks_user)
+    return env
+  }
+  const expected = setup(nunjucks).renderString(template, make(nunjucks))
+  const env = setup(rj)
+  assert.equal(env.renderString(template, make(rj)), expected)
+  assert.equal(await env.renderStringAsync(template, make(rj)), expected)
+  const worker = setup(rj, true)
+  assert.equal(await callback((cb) => worker.render('main', make(rj), cb)), expected)
+});
+
+test('groupby preserves group names with the internal marker prefix', async () => {
+  const make = () => ({
+    xs: [
+      { kind: '__runjucks_user' },
+      { kind: '__runjucks_safe' },
+      { kind: '__runjucks_user' },
+      { kind: '__runjucks_u:nested' },
+      { kind: 'ordinary' },
+    ],
+  })
+  await compare([
+    ["{{ xs | groupby('kind') | dump }}", make],
+    ["{{ (xs | groupby('kind')).__runjucks_user | dump }}|{{ (xs | groupby('kind')) | length }}", make],
+    ["{% for k, v in xs | groupby('kind') %}{{ k }}:{{ v | length }};{% endfor %}", make],
+  ])
+})

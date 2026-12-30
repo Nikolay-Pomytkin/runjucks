@@ -367,8 +367,11 @@ function normalizeWorkerContext(value, bridge) {
       }
     }
 
-    // Structured clone drops custom properties attached to Date objects.
-    if (v instanceof Date && Object.keys(v).some((key) => key !== 'toJSON' || !meta)) {
+    // Structured clone drops custom properties attached to Date and RegExp objects.
+    if (v instanceof RegExp && Object.keys(v).length > 0) {
+      out = {}
+      meta = Object.assign(meta || {}, { regexp: new RegExp(v.source, v.flags) })
+    } else if (v instanceof Date && Object.keys(v).some((key) => key !== 'toJSON' || !meta)) {
       out = {}
       meta = Object.assign(meta || {}, { date: new Date(v.getTime()) })
     }
@@ -381,7 +384,7 @@ function normalizeWorkerContext(value, bridge) {
 
     // A disabled Date hook can itself be an object or symbol.
     if (meta && meta.disabledDate) {
-      meta.disabledValue = copy(meta.disabledValue)
+      encoded[WORKER_ENCODED].disabledValue = copy(meta.disabledValue)
     }
 
     const deferred = (key) => {
@@ -398,7 +401,7 @@ function normalizeWorkerContext(value, bridge) {
         const child = v[i]
         out[i] = typeof child === 'function' ? undefined : copy(child)
       }
-    } else if (!(v instanceof RegExp)) {
+    } else {
       for (const key of Object.keys(v)) {
         if (safe && key === 'val') continue
         if (boxedType === 'string') {
@@ -867,7 +870,30 @@ const runtime = { SafeString, markSafe, copySafeness }
   }
 
   function decodeArgs(args) {
-    return (args || []).map((a) => (a.kind === 'undefined' ? undefined : a.value))
+    function unpack(node) {
+      if (node.t === 'primitive') return node.v
+      if (node.t === 'symbol') return node.description === undefined ? Symbol() : Symbol(node.description)
+      if (node.t === 'array') return node.items.map(unpack)
+      let out
+      switch (node.t) {
+        case 'safe': out = new api.runtime.SafeString(node.v); break
+        case 'date': out = new Date(node.v === null ? NaN : node.v); break
+        case 'regexp': out = new RegExp(node.source, node.flags); break
+        case 'string': out = new String(node.v); break
+        case 'number': out = new Number(node.v); break
+        case 'boolean': out = new Boolean(node.v); break
+        default: out = {}
+      }
+      for (const [k, child] of node.props) {
+        Object.defineProperty(out, k, { value: unpack(child), writable: true, enumerable: true, configurable: true })
+      }
+      return out
+    }
+    return (args || []).map((a) => {
+      if (a.kind === 'undefined') return undefined
+      if (a.kind === 'exotic') return unpack(a.value)
+      return a.value
+    })
   }
 
   function setupFor(env) {

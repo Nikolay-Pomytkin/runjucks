@@ -96,7 +96,69 @@ function buildEnv(setup) {
 }
 
 function encodeArgs(args) {
-  return args.map((a) => (a === undefined ? { kind: 'undefined' } : { kind: 'value', value: a }))
+  function special(v) {
+    if (v === null || typeof v !== 'object') return null
+    const proto = Object.getPrototypeOf(v)
+    if (hasOwn(v, 'val') && typeof v.val === 'string' && proto && Object.getPrototypeOf(proto) === String.prototype) return 'safe'
+    if (v instanceof Date) return 'date'
+    if (v instanceof RegExp) return 'regexp'
+    if (v instanceof String) return 'string'
+    if (v instanceof Number) return 'number'
+    if (v instanceof Boolean) return 'boolean'
+    return null
+  }
+  function hasOwn(v, k) { return Object.prototype.hasOwnProperty.call(v, k) }
+  function containsSpecial(v, seen) {
+    if (typeof v === 'symbol') return true
+    if (v === null || typeof v !== 'object') return false
+    if (seen.has(v)) return false
+    seen.add(v)
+    if (special(v)) return true
+    const found = Object.keys(v).some((k) => containsSpecial(v[k], seen))
+    seen.delete(v)
+    return found
+  }
+  function pack(v, ancestors) {
+    if (typeof v === 'symbol') return { t: 'symbol', description: v.description }
+    if (v === null || typeof v !== 'object') return { t: 'primitive', v }
+    if (ancestors.has(v)) throw new TypeError('Converting circular structure to JSON')
+    ancestors.add(v)
+    const kind = special(v)
+    let node
+    if (!kind && typeof v.toJSON === 'function') {
+      ancestors.delete(v)
+      const replaced = v.toJSON('')
+      return pack(replaced, ancestors)
+    }
+    if (Array.isArray(v)) {
+      node = { t: 'array', items: v.map((item) => pack(item, ancestors)) }
+    } else {
+      node = { t: kind || 'object', props: [] }
+      if (kind === 'safe') node.v = v.val
+      else if (kind === 'date') node.v = Number.isNaN(v.getTime()) ? null : v.getTime()
+      else if (kind === 'regexp') { node.source = v.source; node.flags = v.flags }
+      else if (kind === 'string') node.v = String.prototype.valueOf.call(v)
+      else if (kind === 'number') {
+        const n = Number.prototype.valueOf.call(v)
+        node.v = Number.isFinite(n) ? n : String(n)
+        node.nonfinite = !Number.isFinite(n)
+      } else if (kind === 'boolean') node.v = Boolean.prototype.valueOf.call(v)
+      for (const k of Object.keys(v)) {
+        if (kind === 'safe' && k === 'val') continue
+        if (kind === 'string' && /^(0|[1-9][0-9]*)$/.test(k) && Number(k) < v.length) continue
+        const child = v[k]
+        if (child === undefined || typeof child === 'function') continue
+        node.props.push([k, pack(child, ancestors)])
+      }
+    }
+    ancestors.delete(v)
+    return node
+  }
+  return args.map((a) => {
+    if (a === undefined) return { kind: 'undefined' }
+    if (containsSpecial(a, new Set())) return { kind: 'exotic', value: pack(a, new Set()) }
+    return { kind: 'value', value: a }
+  })
 }
 
 
@@ -160,7 +222,11 @@ function reviveWorkerSafeStrings(value, seen) {
       }
       let target
       const source = info.value
-      if (info.date) {
+      if (info.regexp) {
+        target = new RegExp(info.regexp.source, info.regexp.flags)
+        seen.set(value, target)
+        copyProperties(source, target)
+      } else if (info.date) {
         target = new Date(info.date.getTime())
         seen.set(value, target)
         copyProperties(source, target)

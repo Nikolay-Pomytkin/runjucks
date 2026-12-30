@@ -2131,6 +2131,7 @@ fn filter_groupby(env: &Environment, input: &Value, args: &[Value]) -> Result<Va
             )));
         }
         let key = crate::value::js_to_string(resolved.as_deref().unwrap_or(&undef));
+        let key = crate::value::escape_user_key(&key).into_owned();
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
