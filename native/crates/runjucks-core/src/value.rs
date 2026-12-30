@@ -83,15 +83,30 @@ pub fn date_dump_json(v: &Value) -> Option<String> {
     })
 }
 
-/// Attribute lookup on a SafeString marker: .val is the inner string and .length its
-/// UTF-16 length (Nunjucks SafeString exposes both).
+/// Attribute lookup on a SafeString marker (.val is the inner string and .length its
+/// UTF-16 length; Nunjucks SafeString exposes both) or on a boxed `new String(..)`
+/// (.length and character index properties).
 pub fn safe_string_attr(v: &Value, attr: &str) -> Option<Value> {
-    let inner = safe_payload(v)?;
-    match attr {
-        "val" => Some(Value::String(inner.to_string())),
-        "length" => Some(Value::Number(inner.encode_utf16().count().into())),
-        _ => None,
+    if let Some(inner) = safe_payload(v) {
+        return match attr {
+            "val" => Some(Value::String(inner.to_string())),
+            "length" => Some(Value::Number(inner.encode_utf16().count().into())),
+            _ => None,
+        };
     }
+    // Boxed `new String(..)`: `.length` and canonical index properties ("0", "1", ...).
+    if let Some(Value::String(s)) = boxed_primitive(v) {
+        if attr == "length" {
+            return Some(Value::Number(s.encode_utf16().count().into()));
+        }
+        let idx: usize = attr.parse().ok()?;
+        if idx.to_string() != attr {
+            return None;
+        }
+        let unit = s.encode_utf16().nth(idx)?;
+        return Some(Value::String(String::from_utf16_lossy(&[unit])));
+    }
+    None
 }
 
 /// `true` if `v` is a regex literal value (`r/…/…`).

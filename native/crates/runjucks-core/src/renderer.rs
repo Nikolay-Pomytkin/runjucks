@@ -2093,7 +2093,20 @@ fn render_for_into(
         }
     }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
-    match Arc::try_unwrap(shared) {
+    // Internal markers (Date, boxed primitives, RegExp, SafeString) follow the same
+    // iteration rules as `iterable_from_value`, which the shared-Arc branch below skips.
+    let shared = match Arc::try_unwrap(shared) {
+        Err(arc)
+            if crate::value::date_display(&arc).is_some()
+                || crate::value::boxed_primitive(&arc).is_some()
+                || crate::value::is_regexp_value(&arc)
+                || crate::value::is_marked_safe(&arc) =>
+        {
+            Ok((*arc).clone())
+        }
+        other => other,
+    };
+    match shared {
         Ok(v) => {
             let it = iterable_from_value(v);
             if iterable_empty(&it) {

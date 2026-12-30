@@ -226,6 +226,11 @@ pub fn iterable_from_value(v: Value) -> Iterable {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
         Value::Object(_) if crate::value::date_display(&v).is_some() => Iterable::Pairs(vec![]),
+        Value::Object(_)
+            if crate::value::is_regexp_value(&v) || crate::value::is_marked_safe(&v) =>
+        {
+            Iterable::Pairs(vec![])
+        }
         Value::Object(_) if crate::value::boxed_primitive(&v).is_some() => {
             match crate::value::boxed_primitive(&v) {
                 Some(inner @ Value::String(_)) => iterable_from_value(inner.clone()),

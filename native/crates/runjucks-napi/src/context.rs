@@ -285,29 +285,32 @@ impl Converter {
     /// Nunjucks `SafeString`: own string `val`, and a prototype chain reaching `String.prototype`
     /// (Nunjucks sets `SafeString.prototype = Object.create(String.prototype)`). Plain objects
     /// with a `val` key do not match.
-    unsafe fn is_safe_string(&mut self, obj: sys::napi_value) -> bool {
+    /// Returns the `val` payload when `obj` is a Nunjucks `SafeString`, reading `val` once.
+    unsafe fn safe_string_payload(&mut self, obj: sys::napi_value) -> Option<sys::napi_value> {
         let env = self.env;
         let mut key = ptr::null_mut();
         if unsafe { sys::napi_create_string_utf8(env, c"val".as_ptr(), 3, &mut key) }
             != sys::Status::napi_ok
         {
-            return false;
+            return None;
         }
         let mut has_val = false;
         if unsafe { sys::napi_has_own_property(env, obj, key, &mut has_val) }
             != sys::Status::napi_ok
             || !has_val
         {
-            return false;
+            return None;
         }
-        let Some(val) = (unsafe { named(env, obj, "val") }) else {
-            return false;
-        };
+        let val = unsafe { named(env, obj, "val") }?;
         if unsafe { typeof_(env, val) }.ok() != Some(4) {
-            return false;
+            return None;
         }
         let sp = self.string_proto();
-        unsafe { self.proto_chain_has(obj, sp) }
+        if unsafe { self.proto_chain_has(obj, sp) } {
+            Some(val)
+        } else {
+            None
+        }
     }
 
     fn enter(&mut self, obj: sys::napi_value) -> Result<()> {
@@ -421,8 +424,7 @@ impl Converter {
     unsafe fn convert_exotic(&mut self, obj: sys::napi_value) -> Result<Option<Value>> {
         let env = self.env;
         // SafeString (Nunjucks `runtime.SafeString` or runjucks `runtime.SafeString`).
-        if unsafe { self.is_safe_string(obj) } {
-            let val = unsafe { named(env, obj, "val") }.unwrap();
+        if let Some(val) = unsafe { self.safe_string_payload(obj) } {
             return Ok(Some(mark_safe(unsafe { read_js_string(env, val) }?)));
         }
 

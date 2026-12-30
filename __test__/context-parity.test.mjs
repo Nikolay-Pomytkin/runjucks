@@ -214,3 +214,55 @@ test('SafeString is exported through runtime only, matching the type declaration
   assert.equal(rj.SafeString, undefined)
   assert.equal(typeof rj.runtime.SafeString, 'function')
 })
+
+test('SafeString val getter is read once, so a throwing second read cannot abort the process', async () => {
+  const mk = () => {
+    let reads = 0
+    const s = new NjSafe('x')
+    Object.defineProperty(s, 'val', {
+      get() {
+        reads += 1
+        if (reads > 1) throw new Error('second read')
+        return '<b>'
+      },
+    })
+    return s
+  }
+  const e = rjEnv(true)
+  assert.equal(e.renderString('{{ x }}', { x: mk() }), '<b>')
+  assert.equal(await e.renderStringAsync('{{ x }}', { x: mk() }), '<b>')
+  assert.equal(e.renderString('{{ x }}', { x: new NjSafe('<i>') }), '<i>')
+})
+
+test('for k, v over Date / boxed / RegExp context values does not expose internal markers', async () => {
+  const tpls = [
+    '{% for k, v in x %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}',
+    '{% set y = x %}{% for k, v in y %}[{{ k }}:{{ v }}]{% else %}empty{% endfor %}',
+  ]
+  for (const autoescape of [true, false]) {
+    const e = rjEnv(autoescape)
+    const n = njEnv(autoescape)
+    for (const mk of [() => new Date(0), () => new Number(5), () => new Boolean(true), () => /a/]) {
+      for (const tpl of tpls) {
+        const expected = n.renderString(tpl, { x: mk() })
+        assert.equal(expected, 'empty')
+        assert.equal(e.renderString(tpl, { x: mk() }), expected, tpl)
+        assert.equal(await e.renderStringAsync(tpl, { x: mk() }), expected, `async ${tpl}`)
+      }
+    }
+    assert.equal(
+      e.renderString('{% for k, v in x %}[{{ k }}:{{ v }}]{% endfor %}', { x: { a: 1, b: 2 } }),
+      '[a:1][b:2]',
+    )
+  }
+})
+
+test('boxed String keeps its character index properties and length', async () => {
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  for (const tpl of ['{{ x["0"] }}|{{ x["1"] }}|{{ x["9"] }}|{{ x["00"] }}', '{{ x.length }}|{{ x["length"] }}', '{{ y.s["2"] }}']) {
+    const ctx = { x: new String('abc'), y: { s: new String('abc') } }
+    assert.equal(e.renderString(tpl, ctx), n.renderString(tpl, ctx), tpl)
+    assert.equal(await e.renderStringAsync(tpl, ctx), n.renderString(tpl, ctx), `async ${tpl}`)
+  }
+})
