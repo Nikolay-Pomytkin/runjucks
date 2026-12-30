@@ -941,3 +941,51 @@ fn capitalize_and_title_preserve_greek_final_sigma() {
         );
     }
 }
+
+#[test]
+fn nested_call_block_arguments_use_enclosing_caller() {
+    let env = Environment::default();
+    for invocation in ["wrap(caller())", "wrap(value=caller())"] {
+        let template = concat!(
+            "{% macro wrap(value) %}[{{ value }}|{{ caller() }}]{% endmacro %}",
+            "{% macro outer() %}{% call INVOCATION %}INNER{% endcall %}{% endmacro %}",
+            "{% call outer() %}OUTER{% endcall %}"
+        )
+        .replace("INVOCATION", invocation);
+        assert_eq!(
+            env.render_string(template, json!({})).unwrap(),
+            "[OUTER|INNER]"
+        );
+    }
+}
+
+#[test]
+fn filter_captures_input_before_arguments_mutate_context() {
+    for throw_on_undefined in [false, true] {
+        let mut env = Environment::default();
+        env.throw_on_undefined = throw_on_undefined;
+        let template = concat!(
+            "{% macro wrap() %}{% set x='old' %}",
+            "{{ x | replace(caller(), 'new') }}|{{ x }}{% endmacro %}",
+            "{% call wrap() %}{% set x='changed' %}old{% endcall %}"
+        );
+        assert_eq!(
+            env.render_string(template.into(), json!({})).unwrap(),
+            "old|changed"
+        );
+    }
+}
+
+#[test]
+fn filter_captures_attribute_input_before_arguments_mutate_context() {
+    let env = Environment::default();
+    let template = concat!(
+        "{% macro wrap() %}{% set x={'text':'old'} %}",
+        "{{ x.text | replace(caller(), 'new') }}|{{ x.text }}{% endmacro %}",
+        "{% call wrap() %}{% set x={'text':'changed'} %}old{% endcall %}"
+    );
+    assert_eq!(
+        env.render_string(template.into(), json!({})).unwrap(),
+        "old|changed"
+    );
+}

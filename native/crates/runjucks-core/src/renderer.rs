@@ -899,54 +899,60 @@ fn render_node_into(
                     "`{% call %}` expects a macro call expression such as `wrap()` or `ns.wrap()`",
                 ));
             };
-            let mdef = if let Expr::Variable(name) = macro_target.as_ref() {
-                state
-                    .lookup_macro(name)
-                    .cloned()
-                    .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?
-            } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
-                if let Expr::Variable(ns) = base.as_ref() {
-                    state
-                        .lookup_namespaced_macro(ns, attr)
-                        .cloned()
-                        .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?
-                } else {
-                    return Err(RunjucksError::new(
-                        "`{% call %}` only supports simple macro or `namespace.macro()` calls",
-                    ));
-                }
-            } else {
-                return Err(RunjucksError::new(
-                    "`{% call %}` only supports simple macro or `namespace.macro()` calls",
-                ));
-            };
-            let frame = CallerFrame {
-                body: body.clone(),
-                params: caller_params.clone(),
-            };
-            let module_closure_owned =
-                if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
-                    if let Expr::Variable(ns) = base.as_ref() {
-                        state.macro_namespace_values.get(ns).cloned()
+            // Evaluate arguments before resolving the macro or installing its caller.
+            with_evaluated_macro_args(
+                env, state, args, kwargs, stack,
+                |state, stack, arg_vals, kw_vals| {
+                    let mdef = if let Expr::Variable(name) = macro_target.as_ref() {
+                        state
+                            .lookup_macro(name)
+                            .cloned()
+                            .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?
+                    } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
+                        if let Expr::Variable(ns) = base.as_ref() {
+                            state
+                                .lookup_namespaced_macro(ns, attr)
+                                .cloned()
+                                .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?
+                        } else {
+                            return Err(RunjucksError::new(
+                                "`{% call %}` only supports simple macro or `namespace.macro()` calls",
+                            ));
+                        }
                     } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            state.caller_stack.push(frame);
-            let res = render_macro_call_shared_into(
-                env,
-                state,
-                mdef.as_ref(),
-                args,
-                kwargs,
-                stack,
-                module_closure_owned.as_ref(),
-                out,
-            );
-            state.caller_stack.pop();
-            res
+                        return Err(RunjucksError::new(
+                            "`{% call %}` only supports simple macro or `namespace.macro()` calls",
+                        ));
+                    };
+                    let frame = CallerFrame {
+                        body: body.clone(),
+                        params: caller_params.clone(),
+                    };
+                    let module_closure_owned =
+                        if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
+                            if let Expr::Variable(ns) = base.as_ref() {
+                                state.macro_namespace_values.get(ns).cloned()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    state.caller_stack.push(frame);
+                    let res = render_macro_body_shared_into(
+                        env,
+                        state,
+                        mdef.as_ref(),
+                        arg_vals,
+                        kw_vals,
+                        stack,
+                        module_closure_owned.as_ref(),
+                        out,
+                    );
+                    state.caller_stack.pop();
+                    res
+                },
+            )
         }
         Node::ExtensionTag {
             extension_name,
@@ -2005,25 +2011,44 @@ fn render_macro_call_shared_into(
     module_closure: Option<&HashMap<String, Value>>,
     out: &mut String,
 ) -> Result<()> {
+    with_evaluated_macro_args(
+        env, state, args, kwargs, stack,
+        |state, stack, arg_vals, kw_vals| {
+            render_macro_body_shared_into(
+                env, state, mdef, arg_vals, kw_vals, stack, module_closure, out,
+            )
+        },
+    )
+}
+
+/// Evaluates positional and keyword arguments before invoking the macro.
+/// Up to three positional arguments are stored on the stack.
+fn with_evaluated_macro_args(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    render: impl FnOnce(
+        &mut RenderState<'_>,
+        &mut CtxStack,
+        &[Arc<Value>],
+        &[(&str, Arc<Value>)],
+    ) -> Result<()>,
+) -> Result<()> {
     if kwargs.is_empty() {
         match args {
-            [] => render_macro_body_shared_into(
-                env, state, mdef, &[], &[], stack, module_closure, out,
-            ),
+            [] => render(state, stack, &[], &[]),
             [a0] => {
                 let arg_vals = [eval_to_shared_value(env, state, a0, stack)?];
-                render_macro_body_shared_into(
-                    env, state, mdef, &arg_vals, &[], stack, module_closure, out,
-                )
+                render(state, stack, &arg_vals, &[])
             }
             [a0, a1] => {
                 let arg_vals = [
                     eval_to_shared_value(env, state, a0, stack)?,
                     eval_to_shared_value(env, state, a1, stack)?,
                 ];
-                render_macro_body_shared_into(
-                    env, state, mdef, &arg_vals, &[], stack, module_closure, out,
-                )
+                render(state, stack, &arg_vals, &[])
             }
             [a0, a1, a2] => {
                 let arg_vals = [
@@ -2031,18 +2056,14 @@ fn render_macro_call_shared_into(
                     eval_to_shared_value(env, state, a1, stack)?,
                     eval_to_shared_value(env, state, a2, stack)?,
                 ];
-                render_macro_body_shared_into(
-                    env, state, mdef, &arg_vals, &[], stack, module_closure, out,
-                )
+                render(state, stack, &arg_vals, &[])
             }
             _ => {
                 let arg_vals: Vec<Arc<Value>> = args
                     .iter()
                     .map(|a| eval_to_shared_value(env, state, a, stack))
                     .collect::<Result<_>>()?;
-                render_macro_body_shared_into(
-                    env, state, mdef, &arg_vals, &[], stack, module_closure, out,
-                )
+                render(state, stack, &arg_vals, &[])
             }
         }
     } else {
@@ -2054,9 +2075,7 @@ fn render_macro_call_shared_into(
             .iter()
             .map(|(k, e)| Ok((k.as_str(), eval_to_shared_value(env, state, e, stack)?)))
             .collect::<Result<_>>()?;
-        render_macro_body_shared_into(
-            env, state, mdef, &arg_vals, &kw_vals, stack, module_closure, out,
-        )
+        render(state, stack, &arg_vals, &kw_vals)
     }
 }
 
@@ -2811,8 +2830,10 @@ fn eval_to_value(
                     .collect::<Result<_>>()?;
                 return crate::filters::apply_builtin(env, &mut state.rng, name, lit, &arg_vals);
             }
+            // Literal arguments cannot mutate the input, so it can remain borrowed.
             if !env.throw_on_undefined
                 && matches!(input.as_ref(), Expr::Variable(_) | Expr::GetAttr { .. })
+                && args.iter().all(|a| matches!(a, Expr::Literal(_)))
             {
                 let arg_vals: Vec<Value> = args
                     .iter()
@@ -2835,21 +2856,59 @@ fn eval_to_value(
                         &arg_vals,
                     );
                 }
-                let input_v = eval_to_value(env, state, input, stack)?;
-                return crate::filters::apply_builtin(
-                    env,
-                    &mut state.rng,
-                    name,
-                    &input_v,
-                    &arg_vals,
-                );
             }
-            let input_v = eval_to_value(env, state, input, stack)?;
+
+            // Snapshot the input before evaluating arguments that may mutate context.
+            let mut root = input.as_ref();
+            while let Expr::GetAttr { base, .. } = root {
+                root = base.as_ref();
+            }
+            let shared_root = match root {
+                Expr::Variable(root_name)
+                    if matches!(input.as_ref(), Expr::Variable(_))
+                        || (!state.macro_namespaces.contains_key(root_name)
+                            && !state.macro_namespace_values.contains_key(root_name)) =>
+                {
+                    stack.get_shared(root_name)
+                }
+                _ => None,
+            };
+            let (shared_input, owned_input) = match shared_root {
+                Some(shared) => (Some(shared), Value::Null),
+                None => (None, eval_to_value(env, state, input, stack)?),
+            };
             let arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
                 .collect::<Result<_>>()?;
-            crate::filters::apply_builtin(env, &mut state.rng, name, &input_v, &arg_vals)
+            let missing;
+            let input_v = if let Some(shared) = shared_input.as_ref() {
+                fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<&'v Value> {
+                    match e {
+                        Expr::GetAttr { base, attr } => {
+                            let parent = get_path(v, base)?;
+                            if is_undefined_value(parent) || parent.is_null() {
+                                return None;
+                            }
+                            match parent {
+                                Value::Object(o) => o.get(attr),
+                                _ => None,
+                            }
+                        }
+                        _ => Some(v),
+                    }
+                }
+                match get_path(shared.as_ref(), input) {
+                    Some(v) => v,
+                    None => {
+                        missing = undefined_value();
+                        &missing
+                    }
+                }
+            } else {
+                &owned_input
+            };
+            crate::filters::apply_builtin(env, &mut state.rng, name, input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
