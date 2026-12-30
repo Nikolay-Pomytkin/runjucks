@@ -237,9 +237,7 @@ pub(crate) fn capitalize_string_slice(s: &str) -> String {
     for u in c.to_uppercase() {
         out.push(u);
     }
-    for l in it.as_str().chars().flat_map(char::to_lowercase) {
-        out.push(l);
-    }
+    out.push_str(&it.as_str().to_lowercase());
     out
 }
 
@@ -354,9 +352,7 @@ pub(crate) fn title_string_slice(s: &str) -> String {
             for u in c.to_uppercase() {
                 out.push(u);
             }
-            for l in it.as_str().chars().flat_map(char::to_lowercase) {
-                out.push(l);
-            }
+            out.push_str(&it.as_str().to_lowercase());
         }
     }
     out

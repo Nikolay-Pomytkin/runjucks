@@ -1719,12 +1719,34 @@ fn eval_for_output_into(
             then_expr,
             else_expr,
         } => {
-            if eval_is_truthy(env, state, cond, stack)? {
-                eval_for_output_into(env, state, then_expr, stack, out)
+            let mut selected = if eval_is_truthy(env, state, cond, stack)? {
+                then_expr.as_ref()
             } else if let Some(els) = else_expr {
-                eval_for_output_into(env, state, els, stack, out)
+                els.as_ref()
             } else {
+                return Ok(());
+            };
+            while let Expr::InlineIf {
+                cond,
+                then_expr,
+                else_expr,
+            } = selected
+            {
+                selected = if eval_is_truthy(env, state, cond, stack)? {
+                    then_expr.as_ref()
+                } else if let Some(els) = else_expr {
+                    els.as_ref()
+                } else {
+                    return Ok(());
+                };
+            }
+            if let Expr::Literal(v) = selected {
+                // Only a directly rendered literal skips escaping; a conditional
+                // renders the selected value with the environment's autoescape.
+                push_value_for_output(out, v, env.autoescape);
                 Ok(())
+            } else {
+                eval_for_output_into(env, state, selected, stack, out)
             }
         }
         Expr::Call {
