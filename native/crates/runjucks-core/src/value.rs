@@ -116,6 +116,56 @@ pub fn value_to_string(v: &Value) -> String {
     }
 }
 
+/// Appends `v`'s display form directly into `out`, HTML-escaping when `autoescape` is true
+/// and `v` is not marked safe. Avoids intermediate `String` allocations for primitives and strings.
+#[inline]
+pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
+    match v {
+        Value::Null => {}
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            use std::fmt::Write;
+            let _ = write!(out, "{n}");
+        }
+        Value::String(s) => {
+            if autoescape {
+                crate::filters::push_escaped_html(out, s);
+            } else {
+                out.push_str(s);
+            }
+        }
+        Value::Object(o) => {
+            if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
+                return;
+            }
+            if o.len() == 1
+                && o.get(RJ_BUILTIN).is_none()
+                && o.get(RJ_CALLABLE) == Some(&Value::Bool(true))
+            {
+                return;
+            }
+            if let Some(safe_s) = o.get(RJ_SAFE).and_then(|x| x.as_str()) {
+                out.push_str(safe_s);
+                return;
+            }
+            let s = v.to_string();
+            if autoescape {
+                crate::filters::push_escaped_html(out, &s);
+            } else {
+                out.push_str(&s);
+            }
+        }
+        Value::Array(_) => {
+            let s = v.to_string();
+            if autoescape {
+                crate::filters::push_escaped_html(out, &s);
+            } else {
+                out.push_str(&s);
+            }
+        }
+    }
+}
+
 /// Raw string content for escaping (unwraps safe; undefined → empty).
 pub fn value_to_string_raw(v: &Value) -> Cow<'_, str> {
     if is_undefined_value(v) {

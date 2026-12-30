@@ -672,10 +672,8 @@ impl Environment {
         stack: &'a renderer::CtxStack,
         name: &str,
     ) -> Result<Cow<'a, Value>> {
-        if stack.defined(name) {
-            Ok(Cow::Borrowed(stack.get_ref(name).expect(
-                "internal error: variable marked defined but missing from stack",
-            )))
+        if let Some(v) = stack.get_ref(name) {
+            Ok(Cow::Borrowed(v))
         } else if let Some(v) = self.globals.get(name) {
             Ok(Cow::Borrowed(v))
         } else if self.throw_on_undefined {

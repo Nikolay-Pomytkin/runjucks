@@ -12,19 +12,38 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+/// Appends HTML-escaped `s` directly into `out`, avoiding intermediate allocation and
+/// copying in one slice when no HTML-special bytes are present.
+#[inline]
+pub fn push_escaped_html(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last == 0 {
+        out.push_str(s);
+    } else if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
 /// Escapes a string for safe insertion into HTML text.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
+    push_escaped_html(&mut out, s);
     out
 }
 
@@ -211,15 +230,17 @@ fn filter_reverse(input: &Value) -> Value {
 /// First character uppercased, remainder lowercased (matches `apply_builtin` `capitalize`).
 pub(crate) fn capitalize_string_slice(s: &str) -> String {
     let mut it = s.chars();
-    if let Some(c) = it.next() {
-        format!(
-            "{}{}",
-            c.to_uppercase().collect::<String>(),
-            it.as_str().to_lowercase()
-        )
-    } else {
-        String::new()
+    let Some(c) = it.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    for u in c.to_uppercase() {
+        out.push(u);
     }
+    for l in it.as_str().chars().flat_map(char::to_lowercase) {
+        out.push(l);
+    }
+    out
 }
 
 /// Built-in `capitalize` for fused chains (same as `apply_builtin` `capitalize`).
@@ -322,26 +343,28 @@ fn filter_indent(input: &Value, args: &[Value]) -> Value {
     Value::String(res)
 }
 
-fn capitalize_word(word: &str) -> String {
-    let mut it = word.chars();
-    match it.next() {
-        None => String::new(),
-        Some(c) => {
-            let head: String = c.to_uppercase().collect();
-            let tail: String = it.as_str().to_lowercase();
-            format!("{head}{tail}")
+pub(crate) fn title_string_slice(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, word) in s.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let mut it = word.chars();
+        if let Some(c) = it.next() {
+            for u in c.to_uppercase() {
+                out.push(u);
+            }
+            for l in it.as_str().chars().flat_map(char::to_lowercase) {
+                out.push(l);
+            }
         }
     }
+    out
 }
 
 pub(crate) fn filter_title(input: &Value) -> Value {
     let s = value_to_string_raw(input);
-    let out = s
-        .split(' ')
-        .map(capitalize_word)
-        .collect::<Vec<_>>()
-        .join(" ");
-    Value::String(out)
+    Value::String(title_string_slice(&s))
 }
 
 fn filter_truncate(input: &Value, args: &[Value]) -> Value {

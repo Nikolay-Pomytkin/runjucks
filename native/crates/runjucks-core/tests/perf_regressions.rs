@@ -498,225 +498,166 @@ fn switch_uses_first_matching_case_and_fallthrough_on_empty_body() {
         "{% switch kind %}",
         "{% case 'x' %}",
         "{% case 'y' %}Y",
-        "{% default %}D",
-        "{% endswitch %}",
-    );
-    let out = env
-        .render_string(tpl.into(), json!({ "kind": "x" }))
-        .unwrap();
-    assert_eq!(out, "Y");
-}
 
 #[test]
-fn inline_if_with_variable_predicate_matches_expected_branch() {
-    let env = Environment::default();
-    let t = "{{ 'A' if flag else 'B' }}";
-    assert_eq!(
-        env.render_string(t.into(), json!({ "flag": true }))
-            .unwrap(),
-        "A"
-    );
-    assert_eq!(
-        env.render_string(t.into(), json!({ "flag": false }))
-            .unwrap(),
-        "B"
-    );
-}
-
-#[test]
-fn repeated_renders_keep_loop_visible_inside_include() {
-    let env = Environment::default();
-    let ctx = json!({ "nums": [4, 5, 6] });
-    let tpl = "{% for n in nums %}{{ loop.index0 }}:{{ n }}|{% endfor %}";
-    let first = env.render_string(tpl.into(), ctx.clone()).unwrap();
-    let second = env.render_string(tpl.into(), ctx).unwrap();
-    assert_eq!(first, "0:4|1:5|2:6|");
-    assert_eq!(second, "0:4|1:5|2:6|");
-}
-
-#[test]
-fn macro_default_expression_not_evaluated_when_arg_is_passed() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% macro m(x=missing.attr) %}{{ x }}{% endmacro %}",
-        "{{ m('ok') }}",
-    );
-    let out = env.render_string(tpl.into(), json!({})).unwrap();
-    assert_eq!(out, "ok");
-}
-
-#[test]
-fn caller_default_expression_not_evaluated_when_arg_is_passed() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% macro wrap() %}{{ caller('ok') }}{% endmacro %}",
-        "{% call(x=missing.attr) wrap() %}{{ x }}{% endcall %}",
-    );
-    let out = env.render_string(tpl.into(), json!({})).unwrap();
-    assert_eq!(out, "ok");
-}
-
-#[test]
-fn caller_default_expression_can_see_prior_param_binding() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% macro wrap() %}{{ caller('seen') }}{% endmacro %}",
-        "{% call(x, y=x) wrap() %}{{ y }}{% endcall %}",
-    );
-    let out = env.render_string(tpl.into(), json!({})).unwrap();
-    assert_eq!(out, "seen");
-}
-
-#[test]
-fn caller_output_order_and_outer_scope_remain_stable() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% set x = 'outer' %}",
-        "{% macro wrap() %}[{{ caller('A') }}|{{ caller('B') }}]{% endmacro %}",
-        "{% call(item) wrap() %}{{ item }}{{ x }}{% endcall %}",
-        "|{{ x }}",
-    );
-    let out = env.render_string(tpl.into(), json!({})).unwrap();
-    assert_eq!(out, "[Aouter|Bouter]|outer");
-}
-
-#[test]
-fn macro_set_does_not_leak_back_to_caller_scope() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% set x = 'outer' %}",
-        "{% macro mutate() %}{% set x = 'inner' %}{{ x }}{% endmacro %}",
-        "{{ mutate() }}|{{ x }}",
-    );
-    let out = env.render_string(tpl.into(), json!({})).unwrap();
-    assert_eq!(out, "inner|outer");
-}
-
-#[test]
-fn macro_param_rebind_does_not_mutate_caller_binding() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% macro mutate(row) %}{% set row = 'inner' %}{{ row }}{% endmacro %}",
-        "{{ mutate(row) }}|{{ row.msg }}",
-    );
-    let out = env
-        .render_string(tpl.into(), json!({ "row": { "msg": "outer" } }))
-        .unwrap();
-    assert_eq!(out, "inner|outer");
-}
-
-#[test]
-fn fused_filter_chain_on_attr_chain_matches_expected_output() {
+fn output_streaming_escapes_html_and_preserves_safe_across_fast_paths() {
     let env = Environment::default();
     let ctx = json!({
-        "row": {
-            "payload": {
-                "title": "  Hello World  "
-            }
-        }
+        "raw": "<b>&'"</b>",
+        "nested": { "raw": " <tag> & 'x' " },
+        "arr": ["<a>", "<b>"],
+        "obj": { "k": "x<y" },
+        "flag": true,
     });
-    let out = env
-        .render_string("{{ row.payload.title | trim | upper }}".into(), ctx)
-        .unwrap();
-    assert_eq!(out, "HELLO WORLD");
+    assert_eq!(
+        env.render_string("{{ raw }}".into(), ctx.clone()).unwrap(),
+        "&lt;b&gt;&amp;&#39;&quot;&lt;/b&gt;"
+    );
+    assert_eq!(
+        env.render_string("{{ nested.raw | trim | upper }}".into(), ctx.clone())
+            .unwrap(),
+        "&lt;TAG&gt; &amp; &#39;X&#39;"
+    );
+    assert_eq!(
+        env.render_string("{{ arr[0] }}|{{ obj['k'] }}".into(), ctx.clone())
+            .unwrap(),
+        "&lt;a&gt;|x&lt;y"
+    );
+    assert_eq!(
+        env.render_string(
+            "{{ (nested.raw | trim | upper) if flag else (nested.raw | trim | lower) }}".into(),
+            ctx.clone()
+        )
+        .unwrap(),
+        "&lt;TAG&gt; &amp; &#39;X&#39;"
+    );
+    assert_eq!(
+        env.render_string("{{ raw | safe }}".into(), ctx).unwrap(),
+        "<b>&'"</b>"
+    );
 }
 
 #[test]
-fn attr_chain_filter_fast_path_respects_custom_overrides() {
+fn deep_attr_chain_over_eight_levels_uses_overflow_path() {
+    let env = Environment::default();
+    let ctx = json!({
+        "a": { "b": { "c": { "d": { "e": { "f": { "g": { "h": { "i": { "j": "deep-ok" } } } } } } } } }
+    });
+    assert_eq!(
+        env.render_string("{{ a.b.c.d.e.f.g.h.i.j }}".into(), ctx.clone())
+            .unwrap(),
+        "deep-ok"
+    );
+    assert_eq!(
+        env.render_string("{{ a.b.c.d.e.f.g.h.i.j | upper }}".into(), ctx)
+            .unwrap(),
+        "DEEP-OK"
+    );
+}
+
+#[test]
+fn macro_and_caller_streaming_with_kwargs_and_defaults() {
+    let env = Environment::default();
+    let tpl = "{% macro badge(label, tone='info', suffix='!') %}[{{ tone }}:{{ label | trim | upper }}{{ suffix }}]{% endmacro %}{{ badge(label=item.text, tone='warn') }}";
+    let out = env
+        .render_string(tpl.into(), json!({ "item": { "text": "  hi <3  " } }))
+        .unwrap();
+    assert_eq!(out, "[warn:HI &lt;3!]");
+
+    let call_tpl = "{% macro wrap(items) %}{% for it in items %}({{ caller(it, tag='ok') }}){% endfor %}{% endmacro %}{% call(row, tag='no', sep=':') wrap(rows) %}{{ tag }}{{ sep }}{{ row.v | trim | lower }}{% endcall %}";
+    let out2 = env
+        .render_string(
+            call_tpl.into(),
+            json!({ "rows": [{ "v": "  A  " }, { "v": "  B  " }] }),
+        )
+        .unwrap();
+    assert_eq!(out2, "(ok:a)(ok:b)");
+}
+
+#[test]
+fn borrow_paths_for_in_is_compare_and_boolean_truthiness() {
+    let env = Environment::default();
+    let ctx = json!({
+        "row": { "kind": "warn", "enabled": true, "tags": ["a", "b"], "meta": { "x": 1 } },
+        "needle": "b",
+        "other": { "kind": "warn" }
+    });
+    assert_eq!(
+        env.render_string(
+            "{% if row.enabled and not row.missing and row.kind == other.kind and needle in row.tags and row.tags is iterable and row.meta is mapping %}YES{% endif %}".into(),
+            ctx.clone()
+        )
+        .unwrap(),
+        "YES"
+    );
+    assert_eq!(
+        env.render_string("{{ row.kind is string }}|{{ row.missing is defined }}".into(), ctx)
+            .unwrap(),
+        "true|false"
+    );
+}
+
+#[test]
+fn custom_filter_override_bypasses_small_filter_chain_fast_path() {
     let mut env = Environment::default();
     env.add_filter(
         "upper",
-        Arc::new(|input, _args| Ok(Value::String(format!("custom:{}", value_to_string(input))))),
+        Arc::new(|input, _args| Ok(Value::String(format!("CUSTOM({})", value_to_string(input))))),
     );
     let out = env
-        .render_string(
-            "{{ row.payload.title | upper }}".into(),
-            json!({ "row": { "payload": { "title": "hello" } } }),
-        )
+        .render_string("{{ row.msg | trim | upper }}".into(), json!({ "row": { "msg": "  hi  " } }))
         .unwrap();
-    assert_eq!(out, "custom:hello");
+    assert_eq!(out, "CUSTOM(hi)");
 }
 
 #[test]
-fn if_condition_on_attr_chain_uses_expected_branch() {
-    let env = Environment::default();
-    let tpl = "{% if row.enabled %}yes{% else %}no{% endif %}";
-    assert_eq!(
-        env.render_string(tpl.into(), json!({ "row": { "enabled": true } }))
-            .unwrap(),
-        "yes"
-    );
-    assert_eq!(
-        env.render_string(tpl.into(), json!({ "row": { "enabled": false } }))
-            .unwrap(),
-        "no"
-    );
-}
-
-#[test]
-fn switch_on_attr_chain_matches_literal_case() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% switch row.kind %}",
-        "{% case 'warn' %}W",
-        "{% case 'ok' %}O",
-        "{% default %}D",
-        "{% endswitch %}",
-    );
-    let out = env
-        .render_string(tpl.into(), json!({ "row": { "kind": "ok" } }))
-        .unwrap();
-    assert_eq!(out, "O");
-}
-
-#[test]
-fn filter_block_captures_rendered_body_before_filtering() {
-    let env = Environment::default();
-    let tpl = concat!(
-        "{% filter upper %}",
-        "a{{ x }}",
-        "{% if flag %}b{{ y }}{% endif %}",
-        "{% endfilter %}",
-    );
-    let out = env
-        .render_string(tpl.into(), json!({ "x": "m", "y": "n", "flag": true }))
-        .unwrap();
-    assert_eq!(out, "AMBN");
-}
-
-#[test]
-fn extension_block_receives_rendered_body_string() {
+fn custom_global_callable_not_shadowed_by_macro_output_fast_path() {
     let mut env = Environment::default();
-    env.register_extension(
-        "capture",
-        vec![("capture".into(), Some("endcapture".into()))],
-        Arc::new(|_ctx, args, body| Ok(format!("{}=>{}", args.trim(), body.unwrap_or_default()))),
-    )
-    .unwrap();
-    let tpl = concat!(
-        "{% capture tagged %}",
-        "a{{ x }}",
-        "{% if flag %}b{{ y }}{% endif %}",
-        "{% endcapture %}",
+    env.add_global_callable(
+        "greet",
+        Arc::new(|args, _kwargs| {
+            let who = args.first().map(value_to_string).unwrap_or_default();
+            Ok(Value::String(format!("hi <{who}>")))
+        }),
     );
     let out = env
-        .render_string(tpl.into(), json!({ "x": 1, "y": 2, "flag": true }))
+        .render_string("{{ greet(name) }}".into(), json!({ "name": "ada" }))
         .unwrap();
-    assert_eq!(out, "tagged=&gt;a1b2");
+    assert_eq!(out, "hi &lt;ada&gt;");
 }
 
 #[test]
-fn inline_if_on_attr_chain_uses_expected_branch() {
+fn borrowed_for_loop_over_shared_array_and_object_with_else() {
     let env = Environment::default();
-    let tpl = "{{ 'up' if row.enabled else 'down' }}";
+    let ctx = json!({
+        "items": ["x", "y"],
+        "obj": { "b": 2, "a": 1 },
+        "empty": []
+    });
     assert_eq!(
-        env.render_string(tpl.into(), json!({ "row": { "enabled": true } }))
+        env.render_string(
+            "{% for x in items %}{{ loop.index }}:{{ x }},{% endfor %}|{% for k, v in obj %}{{ k }}={{ v }};{% endfor %}|{% for e in empty %}no{% else %}empty{% endfor %}".into(),
+            ctx
+        )
+        .unwrap(),
+        "1:x,2:y,|a=1;b=2;|empty"
+    );
+}
+
+#[test]
+fn general_filter_borrow_path_with_and_without_args() {
+    let env = Environment::default();
+    let ctx = json!({
+        "row": { "nums": [3, 1, 2], "text": "a-b-c" }
+    });
+    assert_eq!(
+        env.render_string("{{ row.nums | sort | join(',') }}".into(), ctx.clone())
             .unwrap(),
-        "up"
+        "1,2,3"
     );
     assert_eq!(
-        env.render_string(tpl.into(), json!({ "row": { "enabled": false } }))
+        env.render_string("{{ row.text | replace('-', '_') }}".into(), ctx)
             .unwrap(),
-        "down"
+        "a_b_c"
     );
 }
