@@ -1199,6 +1199,15 @@ fn dump_normalize(v: &Value) -> Value {
                 let mut m = serde_json::Map::new();
                 m.insert("val".to_string(), Value::String(inner.to_string()));
                 m.insert("length".to_string(), json!(inner.encode_utf16().count()));
+                for (k, val) in o {
+                    if !k.starts_with("__runjucks_")
+                        && k != "val"
+                        && k != "length"
+                        && !is_undefined_value(val)
+                    {
+                        m.insert(k.clone(), dump_normalize(val));
+                    }
+                }
                 return Value::Object(m);
             }
             if crate::value::is_regexp_value(v) {

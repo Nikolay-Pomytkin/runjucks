@@ -1029,3 +1029,44 @@ test('regular-expression replacement accepts boxed strings (sync and async)', as
     }
   }
 })
+
+test('dump preserves extra SafeString properties (sync and async)', async () => {
+  for (const autoescape of [false, true]) {
+    for (const Safe of [NjSafe, RjSafe]) {
+      const make = (S) => Object.assign(new S('<ab>'), {
+        label: '<hello>',
+        nested: new S('x'),
+        arr: [new S('y'), 2],
+        date: new Date(0),
+        skip: undefined,
+        pattern: 'public',
+      })
+      const actual = rjEnv(autoescape)
+      const expected = njEnv(autoescape)
+      for (const t of [
+        '{{ x | dump }}',
+        '{{ x | dump(2) }}',
+        '{{ [x] | dump }}',
+        '{{ nested | dump }}',
+        '{{ x }}',
+      ]) {
+        const x=make(Safe), y=make(NjSafe)
+        const want=expected.renderString(t,{x:y,nested:{x:y}})
+        // Existing dump output sorts object keys; compare the serialized data.
+        const decode=(output) => {
+          if (t === '{{ x }}') return output
+          const json=autoescape ? output.replaceAll('&quot;','"').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&') : output
+          return JSON.parse(json)
+        }
+        const sync=actual.renderString(t,{x,nested:{x}})
+        const asyncResult=await actual.renderStringAsync(t,{x,nested:{x}})
+        assert.deepEqual(decode(sync),decode(want),t)
+        assert.deepEqual(decode(asyncResult),decode(want),t+' (async)')
+        if (autoescape && t !== '{{ x }}') {
+          assert.ok(!sync.includes('<'),sync)
+          assert.ok(!asyncResult.includes('<'),asyncResult)
+        }
+      }
+    }
+  }
+})
