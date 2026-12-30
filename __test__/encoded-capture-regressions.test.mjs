@@ -212,3 +212,32 @@ test('replace uses the same count rules for surrogate arguments', async () => {
     }
   }
 })
+
+test('structure-preserving builtin filters retain safe nested values', async () => {
+  for (const autoescape of [true, false]) {
+    const rj = new Environment()
+    rj.setAutoescape(autoescape)
+    const nj = new nunjucks.Environment(null, { autoescape })
+    const prefix = "{% macro m() %}<b>{{icon}}</b>{% endmacro %}{% set x %}{{icon}}{% endset %}"
+    for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1, 2), 'plain']) {
+      const templates = [
+        prefix + "{% for item in [x, {'html':m()}]|selectattr('html') %}{{item.html}}{% endfor %}",
+        prefix + "{% for item in [x, {'html':m()}]|rejectattr('skip') %}{{item.html}}|{{item}}{% endfor %}",
+        prefix + "{% set groups = [x, {'k':'a','html':m()}, {'k':'a','html':x}]|groupby('k') %}{% for k, group in groups|dictsort %}{% for item in group %}{{k}}:{{item.html}};{% endfor %}{% endfor %}",
+        prefix + "{% set groups = [x, m(), m()]|groupby() %}{% for k, group in groups|dictsort %}{% for item in group %}{{k}}:{{item}};{% endfor %}{% endfor %}",
+      ]
+      for (const filter of ["selectattr('html')", "rejectattr('html')", "selectattr(key)", "rejectattr(key)", "reverse", "list"]) {
+        templates.push(prefix + "{% for item in [x, {'html':m(), 'raw':x}, {'html':m(), 'flag':false}, {'html':''}, {}, [m()]]|" + filter + " %}[{{item.html}}|{{item.raw}}|{{item}}]{% endfor %}")
+      }
+      const context = { icon, key: 'html' }
+      for (const t of templates) {
+        await both(rj, t, context, nj.renderString(t, context))
+      }
+    }
+    const context = { icon: String.fromCharCode(0xE000), text: '😀' }
+    const t = prefix + '{% for item in [[m()], [], [x, m()]]|selectattr(0) %}{{ item[0] }}{% endfor %}'
+    await both(rj, t, context, nj.renderString(t, context))
+    const units = '{% for c in text %}{% set items = [c, c]|rejectattr("missing") %}{{ items|length }};{% endfor %}'
+    await both(rj, units, context, nj.renderString(units, context))
+  }
+})

@@ -1973,10 +1973,10 @@ fn apply_surrogate_filter(
     if let Value::Array(items) = input {
         // Decode surrogate-carrying elements so the builtin sees ordinary values (no redispatch).
         match name {
-            // Structural filters return elements unchanged; keep tagged surrogate units.
-            // Structural filters return elements unchanged; keep tagged surrogate units.
+            // Structural filters retain original elements, including encoded and safe values.
             "first" | "last" | "reverse" | "sort" | "list" | "slice" | "batch" | "select"
-            | "reject" | "random" => return apply_builtin_plain(env, rng, name, input, args),
+            | "reject" | "random" | "selectattr" | "rejectattr"
+            | "groupby" => return apply_builtin_plain(env, rng, name, input, args),
             "default" | "d" => return Ok(filter_default(input, args)),
             "dump" => return Ok(filter_dump(input, args)),
             "join" => {
