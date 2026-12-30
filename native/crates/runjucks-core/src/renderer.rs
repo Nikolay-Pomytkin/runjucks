@@ -94,6 +94,10 @@ pub struct CtxStack {
     /// Copy-on-write overlay for root-level assignments made while root is shared with an
     /// isolated fork, so a write never deep-clones the whole root context.
     root_overlay: Option<Arc<AHashMap<String, Arc<Value>>>>,
+    /// Shared snapshots of root bindings handed out by get_shared, so repeated snapshots of a
+    /// large root container clone an Arc instead of deep-cloning the value. Entries are
+    /// dropped when that root name is reassigned.
+    root_shared_cache: Arc<std::cell::RefCell<AHashMap<String, Arc<Value>>>>,
     pub(crate) frames: Vec<Arc<AHashMap<String, Binding>>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
     stack_id: u64,
@@ -112,6 +116,7 @@ impl CtxStack {
         Self {
             root: Arc::new(root),
             root_overlay: None,
+            root_shared_cache: Arc::new(std::cell::RefCell::new(AHashMap::new())),
             frames: Vec::new(),
             loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
@@ -124,6 +129,7 @@ impl CtxStack {
         Self {
             root: Arc::clone(&self.root),
             root_overlay: self.root_overlay.clone(),
+            root_shared_cache: Arc::clone(&self.root_shared_cache),
             frames: self.frames.clone(),
             loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
@@ -289,6 +295,9 @@ impl CtxStack {
 
     /// Assigns a root-level name without deep-cloning a shared root context.
     fn set_root(&mut self, name: &str, value: Value) {
+        if !self.root_shared_cache.borrow().is_empty() {
+            self.root_shared_cache.borrow_mut().remove(name);
+        }
         if self.root_overlay.is_none() {
             if let Some(root) = Arc::get_mut(&mut self.root) {
                 root.insert(name.to_string(), value);
@@ -336,7 +345,14 @@ impl CtxStack {
                 return Some(Arc::clone(v));
             }
         }
-        self.root.get(name).map(|v| Arc::new(v.clone()))
+        let value = self.root.get(name)?;
+        let mut cache = self.root_shared_cache.borrow_mut();
+        if let Some(shared) = cache.get(name) {
+            return Some(Arc::clone(shared));
+        }
+        let shared = Arc::new(value.clone());
+        cache.insert(name.to_string(), Arc::clone(&shared));
+        Some(shared)
     }
 
     pub fn get(&self, name: &str) -> Value {

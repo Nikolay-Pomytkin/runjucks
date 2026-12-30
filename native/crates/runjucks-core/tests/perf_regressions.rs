@@ -1368,3 +1368,14 @@ fn macro_calling_helper_with_caller_default_keeps_assignment_isolated() {
         "N|old"
     );
 }
+
+#[test]
+fn filter_snapshot_of_root_sees_reassignment_between_uses() {
+    let env = Environment::default();
+    let t = "{{ data.title | default(fallback) }}|{% set data = {'title': 'B'} %}{{ data.title | default(fallback) }}|{% set data = {'title': 'C'} %}{{ data | default(fallback) | dump | safe }}";
+    assert_eq!(
+        env.render_string(t.into(), json!({ "data": { "title": "A", "rows": [1, 2] }, "fallback": "F" }))
+            .unwrap(),
+        "A|B|{\"title\":\"C\"}"
+    );
+}
