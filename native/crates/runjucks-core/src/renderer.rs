@@ -110,6 +110,12 @@ pub struct CtxStack {
     /// `true` when `frames[0]` is the implicit top-level frame created by a top-level `{% set %}`
     /// (rather than a loop, macro, or block frame).
     top_level_frame: bool,
+    /// Depth of enclosing `{% for %}` / `{% call %}` compile frames that have a parent frame.
+    /// Nunjucks binds `{% import %}` aliases with `frame.set` only when the compile-time frame
+    /// has a parent; macro and block bodies are compiled with a fresh parentless frame.
+    import_local_depth: usize,
+    /// Saved `import_local_depth` values for enclosing macro and block bodies.
+    import_scope_saves: Vec<usize>,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
     revision: u64,
@@ -133,6 +139,8 @@ impl CtxStack {
             isolated_write_frames: Vec::new(),
             top_level_frame: false,
             revision: 0,
+            import_local_depth: 0,
+            import_scope_saves: Vec::new(),
         }
     }
 
@@ -149,6 +157,8 @@ impl CtxStack {
             isolated_write_frames: self.isolated_write_frames.clone(),
             top_level_frame: self.top_level_frame,
             revision: self.revision,
+            import_local_depth: self.import_local_depth,
+            import_scope_saves: self.import_scope_saves.clone(),
         }
     }
 
@@ -184,11 +194,41 @@ impl CtxStack {
     pub(crate) fn push_isolated_frame(&mut self) {
         self.push_frame();
         self.isolated_write_frames.push(self.frames.len() - 1);
+        // Block bodies are compiled with a fresh frame that has no parent.
+        self.enter_parentless_import_scope();
     }
 
     pub(crate) fn pop_isolated_frame(&mut self) {
+        self.leave_parentless_import_scope();
         self.isolated_write_frames.pop();
         self.pop_frame();
+    }
+
+    /// Enters a macro or block body, whose compile-time frame has no parent.
+    pub(crate) fn enter_parentless_import_scope(&mut self) {
+        self.import_scope_saves.push(self.import_local_depth);
+        self.import_local_depth = 0;
+    }
+
+    pub(crate) fn leave_parentless_import_scope(&mut self) {
+        if let Some(saved) = self.import_scope_saves.pop() {
+            self.import_local_depth = saved;
+        }
+    }
+
+    /// Enters a `{% call %}` body, whose compile-time frame has a parent.
+    pub(crate) fn enter_caller_import_scope(&mut self) {
+        self.import_local_depth += 1;
+    }
+
+    pub(crate) fn leave_caller_import_scope(&mut self) {
+        self.import_local_depth = self.import_local_depth.saturating_sub(1);
+    }
+
+    /// `true` when an `{% import %}` here binds its alias in the current frame rather than
+    /// publishing it to the template context.
+    pub(crate) fn import_binds_in_frame(&self) -> bool {
+        self.import_local_depth > 0
     }
 
     pub fn push_frame(&mut self) {
@@ -234,6 +274,7 @@ impl CtxStack {
 
     #[inline]
     pub(crate) fn push_loop_frame(&mut self, len: usize) {
+        self.import_local_depth += 1;
         let frame_depth = self.frames.len().saturating_sub(1);
         self.loop_stack.push(LoopFrame {
             frame_depth,
@@ -286,6 +327,7 @@ impl CtxStack {
 
     #[inline]
     pub(crate) fn pop_loop_frame(&mut self) {
+        self.import_local_depth = self.import_local_depth.saturating_sub(1);
         self.loop_stack.pop();
         self.bump_revision();
     }
@@ -722,6 +764,9 @@ pub(crate) struct ModuleNamespace {
 #[derive(Default)]
 pub(crate) struct ModuleCapture {
     pub exports: HashSet<String>,
+    /// Every top-level name the module assigned, including private (`_`-prefixed) ones that
+    /// are not exported. Used to keep module state when parent-frame reads are removed.
+    pub assigned: HashSet<String>,
     /// Depth of `{% include %}` rendering, whose top-level assignments belong to another context.
     pub include_depth: usize,
 }
@@ -795,6 +840,10 @@ pub struct RenderState<'a> {
     pub(crate) block_depth: usize,
     /// Caller scopes saved while imported macro bodies execute.
     pub(crate) caller_saved: Vec<SavedCallerScope>,
+    /// Import aliases published to the template context, in order. Macro bodies that may
+    /// mutate outer scope run on an isolated stack copy, so context writes made there are
+    /// replayed onto the caller's stack when the macro returns.
+    pub(crate) context_publications: Vec<(String, Value)>,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
 }
@@ -832,6 +881,7 @@ impl<'a> RenderState<'a> {
             module_capture: None,
             block_depth: 0,
             caller_saved: Vec::new(),
+            context_publications: Vec::new(),
             top_level_macro_cache: HashMap::new(),
         }
     }
@@ -1587,8 +1637,9 @@ fn render_node_into(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
-                if let Some(t) = targets.first() {
-                    stack.set(t, Value::String(captured));
+                let binding = Binding::Owned(Arc::new(Value::String(captured)));
+                for t in targets {
+                    stack.set_binding(t, binding.clone());
                 }
             }
             Ok(())
@@ -1601,11 +1652,26 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
-            let name = state.resolve_template_ref(&name);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            // Nunjucks 'getTemplate': only strings are template names (checked before loading,
+            // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
+            let Value::String(name) = &name_val else {
+                return Err(RunjucksError::new(format!(
+                    "template names must be a string: {}",
+                    crate::value::value_to_string(&name_val)
+                )));
+            };
+            let name = state.resolve_template_ref(name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
-                Err(_) if *ignore_missing => return Ok(()),
+                // 'ignore missing' only ignores templates that were not found; loader errors
+                // (e.g. reading a directory) still propagate, like Nunjucks.
+                Err(e)
+                    if *ignore_missing
+                        && e.raw_message().starts_with("template not found") =>
+                {
+                    return Ok(())
+                }
                 Err(e) => return Err(e),
             };
             state.note_loaded_template(&name);
@@ -1783,6 +1849,7 @@ fn render_node_into(
                 ));
             };
             // Evaluate arguments before resolving the macro or installing its caller.
+            let call_publications_mark = state.context_publications.len();
             with_evaluated_macro_args(
                 env, state, args, kwargs, stack,
                 |state, stack, arg_vals, kw_vals| {
@@ -1882,6 +1949,11 @@ fn render_node_into(
                         )
                     };
                     state.caller_stack.pop();
+                    crate::renderer::replay_context_publications(
+                        state,
+                        stack,
+                        call_publications_mark,
+                    );
                     res
                 },
             )
@@ -2655,7 +2727,7 @@ fn eval_for_output_into(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::render_common::push_output_value(env, out, v, false)?;
+            crate::render_common::push_output_value(env, out, v, env.autoescape)?;
             Ok(())
         }
         Expr::Variable(name) => {
@@ -3084,6 +3156,7 @@ fn render_macro_body_shared_scoped_into(
         .params
         .iter()
         .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
+    let publications_mark = state.context_publications.len();
 
     if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
         let mut frame = AHashMap::with_capacity(cap);
@@ -3099,8 +3172,11 @@ fn render_macro_body_shared_scoped_into(
         )?;
         outer.frames.push(Arc::new(frame));
         outer.bump_revision();
+        outer.enter_parentless_import_scope();
         let res = render_macro_body_with_owner(env, state, m, outer, out);
+        outer.leave_parentless_import_scope();
         outer.pop_frame();
+        replay_context_publications(state, outer, publications_mark);
         return res;
     }
 
@@ -3118,7 +3194,12 @@ fn render_macro_body_shared_scoped_into(
     )?;
     stack.frames.push(Arc::new(frame));
     stack.bump_revision();
-    render_macro_body_with_owner(env, state, m, &mut stack, out)
+    stack.enter_parentless_import_scope();
+    let res = render_macro_body_with_owner(env, state, m, &mut stack, out);
+    // The isolated copy drops root writes; context publications (imports in macro bodies)
+    // still belong to the caller's template context.
+    replay_context_publications(state, outer, publications_mark);
+    res
 }
 
 /// Renders a macro body with relative references anchored to the template that defined the macro.
@@ -3310,9 +3391,12 @@ fn render_caller_invocation_shared_into(
     // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
-    let res = render_caller_invocation_scoped_into(
-        env, state, frame, positional, kwargs, stack, out,
-    );
+    let publications_mark = state.context_publications.len();
+    let res =
+            render_caller_invocation_scoped_into(env, state, frame, positional, kwargs, stack, out);
+    // `{% call %}` bodies may run on a copy of the defining stack; context publications
+    // (imports in macro bodies declared there) still reach the template context.
+    replay_context_publications(state, stack, publications_mark);
     stack.restore_default_scope(hidden_default_scope);
     res
 }
@@ -3355,6 +3439,7 @@ fn render_caller_invocation_scoped_into(
             return res;
         }
     }
+    stack.enter_caller_import_scope();
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));
@@ -3362,6 +3447,7 @@ fn render_caller_invocation_scoped_into(
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         let res = render_children_into(env, state, &frame.body, stack, out);
         state.defining_template = prev_defining;
+        stack.leave_caller_import_scope();
         return res;
     }
     stack.push_frame_with_capacity(frame.params.len());
@@ -3381,6 +3467,7 @@ fn render_caller_invocation_scoped_into(
     let res = render_children_into(env, state, &frame.body, stack, out);
     state.defining_template = prev_defining;
     stack.pop_frame();
+    stack.leave_caller_import_scope();
     res
 }
 
@@ -3546,6 +3633,13 @@ where
     f(a.as_ref(), b.as_ref())
 }
 
+/// Marker standing in for a template macro used as a value (a JavaScript function in Nunjucks).
+pub(crate) fn macro_function_marker() -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(crate::globals::RJ_CALLABLE.to_string(), Value::Bool(true));
+    Value::Object(m)
+}
+
 fn eval_to_value(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -3583,10 +3677,9 @@ fn eval_to_value(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc =
-                        Value::String(crate::value::js_to_string(&eval_to_value(
-                            env, state, left, stack,
-                        )?));
+                    let mut acc = Value::String(crate::value::js_to_string(&eval_to_value(
+                        env, state, left, stack,
+                    )?));
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -3681,10 +3774,11 @@ fn eval_to_value(
                         {
                             if !found {
                                 if let Some(ref kv) = key_owned {
-                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
-                                {
+                                    found =
+                                        crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env, stack, left, skip_root,
+                                )? {
                                     found = crate::render_common::js_in_array_eq(
                                         elem_cow.as_ref(),
                                         key_cow.as_ref(),
@@ -3696,13 +3790,17 @@ fn eval_to_value(
                             if !found {
                                 if let Some(ref kv) = key_owned {
                                     found = crate::render_common::js_in_array_eq(&ev, kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
                                         state.macro_namespaces.contains_key(root_name)
                                             || state.macro_namespace_values.contains_key(root_name)
-                                    })?
-                                {
-                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                    },
+                                )? {
+                                    found =
+                                        crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
                                 }
                             }
                         }
@@ -3720,14 +3818,17 @@ fn eval_to_value(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
-                            || (!env.globals.contains_key(n)
-                                && crate::globals::jinja_compat_value(n).is_some());
+                            || env.globals.contains_key(n)
+                            || crate::globals::jinja_compat_value(n).is_some()
+                            || state.lookup_macro(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
                     if let Expr::Variable(n) = &**left {
-                        if state.lookup_macro(n).is_some() {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -3738,6 +3839,24 @@ fn eval_to_value(
                         Expr::Variable(_) | Expr::GetAttr { .. } => {
                             if matches!(left.as_ref(), Expr::GetAttr { .. }) {
                                 Cow::Owned(eval_to_value(env, state, left, stack)?)
+                            } else if let Expr::Variable(n) = &**left {
+                                if stack.get_ref(n.as_str()).is_none()
+                                    && state.lookup_macro(n.as_str()).is_some()
+                                {
+                                    Cow::Owned(macro_function_marker())
+                                } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    },
+                                )? {
+                                    b
+                                } else {
+                                    Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                }
                             } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
                                 env,
                                 stack,
@@ -3767,12 +3886,35 @@ fn eval_to_value(
                 let v = match left.as_ref() {
                     Expr::Literal(lit) => Cow::Borrowed(lit),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Some(b) =
-                            resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                        if matches!(left.as_ref(), Expr::GetAttr { .. }) {
+                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                        } else if let Expr::Variable(n) = &**left {
+                            if stack.get_ref(n.as_str()).is_none()
+                                && state.lookup_macro(n.as_str()).is_some()
+                            {
+                                Cow::Owned(macro_function_marker())
+                            } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                env,
+                                stack,
+                                left,
+                                |root_name| {
+                                    state.macro_namespaces.contains_key(root_name)
+                                        || state.macro_namespace_values.contains_key(root_name)
+                                },
+                            )? {
+                                b
+                            } else {
+                                Cow::Owned(eval_to_value(env, state, left, stack)?)
+                            }
+                        } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                            env,
+                            stack,
+                            left,
+                            |root_name| {
                                 state.macro_namespaces.contains_key(root_name)
                                     || state.macro_namespace_values.contains_key(root_name)
-                            })?
-                        {
+                            },
+                        )? {
                             b
                         } else {
                             Cow::Owned(eval_to_value(env, state, left, stack)?)
@@ -3912,7 +4054,9 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
-                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
+                Ok(crate::render_common::js_member_lookup_in_state(
+                    state, &b, &i,
+                ))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(
@@ -4494,6 +4638,7 @@ impl<'a> RenderState<'a> {
         }
         if let Some(capture) = self.module_capture.as_mut() {
             for t in targets {
+                capture.assigned.insert(t.clone());
                 if !t.starts_with('_') {
                     capture.exports.insert(t.clone());
                 }
@@ -4548,6 +4693,11 @@ pub(crate) fn bind_macro_definition(
             capture.exports.insert(def.name.clone());
         }
     }
+    if state.export_position_is_top_level(stack, false) {
+        if let Some(capture) = state.module_capture.as_mut() {
+            capture.assigned.insert(def.name.clone());
+        }
+    }
     // Keep name-based lookup working for definitions that are not hoisted (inside `if`, blocks).
     // Loop-local macros are skipped: the registration would outlive the loop frame.
     if state.lookup_macro(&def.name).is_none() && stack.loop_stack.is_empty() {
@@ -4567,6 +4717,8 @@ pub(crate) struct SavedModuleExec {
     block_depth: usize,
     block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
     block_chain_owners: Option<HashMap<String, Vec<String>>>,
+    /// Length of `context_publications` before the module started.
+    publications_len: usize,
     /// Parent-frame names copied into a `with context` module for initialization reads, with
     /// the root value each one shadowed (`None` if it had none).
     parent_frame_reads: HashMap<String, Option<Value>>,
@@ -4587,6 +4739,7 @@ pub(crate) fn begin_module_execution(
         // overrides, even when the import runs inside an inherited block.
         block_chains: state.block_chains.take(),
         block_chain_owners: state.block_chain_owners.take(),
+        publications_len: state.context_publications.len(),
         parent_frame_reads: HashMap::new(),
     };
     let mut saved = saved;
@@ -4623,11 +4776,9 @@ pub(crate) fn finish_module_execution(
 ) -> (Arc<ModuleScope>, Map<String, Value>) {
     // Top-level assignments may live in the first frame, so snapshot every visible binding.
     let values = module_stack.flatten();
-    let exports_set = state
-        .module_capture
-        .take()
-        .map(|c| c.exports)
-        .unwrap_or_default();
+    let capture = state.module_capture.take().unwrap_or_default();
+    let exports_set = capture.exports;
+    let assigned_set = capture.assigned;
     state.module_capture = saved.capture;
     state.macro_scopes = saved.scopes;
     state.macro_namespaces = saved.namespaces;
@@ -4635,6 +4786,8 @@ pub(crate) fn finish_module_execution(
     state.block_depth = saved.block_depth;
     state.block_chains = saved.block_chains;
     state.block_chain_owners = saved.block_chain_owners;
+    // Publications inside the module belong to the module's own context.
+    state.context_publications.truncate(saved.publications_len);
     let mut exports = Map::new();
     for name in exports_set.iter() {
         if let Some(v) = values.get(name) {
@@ -4644,7 +4797,7 @@ pub(crate) fn finish_module_execution(
     // Drop parent-frame reads the module did not assign, restoring any root value they shadowed.
     let mut values = values;
     for (name, previous) in saved.parent_frame_reads {
-        if exports_set.contains(&name) {
+        if exports_set.contains(&name) || assigned_set.contains(&name) {
             continue;
         }
         match previous {
@@ -4754,19 +4907,49 @@ pub(crate) fn bind_import_alias(
     alias: &str,
     value: Value,
 ) {
-    // Imports declare the alias in the current frame (like Nunjucks `scope.setVariable`),
-    // so an import inside a loop does not overwrite an outer variable of the same name.
-    // Directly inside a `{% block %}`, Nunjucks block frames write through to the root context,
-    // so the alias stays available after the block ends.
-    let block_only = stack
-        .isolated_write_frames
-        .last()
-        .is_some_and(|&iso| iso + 1 == stack.frames.len())
-        && stack.loop_stack.is_empty();
-    if block_only {
-        stack.set_root_binding(alias, value);
-    } else {
+    // Nunjucks compiles `{% import %}` / `{% from %}` as `frame.set(alias, ...)` when the
+    // compile-time frame has a parent (inside `{% for %}` or a `{% call %}` body), and as
+    // `context.setVariable(alias, ...)` otherwise. Macro and block bodies are compiled with a
+    // fresh parentless frame, so imports there publish to the template context and stay
+    // available after the macro or block ends.
+    if stack.import_binds_in_frame() {
         stack.set_local(alias, value);
+    } else {
+        publish_context_binding(_state, stack, alias, value);
+    }
+}
+
+/// Writes a template-context binding (Nunjucks `context.setVariable`) and records it so it
+/// survives isolated macro execution.
+pub(crate) fn publish_context_binding(
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    name: &str,
+    value: Value,
+) {
+    if state.module_capture.is_some() {
+        if let Some(capture) = state.module_capture.as_mut() {
+            capture.assigned.insert(name.to_string());
+        }
+    }
+    stack.set_root_binding(name, value.clone());
+    // Nunjucks also binds the alias in the compile-time frame, so later references in the
+    // same scope resolve to the import even when an existing frame binding (a macro
+    // parameter, a previous `{% set %}`) would otherwise shadow the context.
+    if !stack.frames.is_empty() {
+        stack.set_local(name, value.clone());
+    }
+    state.context_publications.push((name.to_string(), value));
+}
+
+/// Replays context publications made since `mark` onto `stack`.
+pub(crate) fn replay_context_publications(
+    state: &RenderState<'_>,
+    stack: &mut CtxStack,
+    mark: usize,
+) {
+    for (name, value) in &state.context_publications[mark..] {
+        stack.set_root_binding(name, value.clone());
     }
 }
 

@@ -1062,6 +1062,42 @@ fn block_level_import_alias_survives_block_sync() {
     );
 }
 
+#[test]
+fn private_module_assignment_survives_parent_frame_overlap_sync() {
+    let lib = [("libp.njk", "{% set _x='LIB' %}{% macro m() %}{{ _x }}{% endmacro %}")];
+    assert_eq!(
+        render_with_templates(&lib, "{% set _x='ROOT' %}{% for _x in ['LOOP'] %}{% import 'libp.njk' as l with context %}{{ l.m() }}{% endfor %}", json!({})),
+        "LIB"
+    );
+    assert_eq!(
+        render_with_templates(&lib, "{% for _x in ['LOOP'] %}{% import 'libp.njk' as l with context %}{{ l.m() }}{% endfor %}", json!({})),
+        "LIB"
+    );
+}
+
+#[test]
+fn macro_body_import_alias_survives_macro_sync() {
+    let lib = [("libm.njk", "{% macro m() %}M{% endmacro %}")];
+    assert_eq!(
+        render_with_templates(&lib, "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{{ load() }}{{ l.m() }}", json!({})),
+        "M"
+    );
+    assert_eq!(
+        render_with_templates(&lib, "{% macro load() %}{% from 'libm.njk' import m %}{% endmacro %}{{ load() }}{{ m() }}", json!({})),
+        "M"
+    );
+    // Imports inside a loop in a macro body stay loop-local.
+    assert_eq!(
+        render_with_templates(&lib, "{% macro load() %}{% for i in [1] %}{% import 'libm.njk' as l %}{% endfor %}{% endmacro %}{{ load() }}{{ l is defined }}", json!({})),
+        "false"
+    );
+    // A macro called from inside a loop still publishes its import to the template context.
+    assert_eq!(
+        render_with_templates(&lib, "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{% for i in [1] %}{{ load() }}{% endfor %}{{ l.m() }}", json!({})),
+        "M"
+    );
+}
+
 #[cfg(feature = "async")]
 mod async_codex_order_followups {
     use super::*;
@@ -1150,6 +1186,56 @@ mod async_codex_order_followups {
         );
         assert_eq!(
             render_named_async(&[("libm.njk", "{% macro m() %}M{% endmacro %}"), ("base.njk", "{% block b %}{% endblock %}{{ l.m() }}"), ("main_ext.njk", "{% extends 'base.njk' %}{% block b %}{% import 'libm.njk' as l %}{% endblock %}")], "main_ext.njk").await,
+            "M"
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+mod async_codex_private_and_macro_import {
+    use super::*;
+
+    async fn render_async(templates: &[(&str, &str)], src: &str) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_string_async(src.to_string(), json!({}))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_module_assignment_survives_parent_frame_overlap_async() {
+        let lib = [("libp.njk", "{% set _x='LIB' %}{% macro m() %}{{ _x }}{% endmacro %}")];
+        assert_eq!(
+            render_async(&lib, "{% set _x='ROOT' %}{% for _x in ['LOOP'] %}{% import 'libp.njk' as l with context %}{{ l.m() }}{% endfor %}").await,
+            "LIB"
+        );
+        assert_eq!(
+            render_async(&lib, "{% for _x in ['LOOP'] %}{% import 'libp.njk' as l with context %}{{ l.m() }}{% endfor %}").await,
+            "LIB"
+        );
+    }
+
+    #[tokio::test]
+    async fn macro_body_import_alias_survives_macro_async() {
+        let lib = [("libm.njk", "{% macro m() %}M{% endmacro %}")];
+        assert_eq!(
+            render_async(&lib, "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{{ load() }}{{ l.m() }}").await,
+            "M"
+        );
+        assert_eq!(
+            render_async(&lib, "{% macro load() %}{% from 'libm.njk' import m %}{% endmacro %}{{ load() }}{{ m() }}").await,
+            "M"
+        );
+        assert_eq!(
+            render_async(&lib, "{% macro load() %}{% for i in [1] %}{% import 'libm.njk' as l %}{% endfor %}{% endmacro %}{{ load() }}{{ l is defined }}").await,
+            "false"
+        );
+        assert_eq!(
+            render_async(&lib, "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{% for i in [1] %}{{ load() }}{% endfor %}{{ l.m() }}").await,
             "M"
         );
     }
