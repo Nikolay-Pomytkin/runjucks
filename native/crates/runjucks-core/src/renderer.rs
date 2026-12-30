@@ -1092,13 +1092,14 @@ fn render_extends(
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
-    let child_name = state
-        .stack
-        .iter()
-        .rev()
-        .nth(1)
-        .cloned()
-        .unwrap_or_default();
+    // The root named template is stored separately; when the first stack entry is its
+    // parent, the child overriding these blocks is that root template.
+    let child_name = match state.stack.len() {
+        1 => state.root_template.map(str::to_string),
+        len if len >= 2 => Some(state.stack[len - 2].clone()),
+        _ => None,
+    }
+    .unwrap_or_default();
     let (chains, owners, root_ast) = match build_block_chains(
         parent_name,
         &child_name,
