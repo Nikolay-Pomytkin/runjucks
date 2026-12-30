@@ -3,7 +3,7 @@
 //!
 //! These functions have no `&mut` state dependencies and can be called from any context.
 
-use crate::ast::{CompareOp, Expr};
+use crate::ast::{BinOp, CompareOp, Expr};
 use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::renderer::CtxStack;
@@ -990,4 +990,143 @@ pub(crate) fn append_filter_kwargs(arg_vals: &mut Vec<Value>, kw_vals: Vec<(Stri
     }
     m.insert("__keywords".to_string(), Value::Bool(true));
     arg_vals.push(Value::Object(m));
+}
+
+/// One step of the `+`/`-` chain on the right of a `~`.
+pub enum ConcatChainStep<'a> {
+    /// Leftmost operand of the chain.
+    First(&'a Expr),
+    /// `+ operand`
+    Add(&'a Expr),
+    /// `- operand`
+    Sub(&'a Expr),
+}
+
+/// Nunjucks compiles `a ~ b` to `a + "" + b` and emits binary operators without parentheses.
+/// So when `b` is an unparenthesized `+`/`-` chain, JavaScript precedence applies to the
+/// emitted `+`: `'a' ~ 1 + 2` is `'a' + "" + 1 + 2` → `"a12"`, and `'a' ~ 1 - 2` is
+/// `'a' + "" + 1 - 2` → `NaN`. Returns the chain's steps left to right, or `None` when the
+/// right operand is evaluated as a whole (not a `+`/`-` chain, or parenthesized).
+pub fn concat_rhs_additive_chain(right: &Expr) -> Option<Vec<ConcatChainStep<'_>>> {
+    if !matches!(
+        right,
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    flatten_additive_chain(right, None, &mut steps);
+    Some(steps)
+}
+
+/// Walks an unparenthesized `+`/`-` tree in source order. `parse_add` nests a following
+/// subtraction in the addition's right operand (`0 + 1 - 1` is `Add(0, Sub(1, 1))`), so both
+/// children are flattened. `UnaryOp::Group` is not a binary node, so parenthesized
+/// sub-chains stay one operand.
+fn flatten_additive_chain<'a>(
+    expr: &'a Expr,
+    incoming: Option<BinOp>,
+    steps: &mut Vec<ConcatChainStep<'a>>,
+) {
+    match expr {
+        Expr::Binary {
+            op: op @ (BinOp::Add | BinOp::Sub),
+            left,
+            right,
+        } => {
+            flatten_additive_chain(left, incoming, steps);
+            flatten_additive_chain(right, Some(*op), steps);
+        }
+        _ => steps.push(match incoming {
+            None => ConcatChainStep::First(expr),
+            Some(BinOp::Add) => ConcatChainStep::Add(expr),
+            Some(BinOp::Sub) => ConcatChainStep::Sub(expr),
+            Some(_) => unreachable!("additive chain only records + or -"),
+        }),
+    }
+}
+
+/// Applies one `+` step of a concat chain with JavaScript `+` semantics.
+pub fn concat_chain_add(acc: Value, rhs: &Value) -> Value {
+    add_like_js(&acc, rhs)
+}
+
+/// Applies one `-` step of a concat chain with JavaScript `-` semantics (numeric).
+pub fn concat_chain_sub(acc: &Value, rhs: &Value) -> Value {
+    json_num(js_to_number(acc) - js_to_number(rhs))
+}
+
+/// Canonical array index string (`"0"`, `"1"`, … `< 2^32 - 1`, no leading zeros).
+fn canonical_index(k: &str) -> Option<usize> {
+    if k.is_empty() || (k.len() > 1 && k.starts_with('0')) || !k.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = k.parse().ok()?;
+    (n < 4_294_967_295).then_some(n as usize)
+}
+
+/// JavaScript property access `base[key]` as used by Nunjucks `runtime.memberLookup`.
+///
+/// The key is coerced with `ToString`: arrays and strings only expose canonical indices
+/// (so `arr[-1]`, `arr[1.5]` are `undefined`) plus `length`; objects look up the string key
+/// (so `o[-1]` reads `o["-1"]`).
+pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
+    use crate::value::undefined_value;
+    if is_undefined_value(base) || base.is_null() {
+        return undefined_value();
+    }
+    match base {
+        Value::Array(a) => {
+            let k = crate::value::js_to_string(key);
+            if k == "length" {
+                return json!(a.len());
+            }
+            canonical_index(&k)
+                .and_then(|i| a.get(i).cloned())
+                .unwrap_or_else(undefined_value)
+        }
+        Value::String(s) => {
+            let k = crate::value::js_to_string(key);
+            if k == "length" {
+                return json!(s.encode_utf16().count());
+            }
+            canonical_index(&k)
+                .and_then(|i| s.encode_utf16().nth(i))
+                .map(|u| {
+                    Value::String(
+                        char::from_u32(u32::from(u))
+                            .map(String::from)
+                            .unwrap_or_else(|| String::from_utf16_lossy(&[u])),
+                    )
+                })
+                .unwrap_or_else(undefined_value)
+        }
+        Value::Object(o) => {
+            if let Some(safe_s) = o.get(crate::value::RJ_SAFE).and_then(|x| x.as_str()) {
+                return js_member_lookup(&Value::String(safe_s.to_string()), key);
+            }
+            let k = crate::value::js_to_string(key);
+            o.get(&k).cloned().unwrap_or_else(undefined_value)
+        }
+        _ => undefined_value(),
+    }
+}
+
+/// [`js_member_lookup`] plus properties that live in per-render state (cycler `current`,
+/// regex `source` / `flags` / …), which Nunjucks exposes through normal JS property access.
+pub fn js_member_lookup_in_state(
+    state: &crate::renderer::RenderState<'_>,
+    base: &Value,
+    key: &Value,
+) -> Value {
+    if crate::globals::has_dynamic_property(base) {
+        let k = crate::value::js_to_string(key);
+        if let Some(v) = crate::globals::dynamic_property(state, base, &k) {
+            return v;
+        }
+    }
+    js_member_lookup(base, key)
 }
