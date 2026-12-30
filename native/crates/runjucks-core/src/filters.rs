@@ -389,6 +389,13 @@ fn boxed_string(input: &Value) -> Option<String> {
     }
 }
 
+/// Exotic context objects that Nunjucks does not treat as plain enumerable dictionaries.
+fn is_exotic_context_value(input: &Value) -> bool {
+    crate::value::date_display(input).is_some()
+        || crate::value::is_regexp_value(input)
+        || crate::value::boxed_primitive(input).is_some()
+}
+
 fn filter_first(input: &Value) -> Result<Value> {
     if is_nullish(input) {
         return Err(type_error("first"));
@@ -713,7 +720,12 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             }
             Value::String(parts.join("&"))
         }
-        _ if is_undefined_value(input) => Value::String(String::new()),
+        _ if is_undefined_value(input) || crate::value::nonfinite_kind(input).is_some() => {
+            Value::String(String::new())
+        }
+        _ if boxed_string(input).is_some() => {
+            Value::String(encode_uri_component(&boxed_string(input).unwrap_or_default()))
+        }
         Value::Object(o) if is_marked_safe(input) => {
             let val = o.get(crate::value::RJ_SAFE).cloned().unwrap_or(Value::Null);
             let len = crate::value::js_to_string(&val).encode_utf16().count();
@@ -723,7 +735,20 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             ))
         }
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
+            let is_date = crate::value::date_display(input).is_some();
+            let is_regexp = crate::value::is_regexp_value(input);
+            let is_boxed = crate::value::boxed_primitive(input).is_some();
+            let mut keys: Vec<&String> = o
+                .keys()
+                .filter(|k| {
+                    if !(is_date || is_regexp || is_boxed) {
+                        return true;
+                    }
+                    !k.starts_with("__runjucks_")
+                        && !(is_date && k.as_str() == "iso")
+                        && !(is_regexp && (k.as_str() == "pattern" || k.as_str() == "flags"))
+                })
+                .collect();
             keys.sort();
             let parts: Vec<String> = keys
                 .into_iter()
@@ -972,7 +997,10 @@ fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Or
 
 
 fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
-    if is_undefined_value(input) {
+    if is_undefined_value(input)
+        || is_exotic_context_value(input)
+        || crate::value::nonfinite_kind(input).is_some()
+    {
         return Err(RunjucksError::new("dictsort filter: val must be an object"));
     }
     if is_marked_safe(input) {
@@ -1193,6 +1221,9 @@ fn filter_list(input: &Value) -> Result<Value> {
         Value::Array(a) => Ok(Value::Array(a.clone())),
         Value::Object(_) if is_marked_safe(input) => {
             Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
+        }
+        Value::Object(_) if is_exotic_context_value(input) => {
+            Err(RunjucksError::new("list filter: type not iterable"))
         }
         Value::Object(o) => {
             let mut keys: Vec<&String> = o.keys().collect();

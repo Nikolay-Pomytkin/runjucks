@@ -523,3 +523,40 @@ for (const asyncMode of [false, true]) {
     assert.equal(await render('{{ items[0] + obj.n }}', { items: [10n], obj: { n: 2n } }), '12')
   })
 }
+
+test('object-enumerating filters do not expose exotic context markers', async () => {
+  const e = rjEnv(false)
+  const n = njEnv(false)
+  const makers = [
+    () => new Date(0),
+    () => /a/g,
+    () => new Number(5),
+    () => new Number(NaN),
+    () => new Boolean(false),
+    () => new String('ab'),
+    () => Object.assign(new Date(0), { label: 'when', pattern: 'p' }),
+    () => Object.assign(/a/, { label: 'rx', iso: 'i' }),
+    () => Object.assign(new Number(5), { label: 'n' }),
+    () => NaN,
+  ]
+  for (const mk of makers) {
+    for (const tpl of ['{{ x | list | dump }}', '{{ x | dictsort | dump }}', '{{ x | urlencode }}']) {
+      const expected = capture(() => n.renderString(tpl, { x: mk() }))
+      const actual = capture(() => e.renderString(tpl, { x: mk() }))
+      const actualAsync = await e.renderStringAsync(tpl, { x: mk() }).then(
+        (value) => ({ ok: true, value }),
+        (error) => ({ ok: false, error: String(error && error.message) }),
+      )
+      for (const result of [actual, actualAsync]) {
+        assert.equal(result.ok, expected.ok, tpl)
+        if (expected.ok) {
+          // Runjucks sorts object keys; Nunjucks preserves insertion order.
+          const normalize = (s) =>
+            tpl.includes('urlencode') ? s.split('&').sort().join('&') : s
+          assert.equal(normalize(result.value), normalize(expected.value), tpl)
+          assert.ok(!result.value.includes('__runjucks_'), tpl)
+        }
+      }
+    }
+  }
+})
