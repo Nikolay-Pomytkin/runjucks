@@ -403,19 +403,34 @@ impl Drop for JsFnRef {
 /// Nunjucks-style sync loader: JS `(name) => string | null | { src: string }` (main thread only).
 struct JsTemplateLoader {
     get_source: Arc<JsFnRef>,
+    /// Nunjucks Environment loader mode: relative references are resolved in JS, and the
+    /// callback receives the parent template path as its second argument.
+    nunjucks_mode: bool,
     /// `path` reported by the callback for each loaded name (`{ src, path }`).
     paths: Mutex<HashMap<String, String>>,
+    /// Cycle identity for each loaded name: loader path, otherwise the resolved lookup name.
+    identities: Mutex<HashMap<String, String>>,
 }
 
 impl JsTemplateLoader {
     fn clear_path(&self, name: &str) {
         self.paths.lock().unwrap().remove(name);
+        self.identities.lock().unwrap().remove(name);
     }
 }
 
 impl TemplateLoader for JsTemplateLoader {
     fn load(&self, name: &str) -> runjucks_core::errors::Result<String> {
-        let v = match self.get_source.call(&[serde_json::json!(name)]) {
+        let args: Vec<serde_json::Value> = if self.nunjucks_mode {
+            let parent = runjucks_core::loader::take_relative_lookup_parent(name);
+            vec![
+                serde_json::json!(name),
+                parent.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+            ]
+        } else {
+            vec![serde_json::json!(name)]
+        };
+        let v = match self.get_source.call(&args) {
             Ok(v) => v,
             Err(e) => {
                 self.clear_path(name);
@@ -437,6 +452,12 @@ impl TemplateLoader for JsTemplateLoader {
                 Ok(s)
             }
             serde_json::Value::Object(o) => {
+                if self.nunjucks_mode {
+                    if let Some(serde_json::Value::String(missing)) = o.get("missingResolvedName") {
+                        self.clear_path(name);
+                        return Err(RunjucksError::new(format!("template not found: {missing}")));
+                    }
+                }
                 let Some(serde_json::Value::String(src)) = o.get("src") else {
                     self.clear_path(name);
                     return Err(RunjucksError::new(
@@ -444,13 +465,31 @@ impl TemplateLoader for JsTemplateLoader {
                     ));
                 };
                 let mut paths = self.paths.lock().unwrap();
-                match o.get("path") {
+                let path = match o.get("path") {
                     // Nunjucks permits both absolute and logical relative path metadata.
                     Some(serde_json::Value::String(p)) if !p.is_empty() => {
                         paths.insert(name.to_string(), p.clone());
+                        Some(p.clone())
                     }
                     _ => {
                         paths.remove(name);
+                        None
+                    }
+                };
+                drop(paths);
+                if self.nunjucks_mode {
+                    let identity = path.or_else(|| match o.get("resolvedName") {
+                        Some(serde_json::Value::String(r)) => Some(r.clone()),
+                        _ => None,
+                    });
+                    let mut ids = self.identities.lock().unwrap();
+                    match identity {
+                        Some(id) => {
+                            ids.insert(name.to_string(), id);
+                        }
+                        None => {
+                            ids.remove(name);
+                        }
                     }
                 }
                 Ok(src.clone())
@@ -470,6 +509,14 @@ impl TemplateLoader for JsTemplateLoader {
 
     fn resolved_path(&self, name: &str) -> Option<String> {
         self.paths.lock().unwrap().get(name).cloned()
+    }
+
+    fn handles_relative_resolution(&self) -> bool {
+        self.nunjucks_mode
+    }
+
+    fn loaded_identity(&self, name: &str) -> Option<String> {
+        self.identities.lock().unwrap().get(name).cloned()
     }
 }
 
@@ -2246,8 +2293,31 @@ impl JsEnvironment {
         let loader: Arc<dyn TemplateLoader + Send + Sync> =
             Arc::new(JsTemplateLoader {
                 get_source: js,
+                nunjucks_mode: false,
                 paths: Mutex::new(HashMap::new()),
+                identities: Mutex::new(HashMap::new()),
             });
+        let mut inner = self
+            .inner
+            .lock_mut()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        inner.loader = Some(loader);
+        inner.clear_named_parse_cache();
+        Ok(())
+    }
+
+    /// Internal: installs a loader callback used by the Nunjucks-compatible Environment loader
+    /// support in api.js. The callback is invoked as (name, parentPath | null) and performs
+    /// Nunjucks loader lookup, caching, and relative resolution itself.
+    #[napi(js_name = "__setNunjucksLoaderCallback")]
+    pub fn set_nunjucks_loader_callback(&self, env: Env, callback: Unknown) -> Result<()> {
+        let js = Arc::new(JsFnRef::new(&env, &callback)?);
+        let loader: Arc<dyn TemplateLoader + Send + Sync> = Arc::new(JsTemplateLoader {
+            get_source: js,
+            nunjucks_mode: true,
+            paths: Mutex::new(HashMap::new()),
+            identities: Mutex::new(HashMap::new()),
+        });
         let mut inner = self
             .inner
             .lock_mut()
@@ -2541,4 +2611,9 @@ pub fn reset() {
 #[napi(js_name = "__setJinjaCompat")]
 pub fn set_jinja_compat(enabled: bool) {
     runjucks_core::globals::set_jinja_compat(enabled);
+}
+
+#[napi(js_name = "__getJinjaCompat")]
+pub fn get_jinja_compat() -> bool {
+    runjucks_core::globals::is_jinja_compat_enabled()
 }

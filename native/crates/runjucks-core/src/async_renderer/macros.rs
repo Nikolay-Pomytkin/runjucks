@@ -16,6 +16,10 @@ use super::eval::eval_to_value_async;
 use super::nodes::{render_children_async, render_children_into_async};
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -69,6 +73,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -111,6 +119,10 @@ fn expr_contains_call(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -172,6 +184,10 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),
@@ -319,12 +335,7 @@ async fn render_macro_body_with_owner_into_async(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
+    let prev_defining = state.enter_macro_owner(m);
     state.push_lex_macros(false);
     let hides_super = state
         .block_defined_macros
@@ -337,9 +348,7 @@ async fn render_macro_body_with_owner_into_async(
     stack.restore_owner(prev_frame_owner);
     state.super_visible.pop();
     state.pop_lex_macros();
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
+    state.restore_defining_context(prev_defining);
     res
 }
 
@@ -609,12 +618,7 @@ async fn render_macro_body_shared_scoped_async(
     } else {
         stack.hide_caller_binding();
     }
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
+    let prev_defining = state.enter_macro_owner(m);
     state.push_lex_macros(false);
     let hides_super = state
         .block_defined_macros
@@ -627,9 +631,7 @@ async fn render_macro_body_shared_scoped_async(
     stack.restore_owner(prev_frame_owner);
     state.super_visible.pop();
     state.pop_lex_macros();
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
+    state.restore_defining_context(prev_defining);
     if has_caller {
         stack.pop_frame();
         *outer = stack;
@@ -720,10 +722,12 @@ async fn render_caller_invocation_scoped_async(
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
         let res = render_children_async(env, state, &frame.body, stack).await;
         state.pop_lex_macros();
             state.lex_macros = saved_lex_macros;
         state.defining_template = prev_defining;
+        state.defining_path = prev_defining_path;
         stack.end_caller_sync();
             stack.pop_frame();
         state.super_visible.pop();
@@ -763,10 +767,12 @@ async fn render_caller_invocation_scoped_async(
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
     let out = render_children_async(env, state, &frame.body, stack).await;
     state.pop_lex_macros();
             state.lex_macros = saved_lex_macros;
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     let out = out?;
     stack.end_caller_sync();
             stack.pop_frame();
@@ -854,11 +860,13 @@ pub(super) async fn render_extends_async(
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
+    let prev_defining_path = state.defining_path.take();
     let out = match pre_rendered {
         Some(out) => Ok(out),
         None => super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await,
     };
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.macro_scopes.truncate(macro_base);
     state.descendant_overrides = saved_descendants;
     let out = out?;
@@ -907,7 +915,10 @@ async fn build_block_chains_inner(
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
 ) -> Result<crate::renderer::BuiltChains> {
-    if !visited.insert(parent_name.to_string()) {
+    // Key by resolved identity: the same relative name can refer to different files
+    // from different directories.
+    let visit_key = state.cycle_identity(parent_name);
+    if !visited.insert(visit_key.clone()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
@@ -933,6 +944,7 @@ async fn build_block_chains_inner(
                 let prev_nested = state.block_chain_nested.replace(partial.2);
                 let prev_defining =
                     std::mem::replace(&mut state.defining_template, Some(parent_name.to_string()));
+                let prev_defining_path = state.defining_path.take();
                 let prev_track = std::mem::replace(&mut state.track_extends, true);
                 let prev_dynamic = state.dynamic_parent.take();
                 let rendered =
@@ -941,6 +953,7 @@ async fn build_block_chains_inner(
                 state.track_extends = prev_track;
                 state.dynamic_parent = prev_dynamic;
                 state.defining_template = prev_defining;
+                state.defining_path = prev_defining_path;
                 state.block_chains = prev_chains;
                 state.block_chain_owners = prev_owners;
                 state.block_chain_nested = prev_nested;
@@ -1043,6 +1056,6 @@ async fn build_block_chains_inner(
     if pushed {
         state.pop_template();
     }
-    visited.remove(parent_name);
+    visited.remove(&visit_key);
     result
 }

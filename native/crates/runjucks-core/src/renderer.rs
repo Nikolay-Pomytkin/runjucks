@@ -1252,6 +1252,12 @@ impl CtxStack {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedTemplatePath {
+    owner: String,
+    path: String,
+}
+
 /// One active `{% call %}`: body to render for `caller()` / `caller(args…)`, plus optional formal parameters.
 #[derive(Clone)]
 pub struct CallerFrame {
@@ -1260,6 +1266,8 @@ pub struct CallerFrame {
     /// Defining-template override in effect where the `{% call %}` block was written, restored
     /// while `caller()` renders the body.
     pub defining: Option<String>,
+    /// Resolved path of the template where the caller body was written.
+    pub(crate) defining_path: Option<CapturedTemplatePath>,
     /// `super()` visibility at the `{% call %}` site, restored while the body renders.
     pub super_visible: Option<i8>,
     /// Lexical macro scopes at the `{% call %}` site. The caller body closes over that
@@ -1359,6 +1367,10 @@ pub struct RenderState<'a> {
     /// The stored `Arc` keeps the definition alive for the whole render, so a later allocation
     /// cannot reuse the address and inherit a stale owner.
     pub macro_owners: HashMap<usize, (Arc<MacroDef>, String)>,
+    /// Resolved defining paths, keyed like macro_owners (which keeps the definitions alive).
+    macro_paths: HashMap<usize, CapturedTemplatePath>,
+    /// Captured path for the macro or caller body currently executing.
+    pub(crate) defining_path: Option<CapturedTemplatePath>,
     /// Compiled-function owner (the JS function whose frame variable the macro assigns) for
     /// each macro definition executed or registered in this render.
     pub(crate) macro_frame_owners: HashMap<usize, u32>,
@@ -1366,6 +1378,14 @@ pub struct RenderState<'a> {
     /// it. Relative references resolve against this path so they stay in the search root that
     /// supplied the referring template.
     pub resolved_paths: HashMap<String, String>,
+    /// Cycle-detection identities parallel to `stack`, captured when each frame is pushed.
+    cycle_ids: Vec<String>,
+    /// Identity of the root template, when the loader reports one.
+    root_identity: Option<String>,
+    /// Loader path captured for each pushed frame, so nested loads of the same
+    /// unresolved name do not overwrite an outer template's path.
+    frame_paths: Vec<Option<String>>,
+    root_path: Option<String>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
     pub super_context: Option<(String, usize)>,
     /// Innermost `{% call %}` frame for `caller()` / `caller(args…)` inside macro execution.
@@ -1470,8 +1490,14 @@ impl<'a> RenderState<'a> {
             block_chain_owners: None,
             defining_template: None,
             macro_owners: HashMap::new(),
+            macro_paths: HashMap::new(),
+            defining_path: None,
             macro_frame_owners: HashMap::new(),
             resolved_paths: HashMap::new(),
+            cycle_ids: Vec::new(),
+            root_identity: None,
+            frame_paths: Vec::new(),
+            root_path: None,
             super_context: None,
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
@@ -1531,31 +1557,65 @@ impl<'a> RenderState<'a> {
         self.stack.last().map(|s| s.as_str()).or(self.root_template)
     }
 
-    pub fn push_template(&mut self, name: &str) -> Result<()> {
-        if (!self.inline_root && self.root_template == Some(name))
-            || self.stack.iter().any(|s| s == name)
+    pub(crate) fn cycle_identity(&self, name: &str) -> String {
+        if self
+            .loader
+            .is_some_and(|loader| loader.handles_relative_resolution())
         {
+            if let Some(id) = self.loader.and_then(|loader| loader.loaded_identity(name)) {
+                return id;
+            }
+        }
+        name.to_string()
+    }
+
+    fn is_cycle(&self, name: &str) -> bool {
+        let id = self.cycle_identity(name);
+        let root_hit = if !self.inline_root {
+            if let Some(root_id) = self.root_identity.as_deref() {
+                root_id == id
+            } else {
+                self.root_template == Some(name)
+            }
+        } else {
+            false
+        };
+        root_hit
+            || self.cycle_ids.iter().any(|s| s == &id)
+            || (self.cycle_ids.is_empty() && self.stack.iter().any(|s| s == name))
+    }
+
+    pub fn push_template(&mut self, name: &str) -> Result<()> {
+        if self.is_cycle(name) {
             return Err(RunjucksError::new(format!(
                 "circular template reference: {name}"
             )));
         }
+        let id = self.cycle_identity(name);
+        let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
+        self.cycle_ids.push(id);
+        self.frame_paths.push(frame_path);
         Ok(())
     }
 
     pub fn pop_template(&mut self) {
         self.stack.pop();
+        self.cycle_ids.pop();
+        self.frame_paths.pop();
     }
 
     /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
     /// extends visitor). Returns whether a frame was pushed.
     pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if (!self.inline_root && self.root_template == Some(name))
-            || self.stack.iter().any(|s| s == name)
-        {
+        if self.is_cycle(name) {
             return false;
         }
+        let id = self.cycle_identity(name);
+        let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
+        self.cycle_ids.push(id);
+        self.frame_paths.push(frame_path);
         true
     }
 
@@ -1564,6 +1624,14 @@ impl<'a> RenderState<'a> {
         if let Some(loader) = self.loader {
             if let Some(path) = loader.resolved_path(name) {
                 self.resolved_paths.insert(name.to_string(), path);
+            }
+            if self.root_template == Some(name) && self.root_identity.is_none() {
+                if let Some(id) = loader.loaded_identity(name) {
+                    self.root_identity = Some(id);
+                }
+            }
+            if self.root_template == Some(name) && self.root_path.is_none() {
+                self.root_path = loader.resolved_path(name);
             }
         }
     }
@@ -1575,15 +1643,88 @@ impl<'a> RenderState<'a> {
             .or_else(|| self.current_template().map(str::to_string))
     }
 
+    /// Captures the resolved path of the currently executing template source.
+    pub(crate) fn capture_template_path(&self) -> Option<CapturedTemplatePath> {
+        if self.resolved_paths.is_empty() {
+            return None;
+        }
+        let owner = self.current_template_name()?;
+        if let Some(path) = self.captured_defining_path(&owner) {
+            let path = path.to_string();
+            return Some(CapturedTemplatePath { owner, path });
+        }
+        let frame = if let Some(defining) = self.defining_template.as_deref() {
+            self.stack
+                .iter()
+                .rposition(|s| s == defining)
+                .and_then(|idx| self.frame_paths.get(idx))
+                .and_then(|p| p.as_ref())
+        } else if !self.stack.is_empty() {
+            self.frame_paths.last().and_then(|p| p.as_ref())
+        } else {
+            self.root_path.as_ref()
+        };
+        let path = frame.or_else(|| self.resolved_paths.get(&owner))?.clone();
+        Some(CapturedTemplatePath { owner, path })
+    }
+
+    fn captured_defining_path(&self, parent: &str) -> Option<&str> {
+        if self.defining_template.as_deref() != Some(parent) {
+            return None;
+        }
+        self.defining_path
+            .as_ref()
+            .filter(|captured| captured.owner == parent)
+            .map(|captured| captured.path.as_str())
+    }
+
+    /// Sets the defining context for a macro invocation, returning the previous state.
+    pub(crate) fn enter_macro_owner(
+        &mut self,
+        m: &MacroDef,
+    ) -> Option<(Option<String>, Option<CapturedTemplatePath>)> {
+        let owner = self.macro_owner(m)?;
+        let path = self
+            .macro_paths
+            .get(&(m as *const MacroDef as usize))
+            .cloned();
+        Some((
+            std::mem::replace(&mut self.defining_template, Some(owner)),
+            std::mem::replace(&mut self.defining_path, path),
+        ))
+    }
+
+    pub(crate) fn restore_defining_context(
+        &mut self,
+        previous: Option<(Option<String>, Option<CapturedTemplatePath>)>,
+    ) {
+        if let Some((owner, path)) = previous {
+            self.defining_template = owner;
+            self.defining_path = path;
+        }
+    }
+
     /// Records the defining template for each macro in a freshly collected scope.
     pub fn remember_macro_owners(&mut self, defs: &MacroScopeMap) {
         let Some(owner) = self.current_template_name() else {
             return;
         };
+        let captured = if defs
+            .values()
+            .any(|def| !self.macro_owners.contains_key(&(Arc::as_ptr(def) as usize)))
+        {
+            self.capture_template_path()
+        } else {
+            None
+        };
         for def in defs.values() {
-            self.macro_owners
-                .entry(Arc::as_ptr(def) as usize)
-                .or_insert_with(|| (Arc::clone(def), owner.clone()));
+            let key = Arc::as_ptr(def) as usize;
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.macro_owners.entry(key) {
+                entry.insert((Arc::clone(def), owner.clone()));
+                if let Some(path) = &captured {
+                    self.macro_paths.insert(key, path.clone());
+                }
+            }
         }
     }
 
@@ -1617,16 +1758,56 @@ impl<'a> RenderState<'a> {
     /// names starting with `./` or `../` are relative to the current template's directory; all
     /// other names are returned unchanged (loader-root relative).
     pub fn resolve_template_ref(&self, name: &str) -> String {
+        if self
+            .loader
+            .is_some_and(|loader| loader.handles_relative_resolution())
+        {
+            // Hand the reference to the JS loader layer unchanged, together with the parent
+            // template path, so each Nunjucks loader applies its own isRelative / resolve.
+            let parent = self
+                .defining_template
+                .as_deref()
+                .or_else(|| self.current_template());
+            let parent_path = parent.and_then(|parent| {
+                if let Some(p) = self.captured_defining_path(parent) {
+                    return Some(p.to_string());
+                }
+                if let Some(defining) = self.defining_template.as_deref() {
+                    if let Some(idx) = self.stack.iter().rposition(|s| s == defining) {
+                        if let Some(Some(p)) = self.frame_paths.get(idx) {
+                            return Some(p.clone());
+                        }
+                    }
+                } else if !self.stack.is_empty() {
+                    if let Some(Some(p)) = self.frame_paths.last() {
+                        return Some(p.clone());
+                    }
+                } else if let Some(p) = self.root_path.as_ref() {
+                    return Some(p.clone());
+                }
+                if let Some(p) = self.resolved_paths.get(parent) {
+                    Some(p.clone())
+                } else if self.inline_root
+                    && self.defining_template.is_none()
+                    && self.stack.is_empty()
+                {
+                    Some(parent.to_string())
+                } else {
+                    None
+                }
+            });
+            crate::loader::set_relative_lookup_parent(name, parent_path);
+            return name.to_string();
+        }
         if crate::loader::is_relative_template_ref(name) {
             let parent = self
                 .defining_template
                 .as_deref()
                 .or_else(|| self.current_template());
             if let Some(parent) = parent {
-                let parent = self
-                    .resolved_paths
-                    .get(parent)
-                    .map(String::as_str)
+                let captured = self.captured_defining_path(parent);
+                let parent = captured
+                    .or_else(|| self.resolved_paths.get(parent).map(String::as_str))
                     .unwrap_or(parent);
                 return crate::loader::resolve_relative_template_name(parent, name);
             }
@@ -1844,6 +2025,15 @@ fn collect_blocks_into(
     nested_out: &mut HashMap<String, bool>,
     nested: bool,
 ) {
+    crate::stack_guard::grow(|| collect_blocks_into_deep(nodes, out, nested_out, nested))
+}
+
+fn collect_blocks_into_deep(
+    nodes: &[Node],
+    out: &mut HashMap<String, Vec<Node>>,
+    nested_out: &mut HashMap<String, bool>,
+    nested: bool,
+) {
     for n in nodes {
         match n {
             Node::Block { name, body } => {
@@ -1888,6 +2078,10 @@ fn collect_blocks_into(
 }
 
 fn expr_contains_super(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_super_deep(expr))
+}
+
+fn expr_contains_super_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -1940,10 +2134,18 @@ fn expr_contains_super(expr: &Expr) -> bool {
 
 /// Whether Nunjucks' `liftSuper` walk would find a `super()` call in these nodes.
 pub(crate) fn nodes_contain_super(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_super_deep(nodes))
+}
+
+pub(crate) fn nodes_contain_super_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(node_contains_super)
 }
 
 fn node_contains_super(node: &Node) -> bool {
+    crate::stack_guard::grow(|| node_contains_super_deep(node))
+}
+
+fn node_contains_super_deep(node: &Node) -> bool {
     match node {
         Node::Root(children) => nodes_contain_super(children),
         Node::Output(exprs) => exprs.iter().any(expr_contains_super),
@@ -2024,6 +2226,10 @@ fn node_contains_super(node: &Node) -> bool {
 }
 
 pub(crate) fn nodes_contain_extends(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_extends_deep(nodes))
+}
+
+pub(crate) fn nodes_contain_extends_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| match n {
         Node::Extends { .. } => true,
         Node::Root(c) => nodes_contain_extends(c),
@@ -2213,7 +2419,10 @@ fn build_block_chains(
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
 ) -> Result<BuiltChains> {
-    if !visited.insert(parent_name.to_string()) {
+    // Key by resolved identity: the same relative name can refer to different files
+    // from different directories.
+    let visit_key = state.cycle_identity(parent_name);
+    if !visited.insert(visit_key.clone()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
@@ -2243,6 +2452,7 @@ fn build_block_chains(
             let prev_nested = state.block_chain_nested.replace(partial.2);
             let prev_defining =
                 std::mem::replace(&mut state.defining_template, Some(parent_name.to_string()));
+            let prev_defining_path = state.defining_path.take();
             let prev_track = std::mem::replace(&mut state.track_extends, true);
             let prev_dynamic = state.dynamic_parent.take();
             let rendered = render_node(env, state, parent_ast.as_ref(), ctx_stack);
@@ -2250,6 +2460,7 @@ fn build_block_chains(
             state.track_extends = prev_track;
             state.dynamic_parent = prev_dynamic;
             state.defining_template = prev_defining;
+            state.defining_path = prev_defining_path;
             state.block_chains = prev_chains;
             state.block_chain_owners = prev_owners;
             state.block_chain_nested = prev_nested;
@@ -2352,7 +2563,7 @@ fn build_block_chains(
     if pushed {
         state.pop_template();
     }
-    visited.remove(parent_name);
+    visited.remove(&visit_key);
     result
 }
 
@@ -2412,6 +2623,7 @@ fn render_parent_block_into(
     let prev = state.super_context.replace((block_name.to_string(), next));
     let owner = state.block_owner(block_name, next);
     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+    let prev_defining_path = state.defining_path.take();
     stack.enter_block_owner();
     stack.push_isolated_frame();
     stack.isolated_write_frames.push(stack.frames.len() - 1);
@@ -2440,6 +2652,7 @@ fn render_parent_block_into(
     stack.pop_frame();
     stack.leave_block_owner();
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.super_context = prev;
     res
 }
@@ -2503,11 +2716,13 @@ fn render_extends(
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
+    let prev_defining_path = state.defining_path.take();
     let out = match pre_rendered {
         Some(out) => Ok(out),
         None => render_with_state(env, state, root_ast.as_ref(), ctx_stack),
     };
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.macro_scopes.truncate(macro_base);
     state.descendant_overrides = saved_descendants;
     let out = out?;
@@ -2625,9 +2840,10 @@ pub(crate) fn scan_literal_extends_graph(
     };
     let resolved = state.resolve_template_ref(path);
     let path = &resolved;
-    state.push_template(path)?;
+    // Load before checking cycle identity so relative names resolve to this load's path.
     let nested = env.load_and_parse_named(path, loader)?;
     state.note_loaded_template(path);
+    state.push_template(path)?;
     let r = scan_literal_extends_graph(env, state, nested.as_ref(), loader);
     state.pop_template();
     r
@@ -2652,9 +2868,11 @@ pub(crate) fn scan_literal_import_graph(
         };
         let resolved = state.resolve_template_ref(path);
         let path = &resolved;
-        state.push_template(path)?;
+        // Load before checking cycle identity: the loader reports the resolved identity of
+        // the most recent load of this (possibly relative) name.
         let nested = env.load_and_parse_named(path, loader)?;
         state.note_loaded_template(path);
+        state.push_template(path)?;
         scan_literal_import_graph(env, state, nested.as_ref(), loader)?;
         state.pop_template();
     }
@@ -2678,6 +2896,16 @@ fn render_node(
 }
 
 fn render_node_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    n: &Node,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| render_node_into_deep(env, state, n, stack, out))
+}
+
+fn render_node_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     n: &Node,
@@ -2825,6 +3053,7 @@ fn render_node_into(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             // Macros declared by an included template do not leak into the includer.
             let saved_context_macros = state.context_macros.clone();
@@ -2867,6 +3096,7 @@ fn render_node_into(
             }
             let rendered = rendered?;
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             out.push_str(&rendered);
             Ok(())
@@ -2887,10 +3117,12 @@ fn render_node_into(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let import_publications_mark = state.context_publications.len();
             let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             if state.context_publications.len() > import_publications_mark {
                 replay_context_publications(state, stack, import_publications_mark);
@@ -2917,10 +3149,12 @@ fn render_node_into(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let import_publications_mark = state.context_publications.len();
             let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             if state.context_publications.len() > import_publications_mark {
                 replay_context_publications(state, stack, import_publications_mark);
@@ -2992,6 +3226,14 @@ fn render_node_into(
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+            let block_path = if state.block_chains.is_some() {
+                None
+            } else {
+                state.defining_path.clone()
+            };
+            let prev_defining_path = std::mem::replace(&mut state.defining_path, block_path);
+            // Nunjucks renders block bodies in a frame with `isolateWrites`, so `{% set %}` inside a
+            // block stays local to the block.
             // Nunjucks compiles every block as its own function whose frame is `frame.push(true)`.
             stack.enter_block_owner();
             stack.push_isolated_frame();
@@ -3025,6 +3267,7 @@ fn render_node_into(
             stack.pop_frame();
             stack.leave_block_owner();
             state.defining_template = prev_defining;
+            state.defining_path = prev_defining_path;
             state.super_context = prev_super;
             res
         }
@@ -3118,6 +3361,7 @@ fn render_node_into(
                     let mdef = Arc::clone(&mref.def);
                     let frame = CallerFrame {
                         defining: state.current_template_name(),
+                        defining_path: state.capture_template_path(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
                         super_visible: state.super_visible.last().copied(),
@@ -3411,6 +3655,10 @@ fn render_switch_into(
 }
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -3464,6 +3712,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -3558,6 +3810,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),
@@ -3956,6 +4212,15 @@ fn eval_is_truthy(
     expr: &Expr,
     stack: &mut CtxStack,
 ) -> Result<bool> {
+    crate::stack_guard::grow(|| eval_is_truthy_deep(env, state, expr, stack))
+}
+
+fn eval_is_truthy_deep(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<bool> {
     match expr {
         Expr::Literal(v) => Ok(is_truthy(v)),
         Expr::Variable(_) | Expr::GetAttr { .. } => {
@@ -4000,6 +4265,16 @@ fn eval_is_truthy(
 }
 
 fn eval_for_output_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| eval_for_output_into_deep(env, state, e, stack, out))
+}
+
+fn eval_for_output_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -4215,6 +4490,7 @@ fn eval_for_output_into(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let prev_defining_path = state.defining_path.take();
                     // The parent block is its own block function: `frame.push(true)`.
                     stack.enter_block_owner();
                     stack.push_isolated_frame();
@@ -4227,6 +4503,7 @@ fn eval_for_output_into(
                     stack.pop_frame();
                     stack.leave_block_owner();
                     state.defining_template = prev_defining;
+                    state.defining_path = prev_defining_path;
                     state.super_context = prev;
                     return res;
                 }
@@ -4535,12 +4812,7 @@ fn render_macro_body_with_owner(
     out: &mut String,
 ) -> Result<()> {
     state.push_lex_macros(false);
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
+    let prev_defining = state.enter_macro_owner(m);
     // Macros compile to functions with a fresh frame, so a lifted `super()` hole is not visible.
     let hides_super = state
         .block_defined_macros
@@ -4553,14 +4825,16 @@ fn render_macro_body_with_owner(
     stack.restore_owner(prev_frame_owner);
     state.super_visible.pop();
     state.pop_lex_macros();
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
+    state.restore_defining_context(prev_defining);
     res
 }
 
 /// Returns true if the expression contains any call, which may run caller() indirectly.
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -4801,10 +5075,12 @@ fn render_caller_invocation_scoped_into(
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
         let res = render_children_into(env, state, &frame.body, stack, out);
         state.pop_lex_macros();
             state.lex_macros = saved_lex_macros;
         state.defining_template = prev_defining;
+        state.defining_path = prev_defining_path;
         stack.end_caller_sync();
             stack.pop_frame();
         state.super_visible.pop();
@@ -4835,10 +5111,12 @@ fn render_caller_invocation_scoped_into(
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
     let res = render_children_into(env, state, &frame.body, stack, out);
     state.pop_lex_macros();
             state.lex_macros = saved_lex_macros;
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     stack.end_caller_sync();
             stack.pop_frame();
     state.super_visible.pop();
@@ -5016,6 +5294,15 @@ pub(crate) fn macro_function_marker() -> Value {
 }
 
 pub(crate) fn eval_to_value(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
+    crate::stack_guard::grow(|| eval_to_value_deep(env, state, e, stack))
+}
+
+fn eval_to_value_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -5660,6 +5947,7 @@ pub(crate) fn eval_to_value(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let prev_defining_path = state.defining_path.take();
                     // The parent block is its own block function: `frame.push(true)`.
                     stack.enter_block_owner();
                     stack.push_isolated_frame();
@@ -5672,6 +5960,7 @@ pub(crate) fn eval_to_value(
                     stack.pop_frame();
                     stack.leave_block_owner();
                     state.defining_template = prev_defining;
+                    state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
                     return Ok(mark_safe(s));
@@ -6093,7 +6382,7 @@ pub(crate) fn eval_to_value(
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
-            let mut v = Value::Array(out);
+            let mut v = crate::value::checked_literal(Value::Array(out))?;
             crate::value::tag_new_ref(&mut v);
             Ok(v)
         }
@@ -6110,7 +6399,7 @@ pub(crate) fn eval_to_value(
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }
-            let mut v = Value::Object(m);
+            let mut v = crate::value::checked_literal(Value::Object(m))?;
             crate::value::tag_new_ref(&mut v);
             Ok(v)
         }
@@ -6479,6 +6768,14 @@ pub(crate) fn attach_module_scope(
 }
 
 fn attach_module_scope_in_value(
+    state: &mut RenderState<'_>,
+    module: &Arc<ModuleScope>,
+    v: &mut Value,
+) {
+    crate::stack_guard::grow(|| attach_module_scope_in_value_deep(state, module, v))
+}
+
+fn attach_module_scope_in_value_deep(
     state: &mut RenderState<'_>,
     module: &Arc<ModuleScope>,
     v: &mut Value,

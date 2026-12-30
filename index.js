@@ -583,6 +583,7 @@ module.exports.JsEnvironment = nativeBinding.JsEnvironment
 module.exports.Template = nativeBinding.Template
 module.exports.JsTemplate = nativeBinding.JsTemplate
 module.exports.__defaultEnvironment = nativeBinding.__defaultEnvironment
+module.exports.__getJinjaCompat = nativeBinding.__getJinjaCompat
 module.exports.__setJinjaCompat = nativeBinding.__setJinjaCompat
 module.exports.compile = nativeBinding.compile
 module.exports.configure = nativeBinding.configure
