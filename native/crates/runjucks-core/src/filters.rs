@@ -12,6 +12,10 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+thread_local! {
+    static SKIP_SURROGATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 use std::borrow::Cow;
 
 /// JS `null` / `undefined` (Nunjucks throws when a filter reads a property of these).
@@ -1540,6 +1544,37 @@ fn apply_surrogate_filter(
 ) -> Result<Value> {
     if let Value::Array(items) = input {
         // Decode surrogate-carrying elements so the builtin sees ordinary values (no redispatch).
+        match name {
+            // Structural filters return elements unchanged; keep tagged surrogate units.
+            // Structural filters return elements unchanged; keep tagged surrogate units.
+            "first" | "last" | "reverse" | "sort" | "list" | "slice" | "batch" | "select"
+            | "reject" | "random" => return apply_builtin_plain(env, rng, name, input, args),
+            "join" => {
+                let sep = args.first().map(value_to_string).unwrap_or_default();
+                let attr = args.get(1).map(value_to_string);
+                let mut acc: Option<Value> = None;
+                for it in items {
+                    let piece = match &attr {
+                        Some(a) => get_attr_value(it, a),
+                        None => it.clone(),
+                    };
+                    let piece = if is_undefined_value(&piece) || piece.is_null() {
+                        Value::String(String::new())
+                    } else {
+                        piece
+                    };
+                    acc = Some(match acc {
+                        None => piece,
+                        Some(prev) => crate::value::concat_values(
+                            &crate::value::concat_values(&prev, &Value::String(sep.clone())),
+                            &piece,
+                        ),
+                    });
+                }
+                return Ok(acc.unwrap_or_else(|| Value::String(String::new())));
+            }
+            _ => {}
+        }
         let decoded: Vec<Value> = items
             .iter()
             .map(|el| match crate::value::decoded_surrogate_string(el) {
@@ -1581,6 +1616,19 @@ fn apply_surrogate_filter(
 /// Applies a filter (`name`) to `input` with extra `args` (Nunjucks-style).
 ///
 /// Resolves user filters from [`Environment`] first; built-ins are used when no custom filter matches.
+fn apply_builtin_plain(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    SKIP_SURROGATE.with(|f| f.set(true));
+    let r = apply_builtin_dispatch(env, rng, name, input, args);
+    SKIP_SURROGATE.with(|f| f.set(false));
+    r
+}
+
 pub fn apply_builtin(
     env: &Environment,
     rng: &mut impl Rng,
@@ -1588,10 +1636,25 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
-    if crate::value::carries_surrogates(input) && env.custom_filters.get(name).is_none() {
+    apply_builtin_dispatch(env, rng, name, input, args)
+}
+
+fn apply_builtin_dispatch(
+    env: &Environment,
+    rng: &mut impl Rng,
+    name: &str,
+    input: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    if !SKIP_SURROGATE.with(|f| f.get())
+        && crate::value::carries_surrogates(input)
+        && env.custom_filters.get(name).is_none()
+    {
         return apply_surrogate_filter(env, rng, name, input, args);
     }
-    if let Some(decoded) = crate::value::decoded_surrogate_string(input) {
+    if let Some(decoded) = crate::value::decoded_surrogate_string(input).filter(|_| {
+        !(SKIP_SURROGATE.with(|f| f.get()) && matches!(input, Value::Array(_)))
+    }) {
         // Custom filters receive the decoded text.
         let decoded = Value::String(decoded);
         return apply_builtin(env, rng, name, &decoded, args);

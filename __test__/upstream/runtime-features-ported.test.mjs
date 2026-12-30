@@ -202,4 +202,16 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     await assertSame("{% for c in emo %}{% for d in emo %}{{ c == d }}{% endfor %}|{{ (c | replace('x','y')) == c }}|{{ (c | reverse) == c }}{% endfor %}", { emo: '\uD83D\uDE00' })
     await assertSame("{% macro m() %}{{ icon }}<b>{% endmacro %}{{ m() | trim }}|{{ m() | replace('q','r') }}", { icon: pua }, { autoescape: true })
   })
+
+  test('block-local macro bindings and surrogate units through array filters', async () => {
+    await assertSame('{% macro a() %}A{% endmacro %}{% block b %}{% macro a() %}B{% endmacro %}{% endblock %}{{ a() }}')
+    await assertSame('{% block b %}{% macro a() %}B{% endmacro %}{% endblock %}{{ a() }}')
+    await assertSame('{% macro a() %}A{% endmacro %}{% block b %}{% macro a() %}B{% endmacro %}{{ a() }}{% endblock %}{{ a() }}')
+    await assertSame("{% for c in '😀' %}{{ [c]|first }}{% endfor %}")
+    await assertSame("{% for c in '😀' %}{{ [c]|join }}{% endfor %}")
+    await assertSame("{% for c in '😀' %}{{ [c]|last }}{% endfor %}")
+    await assertSame("{% for c in '😀' %}{{ [c]|reverse|join }}{% endfor %}")
+    await assertSame("{% for c in '😀' %}{{ ([c]|first) == c }}|{{ ([c]|sort|first) == c }}{% endfor %}")
+    await assertSame('{% set x %}😀{% endset %}{{ [x]|join }}|{{ [x]|first == x }}')
+  })
 })

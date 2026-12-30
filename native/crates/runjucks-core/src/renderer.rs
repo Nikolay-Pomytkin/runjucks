@@ -96,6 +96,15 @@ pub(crate) fn assign_macro_binding(
 ) {
     if state.macro_assigns_locally() && !stack.frames_are_empty() {
         stack.set_local(name, value);
+    } else if state.block_scope_depth > 0 && !stack.frames_are_empty() {
+        // Block bodies have an isolated frame. A macro/import binding stays local to the block
+        // when the name already exists outside it, but a new name is also visible afterwards.
+        let existed = stack.defined(name);
+        stack.set_local(name, value.clone());
+        if !existed {
+            stack.assign_root_var(name, value);
+            state.note_export(name);
+        }
     } else {
         stack.assign_root_var(name, value);
         state.note_export(name);
@@ -749,6 +758,8 @@ pub struct RenderState<'a> {
     pub saved_caller_stacks: Vec<CtxStack>,
     /// Compile-time frame parent tracking for macro/import assignment scope.
     pub macro_scope_stack: Vec<bool>,
+    /// Depth of block bodies (including super() bodies) currently rendering.
+    pub block_scope_depth: usize,
     /// Export-name stacks while evaluating imported modules.
     pub export_stack: Vec<HashSet<String>>,
     /// Cached `stack.flatten()` for [`Node::ExtensionTag`] when both stack identity and
@@ -790,6 +801,7 @@ impl<'a> RenderState<'a> {
             macro_modules: Vec::new(),
             saved_caller_stacks: Vec::new(),
             macro_scope_stack: Vec::new(),
+            block_scope_depth: 0,
             export_stack: Vec::new(),
             extension_context_cache: None,
             macro_mutates_outer_cache: HashMap::new(),
@@ -1685,9 +1697,11 @@ fn render_node_into(
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
             stack.push_isolated_frame();
+            state.block_scope_depth += 1;
             state.push_macro_scope(false);
             let res = render_children_into(env, state, &to_render, stack, out);
             state.pop_macro_scope();
+            state.block_scope_depth -= 1;
             stack.pop_frame();
             state.defining_template = prev_defining;
             state.super_context = prev_super;
@@ -2890,7 +2904,9 @@ fn eval_for_output_into(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
+                    state.block_scope_depth += 1;
                     let res = render_children_into(env, state, &body_to_render, stack, out);
+                    state.block_scope_depth -= 1;
                     stack.pop_frame();
                     state.defining_template = prev_defining;
                     state.super_context = prev;
@@ -4126,7 +4142,9 @@ fn eval_to_value(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
+                    state.block_scope_depth += 1;
                     let s = render_children(env, state, &body_to_render, stack);
+                    state.block_scope_depth -= 1;
                     stack.pop_frame();
                     state.defining_template = prev_defining;
                     let s = s?;

@@ -262,9 +262,11 @@ async fn render_node_into_inner(
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
             stack.push_isolated_frame();
+            state.block_scope_depth += 1;
             state.push_macro_scope(false);
             let res = render_children_into_async(env, state, &to_render, stack, out).await;
             state.pop_macro_scope();
+            state.block_scope_depth -= 1;
             stack.pop_frame();
             state.defining_template = prev_defining;
             state.super_context = prev_super;

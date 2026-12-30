@@ -767,7 +767,9 @@ async fn eval_to_value_inner(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
+                    state.block_scope_depth += 1;
                     let s = render_children_async(env, state, &body_to_render, stack).await;
+                    state.block_scope_depth -= 1;
                     stack.pop_frame();
                     state.defining_template = prev_defining;
                     let s = s?;
