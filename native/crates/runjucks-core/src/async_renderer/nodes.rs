@@ -168,6 +168,8 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
+            // Included templates have a separate context and cannot add exports to their caller.
+            let saved_exports = std::mem::take(&mut state.export_stack);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
@@ -176,6 +178,7 @@ async fn render_node_into_inner(
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
             state.inheritance_setup = prev_setup;
+            state.export_stack = saved_exports;
             let rendered = rendered?;
             state.defining_template = saved_defining;
             state.pop_template();

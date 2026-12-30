@@ -950,12 +950,44 @@ fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
     ))
 }
 
+fn lowercase_sort_key(v: &Value) -> Value {
+    if crate::value::has_unpaired_surrogates(v) {
+        let mut out = Vec::new();
+        let mut segment = String::new();
+        for chunk in char::decode_utf16(crate::value::filter_utf16(v)) {
+            match chunk {
+                Ok(c) => segment.push(c),
+                Err(e) => {
+                    out.extend(segment.to_lowercase().encode_utf16());
+                    segment.clear();
+                    out.push(e.unpaired_surrogate());
+                }
+            }
+        }
+        out.extend(segment.to_lowercase().encode_utf16());
+        return crate::value::filter_value_from_utf16(&out, false);
+    }
+    if crate::value::encoded_output_of(v).is_some() {
+        return Value::String(
+            crate::value::decoded_surrogate_string(v)
+                .unwrap_or_default()
+                .to_lowercase(),
+        );
+    }
+    Value::String(crate::value::js_to_string(v).to_lowercase())
+}
+
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
     use crate::ast::CompareOp;
     let (sa, sb);
-    let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
-        sa = Value::String(crate::value::js_to_string(a).to_lowercase());
-        sb = Value::String(crate::value::js_to_string(b).to_lowercase());
+    let is_string = |v: &Value| {
+        matches!(v, Value::String(_))
+            || crate::value::encoded_output_of(v).is_some()
+            || crate::value::surrogate_unit_of(v).is_some()
+    };
+    let (x, y) = if !case_sensitive && is_string(a) && is_string(b) {
+        sa = lowercase_sort_key(a);
+        sb = lowercase_sort_key(b);
         (&sa, &sb)
     } else {
         (a, b)

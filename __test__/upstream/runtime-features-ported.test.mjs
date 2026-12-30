@@ -645,4 +645,52 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('sorting encoded captures is case-insensitive by default', async () => {
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const pre = '{% set a %}{{ icon }}a{% endset %}{% set b %}{{ icon }}B{% endset %}' +
+        '{% macro m() %}{{ icon }}C{% endmacro %}{% macro m2() %}{{ icon }}d{% endmacro %}'
+      for (const expr of [
+        "[a,b]|sort|join('|')",
+        "[b,a,a ~ 'c']|sort|join('|')",
+        "[m(),m2()]|sort|join('|')",
+        "[a,b]|sort(true)|join('|')",
+        "[a,b]|sort(false,true)|join('|')",
+        "[a,'apple',b,'Banana']|sort|join('|')",
+      ]) {
+        await assertSame(pre + '{{ ' + expr + '|safe }}', { icon }, { autoescape: false })
+      }
+      await assertSame(
+        pre + "{% for v in [a,b]|sort %}{{ v }}{% endfor %}",
+        { icon },
+      )
+    }
+  })
+
+  test('included templates do not add exports to an imported module', async () => {
+    for (const include of [
+      "{% include 'inc.njk' %}",
+      "{% include 'inc.njk' ignore missing %}",
+    ]) {
+      const map = {
+        'inc.njk': "{% set x='INC' %}{% macro included() %}I{% endmacro %}{% import 'nested.njk' as nested %}",
+        'nested.njk': "{% set z='NESTED' %}",
+        'lib.njk': include + "{% set own='OWN' %}",
+        'main.njk': "{% set x='CALLER' %}{% import 'lib.njk' as l with context %}" +
+          "{{ l.x }}|{{ l.included }}|{{ l.nested }}|{{ l.own }}",
+      }
+      const L = nunjucks.Loader.extend({
+        getSource(name) {
+          const src = map[name]
+          return src === undefined ? null : { src, path: name, noCache: false }
+        },
+      })
+      const expected = new nunjucks.Environment(new L()).getTemplate('main.njk').render({})
+      assert.equal(expected, '|||OWN')
+      const env = new runjucks.Environment()
+      env.setTemplateMap(map)
+      assert.equal(env.renderTemplate('main.njk', {}), expected)
+      assert.equal(await env.renderTemplateAsync('main.njk', {}), expected)
+    }
+  })
+
 })
