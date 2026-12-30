@@ -330,6 +330,12 @@
     "scope_imported_macro_default_without_context",
     "scope_imported_macro_default_with_context",
     "scope_imported_macro_default_module_set",
-    "scope_imported_macro_alias_default"
+    "scope_imported_macro_alias_default",
+    "scope_import_namespace_attribute_fast_paths",
+    "scope_import_namespace_nested_attribute",
+    "scope_import_namespace_subscript",
+    "scope_block_loop_set_does_not_leak",
+    "scope_block_loop_set_updates_outer",
+    "scope_nested_imported_call_caller"
   ]
 }

@@ -462,7 +462,24 @@ impl CtxStack {
                 {
                     Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
                 } else if iso < self.frames.len() {
-                    Arc::make_mut(&mut self.frames[iso]).insert(name.to_string(), binding);
+                    let current = self.frames.len() - 1;
+                    if current == iso {
+                        // A `{% set %}` written directly in the block stays in the block frame.
+                        Arc::make_mut(&mut self.frames[iso]).insert(name.to_string(), binding);
+                    } else if let Some(idx) = (0..iso)
+                        .rev()
+                        .find(|&idx| self.frames[idx].contains_key(name))
+                    {
+                        // A nested frame (such as a loop) can still update a binding that
+                        // already exists outside the block, matching Nunjucks resolve-up.
+                        Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
+                    } else if self.root_contains(name) {
+                        self.set_root(name, binding.as_value().clone());
+                    } else {
+                        // New names belong to the innermost active frame, so a loop-local
+                        // assignment does not survive the loop.
+                        Arc::make_mut(&mut self.frames[current]).insert(name.to_string(), binding);
+                    }
                 }
                 self.bump_revision();
                 return;
@@ -651,6 +668,11 @@ pub struct CallerFrame {
     /// Defining-template override in effect where the `{% call %}` block was written, restored
     /// while `caller()` renders the body.
     pub defining: Option<String>,
+    /// Scope active where the `{% call %}` block was written. `caller()` renders the body
+    /// in this scope, including macro parameters of the macro that contains the call.
+    pub scope: Option<SavedCallerScope>,
+    /// Set while rendering the caller body after its scope has already been installed.
+    pub scope_applied: bool,
 }
 
 /// A template macro referenced as a runtime value.
@@ -684,6 +706,7 @@ pub(crate) struct ModuleCapture {
 }
 
 /// Caller scope saved while an imported macro body runs in its module scope.
+#[derive(Clone)]
 pub(crate) struct SavedCallerScope {
     pub stack: CtxStack,
     pub macro_scopes: Vec<Arc<MacroScopeMap>>,
@@ -1757,6 +1780,17 @@ fn render_node_into(
                         defining: state.current_template_name(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
+                        scope_applied: false,
+                        scope: if state.caller_saved.is_empty() {
+                            None
+                        } else {
+                            Some(SavedCallerScope {
+                                stack: stack.clone(),
+                                macro_scopes: state.macro_scopes.clone(),
+                                macro_namespaces: state.macro_namespaces.clone(),
+                                macro_namespace_values: state.macro_namespace_values.clone(),
+                            })
+                        },
                     };
                     let module_closure_owned =
                         if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -3228,6 +3262,35 @@ fn render_caller_invocation_scoped_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    if !frame.scope_applied {
+        if let Some(saved) = frame.scope.as_ref().or_else(|| state.caller_saved.last()) {
+            // `caller()` bodies run in the scope where the `{% call %}` block was written.
+            let mut caller_stack = saved.stack.clone();
+            let module_scopes = std::mem::replace(&mut state.macro_scopes, saved.macro_scopes.clone());
+            let module_ns =
+                std::mem::replace(&mut state.macro_namespaces, saved.macro_namespaces.clone());
+            let module_nsv = std::mem::replace(
+                &mut state.macro_namespace_values,
+                saved.macro_namespace_values.clone(),
+            );
+            let mut body_frame = frame.clone();
+            body_frame.scope = None;
+            body_frame.scope_applied = true;
+            let res = render_caller_invocation_shared_into(
+                env,
+                state,
+                &body_frame,
+                positional,
+                kwargs,
+                &mut caller_stack,
+                out,
+            );
+            state.macro_scopes = module_scopes;
+            state.macro_namespaces = module_ns;
+            state.macro_namespace_values = module_nsv;
+            return res;
+        }
+    }
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));

@@ -576,3 +576,102 @@ mod async_scoping {
         );
     }
 }
+
+#[test]
+fn nested_imported_call_caller() {
+    assert_eq!(
+        render_with_templates(
+            &[
+                ("outer.njk", "{% import 'inner.njk' as i %}{% macro m(x) %}{% call i.wrap() %}{{ x }}{% endcall %}{% endmacro %}"),
+                ("inner.njk", "{% macro wrap() %}[{{ caller() }}]{% endmacro %}"),
+            ],
+            "{% import 'outer.njk' as o %}{{ o.m('ARG') }}",
+            json!({}),
+        ),
+        "[ARG]"
+    );
+}
+
+#[test]
+fn import_namespace_attributes_and_subscripts_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[("lib.njk", "{% set x = 'hi' %}")],
+            "{% import 'lib.njk' as lib %}{{ lib.x }}|{{ lib.x|upper }}|{% if lib.x %}yes{% else %}no{% endif %}|{{ lib['x'] }}",
+            json!({}),
+        ),
+        "hi|HI|yes|hi"
+    );
+}
+
+#[test]
+fn block_loop_set_stays_loop_local_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% block b %}{% for i in [1,2] %}{% set x = i %}{% endfor %}{{ x }}{% endblock %}",
+            json!({}),
+        ),
+        ""
+    );
+}
+
+#[cfg(feature = "async")]
+mod async_codex_regressions {
+    use super::*;
+
+    async fn render_with_templates_async(
+        templates: &[(&str, &str)],
+        src: &str,
+        ctx: serde_json::Value,
+    ) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        let env = env_with_map(m);
+        env.render_string_async(src.to_string(), ctx).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn nested_imported_call_caller_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[
+                    ("outer.njk", "{% import 'inner.njk' as i %}{% macro m(x) %}{% call i.wrap() %}{{ x }}{% endcall %}{% endmacro %}"),
+                    ("inner.njk", "{% macro wrap() %}[{{ caller() }}]{% endmacro %}"),
+                ],
+                "{% import 'outer.njk' as o %}{{ o.m('ARG') }}",
+                json!({}),
+            )
+            .await,
+            "[ARG]"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_namespace_attributes_and_subscripts_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[("lib.njk", "{% set x = 'hi' %}")],
+                "{% import 'lib.njk' as lib %}{{ lib.x }}|{{ lib.x|upper }}|{% if lib.x %}yes{% else %}no{% endif %}|{{ lib['x'] }}",
+                json!({}),
+            )
+            .await,
+            "hi|HI|yes|hi"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_loop_set_stays_loop_local_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[],
+                "{% block b %}{% for i in [1,2] %}{% set x = i %}{% endfor %}{{ x }}{% endblock %}",
+                json!({}),
+            )
+            .await,
+            ""
+        );
+    }
+}

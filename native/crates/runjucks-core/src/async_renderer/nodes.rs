@@ -384,6 +384,17 @@ async fn render_node_into_inner(
                 defining: state.current_template_name(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
+                scope_applied: false,
+                scope: if state.caller_saved.is_empty() {
+                    None
+                } else {
+                    Some(crate::renderer::SavedCallerScope {
+                        stack: stack.clone(),
+                        macro_scopes: state.macro_scopes.clone(),
+                        macro_namespaces: state.macro_namespaces.clone(),
+                        macro_namespace_values: state.macro_namespace_values.clone(),
+                    })
+                },
             };
             state.caller_stack.push(frame);
             let module_closure_owned =
@@ -397,19 +408,13 @@ async fn render_node_into_inner(
                     None
                 };
             let res = if let Some(module) = mref.module.clone() {
-                let positional: Vec<std::sync::Arc<Value>> =
-                    arg_vals.iter().cloned().map(std::sync::Arc::new).collect();
-                let kw: Vec<(String, std::sync::Arc<Value>)> = kw_vals
-                    .iter()
-                    .map(|(k, v)| (k.clone(), std::sync::Arc::new(v.clone())))
-                    .collect();
                 let mut module_stack = crate::renderer::enter_module_scope(state, stack, &module);
-                let res = super::macros::render_macro_body_shared_async(
+                let res = render_macro_body_async(
                     env,
                     state,
                     mdef.as_ref(),
-                    &positional,
-                    &kw,
+                    &arg_vals,
+                    &kw_vals,
                     &mut module_stack,
                     None,
                 )

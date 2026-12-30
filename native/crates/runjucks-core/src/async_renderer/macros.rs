@@ -496,6 +496,34 @@ async fn render_caller_invocation_scoped_async(
     kwargs: &[(String, Value)],
     stack: &mut CtxStack,
 ) -> Result<String> {
+    if !frame.scope_applied {
+        if let Some(saved) = frame.scope.as_ref().or_else(|| state.caller_saved.last()) {
+            let mut caller_stack = saved.stack.clone();
+            let module_scopes = std::mem::replace(&mut state.macro_scopes, saved.macro_scopes.clone());
+            let module_ns =
+                std::mem::replace(&mut state.macro_namespaces, saved.macro_namespaces.clone());
+            let module_nsv = std::mem::replace(
+                &mut state.macro_namespace_values,
+                saved.macro_namespace_values.clone(),
+            );
+            let mut body_frame = frame.clone();
+            body_frame.scope = None;
+            body_frame.scope_applied = true;
+            let res = Box::pin(render_caller_invocation_async(
+                env,
+                state,
+                &body_frame,
+                positional,
+                kwargs,
+                &mut caller_stack,
+            ))
+            .await;
+            state.macro_scopes = module_scopes;
+            state.macro_namespaces = module_ns;
+            state.macro_namespace_values = module_nsv;
+            return res;
+        }
+    }
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));

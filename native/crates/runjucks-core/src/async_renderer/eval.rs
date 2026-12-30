@@ -503,6 +503,13 @@ fn eval_pure_sync(
             }
         }
         Expr::GetAttr { base, attr } => {
+            if let Expr::Variable(name) = base.as_ref() {
+                if let Some(base_val) = stack.get_ref(name) {
+                    if let Some(member) = crate::renderer::namespace_member(state, base_val, attr) {
+                        return Ok(member);
+                    }
+                }
+            }
             if let Expr::Variable(ns) = base.as_ref() {
                 if state.macro_namespaces.contains_key(ns)
                     || state.macro_namespace_values.contains_key(ns)
@@ -527,6 +534,10 @@ fn eval_pure_sync(
                         if is_undefined_value(cur.as_ref()) || cur.as_ref().is_null() {
                             return Ok(undefined_value());
                         }
+                        if let Some(member) = crate::renderer::namespace_member(state, cur.as_ref(), a) {
+                            cur = Cow::Owned(member);
+                            continue;
+                        }
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
@@ -541,6 +552,9 @@ fn eval_pure_sync(
                 }
             }
             let b = eval_pure_sync(env, state, base, stack)?;
+            if let Some(member) = crate::renderer::namespace_member(state, &b, attr) {
+                return Ok(member);
+            }
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
@@ -1753,7 +1767,14 @@ async fn eval_for_output_into_inner(
             // Macro output is marked safe, so render it straight into the output
             // instead of building an intermediate String and SafeString wrapper.
             if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(mdef) = state.lookup_macro(name).cloned() {
+                if let Some(v) = stack.get_ref(name) {
+                    if let Some(mref) = state.macro_ref(v) {
+                        let rendered = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
+                        crate::value::push_value_for_output(out, &crate::value::mark_safe(rendered), env.autoescape);
+                        return Ok(());
+                    }
+                }
+                if let Some(mdef) = state.lookup_macro(name).cloned().filter(|_| stack.get_ref(name).is_none()) {
                     return render_macro_call_bindings_into_async(
                         env,
                         state,

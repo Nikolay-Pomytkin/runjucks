@@ -152,7 +152,7 @@
     },
     "expected": "",
     "compareWithNunjucks": false,
-    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags → Partial."
+    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags \u2192 Partial."
   },
   {
     "id": "tag_extends_layout_map",
@@ -1421,7 +1421,9 @@
     "source": "nunjucks 3.2.4 conformance fix vector",
     "template": "{% set a=9 %}{% macro n() %}{{a}}{% endmacro %}{% macro m(a=3,b=n()) %}{{b}}{% endmacro %}{{m()}}|{% macro q(x, y=x) %}{{y}}{% endmacro %}{% macro r(a=3,b=q(a)) %}{{b}}{% endmacro %}{{r()}}",
     "context": {},
-    "expected": "9|3",
+    "expected": "9|3"
+  },
+  {
     "id": "scope_macro_alias_call",
     "source": "nunjucks 3.2.4 import/macro scoping parity",
     "template": "{% macro m(x) %}M{{ x }}{% endmacro %}{% set s = m %}{{ s('b') }}",
@@ -1697,5 +1699,68 @@
       }
     },
     "expected": "[]"
+  },
+  {
+    "id": "scope_import_namespace_attribute_fast_paths",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.x }}|{{ lib.x|upper }}|{% if lib.x %}yes{% else %}no{% endif %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = 'hi' %}"
+      }
+    },
+    "expected": "hi|HI|yes"
+  },
+  {
+    "id": "scope_import_namespace_nested_attribute",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib.x.y }}|{{ lib.x.y|upper }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = { y: 'hi' } %}"
+      }
+    },
+    "expected": "hi|HI"
+  },
+  {
+    "id": "scope_import_namespace_subscript",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'lib.njk' as lib %}{{ lib['x'] }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set x = 'hi' %}"
+      }
+    },
+    "expected": "hi"
+  },
+  {
+    "id": "scope_block_loop_set_does_not_leak",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% block b %}{% for i in [1,2] %}{% set x = i %}{% endfor %}{{ x }}{% endblock %}",
+    "context": {},
+    "expected": ""
+  },
+  {
+    "id": "scope_block_loop_set_updates_outer",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set x = 'OUT' %}{% block b %}{% for i in [1] %}{% set x = i %}{% endfor %}{{ x }}{% endblock %}|{{ x }}",
+    "context": {},
+    "expected": "1|1"
+  },
+  {
+    "id": "scope_nested_imported_call_caller",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'outer.njk' as o %}{{ o.m('ARG') }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "outer.njk": "{% import 'inner.njk' as i %}{% macro m(x) %}{% call i.wrap() %}{{ x }}{% endcall %}{% endmacro %}",
+        "inner.njk": "{% macro wrap() %}[{{ caller() }}]{% endmacro %}"
+      }
+    },
+    "expected": "[ARG]"
   }
 ]
