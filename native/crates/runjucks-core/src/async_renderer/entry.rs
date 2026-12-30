@@ -28,14 +28,34 @@ pub async fn render_entry_async(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks, top_sets)) = extract_layout_if_any(root)? {
-        for set_node in &top_sets {
-            let _ = render_node_async(env, state, set_node, ctx_stack).await?;
+    if let Some((parent_expr, blocks, _)) = extract_layout_if_any(root)? {
+        let macro_base = state.macro_scopes.len();
+        let result = async {
+            let mut parent_value = None;
+            if let Node::Root(children) = root {
+                for child in children {
+                    if matches!(child, Node::Extends { .. }) {
+                        if parent_value.is_none() {
+                            let value = super::eval::eval_to_value_async(
+                                env, state, &parent_expr, ctx_stack,
+                            )
+                            .await?;
+                            parent_value = Some(crate::value::value_to_string(&value));
+                        }
+                    } else {
+                        super::macros::render_inheritance_setup_node_async(
+                            env, state, child, ctx_stack,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let parent_name = parent_value.unwrap_or_default();
+            render_extends_async(env, state, &parent_name, blocks, ctx_stack).await
         }
-        let parent_name = crate::value::value_to_string(
-            &super::eval::eval_to_value_async(env, state, &parent_expr, ctx_stack).await?,
-        );
-        render_extends_async(env, state, &parent_name, blocks, ctx_stack).await
+        .await;
+        state.macro_scopes.truncate(macro_base);
+        result
     } else {
         render_node_async(env, state, root, ctx_stack).await
     }
