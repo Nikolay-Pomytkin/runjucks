@@ -122,6 +122,7 @@ function configure(templatesPath, opts) {
   }
   opts = opts || {}
   const env = native.configure(opts)
+  configuredDefaultEnv = env
   if (apiHelpers.recordOpts) apiHelpers.recordOpts(env, opts)
   if (templatesPath == null) {
     installEnvironmentLoaders(env, new FileSystemLoader('.', { noCache: opts && opts.noCache }))
@@ -194,6 +195,33 @@ Object.defineProperty(Environment, Symbol.hasInstance, {
   value: (inst) => inst instanceof NativeEnvironment,
 })
 
+
+function normalizeTemplateSource(src) {
+  if (typeof src === 'string') return src
+  if (src instanceof String) return String(src)
+  if (src && typeof src === 'object' && src.type === 'string' && typeof src.obj === 'string') return src.obj
+  return String(src)
+}
+
+function normalizeWorkerContext(value, seen) {
+  if (typeof value === 'function') return undefined
+  if (value === null || typeof value !== 'object') return value
+  seen = seen || new Set()
+  if (seen.has(value)) return null
+  seen.add(value)
+  if (Array.isArray(value)) return value.map((v) => {
+    const n = normalizeWorkerContext(v, seen)
+    return n === undefined ? null : n
+  })
+  const out = {}
+  for (const key of Object.keys(value)) {
+    const n = normalizeWorkerContext(value[key], seen)
+    if (n !== undefined) out[key] = n
+  }
+  return out
+}
+
+let configuredDefaultEnv = null
 const templateSources = new WeakMap()
 const api = Object.assign({}, native, { configure, Environment })
 
@@ -704,7 +732,14 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     worker.on('error', (err) => finish(err))
     let ctx = context
     if (ctx == null) ctx = {}
-    port1.postMessage({ type: 'render', kind, source, context: ctx, setup, path: path == null ? null : path })
+    try {
+      ctx = normalizeWorkerContext(ctx)
+      port1.postMessage({ type: 'render', kind, source, context: ctx, setup, path: path == null ? null : path })
+    } catch (err) {
+      worker.terminate()
+      process.nextTick(() => cb(err))
+      return
+    }
     waitForSignal()
   }
 
@@ -813,7 +848,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   if (typeof origCompile === 'function') {
     api.compile = function compile(src, env, path, eager) {
       const tmpl = origCompile.apply(this, arguments)
-      if (tmpl && env) templateSources.set(tmpl, { src: typeof src === 'string' ? src : String(src), env, path })
+      if (tmpl && env) templateSources.set(tmpl, { src: normalizeTemplateSource(src), env, path })
       return tmpl
     }
   }
@@ -823,10 +858,31 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       construct(target, args, newTarget) {
         const tmpl = Reflect.construct(target, args, newTarget === api.Template ? target : newTarget)
         const env = args[1]
-        if (env) templateSources.set(tmpl, { src: typeof args[0] === 'string' ? args[0] : String(args[0]), env, path: args[2] })
+        if (env) templateSources.set(tmpl, { src: normalizeTemplateSource(args[0]), env, path: args[2] })
         return tmpl
       },
     })
+  }
+}
+
+
+// Module-level callback rendering uses the default environment's prototype dispatch.
+{
+  const moduleRender = api.render
+  const moduleRenderString = api.renderString
+  api.render = function render(name, ctx, cb) {
+    if (typeof ctx === 'function' || typeof cb === 'function' || (name && typeof name === 'object' && typeof name.render === 'function')) {
+      const env = configuredDefaultEnv
+      if (env) return env.render(name, ctx, cb)
+    }
+    return moduleRender.apply(this, arguments)
+  }
+  api.renderString = function renderString(src, ctx, opts, cb) {
+    if ([ctx, opts, cb].some((a) => typeof a === 'function')) {
+      const env = configuredDefaultEnv
+      if (env) return env.renderString(src, ctx, opts, cb)
+    }
+    return moduleRenderString.apply(this, arguments)
   }
 }
 
