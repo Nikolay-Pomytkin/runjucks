@@ -184,6 +184,8 @@ pub struct RenderState<'a> {
     /// multi-target `=` forms (same value per target) and block `{% set x %}…{% endset %}`, evaluated
     /// in source order. Also used with `macro_namespaces` for resolving `ns.*`.
     pub macro_namespace_values: HashMap<String, HashMap<String, Value>>,
+    /// While running child-template setup, blocks are deferred until the root ancestor renders.
+    pub(crate) inheritance_setup: bool,
     /// Per-block inheritance: innermost template first (child → parent → …) for `{{ super() }}`.
     pub block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
     /// When rendering a block layer, `Some((block_name, layer_index))` for `super()` resolution.
@@ -221,6 +223,7 @@ impl<'a> RenderState<'a> {
             macro_scopes: Vec::new(),
             macro_namespaces: HashMap::new(),
             macro_namespace_values: HashMap::new(),
+            inheritance_setup: false,
             block_chains: None,
             super_context: None,
             caller_stack: Vec::new(),
@@ -301,9 +304,27 @@ pub fn render_entry(
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
     if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
-        let parent_name =
-            crate::value::value_to_string(&eval_to_value(env, state, &parent_expr, ctx_stack)?);
-        render_extends(env, state, &parent_name, blocks, ctx_stack)
+        let macro_base = state.macro_scopes.len();
+        let result = (|| {
+            let mut parent_value = None;
+            if let Node::Root(children) = root {
+                for child in children {
+                    if matches!(child, Node::Extends { .. }) {
+                        if parent_value.is_none() {
+                            parent_value = Some(crate::value::value_to_string(&eval_to_value(
+                                env, state, &parent_expr, ctx_stack,
+                            )?));
+                        }
+                    } else {
+                        render_inheritance_setup_node(env, state, child, ctx_stack)?;
+                    }
+                }
+            }
+            let parent_name = parent_value.unwrap_or_default();
+            render_extends(env, state, &parent_name, blocks, ctx_stack)
+        })();
+        state.macro_scopes.truncate(macro_base);
+        result
     } else {
         render_with_state(env, state, root, ctx_stack)
     }
@@ -313,33 +334,63 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
     let Node::Root(children) = root else {
         return Ok(None);
     };
-    let mut idx = 0usize;
-    while idx < children.len() {
-        match &children[idx] {
-            Node::Text(s) if s.trim().is_empty() => idx += 1,
-            Node::Extends { parent } => {
-                let parent = parent.clone();
-                let mut blocks = HashMap::new();
-                for n in children.iter().skip(idx + 1) {
-                    match n {
-                        Node::Block { name, body } => {
-                            blocks.insert(name.clone(), body.clone());
-                        }
-                        Node::Text(s) if s.chars().all(|c| c.is_whitespace()) => {}
-                        Node::MacroDef(_) => {}
-                        _ => {
-                            return Err(RunjucksError::new(
-                                "invalid content in template with `extends` (only `block` allowed)",
-                            ));
-                        }
-                    }
-                }
-                return Ok(Some((parent, blocks)));
+    let parent = match extends_parent_expr(root) {
+        Some(parent) => parent.clone(),
+        None => return Ok(None),
+    };
+    let extends_count = children
+        .iter()
+        .filter(|n| matches!(n, Node::Extends { .. }))
+        .count();
+    if extends_count > 1 {
+        return Err(RunjucksError::new(
+            "invalid content in template with extends (multiple extends tags)",
+        ));
+    }
+    Ok(Some((parent, collect_blocks_in_root(root))))
+}
+
+fn collect_blocks_into(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
+    for n in nodes {
+        match n {
+            Node::Block { name, body } => {
+                out.insert(name.clone(), body.clone());
+                collect_blocks_into(body, out);
             }
-            _ => return Ok(None),
+            Node::If { branches } => {
+                for br in branches {
+                    collect_blocks_into(&br.body, out);
+                }
+            }
+            Node::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for c in cases {
+                    collect_blocks_into(&c.body, out);
+                }
+                if let Some(body) = default_body {
+                    collect_blocks_into(body, out);
+                }
+            }
+            Node::For {
+                body, else_body, ..
+            } => {
+                collect_blocks_into(body, out);
+                if let Some(eb) = else_body {
+                    collect_blocks_into(eb, out);
+                }
+            }
+            Node::FilterBlock { body, .. } => {
+                collect_blocks_into(body, out);
+            }
+            Node::Root(children) => {
+                collect_blocks_into(children, out);
+            }
+            _ => {}
         }
     }
-    Ok(None)
 }
 
 pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, Vec<Node>> {
@@ -347,11 +398,7 @@ pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, Vec<Node>> 
         return HashMap::new();
     };
     let mut m = HashMap::new();
-    for n in children {
-        if let Node::Block { name, body } = n {
-            m.insert(name.clone(), body.clone());
-        }
-    }
+    collect_blocks_into(children, &mut m);
     m
 }
 
@@ -367,18 +414,51 @@ pub(crate) fn extends_parent_expr(root: &Node) -> Option<&Expr> {
     None
 }
 
+/// Nunjucks runs child templates before their parents and discards the child output.
+/// Output expressions are still evaluated for their side effects.
+/// Blocks render only when the root ancestor renders.
+pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
+    !matches!(node, Node::Text(_) | Node::Block { .. } | Node::Extends { .. })
+}
+
+pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
+    let mut scope = MacroScopeMap::new();
+    scope.insert(def.name.clone(), Arc::new(def.clone()));
+    state.push_macros(Arc::new(scope));
+}
+
+fn render_inheritance_setup_node(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    node: &Node,
+    ctx_stack: &mut CtxStack,
+) -> Result<()> {
+    if !inheritance_setup_executes(node) {
+        return Ok(());
+    }
+    if let Node::MacroDef(def) = node {
+        register_inheritance_macro(state, def);
+        return Ok(());
+    }
+    let prev = std::mem::replace(&mut state.inheritance_setup, true);
+    let mut discarded = String::new();
+    let result = render_node_into(env, state, node, ctx_stack, &mut discarded);
+    state.inheritance_setup = prev;
+    result
+}
+
 /// Block bodies from innermost (overriding child) to outermost for each block name.
 #[allow(clippy::too_many_arguments)]
 fn build_block_chains(
     parent_name: &str,
-    parent_ast: &Node,
+    parent_ast: Arc<Node>,
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<HashMap<String, Vec<Vec<Node>>>> {
+) -> Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
@@ -386,15 +466,28 @@ fn build_block_chains(
     }
 
     let result = (|| {
-        let local_blocks = collect_blocks_in_root(parent_ast);
-        let inherited: HashMap<String, Vec<Vec<Node>>> =
-            if let Some(gp_expr) = extends_parent_expr(parent_ast) {
-                let gp_name =
-                    crate::value::value_to_string(&eval_to_value(env, state, gp_expr, ctx_stack)?);
+        let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
+        let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
+            if extends_parent_expr(parent_ast.as_ref()).is_some() {
+                let mut gp_name = None;
+                if let Node::Root(children) = parent_ast.as_ref() {
+                    for child in children {
+                        if let Node::Extends { parent } = child {
+                            if gp_name.is_none() {
+                                gp_name = Some(crate::value::value_to_string(&eval_to_value(
+                                    env, state, parent, ctx_stack,
+                                )?));
+                            }
+                        } else {
+                            render_inheritance_setup_node(env, state, child, ctx_stack)?;
+                        }
+                    }
+                }
+                let gp_name = gp_name.unwrap_or_default();
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains(
                     &gp_name,
-                    gp_ast.as_ref(),
+                    gp_ast,
                     &local_blocks,
                     loader,
                     visited,
@@ -403,7 +496,7 @@ fn build_block_chains(
                     ctx_stack,
                 )?
             } else {
-                HashMap::new()
+                (HashMap::new(), Arc::clone(&parent_ast))
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
@@ -425,7 +518,7 @@ fn build_block_chains(
                 out.insert(name, chain);
             }
         }
-        Ok(out)
+        Ok((out, root_ast))
     })();
 
     visited.remove(parent_name);
@@ -445,19 +538,28 @@ fn render_extends(
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
-    let chains = build_block_chains(
+    let macro_base = state.macro_scopes.len();
+    let (chains, root_ast) = match build_block_chains(
         parent_name,
-        parent_ast.as_ref(),
+        parent_ast,
         &blocks,
         loader,
         &mut visited,
         env,
         state,
         ctx_stack,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            state.macro_scopes.truncate(macro_base);
+            return Err(e);
+        }
+    };
     let prev_chains = state.block_chains.take();
     state.block_chains = Some(chains);
-    let out = render_with_state(env, state, parent_ast.as_ref(), ctx_stack)?;
+    let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack);
+    state.macro_scopes.truncate(macro_base);
+    let out = out?;
     state.block_chains = prev_chains;
     state.pop_template();
     Ok(out)
@@ -788,13 +890,16 @@ fn render_node_into(
                 Err(e) => return Err(e),
             };
             state.push_template(&name)?;
+            let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
-                render_entry(env, state, included.as_ref(), &mut isolated)?
+                render_entry(env, state, included.as_ref(), &mut isolated)
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
-                render_entry(env, state, included.as_ref(), &mut scoped)?
+                render_entry(env, state, included.as_ref(), &mut scoped)
             };
+            state.inheritance_setup = prev_setup;
+            let rendered = rendered?;
             state.pop_template();
             out.push_str(&rendered);
             Ok(())
@@ -854,6 +959,7 @@ fn render_node_into(
         Node::Extends { .. } => Err(RunjucksError::new(
             "`extends` is only valid at the top level of a loaded template",
         )),
+        Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
             let to_render: Vec<Node> = if let Some(ref chains) = state.block_chains {
                 chains
@@ -1567,15 +1673,10 @@ fn eval_for_output(
                     if let Some(v) =
                         resolve_plain_value_or_attr_chain_ref(env, stack, leaf, skip_root)?
                     {
-                        let input_safe = crate::value::is_marked_safe(v.as_ref());
                         match apply_builtin_filter_chain_on_cow_value(v, &rev_names) {
                             Ok(val) => {
                                 let s = crate::value::value_to_string(&val);
-                                let escape = env.autoescape
-                                    && match &val {
-                                        Value::String(_) => !input_safe,
-                                        _ => true,
-                                    };
+                                let escape = env.autoescape && !crate::value::is_marked_safe(&val);
                                 if escape {
                                     return Ok(crate::filters::escape_html(&s));
                                 }
@@ -1646,9 +1747,7 @@ fn eval_for_output(
                         "upper" => {
                             let out =
                                 crate::value::value_to_string(input_v.as_ref()).to_uppercase();
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
                                 Ok(out)
@@ -1657,31 +1756,20 @@ fn eval_for_output(
                         "lower" => {
                             let out =
                                 crate::value::value_to_string(input_v.as_ref()).to_lowercase();
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
                                 Ok(out)
                             };
                         }
                         "length" => {
-                            let n = match input_v.as_ref() {
-                                Value::String(s) => s.chars().count(),
-                                Value::Array(a) => a.len(),
-                                Value::Object(o) => o.len(),
-                                v if is_undefined_value(v) => 0,
-                                _ => 0,
-                            };
-                            return Ok(n.to_string());
+                            return Ok(crate::filters::value_length(input_v.as_ref()).to_string());
                         }
                         "capitalize" => {
                             let out =
                                 crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)
@@ -1690,9 +1778,7 @@ fn eval_for_output(
                         "trim" => {
                             let out = crate::filters::chain_trim_like_builtin(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)
@@ -1701,9 +1787,7 @@ fn eval_for_output(
                         "title" => {
                             let out = crate::filters::filter_title(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)

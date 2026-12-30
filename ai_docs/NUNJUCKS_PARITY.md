@@ -43,9 +43,9 @@
 ### Ongoing / test-driven (not one API ticket)
 
 - **ECMAScript `Map` / `Set` in context** — Core is JSON-shaped through NAPI; use objects/arrays or [`serialize-context`](serialize-context.js) until a bounded bridge is a product priority.
-- **Safe-string / `copySafeness` and filter chains** — Extend [upstream-ported tests](__test__/upstream/) and conformance as real templates surface mismatches.
+- **Safe-string / `copySafeness` and filter chains** — **Hardened (P1):** `copySafeness` now matches Nunjucks 3.2.4 across `capitalize`, `center`, `indent`, `nl2br`, `striptags`, `title`, `trim`, `truncate`, `replace` (literal preserves safeness, RegExp returns plain string), fused/variable filter fast-paths (`upper`/`lower` drop safeness), `length` on safe/undefined, `SafeString == string`, and `SafeString is iterable`.
 - **RegExp** — Rust `regex` with documented flags; full ECMAScript `RegExp` parity is a non-goal except where tests require it.
-- **`include` / `import` / `extends` edge cases** — Add goldens when stock **nunjucks@3.2.4** accepts the same syntax; see **Tags → Partial**.
+- **`include` / `import` / `extends` edge cases** — **Hardened (P1):** 3-level `extends` chains now render the root ancestor AST (fixing middle-template block skips and dynamic parent chain root content), nested `{% block %}` definitions participate in `super()`, and top-level `{% set %}` in child templates extending a parent is executed before parent rendering. See **Tags → Partial**.
 
 ---
 
@@ -160,15 +160,14 @@ Cross-check the official [Nunjucks templating reference](https://mozilla.github.
 
 If we optimize strictly for **Nunjucks 3.2.4 migration confidence** (not P3 browser/precompile), the highest-value path is to close behavioral gaps and expand parity coverage in this order:
 
-1. **Safe-string/copySafeness hardening (P1)**
-   - Port additional upstream edge cases for `safe`, `escape/e`, `forceescape`, `replace`, macro returns, `caller()`, and `super()` chains.
-   - Land failing vectors first in [`__test__/upstream/filters-ported.test.mjs`](__test__/upstream/filters-ported.test.mjs) and/or [`native/fixtures/conformance/`](native/fixtures/conformance/), then fix in [`native/crates/runjucks-core/src/filters.rs`](native/crates/runjucks-core/src/filters.rs).
-   - **Done when:** no known copySafeness mismatches remain in upstream-ported coverage.
+1. **Safe-string/copySafeness hardening (P1) — Shipped**
+   - Closed `copySafeness` mismatches across `capitalize`, `center`, `indent`, `nl2br`, `striptags`, `title`, `trim`, `truncate`, regex `replace`, variable/fused filter fast-paths (`upper`/`lower`), macro/`caller()`/`super()` + `trim`, `length` on safe/undefined, `SafeString == string`, and `SafeString is iterable`.
+   - Added 15 new vectors in [`filter_cases.json`](native/fixtures/conformance/filter_cases.json), 2 in [`render_cases.json`](native/fixtures/conformance/render_cases.json), and upstream coverage in [`__test__/upstream/filters-ported.test.mjs`](__test__/upstream/filters-ported.test.mjs) (187 total allowlisted conformance vectors: 186 compared with Nunjucks 3.2.4, 1 runjucks-only golden, 0 skipped).
 
-2. **`include`/`extends` edge-behavior parity (P1)**
-   - Add targeted fixtures for tricky inheritance and include interactions (dynamic parent expressions, context passing, ignore-missing combinations) that are valid in stock Nunjucks.
-   - Keep runjucks-only divergences explicitly tagged with `compareWithNunjucks: false` + `divergenceNote`.
-   - **Done when:** all stock-valid scenarios in this area are either parity-green or explicitly documented as intentional divergence.
+2. **`include`/`extends` edge-behavior parity (P1) — Progressed**
+   - Fixed 3-level `extends` root-ancestor rendering (middle-template block skip + dynamic parent chains), nested block `super()`, and top-level `{% set %}` in child templates extending a parent (sync + async). Added 5 new vectors in [`tag_parity_cases.json`](native/fixtures/conformance/tag_parity_cases.json).
+   - Multi-level `extends` executes leaf and intermediate template setup (variables, imports, and macros) in child-to-parent order before rendering the root, in both sync and async renderers. Block rendering remains deferred to the root.
+- Keep runjucks-only divergences explicitly tagged with `compareWithNunjucks: false` + `divergenceNote`.
 
 3. **Expression/runtime parity cleanup (P1)**
    - Continue closing subtle `is`/comparison/coercion differences with upstream tests (especially mixed numeric/string relational cases and undefined propagation paths).

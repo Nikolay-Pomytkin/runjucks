@@ -12,6 +12,32 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+/// Preserves safe-string wrapper on `s` if `input` was marked safe (Nunjucks `copySafeness`).
+#[inline]
+fn copy_safeness(input: &Value, s: String) -> Value {
+    if is_marked_safe(input) {
+        mark_safe(s)
+    } else {
+        Value::String(s)
+    }
+}
+
+/// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
+pub(crate) fn value_length(input: &Value) -> usize {
+    if is_undefined_value(input) {
+        return 0;
+    }
+    if is_marked_safe(input) {
+        return value_to_string_raw(input).chars().count();
+    }
+    match input {
+        Value::String(s) => s.chars().count(),
+        Value::Array(a) => a.len(),
+        Value::Object(o) => o.len(),
+        _ => 0,
+    }
+}
+
 /// Escapes a string for safe insertion into HTML text.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -224,12 +250,13 @@ pub(crate) fn capitalize_string_slice(s: &str) -> String {
 
 /// Built-in `capitalize` for fused chains (same as `apply_builtin` `capitalize`).
 pub(crate) fn chain_capitalize_like_builtin(input: &Value) -> Value {
-    Value::String(capitalize_string_slice(&value_to_string(input)))
+    copy_safeness(input, capitalize_string_slice(&value_to_string(input)))
 }
 
 /// Built-in `trim` body; shared with fused filter chains in [`crate::renderer`].
 pub(crate) fn chain_trim_like_builtin(input: &Value) -> Value {
-    Value::String(
+    copy_safeness(
+        input,
         value_to_string_raw(input)
             .trim_matches(|c: char| c.is_whitespace())
             .to_string(),
@@ -288,13 +315,13 @@ fn filter_nl2br(input: &Value) -> Value {
         .unwrap()
         .replace_all(&s, "<br />\n")
         .to_string();
-    Value::String(out)
+    copy_safeness(input, out)
 }
 
 fn filter_indent(input: &Value, args: &[Value]) -> Value {
     let s = value_to_string_raw(input);
     if s.is_empty() {
-        return Value::String(String::new());
+        return copy_safeness(input, String::new());
     }
     let width = args
         .first()
@@ -319,7 +346,7 @@ fn filter_indent(input: &Value, args: &[Value]) -> Value {
             res.push_str(line);
         }
     }
-    Value::String(res)
+    copy_safeness(input, res)
 }
 
 fn capitalize_word(word: &str) -> String {
@@ -341,7 +368,7 @@ pub(crate) fn filter_title(input: &Value) -> Value {
         .map(capitalize_word)
         .collect::<Vec<_>>()
         .join(" ");
-    Value::String(out)
+    copy_safeness(input, out)
 }
 
 fn filter_truncate(input: &Value, args: &[Value]) -> Value {
@@ -351,7 +378,7 @@ fn filter_truncate(input: &Value, args: &[Value]) -> Value {
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(255) as usize;
     if s.chars().count() <= length {
-        return Value::String(s.into_owned());
+        return copy_safeness(input, s.into_owned());
     }
     let killwords = args
         .get(1)
@@ -371,7 +398,7 @@ fn filter_truncate(input: &Value, args: &[Value]) -> Value {
             _ => s.chars().take(length).collect(),
         }
     };
-    Value::String(format!("{out}{end}"))
+    copy_safeness(input, format!("{out}{end}"))
 }
 
 /// Matches Nunjucks `filters.js` `striptags` (including `preserveLinebreaks`).
@@ -388,7 +415,7 @@ fn filter_striptags(input: &Value, args: &[Value]) -> Value {
     } else {
         striptags_collapse_whitespace_nunjucks(trimmed_input)
     };
-    Value::String(res)
+    copy_safeness(input, res)
 }
 
 fn striptags_collapse_whitespace_nunjucks(s: &str) -> String {
@@ -591,14 +618,14 @@ fn filter_center(input: &Value, args: &[Value]) -> Value {
         .unwrap_or(80) as usize;
     let len = s.chars().count();
     if len >= width {
-        return Value::String(s.into_owned());
+        return copy_safeness(input, s.into_owned());
     }
     let spaces = width - len;
     let pre = spaces / 2;
     let post = spaces - pre;
     let sp_pre = " ".repeat(pre);
     let sp_post = " ".repeat(post);
-    Value::String(format!("{sp_pre}{s}{sp_post}"))
+    copy_safeness(input, format!("{sp_pre}{s}{sp_post}"))
 }
 
 fn filter_dump(input: &Value, args: &[Value]) -> Value {
@@ -870,14 +897,6 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
         }
     };
 
-    fn copy_safeness(input: &Value, s: String) -> Value {
-        if is_marked_safe(input) {
-            mark_safe(s)
-        } else {
-            Value::String(s)
-        }
-    }
-
     match needle {
         ReplaceNeedle::Literal(from) => {
             if from.is_empty() {
@@ -917,9 +936,11 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
             Ok(copy_safeness(input, out))
         }
         ReplaceNeedle::Regex { re, global } => {
+            // Matches Nunjucks `filters.js` `replace`: `if (old instanceof RegExp) return str.replace(old, new_);`
+            // which returns a plain (non-SafeString) string.
             let limit = if global { max_rep } else { max_rep.min(1) };
             if limit == 0 {
-                return Ok(copy_safeness(input, hay));
+                return Ok(Value::String(hay));
             }
             let mut out = String::new();
             let mut last = 0usize;
@@ -934,12 +955,12 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
                 count += 1;
             }
             if count == 0 {
-                return Ok(copy_safeness(input, hay));
+                return Ok(Value::String(hay));
             }
             if last < hay.len() {
                 out.push_str(&hay[last..]);
             }
-            Ok(copy_safeness(input, out))
+            Ok(Value::String(out))
         }
     }
 }
@@ -960,13 +981,7 @@ pub fn apply_builtin(
     match name {
         "upper" => Ok(Value::String(value_to_string(input).to_uppercase())),
         "lower" => Ok(Value::String(value_to_string(input).to_lowercase())),
-        "length" => match input {
-            Value::String(s) => Ok(json!(s.chars().count())),
-            Value::Array(a) => Ok(json!(a.len())),
-            Value::Object(o) => Ok(json!(o.len())),
-            _ if is_undefined_value(input) => Ok(json!(0)),
-            _ => Ok(json!(0)),
-        },
+        "length" => Ok(json!(value_length(input))),
         "join" => {
             let sep = args.first().map(value_to_string).unwrap_or_default();
             let attr = args.get(1).map(value_to_string);

@@ -152,7 +152,7 @@
     },
     "expected": "",
     "compareWithNunjucks": false,
-    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags \u2192 Partial."
+    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags → Partial."
   },
   {
     "id": "tag_extends_layout_map",
@@ -681,5 +681,128 @@
       }
     },
     "expected": "<i>base</i>+child"
+  },
+  {
+    "id": "tag_extends_super_trim_preserves_safe",
+    "source": "nunjucks super() output piped through trim preserves SafeString",
+    "template": "{% extends 'base.njk' %}{% block b %}[{{ super() | trim }}]{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "base.njk": "{% block b %}  <b>base</b>  {% endblock %}"
+      }
+    },
+    "expected": "[<b>base</b>]"
+  },
+  {
+    "id": "tag_extends_super_middle_skip",
+    "source": "nunjucks 3-level extends where middle template skips block and child calls super()",
+    "template": "{% extends 'parent.njk' %}{% block b %}{{ super() }}<u>C</u>{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "grand.njk": "{% block b %}<b>G</b>{% endblock %}",
+        "parent.njk": "{% extends 'grand.njk' %}"
+      }
+    },
+    "expected": "<b>G</b><u>C</u>"
+  },
+  {
+    "id": "tag_extends_super_nested_block",
+    "source": "nunjucks super() inside a nested block definition",
+    "template": "{% extends 'base.njk' %}{% block inner %}{{ super() }}<i>C</i>{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "base.njk": "{% block outer %}O({% block inner %}<b>I</b>{% endblock %}){% endblock %}"
+      }
+    },
+    "expected": "O(<b>I</b><i>C</i>)"
+  },
+  {
+    "id": "tag_extends_dynamic_parent_chain",
+    "source": "nunjucks 3-level dynamic extends chain preserves root template non-block content",
+    "template": "{% extends p1 %}{% block b %}C:{{ super() }}{% endblock %}",
+    "context": {
+      "p1": "parent.njk",
+      "p2": "grand.njk"
+    },
+    "env": {
+      "templateMap": {
+        "grand.njk": "G:{% block b %}g{% endblock %}",
+        "parent.njk": "{% extends p2 %}{% block b %}P:{{ super() }}{% endblock %}"
+      }
+    },
+    "expected": "G:C:P:g"
+  },
+  {
+    "id": "tag_extends_top_level_set_visible_in_parent",
+    "source": "nunjucks top-level set in child template extending parent is visible in parent",
+    "template": "{% extends 'base.njk' %}{% set title = 'Hi' %}{% block b %}ok{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "base.njk": "T={{ title }}|{% block b %}def{% endblock %}"
+      }
+    },
+    "expected": "T=Hi|ok"
+  },
+  {
+    "id": "tag_extends_three_level_intermediate_set",
+    "source": "nunjucks 3-level extends: intermediate template top-level set",
+    "template": "{% extends 'middle.njk' %}{% block b %}{{ title }}|{{ captured }}{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "middle.njk": "{% extends 'root.njk' %}discarded{% set title = 'M' %}{% block b %}{% set title = 'skipped' %}middle{% endblock %}{% set captured %}capture{% endset %}",
+        "root.njk": "ROOT:{{ title }}|{% block b %}root{% endblock %}"
+      }
+    },
+    "expected": "ROOT:M|M|capture"
+  },
+  {
+    "id": "tag_extends_three_level_intermediate_setup_order",
+    "source": "nunjucks 3-level extends: setup runs from leaf to intermediate to root",
+    "template": "{% extends 'middle.njk' %}{% set order = order ~ 'L' %}{% macro leaf_macro() %}leaf{% endmacro %}{% block b %}{{ order }}|{{ macro() }}|{{ leaf_macro() }}{% endblock %}",
+    "context": {
+      "order": ""
+    },
+    "env": {
+      "templateMap": {
+        "middle.njk": "{% set next = 'root.njk' %}{% extends next %}{% set order = order ~ 'M' %}{% macro macro() %}middle{% endmacro %}{% if true %}{% set conditional = 'C' %}{% endif %}",
+        "root.njk": "{% set order = order ~ 'R' %}{{ conditional }}|{% block b %}root{% endblock %}"
+      }
+    },
+    "expected": "C|LMR|middle|leaf"
+  },
+  {
+    "id": "tag_extends_three_level_intermediate_macros_imports",
+    "source": "nunjucks 3-level extends: intermediate macros, import, and from import",
+    "template": "{% extends 'middle.njk' %}{% block b %}{{ middle_macro() }}|{{ lib.hello() }}|{{ lib.label }}|{{ item() }}|{{ shared() }}{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set label = 'imported' %}{% macro hello() %}hello{% endmacro %}{% macro item() %}item{% endmacro %}",
+        "middle.njk": "{% extends 'root.njk' %}{% import 'lib.njk' as lib %}{% from 'lib.njk' import item %}{% macro middle_macro() %}middle{% endmacro %}{% macro shared() %}middle-shared{% endmacro %}",
+        "root.njk": "{% macro shared() %}root-shared{% endmacro %}{{ middle_macro() }}:{% block b %}root{% endblock %}"
+      }
+    },
+    "expected": "middle:middle|hello|imported|item|root-shared"
+  },
+  {
+    "id": "tag_extends_leaf_macros_imports_isolated_include",
+    "source": "nunjucks included template: leaf macros and imports stay within the included inheritance chain",
+    "template": "{% macro own() %}outer{% endmacro %}[{% include 'leaf.njk' %}]|{{ own() }}|{{ title }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set label = 'imported' %}{% macro hello() %}hello{% endmacro %}{% macro item() %}item{% endmacro %}",
+        "leaf.njk": "{% extends 'middle.njk' %}{% import 'lib.njk' as lib %}{% macro leaf_macro() %}leaf{% endmacro %}{% block b %}{{ leaf_macro() }}{{ lib.hello() }}{% endblock %}",
+        "middle.njk": "{% extends 'root.njk' %}{% include 'partial.njk' %}{% set title = 'middle' %}",
+        "partial.njk": "{% block partial %}partial{% endblock %}",
+        "root.njk": "{{ title }}:{% block b %}root{% endblock %}"
+      }
+    },
+    "expected": "[middle:leafhello]|outer|"
   }
 ]

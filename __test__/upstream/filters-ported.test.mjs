@@ -240,6 +240,33 @@ test.describe('upstream nunjucks/tests/filters.js (cherry-picked)', () => {
     )
   })
 
+  test('copySafeness across string filters and variable chains', () => {
+    const env = createUpstreamEnvironment({ autoescape: true })
+    assertRendered(assert, renderUpstream(env, '{{ "<b>hi</b>" | safe | capitalize }}', {}), '<b>hi</b>')
+    assertRendered(assert, renderUpstream(env, '{{ "<b>hi</b>" | safe | center(15) }}', {}), '   <b>hi</b>   ')
+    assertRendered(assert, renderUpstream(env, '{{ "<b>a</b>\n<b>b</b>" | safe | indent(2) }}', {}), '<b>a</b>\n  <b>b</b>')
+    assertRendered(assert, renderUpstream(env, '{{ "<b>a</b>\n<b>b</b>" | safe | nl2br }}', {}), '<b>a</b><br />\n<b>b</b>')
+    assertRendered(assert, renderUpstream(env, '{{ "  <b>hi</b> &amp; <i>yo</i>  " | safe | striptags }}', {}), 'hi &amp; yo')
+    assertRendered(assert, renderUpstream(env, '{{ "<b>hello world</b>" | safe | title }}', {}), '<b>hello World</b>')
+    assertRendered(assert, renderUpstream(env, '{{ "  <b>hi</b>  " | safe | trim }}', {}), '<b>hi</b>')
+    assertRendered(assert, renderUpstream(env, '{{ "<b>hello world</b>" | safe | truncate(10) }}', {}), '<b>hello...')
+    assertRendered(
+      assert,
+      renderUpstream(env, '{{ "<b>a</b>" | safe | replace(r/a/, "<i>b</i>") }}', {}),
+      '&lt;b&gt;&lt;i&gt;b&lt;/i&gt;&lt;/b&gt;',
+    )
+    assertRendered(
+      assert,
+      renderUpstream(env, '{% set x = "  <b>hi</b>  " | safe %}{{ x | trim | upper }}', {}),
+      '&lt;B&gt;HI&lt;/B&gt;',
+    )
+    assertRendered(
+      assert,
+      renderUpstream(env, '{{ ("<b>hi</b>" | safe) | length }}|{{ missing | length }}', {}),
+      '9|0',
+    )
+  })
+
   test.skip('length of Map and Set in Node context (Runjucks stays JSON-only today)', () => {
     // Nunjucks upstream expects Map -> 3 and Set -> 2 here, but Runjucks only receives JSON-shaped
     // values across NAPI. Keep this skipped until product scope changes.

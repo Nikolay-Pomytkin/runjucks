@@ -263,10 +263,7 @@ fn is_test_le(value: &Value, arg_vals: &[Value]) -> bool {
 fn is_test_iterable(v: &Value) -> bool {
     match v {
         Value::String(_) | Value::Array(_) => true,
-        Value::Object(_) if is_undefined_value(v) || is_marked_safe(v) || is_regexp_value(v) => {
-            false
-        }
-        Value::Object(_) => false,
+        Value::Object(_) if is_marked_safe(v) => true,
         _ => false,
     }
 }
@@ -626,12 +623,16 @@ impl Environment {
             "callable" => Ok(value_is_callable(value)),
             "defined" => Ok(!is_undefined_value(value)),
             "odd" => {
-                let n = as_is_test_integer(value)?;
-                Ok(n.rem_euclid(2) != 0)
+                let x = value
+                    .as_f64()
+                    .ok_or_else(|| RunjucksError::new("test expected a number"))?;
+                Ok((x % 2.0) == 1.0)
             }
             "even" => {
-                let n = as_is_test_integer(value)?;
-                Ok(n.rem_euclid(2) == 0)
+                let x = value
+                    .as_f64()
+                    .ok_or_else(|| RunjucksError::new("test expected a number"))?;
+                Ok((x % 2.0) == 0.0)
             }
             "divisibleby" => {
                 let denom = arg_vals

@@ -135,6 +135,25 @@ pub(super) async fn render_caller_invocation_async(
     Ok(out)
 }
 
+pub(super) async fn render_inheritance_setup_node_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    node: &Node,
+    ctx_stack: &mut CtxStack,
+) -> Result<()> {
+    if !crate::renderer::inheritance_setup_executes(node) {
+        return Ok(());
+    }
+    if let Node::MacroDef(def) = node {
+        crate::renderer::register_inheritance_macro(state, def);
+        return Ok(());
+    }
+    let prev = std::mem::replace(&mut state.inheritance_setup, true);
+    let result = super::nodes::render_node_async(env, state, node, ctx_stack).await;
+    state.inheritance_setup = prev;
+    result.map(|_| ())
+}
+
 /// Async version of `render_extends` — handles `{% extends "parent.html" %}`.
 pub(super) async fn render_extends_async(
     env: &Environment,
@@ -149,9 +168,10 @@ pub(super) async fn render_extends_async(
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
-    let chains = build_block_chains_async(
+    let macro_base = state.macro_scopes.len();
+    let (chains, root_ast) = match build_block_chains_async(
         parent_name,
-        parent_ast.as_ref(),
+        parent_ast,
         &blocks,
         loader,
         &mut visited,
@@ -159,10 +179,19 @@ pub(super) async fn render_extends_async(
         state,
         ctx_stack,
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            state.macro_scopes.truncate(macro_base);
+            return Err(e);
+        }
+    };
     let prev_chains = state.block_chains.take();
     state.block_chains = Some(chains);
-    let out = super::nodes::render_node_async(env, state, parent_ast.as_ref(), ctx_stack).await?;
+    let out = super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await;
+    state.macro_scopes.truncate(macro_base);
+    let out = out?;
     state.block_chains = prev_chains;
     state.pop_template();
     Ok(out)
@@ -171,7 +200,7 @@ pub(super) async fn render_extends_async(
 #[allow(clippy::too_many_arguments)]
 fn build_block_chains_async<'a>(
     parent_name: &'a str,
-    parent_ast: &'a Node,
+    parent_ast: Arc<Node>,
     immediate_child_overrides: &'a HashMap<String, Vec<Node>>,
     loader: &'a (dyn TemplateLoader + Send + Sync),
     visited: &'a mut HashSet<String>,
@@ -179,7 +208,7 @@ fn build_block_chains_async<'a>(
     state: &'a mut RenderState<'_>,
     ctx_stack: &'a mut CtxStack,
 ) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<HashMap<String, Vec<Vec<Node>>>>> + 'a>,
+    Box<dyn std::future::Future<Output = Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)>> + 'a>,
 > {
     Box::pin(build_block_chains_inner(
         parent_name,
@@ -196,14 +225,14 @@ fn build_block_chains_async<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn build_block_chains_inner(
     parent_name: &str,
-    parent_ast: &Node,
+    parent_ast: Arc<Node>,
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<HashMap<String, Vec<Vec<Node>>>> {
+) -> Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
@@ -211,16 +240,29 @@ async fn build_block_chains_inner(
     }
 
     let result = async {
-        let local_blocks = collect_blocks_in_root(parent_ast);
-        let inherited: HashMap<String, Vec<Vec<Node>>> =
-            if let Some(gp_expr) = extends_parent_expr(parent_ast) {
-                let gp_name = crate::value::value_to_string(
-                    &eval_to_value_async(env, state, gp_expr, ctx_stack).await?,
-                );
+        let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
+        let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
+            if extends_parent_expr(parent_ast.as_ref()).is_some() {
+                let mut gp_name = None;
+                if let Node::Root(children) = parent_ast.as_ref() {
+                    for child in children {
+                        if let Node::Extends { parent } = child {
+                            if gp_name.is_none() {
+                                gp_name = Some(crate::value::value_to_string(
+                                    &eval_to_value_async(env, state, parent, ctx_stack).await?,
+                                ));
+                            }
+                        } else {
+                            render_inheritance_setup_node_async(env, state, child, ctx_stack)
+                                .await?;
+                        }
+                    }
+                }
+                let gp_name = gp_name.unwrap_or_default();
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains_async(
                     &gp_name,
-                    gp_ast.as_ref(),
+                    gp_ast,
                     &local_blocks,
                     loader,
                     visited,
@@ -230,7 +272,7 @@ async fn build_block_chains_inner(
                 )
                 .await?
             } else {
-                HashMap::new()
+                (HashMap::new(), Arc::clone(&parent_ast))
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
@@ -252,7 +294,7 @@ async fn build_block_chains_inner(
                 out.insert(name, chain);
             }
         }
-        Ok(out)
+        Ok((out, root_ast))
     }
     .await;
 
