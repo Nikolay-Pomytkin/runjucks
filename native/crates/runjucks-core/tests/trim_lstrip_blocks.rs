@@ -228,3 +228,61 @@ fn env_trim_blocks_does_not_strip_newline_after_endraw_matches_nunjucks() {
         .unwrap();
     assert_eq!(out, "x\nafter");
 }
+
+// ── trimBlocks does not carry across a following comment or variable ─────
+//
+// Nunjucks skips the newline right at the `{% … %}` end, so a comment or `{{ … }}` that
+// directly follows the tag ends the pending skip. Expected outputs were checked against
+// Nunjucks 3.2.4.
+
+fn render_with(tpl: &str, trim: bool, lstrip: bool) -> String {
+    let mut env = Environment::default();
+    env.trim_blocks = trim;
+    env.lstrip_blocks = lstrip;
+    env.autoescape = false;
+    env.render_string(tpl.to_string(), json!({"x": 3})).unwrap()
+}
+
+const TRIM_CARRY_CASES: &[(&str, &str)] = &[
+    ("{% if true %}{# c #}\nX{% endif %}", "\nX"),
+    ("{%- if true %}{# c #}\n  X{% endif %}", "\n  X"),
+    ("{% if true -%}{# c #}\n  X{% endif %}", "\n  X"),
+    ("{% if true %}{# c #}{# d #}\nX{% endif %}", "\nX"),
+    ("{% if true %}{{ x }}\nY{% endif %}", "3\nY"),
+    ("{% if true %}{{- x }}\nY{% endif %}", "3\nY"),
+    ("{% for i in [1] %}{{ i }}{# c #}\n{% endfor %}\nY", "1\nY"),
+    ("{% block b %}{# c #}\nX{% endblock %}", "\nX"),
+    ("{% if true %}\n{# c #}\nX{% endif %}", "\nX"),
+    ("{% if true %}{# c #}\r\nX{% endif %}", "\r\nX"),
+    ("{% if true %}\r\nX{% endif %}", "X"),
+    ("{% if true %}\rX{% endif %}", "\rX"),
+];
+
+#[test]
+fn trim_blocks_does_not_carry_across_comments_or_variables() {
+    for lstrip in [false, true] {
+        for (tpl, want) in TRIM_CARRY_CASES {
+            let got = render_with(tpl, true, lstrip);
+            assert_eq!(&got, want, "template {tpl:?} lstrip={lstrip}");
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn trim_blocks_does_not_carry_across_comments_or_variables_async() {
+    for lstrip in [false, true] {
+        for (tpl, want) in TRIM_CARRY_CASES {
+            let mut env = Environment::default();
+            env.trim_blocks = true;
+            env.lstrip_blocks = lstrip;
+            env.autoescape = false;
+            let got = env
+                .render_string_async(tpl.to_string(), json!({"x": 3}))
+                .await
+                .unwrap();
+            assert_eq!(&got, want, "async template {tpl:?} lstrip={lstrip}");
+            assert_eq!(got, render_with(tpl, true, lstrip));
+        }
+    }
+}

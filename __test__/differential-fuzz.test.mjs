@@ -174,9 +174,13 @@ function makeGen(seed) {
   return { template, pick }
 }
 
-// `trimBlocks` is left out of the random comparison: newline handling after comments and loop
-// end tags still differs from Nunjucks on main. The curated cases above cover it directly.
-const optSets = [{}, { lstripBlocks: true }, { autoescape: false }]
+const optSets = [
+  {},
+  { lstripBlocks: true },
+  { autoescape: false },
+  { trimBlocks: true },
+  { trimBlocks: true, lstripBlocks: true },
+]
 
 test('seeded differential fuzz: runjucks matches Nunjucks, sync matches async', async () => {
   const perSeed = 400

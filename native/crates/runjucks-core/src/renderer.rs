@@ -1346,7 +1346,7 @@ pub struct RenderState<'a> {
     /// While running child-template setup, blocks are deferred until the root ancestor renders.
     pub(crate) inheritance_setup: bool,
     /// Per-block inheritance: innermost template first (child → parent → …) for `{{ super() }}`.
-    pub block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
+    pub block_chains: Option<HashMap<String, Vec<BlockBody>>>,
     /// Parallel to [`Self::block_chains`]: the template each block layer was defined in, so
     /// relative `{% include %}` / `{% extends %}` references inside a block resolve against the
     /// template that defines the block (Nunjucks compiles each block with its own template name).
@@ -1447,7 +1447,7 @@ pub struct RenderState<'a> {
     pub(crate) track_extends: bool,
     /// Innermost block overrides from all descendants of the parent currently being
     /// processed by chain building, with the template and nesting flag of each override.
-    pub(crate) descendant_overrides: HashMap<String, Vec<(Vec<Node>, String, bool)>>,
+    pub(crate) descendant_overrides: HashMap<String, Vec<(BlockBody, String, bool)>>,
     /// Parent chosen by the last executed `{% extends %}` outside blocks.
     pub(crate) dynamic_parent: Option<String>,
     /// Macro definitions declared while a `{% block %}` function was executing.
@@ -2025,7 +2025,7 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
 
 fn collect_blocks_into(
     nodes: &[Node],
-    out: &mut HashMap<String, Vec<Node>>,
+    out: &mut HashMap<String, BlockBody>,
     nested_out: &mut HashMap<String, bool>,
     nested: bool,
 ) {
@@ -2034,7 +2034,7 @@ fn collect_blocks_into(
 
 fn collect_blocks_into_deep(
     nodes: &[Node],
-    out: &mut HashMap<String, Vec<Node>>,
+    out: &mut HashMap<String, BlockBody>,
     nested_out: &mut HashMap<String, bool>,
     nested: bool,
 ) {
@@ -2276,7 +2276,7 @@ pub(crate) fn collect_block_nesting_in_root(root: &Node) -> HashMap<String, bool
     nested
 }
 
-pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, Vec<Node>> {
+pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, BlockBody> {
     let Node::Root(children) = root else {
         return HashMap::new();
     };
@@ -2349,18 +2349,21 @@ fn render_inheritance_setup_node(
     result
 }
 
+/// Shared `{% block %}` body (see [`Node::Block`]).
+pub(crate) type BlockBody = std::sync::Arc<[Node]>;
+
 /// Block bodies from innermost (overriding child) to outermost for each block name.
 #[allow(clippy::too_many_arguments)]
 /// Block bodies per block name plus, in parallel, the template each body was defined in.
 pub(crate) type BlockChains = (
-    HashMap<String, Vec<Vec<Node>>>,
+    HashMap<String, Vec<BlockBody>>,
     HashMap<String, Vec<String>>,
     Arc<Node>,
 );
 
 /// BlockChains plus the root ancestor output when chain building already rendered it.
 pub(crate) type BuiltChains = (
-    HashMap<String, Vec<Vec<Node>>>,
+    HashMap<String, Vec<BlockBody>>,
     HashMap<String, Vec<String>>,
     Arc<Node>,
     Option<String>,
@@ -2372,11 +2375,11 @@ pub(crate) type BuiltChains = (
 pub(crate) fn partial_block_chains(
     parent_name: &str,
     child_name: &str,
-    local_blocks: &HashMap<String, Vec<Node>>,
+    local_blocks: &HashMap<String, BlockBody>,
     local_nested: &HashMap<String, bool>,
-    descendants: &HashMap<String, Vec<(Vec<Node>, String, bool)>>,
+    descendants: &HashMap<String, Vec<(BlockBody, String, bool)>>,
 ) -> (
-    HashMap<String, Vec<Vec<Node>>>,
+    HashMap<String, Vec<BlockBody>>,
     HashMap<String, Vec<String>>,
     HashMap<String, Vec<bool>>,
 ) {
@@ -2416,7 +2419,7 @@ fn build_block_chains(
     parent_name: &str,
     child_name: &str,
     parent_ast: Arc<Node>,
-    immediate_child_overrides: &HashMap<String, Vec<Node>>,
+    immediate_child_overrides: &HashMap<String, BlockBody>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
     push_frame: bool,
@@ -2531,7 +2534,7 @@ fn build_block_chains(
         let mut owners_out: HashMap<String, Vec<String>> = HashMap::new();
         let mut nested_out: HashMap<String, Vec<bool>> = HashMap::new();
         for name in all_names {
-            let mut chain: Vec<Vec<Node>> = Vec::new();
+            let mut chain: Vec<BlockBody> = Vec::new();
             let mut owners: Vec<String> = Vec::new();
             let mut nested_flags: Vec<bool> = Vec::new();
             if let Some(c) = immediate_child_overrides.get(&name) {
@@ -2669,7 +2672,7 @@ fn render_extends(
     env: &Environment,
     state: &mut RenderState<'_>,
     parent_name: &str,
-    blocks: HashMap<String, Vec<Node>>,
+    blocks: HashMap<String, BlockBody>,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
     let loader = state
@@ -3250,7 +3253,7 @@ fn render_node_into_deep(
         }
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
-            let (to_render, owner): (Vec<Node>, Option<String>) =
+            let (to_render, owner): (BlockBody, Option<String>) =
                 if let Some(ref chains) = state.block_chains {
                     match chains.get(name).and_then(|ch| ch.first().cloned()) {
                         Some(layer) => (layer, state.block_owner(name, 0)),
@@ -3892,7 +3895,8 @@ fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
                 || nodes_contain_call(body)
                 || else_body.as_deref().is_some_and(nodes_contain_call)
         }
-        Node::Block { body, .. } | Node::Root(body) => nodes_contain_call(body),
+        Node::Block { body, .. } => nodes_contain_call(body),
+        Node::Root(body) => nodes_contain_call(body),
         Node::FilterBlock {
             args, kwargs, body, ..
         } => {
@@ -6462,7 +6466,7 @@ pub(crate) struct SavedModuleExec {
     namespace_values: HashMap<String, HashMap<String, Value>>,
     capture: Option<ModuleCapture>,
     block_depth: usize,
-    block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
+    block_chains: Option<HashMap<String, Vec<BlockBody>>>,
     block_chain_owners: Option<HashMap<String, Vec<String>>>,
     /// Length of `context_publications` before the module started.
     publications_len: usize,

@@ -385,7 +385,7 @@ async fn render_node_into_inner(
         }
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
-            let (to_render, owner): (Vec<crate::ast::Node>, Option<String>) =
+            let (to_render, owner): (crate::renderer::BlockBody, Option<String>) =
                 if let Some(ref chains) = state.block_chains {
                     match chains.get(name).and_then(|ch| ch.first().cloned()) {
                         Some(layer) => (layer, state.block_owner(name, 0)),

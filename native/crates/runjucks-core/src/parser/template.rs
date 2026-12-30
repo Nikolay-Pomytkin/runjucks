@@ -1030,7 +1030,7 @@ fn parse_block_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Resu
     *i += 1;
     Ok(Node::Block {
         name: block_name,
-        body,
+        body: body.into(),
     })
 }
 
