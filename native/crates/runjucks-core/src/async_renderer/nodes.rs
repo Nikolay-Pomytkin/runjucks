@@ -271,7 +271,8 @@ async fn render_node_into_inner(
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
                 };
                 crate::renderer::bind_import_alias(state, stack, local, v.clone());
-                if let Some(r) = state.macro_ref(&v) {
+                // Loop-local imports must not leave a name-based registration behind.
+                if let Some(r) = state.macro_ref(&v).filter(|_| stack.loop_stack.is_empty()) {
                     let mut scope = HashMap::new();
                     scope.insert(local.clone(), r.def);
                     state.push_macros(std::sync::Arc::new(scope));
@@ -394,6 +395,7 @@ async fn render_node_into_inner(
                 crate::renderer::MacroRef {
                     def: resolve_macro_target(state, macro_target)?,
                     module: None,
+                    scope_depth: state.caller_saved.len(),
                 }
             };
             let mdef = std::sync::Arc::clone(&mref.def);
@@ -437,6 +439,21 @@ async fn render_node_into_inner(
                 )
                 .await;
                 crate::renderer::leave_module_scope(state);
+                res
+            } else if let Some(defining) = crate::renderer::local_macro_defining_scope(state, &mref) {
+                let previous = crate::renderer::enter_defining_scope(state, &defining);
+                let mut body_stack = defining.stack.clone();
+                let res = render_macro_body_async(
+                    env,
+                    state,
+                    mdef.as_ref(),
+                    &arg_vals,
+                    &kw_vals,
+                    &mut body_stack,
+                    None,
+                )
+                .await;
+                crate::renderer::leave_defining_scope(state, previous);
                 res
             } else {
                 render_macro_body_async(

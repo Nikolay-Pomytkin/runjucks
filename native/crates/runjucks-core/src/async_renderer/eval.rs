@@ -1373,7 +1373,8 @@ async fn eval_to_value_inner(
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
                 let callee_val = eval_to_value_async(env, state, callee, stack).await?;
                 if let Some(mref) = state.macro_ref(&callee_val) {
-                    let s = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
+                    // Arguments were already evaluated above; do not evaluate them again.
+                    let s = call_macro_ref_values_async(env, state, mref, &arg_vals, &kw_vals, stack).await?;
                     return Ok(mark_safe(s));
                 }
             }
@@ -2098,6 +2099,22 @@ pub(super) async fn call_macro_ref_async(
         .await;
         crate::renderer::leave_module_scope(state);
         res
+    } else if let Some(defining) = crate::renderer::local_macro_defining_scope(state, &mref) {
+        // A local macro passed into an imported module runs in its defining scope.
+        let previous = crate::renderer::enter_defining_scope(state, &defining);
+        let mut body_stack = defining.stack.clone();
+        let res = super::macros::render_macro_body_bindings_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            &arg_vals,
+            &kw_vals,
+            &mut body_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_defining_scope(state, previous);
+        res
     } else {
         super::macros::render_macro_body_bindings_async(
             env,
@@ -2105,6 +2122,59 @@ pub(super) async fn call_macro_ref_async(
             mref.def.as_ref(),
             &arg_vals,
             &kw_vals,
+            stack,
+            None,
+        )
+        .await
+    }
+}
+
+/// Calls a macro reference value (async) with arguments already evaluated in the caller's scope.
+pub(super) async fn call_macro_ref_values_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    if let Some(module) = mref.module.clone() {
+        let mut module_stack = crate::renderer::enter_module_scope(state, stack, &module);
+        let res = super::macros::render_macro_body_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            arg_vals,
+            kw_vals,
+            &mut module_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_module_scope(state);
+        res
+    } else if let Some(defining) = crate::renderer::local_macro_defining_scope(state, &mref) {
+        // A local macro passed into an imported module runs in its defining scope.
+        let previous = crate::renderer::enter_defining_scope(state, &defining);
+        let mut body_stack = defining.stack.clone();
+        let res = super::macros::render_macro_body_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            arg_vals,
+            kw_vals,
+            &mut body_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_defining_scope(state, previous);
+        res
+    } else {
+        super::macros::render_macro_body_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            arg_vals,
+            kw_vals,
             stack,
             None,
         )

@@ -107,6 +107,9 @@ pub struct CtxStack {
     stack_id: u64,
     /// Frame indices whose writes never propagate to outer frames or the root (`{% block %}` bodies).
     isolated_write_frames: Vec<usize>,
+    /// `true` when `frames[0]` is the implicit top-level frame created by a top-level `{% set %}`
+    /// (rather than a loop, macro, or block frame).
+    top_level_frame: bool,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
     revision: u64,
@@ -128,6 +131,7 @@ impl CtxStack {
             loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
             isolated_write_frames: Vec::new(),
+            top_level_frame: false,
             revision: 0,
         }
     }
@@ -143,6 +147,7 @@ impl CtxStack {
             loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
             isolated_write_frames: self.isolated_write_frames.clone(),
+            top_level_frame: self.top_level_frame,
             revision: self.revision,
         }
     }
@@ -191,6 +196,9 @@ impl CtxStack {
     }
 
     pub(crate) fn push_frame_with_capacity(&mut self, capacity: usize) {
+        if self.frames.is_empty() {
+            self.top_level_frame = false;
+        }
         self.frames
             .push(Arc::new(AHashMap::with_capacity(capacity)));
         self.bump_revision();
@@ -512,6 +520,7 @@ impl CtxStack {
             return;
         }
         if self.frames.is_empty() {
+            self.top_level_frame = true;
             self.frames.push(Arc::new(AHashMap::with_capacity(4)));
             Arc::make_mut(&mut self.frames[0]).insert(name.to_string(), binding);
             self.bump_revision();
@@ -688,6 +697,9 @@ pub(crate) struct MacroRef {
     pub def: Arc<MacroDef>,
     /// Module scope captured when the macro's template was imported, if any.
     pub module: Option<Arc<ModuleScope>>,
+    /// Number of module scopes entered when a module-less macro reference was created.
+    /// A local macro passed into an imported module runs in the scope where it was defined.
+    pub scope_depth: usize,
 }
 
 /// Runtime scope of an imported template (Nunjucks `getExported` context).
@@ -1674,7 +1686,8 @@ fn render_node_into(
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
                 };
                 bind_import_alias(state, stack, local, v.clone());
-                if let Some(r) = state.macro_ref(&v) {
+                // Loop-local imports must not leave a name-based registration behind.
+                if let Some(r) = state.macro_ref(&v).filter(|_| stack.loop_stack.is_empty()) {
                     let mut scope = MacroScopeMap::new();
                     scope.insert(local.clone(), r.def);
                     state.push_macros(Arc::new(scope));
@@ -1779,14 +1792,14 @@ fn render_node_into(
                             .lookup_macro(name)
                             .cloned()
                             .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?;
-                        MacroRef { def: mdef, module: None }
+                        MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len() }
                     } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
                         if let Expr::Variable(ns) = base.as_ref() {
                             let mdef = state
                                 .lookup_namespaced_macro(ns, attr)
                                 .cloned()
                                 .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?;
-                            MacroRef { def: mdef, module: None }
+                            MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len() }
                         } else {
                             return Err(RunjucksError::new(
                                 "`{% call %}` only supports simple macro or `namespace.macro()` calls",
@@ -1838,6 +1851,21 @@ fn render_node_into(
                             out,
                         );
                         leave_module_scope(state);
+                        res
+                    } else if let Some(defining) = local_macro_defining_scope(state, &mref) {
+                        let previous = enter_defining_scope(state, &defining);
+                        let mut body_stack = defining.stack.clone();
+                        let res = render_macro_body_shared_into(
+                            env,
+                            state,
+                            mdef.as_ref(),
+                            arg_vals,
+                            kw_vals,
+                            &mut body_stack,
+                            None,
+                            out,
+                        );
+                        leave_defining_scope(state, previous);
                         res
                     } else {
                         render_macro_body_shared_into(
@@ -4063,8 +4091,17 @@ fn eval_to_value(
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
                 let callee_val = eval_to_value(env, state, callee, stack)?;
                 if let Some(mref) = state.macro_ref(&callee_val) {
+                    // Arguments were already evaluated above; do not evaluate them again.
                     let mut rendered = String::new();
-                    call_macro_ref_into(env, state, mref, args, kwargs, stack, &mut rendered)?;
+                    call_macro_ref_values_into(
+                        env,
+                        state,
+                        mref,
+                        &arg_vals,
+                        &kw_vals,
+                        stack,
+                        &mut rendered,
+                    )?;
                     return Ok(mark_safe(rendered));
                 }
             }
@@ -4383,7 +4420,12 @@ impl<'a> RenderState<'a> {
         def: Arc<MacroDef>,
         module: Option<Arc<ModuleScope>>,
     ) -> Value {
-        self.macro_refs.push(MacroRef { def, module });
+        let scope_depth = self.caller_saved.len();
+        self.macro_refs.push(MacroRef {
+            def,
+            module,
+            scope_depth,
+        });
         crate::value::macro_ref_value(self.macro_refs.len() - 1)
     }
 
@@ -4408,10 +4450,15 @@ impl<'a> RenderState<'a> {
         if capture.include_depth > 0 {
             return false;
         }
+        let top_level_frames = stack.frames.is_empty()
+            || (stack.frames.len() == 1
+                && stack.top_level_frame
+                && stack.isolated_write_frames.is_empty()
+                && stack.loop_stack.is_empty());
         if for_set {
-            stack.frames.is_empty() && self.block_depth == 0
+            top_level_frames && self.block_depth == 0
         } else {
-            stack.frames.len() <= stack.isolated_frame_count()
+            top_level_frames || stack.frames.len() <= stack.isolated_frame_count()
         }
     }
 
@@ -4456,6 +4503,9 @@ pub(crate) fn bind_macro_definition(
     if in_block_only {
         // Block macros become context variables in Nunjucks (compile-time block frames have no parent).
         stack.set_root_binding(&def.name, value);
+    } else if !stack.loop_stack.is_empty() {
+        // Macros defined inside a loop are local to that loop iteration.
+        stack.set_local(&def.name, value);
     } else {
         stack.set(&def.name, value);
     }
@@ -4465,7 +4515,8 @@ pub(crate) fn bind_macro_definition(
         }
     }
     // Keep name-based lookup working for definitions that are not hoisted (inside `if`, blocks).
-    if state.lookup_macro(&def.name).is_none() {
+    // Loop-local macros are skipped: the registration would outlive the loop frame.
+    if state.lookup_macro(&def.name).is_none() && stack.loop_stack.is_empty() {
         let mut scope = MacroScopeMap::new();
         scope.insert(def.name.clone(), Arc::new(def.clone()));
         state.remember_macro_owners(&scope);
@@ -4480,6 +4531,8 @@ pub(crate) struct SavedModuleExec {
     namespace_values: HashMap<String, HashMap<String, Value>>,
     capture: Option<ModuleCapture>,
     block_depth: usize,
+    block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
+    block_chain_owners: Option<HashMap<String, Vec<String>>>,
 }
 
 pub(crate) fn begin_module_execution(
@@ -4493,6 +4546,10 @@ pub(crate) fn begin_module_execution(
         namespace_values: std::mem::take(&mut state.macro_namespace_values),
         capture: state.module_capture.replace(ModuleCapture::default()),
         block_depth: std::mem::replace(&mut state.block_depth, 0),
+        // An imported module is its own template: it does not inherit the importer's block
+        // overrides, even when the import runs inside an inherited block.
+        block_chains: state.block_chains.take(),
+        block_chain_owners: state.block_chain_owners.take(),
     };
     let root = if matches!(with_context, Some(true)) {
         context_snapshot_for_import(stack)
@@ -4508,7 +4565,8 @@ pub(crate) fn finish_module_execution(
     saved: SavedModuleExec,
     module_stack: &CtxStack,
 ) -> (Arc<ModuleScope>, Map<String, Value>) {
-    let values = module_stack.root_bindings();
+    // Top-level assignments may live in the first frame, so snapshot every visible binding.
+    let values = module_stack.flatten();
     let exports_set = state
         .module_capture
         .take()
@@ -4519,6 +4577,8 @@ pub(crate) fn finish_module_execution(
     state.macro_namespaces = saved.namespaces;
     state.macro_namespace_values = saved.namespace_values;
     state.block_depth = saved.block_depth;
+    state.block_chains = saved.block_chains;
+    state.block_chain_owners = saved.block_chain_owners;
     let mut exports = Map::new();
     for name in exports_set {
         if let Some(v) = values.get(&name) {
@@ -4535,7 +4595,17 @@ pub(crate) fn finish_module_execution(
 
 /// Root-level snapshot used for `with context` imports (Nunjucks copies `context.getVariables()`).
 pub(crate) fn context_snapshot_for_import(stack: &CtxStack) -> Map<String, Value> {
-    stack.root_bindings()
+    // Top-level assignments may live in the implicit first frame; loop, macro, and block
+    // frames are not part of the context Nunjucks copies for `with context`.
+    let mut m = stack.root_bindings();
+    if stack.top_level_frame {
+        if let Some(frame) = stack.frames.first() {
+            for (k, v) in frame.as_ref() {
+                m.insert(k.clone(), v.as_value().clone());
+            }
+        }
+    }
+    m
 }
 
 /// Executes an imported template as a module (sync).
@@ -4596,7 +4666,9 @@ pub(crate) fn bind_import_alias(
     alias: &str,
     value: Value,
 ) {
-    stack.set(alias, value);
+    // Imports declare the alias in the current frame (like Nunjucks `scope.setVariable`),
+    // so an import inside a loop does not overwrite an outer variable of the same name.
+    stack.set_local(alias, value);
 }
 
 /// Enters an imported macro's module scope.
@@ -4619,6 +4691,108 @@ pub(crate) fn leave_module_scope(state: &mut RenderState<'_>) {
         state.macro_scopes = saved.macro_scopes;
         state.macro_namespaces = saved.macro_namespaces;
         state.macro_namespace_values = saved.macro_namespace_values;
+    }
+}
+
+/// Saved scope a module-less macro reference should run in, when it is invoked from inside
+/// an imported module that it was not defined in.
+pub(crate) fn local_macro_defining_scope(
+    state: &RenderState<'_>,
+    mref: &MacroRef,
+) -> Option<SavedCallerScope> {
+    if mref.module.is_some() || mref.scope_depth >= state.caller_saved.len() {
+        return None;
+    }
+    state.caller_saved.get(mref.scope_depth).cloned()
+}
+
+/// Installs a saved defining scope, returning the module state to restore afterwards.
+pub(crate) fn enter_defining_scope(
+    state: &mut RenderState<'_>,
+    saved: &SavedCallerScope,
+) -> SavedCallerScope {
+    SavedCallerScope {
+        stack: saved.stack.clone(),
+        macro_scopes: std::mem::replace(&mut state.macro_scopes, saved.macro_scopes.clone()),
+        macro_namespaces: std::mem::replace(
+            &mut state.macro_namespaces,
+            saved.macro_namespaces.clone(),
+        ),
+        macro_namespace_values: std::mem::replace(
+            &mut state.macro_namespace_values,
+            saved.macro_namespace_values.clone(),
+        ),
+    }
+}
+
+/// Restores the module state saved by [`enter_defining_scope`].
+pub(crate) fn leave_defining_scope(state: &mut RenderState<'_>, previous: SavedCallerScope) {
+    state.macro_scopes = previous.macro_scopes;
+    state.macro_namespaces = previous.macro_namespaces;
+    state.macro_namespace_values = previous.macro_namespace_values;
+}
+
+/// Calls a macro reference value with arguments that have already been evaluated in the
+/// caller's scope.
+fn call_macro_ref_values_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let positional: Vec<Binding> = arg_vals
+        .iter()
+        .cloned()
+        .map(|v| Binding::Owned(Arc::new(v)))
+        .collect();
+    let kw_owned: Vec<(&str, Binding)> = kw_vals
+        .iter()
+        .map(|(k, v)| (k.as_str(), Binding::Owned(Arc::new(v.clone()))))
+        .collect();
+    if let Some(module) = mref.module.clone() {
+        let mut module_stack = enter_module_scope(state, stack, &module);
+        let res = render_macro_body_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            &positional,
+            &kw_owned,
+            &mut module_stack,
+            None,
+            out,
+        );
+        leave_module_scope(state);
+        res
+    } else if let Some(defining) = local_macro_defining_scope(state, &mref) {
+        // A local macro passed into an imported module runs in its defining scope.
+        let previous = enter_defining_scope(state, &defining);
+        let mut body_stack = defining.stack.clone();
+        let res = render_macro_body_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            &positional,
+            &kw_owned,
+            &mut body_stack,
+            None,
+            out,
+        );
+        leave_defining_scope(state, previous);
+        res
+    } else {
+        render_macro_body_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            &positional,
+            &kw_owned,
+            stack,
+            None,
+            out,
+        )
     }
 }
 
@@ -4653,6 +4827,31 @@ fn call_macro_ref_into(
                     out,
                 );
                 leave_module_scope(state);
+                res
+            },
+        )
+    } else if let Some(defining) = local_macro_defining_scope(state, &mref) {
+        // Arguments are evaluated where the call happens; the body runs in the defining scope.
+        with_evaluated_macro_args(
+            env,
+            state,
+            args,
+            kwargs,
+            stack,
+            |state, _stack, arg_vals, kw_vals| {
+                let previous = enter_defining_scope(state, &defining);
+                let mut body_stack = defining.stack.clone();
+                let res = render_macro_body_shared_into(
+                    env,
+                    state,
+                    mref.def.as_ref(),
+                    arg_vals,
+                    kw_vals,
+                    &mut body_stack,
+                    None,
+                    out,
+                );
+                leave_defining_scope(state, previous);
                 res
             },
         )

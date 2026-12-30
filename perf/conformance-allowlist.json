@@ -345,6 +345,13 @@
     "scope_import_namespace_subscript",
     "scope_block_loop_set_does_not_leak",
     "scope_block_loop_set_updates_outer",
-    "scope_nested_imported_call_caller"
+    "scope_nested_imported_call_caller",
+    "scope_imported_namespace_macro_args_once",
+    "scope_import_inside_inherited_block",
+    "scope_from_import_inside_inherited_block",
+    "scope_import_alias_in_loop_is_local",
+    "scope_local_macro_callback_defining_scope",
+    "scope_loop_local_macro_does_not_leak",
+    "scope_module_exports_after_macro_definition"
   ]
 }

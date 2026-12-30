@@ -675,3 +675,249 @@ mod async_codex_regressions {
         );
     }
 }
+
+
+#[test]
+fn imported_namespace_macro_arguments_evaluate_once_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[("lib.njk", "{% macro echo(v) %}{{ v }}{% endmacro %}{% macro add(a, b=10) %}{{ a }}+{{ b }}{% endmacro %}")],
+            "{% import 'lib.njk' as lib %}{% set c = cycler('a','b','c') %}{{ lib.echo(c.next()) }}|{{ c.next() }}|{% set d = cycler('a','b','c') %}{{ lib.add(d.next(), b=d.next()) }}|{{ d.next() }}|{% set e = cycler('a','b','c') %}{% set r = lib.echo(e.next()) %}{{ r }}|{{ e.next() }}",
+            json!({}),
+        ),
+        "a|b|a+b|c|a|b"
+    );
+}
+
+fn render_named(templates: &[(&str, &str)], name: &str) -> String {
+    let mut m = HashMap::new();
+    for (k, v) in templates {
+        m.insert((*k).to_string(), (*v).to_string());
+    }
+    env_with_map(m).render_template(name, json!({})).unwrap()
+}
+
+const INHERITED_IMPORT_TEMPLATES: &[(&str, &str)] = &[
+    ("lib2.njk", "{% block b %}LIB{% endblock %}{% macro m() %}M{% endmacro %}"),
+    ("base.njk", "[{% block b %}BASE{% endblock %}]"),
+    ("child.njk", "{% extends 'base.njk' %}{% block b %}{% import 'lib2.njk' as lib %}{{ lib.m() }}{% endblock %}"),
+    ("childfrom.njk", "{% extends 'base.njk' %}{% block b %}{% from 'lib2.njk' import m %}{{ m() }}{% endblock %}"),
+    ("childtop.njk", "{% extends 'base.njk' %}{% import 'lib2.njk' as lib %}{% block b %}{{ lib.m() }}|{{ super() }}{% endblock %}"),
+];
+
+#[test]
+fn import_inside_inherited_block_isolates_module_blocks_sync() {
+    assert_eq!(render_named(INHERITED_IMPORT_TEMPLATES, "child.njk"), "[M]");
+    assert_eq!(render_named(INHERITED_IMPORT_TEMPLATES, "childfrom.njk"), "[M]");
+    assert_eq!(render_named(INHERITED_IMPORT_TEMPLATES, "childtop.njk"), "[M|BASE]");
+    // The importer's own inheritance still works after the module finishes.
+    assert_eq!(render_named(INHERITED_IMPORT_TEMPLATES, "base.njk"), "[BASE]");
+}
+
+#[cfg(feature = "async")]
+mod async_codex_followups {
+    use super::*;
+
+    async fn render_with_templates_async(
+        templates: &[(&str, &str)],
+        src: &str,
+    ) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_string_async(src.to_string(), json!({}))
+            .await
+            .unwrap()
+    }
+
+    async fn render_named_async(templates: &[(&str, &str)], name: &str) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_template_async(name, json!({}))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn imported_namespace_macro_arguments_evaluate_once_async() {
+        assert_eq!(
+            render_with_templates_async(
+                &[("lib.njk", "{% macro echo(v) %}{{ v }}{% endmacro %}{% macro add(a, b=10) %}{{ a }}+{{ b }}{% endmacro %}")],
+                "{% import 'lib.njk' as lib %}{% set c = cycler('a','b','c') %}{{ lib.echo(c.next()) }}|{{ c.next() }}|{% set d = cycler('a','b','c') %}{{ lib.add(d.next(), b=d.next()) }}|{{ d.next() }}|{% set e = cycler('a','b','c') %}{% set r = lib.echo(e.next()) %}{{ r }}|{{ e.next() }}",
+            )
+            .await,
+            "a|b|a+b|c|a|b"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_inside_inherited_block_isolates_module_blocks_async() {
+        assert_eq!(render_named_async(INHERITED_IMPORT_TEMPLATES, "child.njk").await, "[M]");
+        assert_eq!(render_named_async(INHERITED_IMPORT_TEMPLATES, "childfrom.njk").await, "[M]");
+        assert_eq!(render_named_async(INHERITED_IMPORT_TEMPLATES, "childtop.njk").await, "[M|BASE]");
+    }
+}
+
+#[test]
+fn import_alias_in_loop_is_frame_local_sync() {
+    let lib = ("lib.njk", "{% macro m() %}M{% endmacro %}");
+    assert_eq!(
+        render_with_templates(
+            &[lib],
+            "{% set lib = 'OUT' %}{% for i in [1] %}{% import 'lib.njk' as lib %}{{ lib.m() }}{% endfor %}|{{ lib }}",
+            json!({}),
+        ),
+        "M|OUT"
+    );
+    assert_eq!(
+        render_with_templates(
+            &[lib],
+            "{% set m = 'OUT' %}{% for i in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m }}",
+            json!({}),
+        ),
+        "M|OUT"
+    );
+    assert_eq!(
+        render_with_templates(
+            &[lib],
+            "{% for i in [1] %}{% from 'lib.njk' import m %}{% endfor %}{{ m is defined }}",
+            json!({}),
+        ),
+        "false"
+    );
+}
+
+#[test]
+fn local_macro_callback_keeps_defining_scope_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[
+                ("lib.njk", "{% set title = 'LIB' %}{% macro apply(cb) %}{{ cb() }}{% endmacro %}{% import 'lib2.njk' as l2 %}{% macro fwd(cb) %}{{ l2.apply(cb) }}{% endmacro %}"),
+                ("lib2.njk", "{% set title = 'L2' %}{% macro apply(cb) %}{{ cb() }}{% endmacro %}"),
+            ],
+            "{% set title = 'MAIN' %}{% macro callback() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib %}{{ lib.apply(callback) }}|{{ lib.fwd(callback) }}|{% set cb = callback %}{{ lib.apply(cb) }}",
+            json!({}),
+        ),
+        "MAIN|MAIN|MAIN"
+    );
+}
+
+#[test]
+fn loop_local_macro_does_not_leak_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% for i in [1] %}{% macro m() %}M{% endmacro %}{{ m() }}{% endfor %}|{{ m is defined }}",
+            json!({}),
+        ),
+        "M|false"
+    );
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% macro m() %}T{% endmacro %}{% for i in [1] %}{% macro m() %}M{% endmacro %}{{ m() }}{% endfor %}{{ m() }}",
+            json!({}),
+        ),
+        "MT"
+    );
+}
+
+#[test]
+fn module_exports_survive_implicit_top_level_frame_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[("lib.njk", "{% macro m() %}M{% endmacro %}{% set x = 'X' %}{% set y = 'Y' %}")],
+            "{% import 'lib.njk' as lib %}{{ lib.x }}|{{ lib.y }}|{{ lib.m() }}",
+            json!({}),
+        ),
+        "X|Y|M"
+    );
+}
+#[cfg(feature = "async")]
+mod async_codex_scope_followups {
+    use super::*;
+
+    async fn render_async(templates: &[(&str, &str)], src: &str) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_string_async(src.to_string(), json!({}))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn import_alias_in_loop_is_frame_local_async() {
+        let lib = ("lib.njk", "{% macro m() %}M{% endmacro %}");
+        assert_eq!(
+            render_async(
+                &[lib],
+                "{% set lib = 'OUT' %}{% for i in [1] %}{% import 'lib.njk' as lib %}{{ lib.m() }}{% endfor %}|{{ lib }}",
+            )
+            .await,
+            "M|OUT"
+        );
+        assert_eq!(
+            render_async(
+                &[lib],
+                "{% set m = 'OUT' %}{% for i in [1] %}{% from 'lib.njk' import m %}{{ m() }}{% endfor %}|{{ m }}",
+            )
+            .await,
+            "M|OUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_macro_callback_keeps_defining_scope_async() {
+        assert_eq!(
+            render_async(
+                &[
+                    ("lib.njk", "{% set title = 'LIB' %}{% macro apply(cb) %}{{ cb() }}{% endmacro %}{% import 'lib2.njk' as l2 %}{% macro fwd(cb) %}{{ l2.apply(cb) }}{% endmacro %}"),
+                    ("lib2.njk", "{% set title = 'L2' %}{% macro apply(cb) %}{{ cb() }}{% endmacro %}"),
+                ],
+                "{% set title = 'MAIN' %}{% macro callback() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib %}{{ lib.apply(callback) }}|{{ lib.fwd(callback) }}|{% set cb = callback %}{{ lib.apply(cb) }}",
+            )
+            .await,
+            "MAIN|MAIN|MAIN"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_local_macro_does_not_leak_async() {
+        assert_eq!(
+            render_async(
+                &[],
+                "{% for i in [1] %}{% macro m() %}M{% endmacro %}{{ m() }}{% endfor %}|{{ m is defined }}",
+            )
+            .await,
+            "M|false"
+        );
+        assert_eq!(
+            render_async(
+                &[],
+                "{% macro m() %}T{% endmacro %}{% for i in [1] %}{% macro m() %}M{% endmacro %}{{ m() }}{% endfor %}{{ m() }}",
+            )
+            .await,
+            "MT"
+        );
+    }
+
+    #[tokio::test]
+    async fn module_exports_survive_implicit_top_level_frame_async() {
+        assert_eq!(
+            render_async(
+                &[("lib.njk", "{% macro m() %}M{% endmacro %}{% set x = 'X' %}{% set y = 'Y' %}")],
+                "{% import 'lib.njk' as lib %}{{ lib.x }}|{{ lib.y }}|{{ lib.m() }}",
+            )
+            .await,
+            "X|Y|M"
+        );
+    }
+}
