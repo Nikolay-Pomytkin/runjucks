@@ -45,6 +45,7 @@
   ],
   "files": [
     "api.js",
+    "template-compat.js",
     "api.d.ts",
     "index.js",
     "index.d.ts",
@@ -80,9 +81,9 @@
     "node": ">= 18"
   },
   "scripts": {
-    "build": "napi build --platform --release --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir .",
+    "build": "napi build --platform --release --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir . && node scripts/sync-template-api.mjs",
     "build:binding": "napi build --platform --release --no-js --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir .",
-    "build:debug": "napi build --platform --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir .",
+    "build:debug": "napi build --platform --manifest-path native/crates/runjucks-napi/Cargo.toml --output-dir . && node scripts/sync-template-api.mjs",
     "napi:artifacts": "napi artifacts --output-dir artifacts --npm-dir npm",
     "napi:prepublish": "napi pre-publish -p npm --tag-style npm --no-gh-release",
     "test": "node --test __test__/*.test.mjs __test__/conformance/run.mjs",

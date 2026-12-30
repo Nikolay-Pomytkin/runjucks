@@ -19,20 +19,22 @@ use std::pin::Pin;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod env_mutex;
+
 thread_local! {
     static RENDER_NAPI_ENV: Cell<Option<sys::napi_env>> = const { Cell::new(None) };
 }
 
-struct RenderEnvGuard;
+struct RenderEnvGuard(Option<sys::napi_env>);
 impl Drop for RenderEnvGuard {
     fn drop(&mut self) {
-        RENDER_NAPI_ENV.with(|c| c.set(None));
+        RENDER_NAPI_ENV.with(|c| c.set(self.0));
     }
 }
 
 fn with_render_napi_env<T>(napi_env: sys::napi_env, f: impl FnOnce() -> T) -> T {
-    RENDER_NAPI_ENV.with(|c| c.set(Some(napi_env)));
-    let _g = RenderEnvGuard;
+    let previous = RENDER_NAPI_ENV.with(|c| c.replace(Some(napi_env)));
+    let _g = RenderEnvGuard(previous);
     f()
 }
 
@@ -577,6 +579,31 @@ thread_local! {
 fn block_on_render<F: std::future::Future<Output = runjucks_core::errors::Result<String>>>(
     fut: F,
 ) -> runjucks_core::errors::Result<String> {
+    // Tokio cannot start a nested runtime on the same thread. The rendering core
+    // does not depend on Tokio, so drive nested renders with a small executor.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
     let cached = RENDER_RUNTIME.with(|slot| slot.try_borrow_mut().ok().map(|mut g| g.take()));
     match cached {
         Some(Some(rt)) => {
@@ -775,25 +802,51 @@ fn validate_context_for_static_fast_path(
 }
 
 #[napi(ts_args_type = "template: string, context?: any")]
-pub fn render_string(
-    env: Env,
-    template: Unknown,
-    context: Unknown,
-) -> napi::Result<String> {
-    let default_env = Environment::default();
+pub fn render_string(env: Env, template: Unknown, context: Unknown) -> napi::Result<String> {
+    let default_env = global_env();
     with_js_str(env.raw(), template.raw(), |tpl| {
-        let ast = default_env
-            .parse_or_cached_inline(tpl)
-            .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
+        let ast = {
+            let inner = default_env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            inner
+                .parse_or_cached_inline(tpl)
+                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+        };
         if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
             validate_context_for_static_fast_path(env.raw(), context.raw())?;
             return Ok(static_text.to_owned());
         }
         let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
-        default_env
-            .render_parsed(ast.as_ref(), ctx)
-            .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+        let inner = default_env
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        with_render_napi_env(env.raw(), || {
+            inner
+                .render_parsed(ast.as_ref(), ctx)
+                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+        })
     })
+}
+
+/// Internal accessor used by the public JavaScript compatibility layer.
+#[napi(js_name = "__defaultEnvironment")]
+pub fn default_environment() -> JsEnvironment {
+    JsEnvironment {
+        inner: global_env(),
+    }
+}
+
+fn render_with_default_env(
+    env: &Env,
+    template: String,
+    context: serde_json::Value,
+) -> napi::Result<String> {
+    let default_env = global_env();
+    let inner = default_env
+        .lock()
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    with_render_napi_env(env.raw(), || render_with_env(&inner, template, context))
 }
 
 fn render_with_env(
@@ -831,9 +884,13 @@ fn parse_json_context_string(ctx: String) -> napi::Result<serde_json::Value> {
 /// `serde_json::Value` before render (**`simd-json`** by default; use `--no-default-features` for
 /// `serde_json`-only parse).
 #[napi(js_name = "renderStringFromJson")]
-pub fn render_string_from_json(template: String, context_json: String) -> napi::Result<String> {
+pub fn render_string_from_json(
+    template: String,
+    context_json: String,
+    env: Env,
+) -> napi::Result<String> {
     let ctx = parse_json_context_string(context_json)?;
-    render_with_env(&Environment::default(), template, ctx)
+    render_with_default_env(&env, template, ctx)
 }
 
 /// Same as [`render_string_from_json`], but context is **UTF-8 JSON bytes** (e.g. `Buffer` /
@@ -843,9 +900,10 @@ pub fn render_string_from_json(template: String, context_json: String) -> napi::
 pub fn render_string_from_json_buffer(
     template: String,
     context_json: Uint8Array,
+    env: Env,
 ) -> napi::Result<String> {
     let ctx = parse_json_context_bytes(context_json.as_ref().to_vec())?;
-    render_with_env(&Environment::default(), template, ctx)
+    render_with_default_env(&env, template, ctx)
 }
 
 #[derive(Debug, Clone)]
@@ -906,10 +964,6 @@ fn extension_autoescape_option(options: Option<Unknown>) -> Result<bool> {
     }
 }
 
-fn validate_parse(env: &Environment, src: &str) -> std::result::Result<(), RunjucksError> {
-    env.validate_lex_parse(src)
-}
-
 /// Match Nunjucks `suppressValue` / JS truthiness for `opts.autoescape`: `false`, `0`, `""`, `null`, `undefined` → off; other truthy values (including non-empty strings like `"html"`) → on.
 fn coerce_autoescape_value(u: &Unknown) -> Result<bool> {
     match u.get_type()? {
@@ -958,39 +1012,92 @@ fn apply_configure_opts(env: &mut Environment, opts: &ConfigureOptions) -> Resul
 }
 
 /// Module-level default environment for Nunjucks-style [`configure`] / [`render`].
-static GLOBAL_ENV: OnceLock<Mutex<Option<Arc<Mutex<Environment>>>>> = OnceLock::new();
+static GLOBAL_ENV: OnceLock<Mutex<Option<Arc<env_mutex::EnvMutex>>>> = OnceLock::new();
 
-fn global_env_mutex() -> &'static Mutex<Option<Arc<Mutex<Environment>>>> {
+fn global_env_mutex() -> &'static Mutex<Option<Arc<env_mutex::EnvMutex>>> {
     GLOBAL_ENV.get_or_init(|| Mutex::new(None))
 }
 
-fn global_env() -> Arc<Mutex<Environment>> {
+fn global_env() -> Arc<env_mutex::EnvMutex> {
     let mut g = global_env_mutex().lock().unwrap();
     if g.is_none() {
-        *g = Some(Arc::new(Mutex::new(Environment::default())));
+        *g = Some(Arc::new(env_mutex::EnvMutex::new(Environment::default())));
     }
     g.as_ref().unwrap().clone()
 }
 
-fn set_global_env(env: Arc<Mutex<Environment>>) {
+fn set_global_env(env: Arc<env_mutex::EnvMutex>) {
     *global_env_mutex().lock().unwrap() = Some(env);
 }
 
 /// Nunjucks-compatible compiled template: inline source or a named template from the environment loader.
 #[napi(js_name = "Template")]
 pub struct JsTemplate {
-    env: Arc<Mutex<Environment>>,
+    env: Arc<env_mutex::EnvMutex>,
     src: Option<String>,
     name: Option<String>,
     path: Option<String>,
-    /// Parsed AST for inline `compile()` templates; filled on first render or by eager compile.
+    /// Parsed AST for inline compile() templates; filled on first render or by eager compile.
     cached_ast: Mutex<Option<Arc<Node>>>,
+}
+
+fn template_error(path: Option<&str>, err: RunjucksError) -> Error {
+    let msg = err.raw_message();
+    let err = match path {
+        Some(path)
+            if !path.is_empty()
+                && err.template_name().is_none()
+                && !msg.contains(path)
+                && !msg.starts_with('(') =>
+        {
+            err.with_template_name(path)
+        }
+        _ => err,
+    };
+    Error::from_reason(err.to_string())
+}
+
+impl JsTemplate {
+    /// Returns the AST to render. Inline templates retain their own parsed tree.
+    fn template_ast(&self) -> Result<Arc<Node>> {
+        if let Some(src) = &self.src {
+            let mut g = self
+                .cached_ast
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            if let Some(ref a) = *g {
+                return Ok(Arc::clone(a));
+            }
+            let inner = self
+                .env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            let a = inner
+                .parse_or_cached_inline(src)
+                .map_err(|e| template_error(self.path.as_deref(), e))?;
+            *g = Some(Arc::clone(&a));
+            Ok(a)
+        } else if let Some(name) = &self.name {
+            let inner = self
+                .env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            inner
+                .load_named_ast(name)
+                .map_err(|e| Error::from_reason(e.to_string()))
+        } else {
+            Err(Error::from_reason("invalid Template (no source or name)"))
+        }
+    }
 }
 
 #[napi]
 impl JsTemplate {
     /// `new Template(src, env?, path?, eagerCompile?)` — mirror [`compile`].
-    #[napi(constructor)]
+    #[napi(
+        constructor,
+        ts_args_type = "src: string | TemplateSource, env?: Environment | undefined | null, path?: string | undefined | null, eagerCompile?: boolean | undefined | null"
+    )]
     pub fn new(
         src: String,
         env: Option<&JsEnvironment>,
@@ -1001,7 +1108,10 @@ impl JsTemplate {
         let env_arc = if let Some(e) = env {
             e.inner.clone()
         } else {
-            Arc::new(Mutex::new(Environment::default()))
+            let mut fallback = Environment::default();
+            fallback.loader =
+                runjucks_core::loader::deferred_file_system_loader(Path::new("views"));
+            Arc::new(env_mutex::EnvMutex::new(fallback))
         };
         let cached_ast = Mutex::new(if eager_compile.unwrap_or(false) {
             let lock = env_arc
@@ -1009,7 +1119,7 @@ impl JsTemplate {
                 .map_err(|e| Error::from_reason(e.to_string()))?;
             Some(
                 lock.parse_or_cached_inline(&src)
-                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?,
+                    .map_err(|e| template_error(path.as_deref(), e))?,
             )
         } else {
             None
@@ -1024,74 +1134,87 @@ impl JsTemplate {
     }
 
     #[napi(ts_args_type = "context?: any")]
-    pub fn render(
-        &self,
-        env: Env,
-        context: Unknown,
-    ) -> Result<String> {
-        if let Some(src) = &self.src {
-            let ast = {
-                let mut g = self
-                    .cached_ast
-                    .lock()
-                    .map_err(|e| Error::from_reason(e.to_string()))?;
-                if let Some(ref a) = *g {
-                    Arc::clone(a)
+    pub fn render(&self, env: Env, context: Unknown) -> Result<String> {
+        let ast = self.template_ast()?;
+        if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+            validate_context_for_static_fast_path(env.raw(), context.raw())?;
+            return Ok(static_text.to_owned());
+        }
+        // Convert JS context before locking self.env so getters calling back into this
+        // Environment cannot deadlock on the mutex.
+        let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+        let inner = self
+            .env
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        with_render_napi_env(env.raw(), || {
+            if self.src.is_some() {
+                inner.render_parsed_with_path(ast.as_ref(), ctx, self.path.as_deref())
+            } else if let Some(name) = &self.name {
+                inner.render_loaded_template(name, ast.as_ref(), ctx)
+            } else {
+                Err(RunjucksError::new("invalid Template (no source or name)"))
+            }
+            .map_err(|e| {
+                if self.src.is_some() {
+                    template_error(self.path.as_deref(), e)
                 } else {
-                    let inner = self
-                        .env
-                        .lock()
-                        .map_err(|e| Error::from_reason(e.to_string()))?;
-                    let a = inner
-                        .parse_or_cached_inline(src)
-                        .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
-                    *g = Some(Arc::clone(&a));
-                    a
+                    Error::from_reason(e.to_string())
                 }
-            };
-            if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
-                validate_context_for_static_fast_path(env.raw(), context.raw())?;
-                return Ok(static_text.to_owned());
-            }
-            // Convert JS context before locking `self.env` so getters calling back into this
-            // Environment cannot deadlock on the mutex.
+            })
+        })
+    }
+
+    /// Renders this template with the asynchronous renderer.
+    #[napi(
+        js_name = "renderAsync",
+        ts_args_type = "context?: any",
+        ts_return_type = "Promise<string>"
+    )]
+    pub fn render_async(&self, env: Env, context: Unknown) -> Result<Unknown<'static>> {
+        let result = (|| {
+            let ast = self.template_ast()?;
             let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
             let inner = self
                 .env
                 .lock()
                 .map_err(|e| Error::from_reason(e.to_string()))?;
-            return with_render_napi_env(env.raw(), || {
-                inner
-                    .render_parsed(ast.as_ref(), ctx)
-                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
-            });
+            with_render_napi_env(env.raw(), || {
+                let result = if self.src.is_some() {
+                    block_on_render(inner.render_parsed_async(
+                        ast.as_ref(),
+                        ctx,
+                        self.path.as_deref(),
+                    ))
+                } else if let Some(name) = &self.name {
+                    block_on_render(inner.render_loaded_template_async(name, ast.as_ref(), ctx))
+                } else {
+                    Err(RunjucksError::new("invalid Template (no source or name)"))
+                };
+                result.map_err(|e| {
+                    if self.src.is_some() {
+                        template_error(self.path.as_deref(), e)
+                    } else {
+                        Error::from_reason(e.to_string())
+                    }
+                })
+            })
+        })();
+        wrap_result_as_promise(env.raw(), result)
+    }
+
+    /// Parses and validates this template without rendering it.
+    #[napi]
+    pub fn compile(&self) -> Result<()> {
+        self.template_ast().map(|_| ())
+    }
+
+    /// The environment associated with this template.
+    #[napi(getter, js_name = "env")]
+    pub fn get_env(&self) -> JsEnvironment {
+        JsEnvironment {
+            inner: self.env.clone(),
         }
-        if let Some(name) = &self.name {
-            let ast = {
-                let inner = self
-                    .env
-                    .lock()
-                    .map_err(|e| Error::from_reason(e.to_string()))?;
-                inner
-                    .load_named_ast(name)
-                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
-            };
-            if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
-                validate_context_for_static_fast_path(env.raw(), context.raw())?;
-                return Ok(static_text.to_owned());
-            }
-            let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
-            let inner = self
-                .env
-                .lock()
-                .map_err(|e| Error::from_reason(e.to_string()))?;
-            return with_render_napi_env(env.raw(), || {
-                inner
-                    .render_loaded_template(name, ast.as_ref(), ctx)
-                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
-            });
-        }
-        Err(Error::from_reason("invalid Template (no source or name)"))
     }
 
     /// Optional path for this template (Nunjucks uses it for errors; inline [`compile`] / `new Template` only).
@@ -1103,7 +1226,7 @@ impl JsTemplate {
 
 #[napi(js_name = "Environment")]
 pub struct JsEnvironment {
-    inner: Arc<Mutex<Environment>>,
+    inner: Arc<env_mutex::EnvMutex>,
 }
 
 #[napi]
@@ -1112,7 +1235,7 @@ impl JsEnvironment {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Environment::default())),
+            inner: Arc::new(env_mutex::EnvMutex::new(Environment::default())),
         }
     }
 
@@ -1188,7 +1311,7 @@ impl JsEnvironment {
     pub fn set_autoescape(&self, enabled: bool) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.autoescape = enabled;
         Ok(())
@@ -1198,7 +1321,7 @@ impl JsEnvironment {
     pub fn set_dev(&self, enabled: bool) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.dev = enabled;
         Ok(())
@@ -1209,7 +1332,7 @@ impl JsEnvironment {
     pub fn set_random_seed(&self, seed: Option<u32>) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.random_seed = seed.map(u64::from);
         Ok(())
@@ -1221,7 +1344,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_filter(name, napi_custom_filter(js));
         Ok(())
@@ -1233,7 +1356,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_test(name, napi_custom_test(js));
         Ok(())
@@ -1268,7 +1391,7 @@ impl JsEnvironment {
         }
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner
             .register_extension_with_autoescape(
@@ -1312,7 +1435,7 @@ impl JsEnvironment {
     pub fn remove_extension(&self, name: String) -> Result<bool> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(env.remove_extension(&name))
     }
@@ -1322,7 +1445,7 @@ impl JsEnvironment {
     pub fn add_global(&self, env: Env, name: String, value: Unknown) -> Result<()> {
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         if value.get_type()? == ValueType::Function {
             let js = Arc::new(JsFnRef::new(&env, &value)?);
@@ -1339,7 +1462,7 @@ impl JsEnvironment {
     pub fn configure(&self, opts: ConfigureOptions) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         apply_configure_opts(&mut env, &opts)?;
         Ok(())
@@ -1358,7 +1481,7 @@ impl JsEnvironment {
             });
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.loader = Some(loader);
         inner.clear_named_parse_cache();
@@ -1376,9 +1499,18 @@ impl JsEnvironment {
         Ok(())
     }
 
-    /// Loads a named template from this environment’s loader (same idea as Nunjucks `getTemplate`).
-    #[napi(js_name = "getTemplate")]
-    pub fn get_template(&self, name: String, eager_compile: Option<bool>) -> Result<JsTemplate> {
+    /// Loads a named template from this environment’s loader (same idea as Nunjucks getTemplate).
+    #[napi(
+        js_name = "getTemplate",
+        ts_args_type = "name: string | Template, eagerCompile?: boolean | undefined | null, parentName?: string | undefined | null, ignoreMissing?: boolean | undefined | null"
+    )]
+    pub fn get_template(
+        &self,
+        name: String,
+        eager_compile: Option<bool>,
+        parent_name: Option<String>,
+        ignore_missing: Option<bool>,
+    ) -> Result<JsTemplate> {
         let _ = global_env();
         let inner = self
             .inner
@@ -1389,18 +1521,42 @@ impl JsEnvironment {
                 "no template loader configured (use setTemplateMap, setLoaderRoot, or setLoaderCallback first)",
             )
         })?;
+        let name = match parent_name.as_deref() {
+            Some(parent)
+                if !parent.is_empty() && runjucks_core::loader::is_relative_template_ref(&name) =>
+            {
+                runjucks_core::loader::resolve_relative_template_name(parent, &name)
+            }
+            _ => name,
+        };
+        let src = match loader.load(&name) {
+            Ok(src) => src,
+            Err(e)
+                if ignore_missing.unwrap_or(false)
+                    && e.raw_message().starts_with("template not found: ") =>
+            {
+                return Ok(JsTemplate {
+                    env: self.inner.clone(),
+                    src: Some(String::new()),
+                    name: None,
+                    path: Some(String::new()),
+                    cached_ast: Mutex::new(None),
+                });
+            }
+            Err(e) => return Err(Error::from_reason(e.to_string())),
+        };
+        let path = loader.template_path(&name).filter(|p| !p.is_empty());
         if eager_compile.unwrap_or(false) {
-            let src = loader
-                .load(&name)
-                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
-            validate_parse(&inner, &src).map_err(|e| Error::from_reason(e.to_string()))?;
+            inner
+                .parse_or_cached_inline(&src)
+                .map_err(|e| template_error(Some(path.as_deref().unwrap_or(&name)), e))?;
         }
         drop(inner);
         Ok(JsTemplate {
             env: self.inner.clone(),
             src: None,
+            path: Some(path.unwrap_or_else(|| name.clone())),
             name: Some(name),
-            path: None,
             cached_ast: Mutex::new(None),
         })
     }
@@ -1410,7 +1566,7 @@ impl JsEnvironment {
     pub fn set_template_map(&self, map: HashMap<String, String>) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.loader = Some(map_loader(map));
         env.clear_named_parse_cache();
@@ -1425,7 +1581,7 @@ impl JsEnvironment {
             file_system_loader(Path::new(&path)).map_err(|e| Error::from_reason(e.to_string()))?;
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.loader = Some(loader);
         env.clear_named_parse_cache();
@@ -1476,7 +1632,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_async_filter(name, napi_async_custom_filter_from_sync(js));
         Ok(())
@@ -1488,7 +1644,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_async_global_callable(name, napi_async_custom_global_from_sync(js));
         Ok(())
@@ -1551,9 +1707,9 @@ impl JsEnvironment {
 /// Nunjucks-style module `configure(opts?)` — sets the default environment used by [`render`].
 #[napi(js_name = "configure")]
 pub fn configure_default(opts: Option<ConfigureOptions>) -> Result<JsEnvironment> {
-    let env = Arc::new(Mutex::new(Environment::default()));
+    let env = Arc::new(env_mutex::EnvMutex::new(Environment::default()));
     if let Some(o) = opts {
-        let mut inner = env.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut inner = env.lock_mut().map_err(|e| Error::from_reason(e.to_string()))?;
         apply_configure_opts(&mut inner, &o)?;
     }
     set_global_env(env.clone());
