@@ -1171,7 +1171,17 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     };
 
     let mut order: Vec<usize> = (0..arr.len()).collect();
+    let sort_map = active_filter_sort_map();
     order.sort_by(|&i, &j| {
+        if let Some(map) = sort_map.as_deref() {
+            if let (Value::String(x), Value::String(y)) = (keys[i], keys[j]) {
+                let ord = match (lowered.get(i), lowered.get(j)) {
+                    (Some(Some(lx)), Some(Some(ly))) => mapped_filter_cmp(map, lx, ly),
+                    _ => mapped_filter_cmp(map, x, y),
+                };
+                return if reversed { ord.reverse() } else { ord };
+            }
+        }
         let ord = match (lowered.get(i), lowered.get(j)) {
             (Some(Some(x)), Some(Some(y))) => {
                 // JS relational comparison of strings is by UTF-16 code units.
@@ -1189,8 +1199,61 @@ fn filter_sort(env: &Environment, input: &Value, args: &[Value]) -> Result<Value
     Ok(Value::Array(order.into_iter().map(|i| arr[i].clone()).collect()))
 }
 
+type FilterSortMap = std::collections::HashMap<char, u16>;
+
+thread_local! {
+    static FILTER_SORT_MAP: std::cell::RefCell<Option<std::rc::Rc<FilterSortMap>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct FilterSortGuard {
+    previous: Option<std::rc::Rc<FilterSortMap>>,
+}
+
+impl FilterSortGuard {
+    fn enter(map: std::rc::Rc<FilterSortMap>) -> Self {
+        let previous = FILTER_SORT_MAP.with(|m| m.replace(Some(map)));
+        Self { previous }
+    }
+}
+
+impl Drop for FilterSortGuard {
+    fn drop(&mut self) {
+        FILTER_SORT_MAP.with(|m| {
+            m.replace(self.previous.take());
+        });
+    }
+}
+
+fn active_filter_sort_map() -> Option<std::rc::Rc<FilterSortMap>> {
+    FILTER_SORT_MAP.with(|m| m.borrow().clone())
+}
+
+fn mapped_filter_cmp(map: &FilterSortMap, a: &str, b: &str) -> std::cmp::Ordering {
+    let units = |c: char| {
+        let mut buf = [0u16; 2];
+        let len;
+        if let Some(u) = map.get(&c) {
+            buf[0] = *u;
+            len = 1;
+        } else {
+            len = c.encode_utf16(&mut buf).len();
+        }
+        buf.into_iter().take(len)
+    };
+    a.chars().flat_map(units).collect::<Vec<_>>()
+        .cmp(&b.chars().flat_map(units).collect::<Vec<_>>())
+}
+
 fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Ordering {
     use crate::ast::CompareOp;
+    if let (Some(map), Value::String(x), Value::String(y)) = (active_filter_sort_map(), a, b) {
+        return if case_sensitive {
+            mapped_filter_cmp(&map, x, y)
+        } else {
+            mapped_filter_cmp(&map, &x.to_lowercase(), &y.to_lowercase())
+        };
+    }
     let (sa, sb);
     let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
         sa = Value::String(crate::value::js_to_string(a).to_lowercase());
@@ -1895,10 +1958,23 @@ pub fn apply_builtin(
         if name == "default" || name == "d" {
             return Ok(filter_default(input, args));
         }
-        let encoded_input = crate::utf16::encode_value(input);
-        let encoded_args: Vec<Value> = args.iter().map(crate::utf16::encode_value).collect();
-        let result = apply_builtin_inner(env, rng, name, &encoded_input, &encoded_args)?;
-        return Ok(crate::utf16::decode_value(result));
+        if name == "urlencode" && crate::utf16::contains(input) {
+            // encodeURIComponent throws on unpaired surrogates.
+            return Err(RunjucksError::new("URI malformed"));
+        }
+        let mut values = Vec::with_capacity(args.len() + 1);
+        values.push(input);
+        values.extend(args.iter());
+        let codec = crate::utf16::FilterCodec::new(&values);
+        let encoded_input = codec.encode(input);
+        let encoded_args: Vec<Value> = args.iter().map(|a| codec.encode(a)).collect();
+        let result = if name == "sort" || name == "dictsort" {
+            let _guard = FilterSortGuard::enter(std::rc::Rc::new(codec.clone_reverse()));
+            apply_builtin_inner(env, rng, name, &encoded_input, &encoded_args)
+        } else {
+            apply_builtin_inner(env, rng, name, &encoded_input, &encoded_args)
+        }?;
+        return Ok(codec.decode(result));
     }
     apply_builtin_inner(env, rng, name, input, args)
 }

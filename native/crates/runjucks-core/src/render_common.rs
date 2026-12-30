@@ -668,9 +668,10 @@ pub fn apply_builtin_filter_chain_on_cow_value(
             if *name == "length" {
                 return Ok(json!(crate::filters::value_length(&value)));
             }
-            let encoded = crate::utf16::encode_value(&value);
+            let codec = crate::utf16::FilterCodec::new(&[&value]);
+            let encoded = codec.encode(&value);
             let result = apply_builtin_filter_chain_on_cow_value(Cow::Owned(encoded), &[*name])?;
-            value = crate::utf16::decode_value(result);
+            value = codec.decode(result);
         }
         return Ok(value);
     }

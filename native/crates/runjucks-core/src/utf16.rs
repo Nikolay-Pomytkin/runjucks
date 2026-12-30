@@ -316,6 +316,172 @@ pub(crate) fn decode_lossy(s: String) -> String {
     }
 }
 
+/// Per-filter mapping that represents each surrogate unit as a single unused BMP character.
+/// Ordinary characters, including private-use characters, remain unchanged, so positional
+/// filters cannot split escape sequences.
+pub(crate) struct FilterCodec {
+    encode: std::collections::HashMap<u16, char>,
+    decode: std::collections::HashMap<char, u16>,
+    fallback: bool,
+}
+
+impl FilterCodec {
+    pub(crate) fn new(values: &[&Value]) -> Self {
+        fn scan(
+            v: &Value,
+            used: &mut std::collections::HashSet<char>,
+            surrogates: &mut std::collections::BTreeSet<u16>,
+        ) {
+            if let Some((s, _)) = payload(v) {
+                for c in char::decode_utf16(decode(s)) {
+                    match c {
+                        Ok(c) => {
+                            used.insert(c);
+                        }
+                        Err(e) => {
+                            surrogates.insert(e.unpaired_surrogate());
+                        }
+                    }
+                }
+                return;
+            }
+            match v {
+                Value::String(s) => used.extend(s.chars()),
+                Value::Array(a) => {
+                    for v in a {
+                        scan(v, used, surrogates);
+                    }
+                }
+                Value::Object(o) => {
+                    for (k, v) in o {
+                        used.extend(k.chars());
+                        scan(v, used, surrogates);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut used = std::collections::HashSet::new();
+        let mut surrogates = std::collections::BTreeSet::new();
+        for v in values {
+            scan(v, &mut used, &mut surrogates);
+        }
+        let mut candidates = (0xE000..=0xF8FF)
+            .rev()
+            .chain((0x3400..=0x9FFF).rev())
+            .chain((0xA000..=0xD7FF).rev())
+            .filter_map(char::from_u32)
+            .filter(|c| !used.contains(c));
+        let mut codec = Self {
+            encode: std::collections::HashMap::new(),
+            decode: std::collections::HashMap::new(),
+            fallback: false,
+        };
+        for u in surrogates {
+            match candidates.next() {
+                Some(c) => {
+                    codec.encode.insert(u, c);
+                    codec.decode.insert(c, u);
+                }
+                None => {
+                    codec.fallback = true;
+                    break;
+                }
+            }
+        }
+        codec
+    }
+
+    pub(crate) fn clone_reverse(&self) -> std::collections::HashMap<char, u16> {
+        self.decode.clone()
+    }
+
+    pub(crate) fn encode(&self, v: &Value) -> Value {
+        if self.fallback {
+            return encode_value(v);
+        }
+        if let Some((s, safe)) = payload(v) {
+            let mut text = String::with_capacity(s.len());
+            for c in char::decode_utf16(decode(s)) {
+                match c {
+                    Ok(c) => text.push(c),
+                    Err(e) => text.push(
+                        self.encode
+                            .get(&e.unpaired_surrogate())
+                            .copied()
+                            .unwrap_or('\u{FFFD}'),
+                    ),
+                }
+            }
+            return if safe {
+                crate::value::mark_safe(text)
+            } else {
+                Value::String(text)
+            };
+        }
+        match v {
+            Value::Array(a) => Value::Array(a.iter().map(|v| self.encode(v)).collect()),
+            Value::Object(o) => {
+                Value::Object(o.iter().map(|(k, v)| (k.clone(), self.encode(v))).collect())
+            }
+            _ => v.clone(),
+        }
+    }
+
+    fn decoded_text(&self, s: &str) -> Option<String> {
+        if self.decode.is_empty() || !s.chars().any(|c| self.decode.contains_key(&c)) {
+            return None;
+        }
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if let Some(u) = self.decode.get(&c) {
+                let marker = char::from_u32(BASE + u32::from(u - 0xD800)).unwrap_or('\u{FFFD}');
+                out.push(marker);
+            } else {
+                if reserved(c) {
+                    out.push(ESC);
+                }
+                out.push(c);
+            }
+        }
+        Some(out)
+    }
+
+    pub(crate) fn decode(&self, v: Value) -> Value {
+        if self.fallback {
+            return decode_value(v);
+        }
+        let safe = crate::value::is_marked_safe(&v)
+            && matches!(&v, Value::Object(o) if o.len() == 1 && o.contains_key(crate::value::RJ_SAFE));
+        if safe {
+            let s = crate::value::value_to_string_raw(&v);
+            return match self.decoded_text(&s) {
+                Some(encoded) => from_encoded(encoded, true),
+                None => v,
+            };
+        }
+        match v {
+            Value::String(s) => match self.decoded_text(&s) {
+                Some(encoded) => from_encoded(encoded, false),
+                None => Value::String(s),
+            },
+            Value::Array(a) => Value::Array(a.into_iter().map(|v| self.decode(v)).collect()),
+            Value::Object(o) => Value::Object(
+                o.into_iter()
+                    .map(|(k, v)| {
+                        let key = match self.decoded_text(&k) {
+                            Some(encoded) => String::from_utf16_lossy(&decode(&encoded)),
+                            None => k,
+                        };
+                        (key, self.decode(v))
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+}
+
 /// Convert surrogate units to lossy strings for custom host extensions.
 pub(crate) fn host_value(v: &Value) -> std::borrow::Cow<'_, Value> {
     fn convert(v: &Value) -> Value {

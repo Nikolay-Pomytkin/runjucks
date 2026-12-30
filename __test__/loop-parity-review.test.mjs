@@ -108,3 +108,48 @@ describe('adjacent surrogate units and repeated renders', () => {
     assert.equal(await rj.renderStringAsync(t, {}), '2');
   });
 });
+
+describe('filters and attributes on mixed surrogate strings', () => {
+  const expressions = [
+    's|first', 's|last', 's|reverse', 's|list', 's|length',
+    's|upper', 's|lower', 's|trim', 's|replace(x, x)', 's|center(7)',
+    '[s, x]|join(c)', '[s, x]|sort', '[s, x]|sort(true, true)',
+    '[s, x]|dictsort', '{a: s, b: x}|dictsort(false, "value")',
+    's.length', 's.0', 's.1', 's.3', 's.missing',
+    "s['length']", "s['1']", 'c.length', '(c ~ x).length',
+    '(s|safe).length', 's|urlencode', '[c]|urlencode'
+  ];
+  const nj = new nunjucks.Environment(null, { autoescape: true });
+  const rj = new Environment(null, { autoescape: true });
+  for (const expression of expressions) {
+    it(expression, async () => {
+      const src = '{% for c in emoji %}{% set s = c ~ x ~ "a" %}{{ ' + expression + '|safe }};{% endfor %}';
+      const ctx = { emoji: '😀', x: '\ue000\ue800\uf8ff' };
+      assert.deepEqual(
+        await outcome(() => rj.renderString(src, ctx)),
+        await outcome(() => nj.renderString(src, ctx)),
+        'sync output'
+      );
+      assert.deepEqual(
+        await outcome(() => rj.renderStringAsync(src, ctx)),
+        await outcome(() => njAsync(nj, src, ctx)),
+        'async output'
+      );
+    });
+  }
+
+  it('reads nested and conditional attributes like string properties', async () => {
+    const src = '{% for c in emoji %}{% set o = {v: c ~ x} %}{{ o.v.length }}|{% if c.length == 1 %}one{% endif %}|{{ c.length|string }};{% endfor %}';
+    const ctx = { emoji: '😀', x: '\ue000' };
+    assert.equal(rj.renderString(src, ctx), nj.renderString(src, ctx));
+    assert.equal(await rj.renderStringAsync(src, ctx), await njAsync(nj, src, ctx));
+  });
+
+  it('preserves the first and last private-use characters', async () => {
+    const src = '{% for c in "😀" %}{% set s = c ~ x %}{{ s|last }}{{ s|reverse }}{% endfor %}';
+    const ctx = { x: '\ue000' };
+    const expected = nj.renderString(src, ctx);
+    assert.equal(rj.renderString(src, ctx), expected);
+    assert.equal(await rj.renderStringAsync(src, ctx), expected);
+  });
+});
