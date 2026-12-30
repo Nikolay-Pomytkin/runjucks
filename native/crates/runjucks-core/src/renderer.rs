@@ -1370,7 +1370,9 @@ pub struct RenderState<'a> {
     /// supplied the referring template.
     pub resolved_paths: HashMap<String, String>,
     /// Cycle-detection identities parallel to `stack`, captured when each frame is pushed.
-    cycle_ids: Vec<String>,
+    /// `Some(id)` for root / `include` / `import` / `from` frames; `None` for `extends`
+    /// ancestor frames (whose inheritance cycles are tracked per-extends-chain via `visited`).
+    cycle_ids: Vec<Option<String>>,
     /// Identity of the root template, when the loader reports one.
     root_identity: Option<String>,
     /// Loader path captured for each pushed frame, so nested loads of the same
@@ -1560,6 +1562,23 @@ impl<'a> RenderState<'a> {
         name.to_string()
     }
 
+    /// Cycle identity of the currently executing template (top of `stack`, or `root_template`).
+    pub(crate) fn current_template_cycle_id(&self) -> Option<String> {
+        if let Some(last_name) = self.stack.last() {
+            if let Some(Some(id)) = self.cycle_ids.last() {
+                return Some(id.clone());
+            }
+            return Some(self.cycle_identity(last_name));
+        }
+        if !self.inline_root {
+            if let Some(root_id) = self.root_identity.as_ref() {
+                return Some(root_id.clone());
+            }
+            return self.root_template.map(|name| self.cycle_identity(name));
+        }
+        None
+    }
+
     fn is_cycle(&self, name: &str) -> bool {
         let id = self.cycle_identity(name);
         let root_hit = if !self.inline_root {
@@ -1571,9 +1590,7 @@ impl<'a> RenderState<'a> {
         } else {
             false
         };
-        root_hit
-            || self.cycle_ids.iter().any(|s| s == &id)
-            || (self.cycle_ids.is_empty() && self.stack.iter().any(|s| s == name))
+        root_hit || self.cycle_ids.iter().flatten().any(|s| s == &id)
     }
 
     pub fn push_template(&mut self, name: &str) -> Result<()> {
@@ -1585,7 +1602,7 @@ impl<'a> RenderState<'a> {
         let id = self.cycle_identity(name);
         let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
-        self.cycle_ids.push(id);
+        self.cycle_ids.push(Some(id));
         self.frame_paths.push(frame_path);
         Ok(())
     }
@@ -1596,18 +1613,14 @@ impl<'a> RenderState<'a> {
         self.frame_paths.pop();
     }
 
-    /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
-    /// extends visitor). Returns whether a frame was pushed.
-    pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if self.is_cycle(name) {
-            return false;
-        }
-        let id = self.cycle_identity(name);
+    /// Pushes an `extends` ancestor frame onto `stack` and `frame_paths` without adding it to
+    /// `cycle_ids` (inheritance cycles are tracked per-extends-chain via `visited`, so an
+    /// imported or included template may independently extend or include the same parent).
+    pub fn push_extends_template(&mut self, name: &str) {
         let frame_path = self.loader.and_then(|loader| loader.resolved_path(name));
         self.stack.push(name.to_string());
-        self.cycle_ids.push(id);
+        self.cycle_ids.push(None);
         self.frame_paths.push(frame_path);
-        true
     }
 
     /// Records the loader-reported path for `name`, if any.
@@ -2406,6 +2419,7 @@ fn build_block_chains(
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
+    push_frame: bool,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
@@ -2419,7 +2433,9 @@ fn build_block_chains(
         )));
     }
 
-    let pushed = state.push_template_lenient(parent_name);
+    if push_frame {
+        state.push_extends_template(parent_name);
+    }
     let result = (|| {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let local_nested = collect_block_nesting_in_root(parent_ast.as_ref());
@@ -2487,6 +2503,7 @@ fn build_block_chains(
                 &local_blocks,
                 loader,
                 visited,
+                true,
                 env,
                 state,
                 ctx_stack,
@@ -2551,7 +2568,7 @@ fn build_block_chains(
         Ok((out, owners_out, root_ast, inherited_rendered))
     })();
 
-    if pushed {
+    if push_frame {
         state.pop_template();
     }
     visited.remove(&visit_key);
@@ -2658,20 +2675,20 @@ fn render_extends(
     let loader = state
         .loader
         .ok_or_else(|| RunjucksError::new("`extends` requires a template loader"))?;
+    let child_name = state
+        .current_template()
+        .map(str::to_string)
+        .unwrap_or_default();
+    let child_cycle_id = state.current_template_cycle_id();
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.note_loaded_template(parent_name);
-    state.push_template(parent_name)?;
+    state.push_extends_template(parent_name);
     let mut visited = HashSet::new();
+    if let Some(child_id) = child_cycle_id {
+        visited.insert(child_id);
+    }
     let macro_base = state.macro_scopes.len();
     let saved_descendants = std::mem::take(&mut state.descendant_overrides);
-    // The root named template is stored separately; when the first stack entry is its
-    // parent, the child overriding these blocks is that root template.
-    let child_name = match state.stack.len() {
-        1 => state.root_template.map(str::to_string),
-        len if len >= 2 => Some(state.stack[len - 2].clone()),
-        _ => None,
-    }
-    .unwrap_or_default();
     let leaf_nested = state.pending_child_nested.clone();
     for (name, body) in &blocks {
         state.descendant_overrides.entry(name.clone()).or_default().push((
@@ -2687,6 +2704,7 @@ fn render_extends(
         &blocks,
         loader,
         &mut visited,
+        false,
         env,
         state,
         ctx_stack,
@@ -2817,11 +2835,35 @@ fn collect_top_level_macros_cached_inner(
 /// typical macro libraries; dynamic names are not traced here).
 /// Detects `{% extends "x" %}` cycles using **string-literal** parents only (same idea as
 /// [`scan_literal_import_graph`]; dynamic `{% extends expr %}` is checked at render time).
+pub(crate) fn require_template_name_string(val: &Value) -> Result<&str> {
+    match val {
+        Value::String(s) => Ok(s.as_str()),
+        _ => Err(RunjucksError::new(format!(
+            "template names must be a string: {}",
+            crate::value::value_to_string(val)
+        ))),
+    }
+}
+
 pub(crate) fn scan_literal_extends_graph(
     env: &Environment,
     state: &mut RenderState<'_>,
     root: &Node,
     loader: &(dyn TemplateLoader + Send + Sync),
+) -> Result<()> {
+    let mut visited = HashSet::new();
+    if let Some(root_id) = state.current_template_cycle_id() {
+        visited.insert(root_id);
+    }
+    scan_literal_extends_graph_inner(env, state, root, loader, &mut visited)
+}
+
+fn scan_literal_extends_graph_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    root: &Node,
+    loader: &(dyn TemplateLoader + Send + Sync),
+    visited: &mut HashSet<String>,
 ) -> Result<()> {
     let Some(expr) = extends_parent_expr(root) else {
         return Ok(());
@@ -2834,9 +2876,16 @@ pub(crate) fn scan_literal_extends_graph(
     // Load before checking cycle identity so relative names resolve to this load's path.
     let nested = env.load_and_parse_named(path, loader)?;
     state.note_loaded_template(path);
-    state.push_template(path)?;
-    let r = scan_literal_extends_graph(env, state, nested.as_ref(), loader);
+    let visit_key = state.cycle_identity(path);
+    if !visited.insert(visit_key.clone()) {
+        return Err(RunjucksError::new(format!(
+            "circular `{{% extends %}}` involving `{path}`"
+        )));
+    }
+    state.push_extends_template(path);
+    let r = scan_literal_extends_graph_inner(env, state, nested.as_ref(), loader, visited);
     state.pop_template();
+    visited.remove(&visit_key);
     r
 }
 
@@ -3100,7 +3149,8 @@ fn render_node_into_deep(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            let name = require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -3132,7 +3182,8 @@ fn render_node_into_deep(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            let name = require_template_name_string(&name_val)?;
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -3186,8 +3237,8 @@ fn render_node_into_deep(
         Node::Extends { parent } => {
             if state.track_extends {
                 if state.block_function_depth == 0 {
-                    let parent_name =
-                        crate::value::value_to_string(&eval_to_value(env, state, parent, stack)?);
+                    let parent_val = eval_to_value(env, state, parent, stack)?;
+                    let parent_name = require_template_name_string(&parent_val)?.to_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())
