@@ -538,7 +538,7 @@ impl Environment {
         };
         let mut stack = renderer::CtxStack::from_root(root);
         let loader = self.loader.as_ref().map(|arc| arc.as_ref());
-        renderer::render(self, loader, ast, &mut stack).map(crate::value::decode_surrogate_markers)
+        renderer::render(self, loader, ast, &mut stack)
     }
 
     /// Registers or replaces a global value (Nunjucks `addGlobal`). Names still lose to template context keys with the same name.
@@ -892,9 +892,7 @@ impl Environment {
     #[cfg(feature = "async")]
     pub async fn render_string_async(&self, template: String, context: Value) -> Result<String> {
         let ast = self.parse_or_cached_inline(&template)?;
-        crate::async_renderer::render_async(self, ast.as_ref(), context)
-            .await
-            .map(crate::value::decode_surrogate_markers)
+        crate::async_renderer::render_async(self, ast.as_ref(), context).await
     }
 
     /// Async render of a named template. Returns a `Future` that produces the rendered output.

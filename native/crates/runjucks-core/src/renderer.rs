@@ -985,7 +985,7 @@ pub fn render(
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
     let mut state = RenderState::new(loader, env.random_seed);
-    render_entry(env, &mut state, root, ctx_stack)
+    render_entry(env, &mut state, root, ctx_stack).map(crate::value::decode_surrogate_markers)
 }
 
 /// Entry: handle `{% extends %}` child templates, otherwise normal render.
@@ -3244,6 +3244,38 @@ fn expr_contains_call(expr: &Expr) -> bool {
 }
 
 
+/// Inheritance state of the caller, saved while an imported module renders independently.
+pub(crate) struct SavedImportInheritance {
+    block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
+    block_chain_owners: Option<HashMap<String, Vec<String>>>,
+    defining_template: Option<String>,
+    super_context: Option<(String, usize)>,
+    inheritance_setup: bool,
+    block_scope_depth: usize,
+}
+
+impl<'a> RenderState<'a> {
+    pub(crate) fn take_import_inheritance(&mut self) -> SavedImportInheritance {
+        SavedImportInheritance {
+            block_chains: self.block_chains.take(),
+            block_chain_owners: self.block_chain_owners.take(),
+            defining_template: self.defining_template.take(),
+            super_context: self.super_context.take(),
+            inheritance_setup: std::mem::take(&mut self.inheritance_setup),
+            block_scope_depth: std::mem::take(&mut self.block_scope_depth),
+        }
+    }
+
+    pub(crate) fn restore_import_inheritance(&mut self, saved: SavedImportInheritance) {
+        self.block_chains = saved.block_chains;
+        self.block_chain_owners = saved.block_chain_owners;
+        self.defining_template = saved.defining_template;
+        self.super_context = saved.super_context;
+        self.inheritance_setup = saved.inheritance_setup;
+        self.block_scope_depth = saved.block_scope_depth;
+    }
+}
+
 pub(crate) fn execute_import_module(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -3259,8 +3291,10 @@ pub(crate) fn execute_import_module(
     let saved_scope = std::mem::take(&mut state.macro_scope_stack);
     state.export_stack.push(HashSet::new());
     let first_module_macro = state.macro_instances.len();
+    let saved_inheritance = state.take_import_inheritance();
     let rendered = render_entry(env, state, imported, &mut module_stack);
     let exports = state.export_stack.pop().unwrap_or_default();
+    state.restore_import_inheritance(saved_inheritance);
     state.macro_scope_stack = saved_scope;
     rendered?;
     let mut root = module_stack.flatten();

@@ -9,6 +9,21 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
 
+    #[tokio::test]
+    async fn public_async_render_returns_decoded_output() {
+        use runjucks_core::ast::Node;
+        let env = Environment::default();
+        for text in ["\u{E000}", "A\u{1}\u{2}\u{E000}B"] {
+            let ast = Node::Text(text.into());
+            assert_eq!(
+                runjucks_core::async_renderer::render_async(&env, &ast, json!({}))
+                    .await
+                    .unwrap(),
+                text
+            );
+        }
+    }
+
     /// Basic async render should produce the same output as sync render.
     #[tokio::test]
     async fn async_render_matches_sync() {

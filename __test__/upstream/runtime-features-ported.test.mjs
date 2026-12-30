@@ -579,4 +579,35 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     assert.equal(await env.renderStringAsync(cyclers, {}), 'xy')
   })
 
+  test('imports inside inherited blocks use their own blocks', async () => {
+    for (const statement of [
+      "{% import 'lib.njk' as l %}{{ l.m() }}",
+      "{% import 'lib.njk' as l with context %}{{ l.m() }}",
+      "{% from 'lib.njk' import m %}{{ m() }}",
+    ]) {
+      for (const lib of [
+        "{% block b %}LIB{% endblock %}{% macro m() %}M{% endmacro %}",
+        "{% extends 'lib-base.njk' %}{% block b %}LIB{% endblock %}{% macro m() %}M{% endmacro %}",
+      ]) {
+        const map = {
+          'base.njk': "[base:{% block b %}BASE{% endblock %}|{% block other %}OTHER{% endblock %}]",
+          'lib-base.njk': '{% block b %}LIBBASE{% endblock %}',
+          'lib.njk': lib,
+          'main.njk': "{% extends 'base.njk' %}{% block b %}" + statement + "|{{ super() }}{% endblock %}{% block other %}CHILD{% endblock %}",
+        }
+        const L = nunjucks.Loader.extend({
+          getSource(name) {
+            const src = map[name]
+            return src === undefined ? null : { src, path: name, noCache: false }
+          },
+        })
+        const expected = new nunjucks.Environment(new L()).getTemplate('main.njk').render({})
+        const env = new runjucks.Environment()
+        env.setTemplateMap(map)
+        assert.equal(env.renderTemplate('main.njk', {}), expected)
+        assert.equal(await env.renderTemplateAsync('main.njk', {}), expected)
+      }
+    }
+  })
+
 })

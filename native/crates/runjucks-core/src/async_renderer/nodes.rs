@@ -611,8 +611,10 @@ async fn execute_import_module_async(
     let saved_scope = std::mem::take(&mut state.macro_scope_stack);
     state.export_stack.push(std::collections::HashSet::new());
     let first_module_macro = state.macro_instances.len();
+    let saved_inheritance = state.take_import_inheritance();
     let rendered = super::entry::render_entry_async(env, state, imported, &mut module_stack).await;
     let exports = state.export_stack.pop().unwrap_or_default();
+    state.restore_import_inheritance(saved_inheritance);
     state.macro_scope_stack = saved_scope;
     rendered?;
     let mut root = module_stack.flatten();
