@@ -1728,11 +1728,85 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
 fn macro_may_mutate_outer(state: &mut RenderState<'_>, body: &[Node]) -> bool {
     let key = (body.as_ptr() as usize, body.len());
     if let Some(&cached) = state.macro_mutates_outer_cache.get(&key) {
-        return cached;
+        // The cached result only reflects the body itself; helper defaults can appear later
+        // in the render (imports), so re-check them when the body was otherwise read-only.
+        return cached
+            || (nodes_contain_call(body) && any_macro_default_contains_call(state));
     }
-    let computed = nodes_may_mutate_outer(body);
+    let mut computed = nodes_may_mutate_outer(body);
+    // A call in the body may target a macro whose default argument runs caller() and
+    // assigns outer variables, so treat such bodies as potentially mutating.
+    if !computed && nodes_contain_call(body) && any_macro_default_contains_call(state) {
+        computed = true;
+    }
     state.macro_mutates_outer_cache.insert(key, computed);
     computed
+}
+
+fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
+    let defaults_call = |defs: &MacroScopeMap| {
+        defs.values().any(|m| {
+            m.params
+                .iter()
+                .any(|p| p.default.as_ref().is_some_and(expr_contains_call))
+        })
+    };
+    state.macro_scopes.iter().any(|defs| defaults_call(defs))
+        || state.macro_namespaces.values().any(|defs| defaults_call(defs))
+}
+
+fn nodes_contain_call(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Text(_) | Node::MacroDef(_) => false,
+        Node::Output(exprs) => exprs.iter().any(expr_contains_call),
+        Node::Set { .. } => true,
+        Node::If { branches } | Node::IfAsync { branches } => branches.iter().any(|br| {
+            br.cond.as_ref().is_some_and(expr_contains_call) || nodes_contain_call(&br.body)
+        }),
+        Node::Switch {
+            expr,
+            cases,
+            default_body,
+        } => {
+            expr_contains_call(expr)
+                || cases
+                    .iter()
+                    .any(|c| expr_contains_call(&c.cond) || nodes_contain_call(&c.body))
+                || default_body.as_deref().is_some_and(nodes_contain_call)
+        }
+        Node::For {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncEach {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncAll {
+            iter,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_contains_call(iter)
+                || nodes_contain_call(body)
+                || else_body.as_deref().is_some_and(nodes_contain_call)
+        }
+        Node::Block { body, .. } | Node::Root(body) => nodes_contain_call(body),
+        Node::FilterBlock { args, body, .. } => {
+            args.iter().any(expr_contains_call) || nodes_contain_call(body)
+        }
+        Node::Include { .. }
+        | Node::Import { .. }
+        | Node::FromImport { .. }
+        | Node::Extends { .. }
+        | Node::CallBlock { .. }
+        | Node::ExtensionTag { .. } => true,
+    })
 }
 
 

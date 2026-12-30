@@ -1358,3 +1358,13 @@ fn macro_assigning_root_variable_in_loop_stays_isolated() {
         "true|true"
     );
 }
+
+#[test]
+fn macro_calling_helper_with_caller_default_keeps_assignment_isolated() {
+    let env = Environment::default();
+    let t = "{% macro n(v=caller()) %}N{% endmacro %}{% macro m() %}{{ n() }}{% endmacro %}{% call m() %}{% set x = 'changed' %}{% endcall %}|{{ x }}";
+    assert_eq!(
+        env.render_string(t.into(), json!({ "x": "old" })).unwrap(),
+        "N|old"
+    );
+}
