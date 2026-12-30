@@ -226,6 +226,12 @@ pub fn iterable_from_value(v: Value) -> Iterable {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
         Value::Object(_) if crate::value::date_display(&v).is_some() => Iterable::Pairs(vec![]),
+        Value::Object(_) if crate::value::boxed_primitive(&v).is_some() => {
+            match crate::value::boxed_primitive(&v) {
+                Some(inner @ Value::String(_)) => iterable_from_value(inner.clone()),
+                _ => Iterable::Rows(vec![]),
+            }
+        }
         Value::Object(o) => {
             let mut keys: Vec<String> = o.keys().cloned().collect();
             keys.sort();
@@ -842,6 +848,9 @@ pub fn js_to_number(v: &Value) -> f64 {
     if is_undefined_value(v) {
         return f64::NAN;
     }
+    if let Some(inner) = crate::value::boxed_primitive(v) {
+        return js_to_number(inner);
+    }
     if let Some(k) = crate::value::nonfinite_kind(v) {
         return crate::value::nonfinite_f64(k);
     }
@@ -875,6 +884,12 @@ enum Prim<'a> {
 }
 
 fn to_primitive(v: &Value) -> Prim<'_> {
+    if let Some(inner) = crate::value::boxed_primitive(v) {
+        return match inner {
+            Value::String(s) => Prim::Str(Cow::Borrowed(s.as_str())),
+            other => Prim::Other(other),
+        };
+    }
     match v {
         Value::String(s) => Prim::Str(Cow::Borrowed(s.as_str())),
         Value::Array(_) => Prim::Str(Cow::Owned(crate::value::js_to_string(v))),
@@ -925,6 +940,17 @@ fn is_undef_or_null(v: &Value) -> bool {
 /// JavaScript abstract equality. Object/array identity is approximated structurally
 /// (JS object identity is not tracked across the JSON model).
 pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
+    // Boxed primitive == primitive compares the unwrapped primitive (JS ToPrimitive).
+    match (
+        crate::value::boxed_primitive(left),
+        crate::value::boxed_primitive(right),
+    ) {
+        (Some(l), _) if !is_object_like(right) || crate::value::boxed_primitive(right).is_some() => {
+            return js_loose_eq(l, crate::value::boxed_primitive(right).unwrap_or(right));
+        }
+        (_, Some(r)) if !is_object_like(left) => return js_loose_eq(left, r),
+        _ => {}
+    }
     if is_undefined_value(left) || is_undefined_value(right) {
         return is_undef_or_null(left) && is_undef_or_null(right);
     }

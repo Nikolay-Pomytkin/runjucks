@@ -32,7 +32,7 @@ declare module './index' {
  * `nunjucks.runtime.SafeString` are recognized the same way in render contexts and
  * filter/global return values.
  */
-export declare class SafeString {
+declare class SafeString {
   constructor(val: string)
   val: string
   length: number

@@ -4,7 +4,7 @@
 
 use napi::bindgen_prelude::FromNapiValue;
 use napi::{sys, Error, Result, Status};
-use runjucks_core::value::{mark_safe, nonfinite_value, undefined_value, RJ_REGEXP};
+use runjucks_core::value::{mark_boxed, mark_safe, nonfinite_value, undefined_value, RJ_REGEXP};
 use serde_json::{Map, Value};
 use std::ptr;
 
@@ -462,7 +462,7 @@ impl Converter {
             let sp = self.string_proto();
             if unsafe { strict_eq(env, proto, sp) } {
                 if let Some(s) = unsafe { call_string_method(env, obj, "toString") } {
-                    return Ok(Some(Value::String(s)));
+                    return Ok(Some(mark_boxed(Value::String(s))));
                 }
             }
             let np = self.number_proto();
@@ -471,7 +471,7 @@ impl Converter {
                     if unsafe { typeof_(env, ret) }.ok() == Some(3) {
                         let mut n = 0f64;
                         unsafe { sys::napi_get_value_double(env, ret, &mut n) };
-                        return Ok(Some(number_value(n)));
+                        return Ok(Some(mark_boxed(number_value(n))));
                     }
                 }
             }
@@ -481,7 +481,7 @@ impl Converter {
                     if unsafe { typeof_(env, ret) }.ok() == Some(2) {
                         let mut b = false;
                         unsafe { sys::napi_get_value_bool(env, ret, &mut b) };
-                        return Ok(Some(Value::Bool(b)));
+                        return Ok(Some(mark_boxed(Value::Bool(b))));
                     }
                 }
             }

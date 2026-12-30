@@ -178,3 +178,39 @@ test('symbols in context render as String(sym) instead of failing conversion', a
   }
   assert.equal(njEnv(true).renderString('[{{ x }}]', { x: Symbol('s') }), '[Symbol(s)]')
 })
+
+test('boxed primitives in context stay truthy objects but coerce to their primitive', async () => {
+  const cases = [
+    ['{% if x %}Y{% else %}N{% endif %}', () => new Boolean(false)],
+    ['{% if x %}Y{% else %}N{% endif %}', () => new Number(0)],
+    ['{% if x %}Y{% else %}N{% endif %}', () => new String('')],
+    ['{{ not x }}|{{ x and "a" }}|{{ x | default("d", true) }}', () => new Boolean(false)],
+    ['{{ not x }}|{{ x or "o" }}|{{ x | default("d", true) }}', () => new Number(0)],
+    ['{{ x }}|{{ x + 1 }}|{{ x - 0 }}|{{ x > -1 }}|{{ x == false }}|{{ x === false }}|{{ x | dump }}', () => new Boolean(false)],
+    ['{{ x }}|{{ x + 1 }}|{{ x - 0 }}|{{ x | dump }}|{{ x is number }}|{{ x is mapping }}', () => new Number(0)],
+    ['{{ x }}|{{ x | upper }}|{{ x | length }}|{{ x | reverse }}|{{ x | list }}|{{ x | dump }}|{{ x is string }}', () => new String('ab')],
+    ['{{ x | length }}', () => new Boolean(false)],
+    ['[{{ y.b }}]', () => null],
+  ]
+  for (const autoescape of [true, false]) {
+    const e = rjEnv(autoescape)
+    const n = njEnv(autoescape)
+    for (const [tpl, mk] of cases) {
+      const ctx = mk() === null ? { y: { b: new Boolean(false) } } : { x: mk() }
+      const expected = capture(() => n.renderString(tpl, ctx))
+      assert.deepEqual(capture(() => e.renderString(tpl, ctx)), expected, `${tpl} autoescape=${autoescape}`)
+      const actualAsync = await e.renderStringAsync(tpl, ctx).then(
+        (value) => ({ ok: true, value }),
+        (err) => ({ ok: false, error: String(err && err.message) }),
+      )
+      assert.deepEqual(actualAsync, expected, `async ${tpl} autoescape=${autoescape}`)
+    }
+    const nested = { y: { b: new Boolean(false) } }
+    assert.equal(e.renderString('{% if y.b %}Y{% else %}N{% endif %}', nested), 'Y')
+  }
+})
+
+test('SafeString is exported through runtime only, matching the type declarations', () => {
+  assert.equal(rj.SafeString, undefined)
+  assert.equal(typeof rj.runtime.SafeString, 'function')
+})

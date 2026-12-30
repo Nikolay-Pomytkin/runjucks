@@ -36,6 +36,10 @@ fn normalized_string_input(input: &Value) -> Cow<'_, Value> {
 /// Filters that call a string method (`toUpperCase`, `split`, `replace`, `match`) after
 /// `normalize(str, '')`: only strings, SafeStrings, `null`, `undefined` and `false` work.
 pub(crate) fn requires_string_method(input: &Value) -> bool {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        // Only `new String(..)` has string methods; `new Number` / `new Boolean` do not.
+        return !matches!(inner, Value::String(_));
+    }
     !(is_nullish(input)
         || matches!(input, Value::Bool(false) | Value::String(_))
         || is_marked_safe(input))
@@ -50,6 +54,9 @@ fn check_string_method(filter: &str, input: &Value) -> Result<()> {
 
 /// `trim` calls `str.replace` without `normalize`, and SafeString has `replace`.
 fn check_trim_input(input: &Value) -> Result<()> {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        return check_trim_input(inner).map_err(|_| type_error("trim"));
+    }
     if matches!(input, Value::String(_)) || is_marked_safe(input) {
         Ok(())
     } else {
@@ -84,6 +91,9 @@ pub(crate) fn check_chain_filter_input(name: &str, input: &Value) -> Result<()> 
 /// String used by the `upper` / `lower` filters; Nunjucks normalizes `false` to `''`.
 #[inline]
 pub(crate) fn case_filter_input(input: &Value) -> String {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        return case_filter_input(inner);
+    }
     if input == &Value::Bool(false) {
         String::new()
     } else {
@@ -93,6 +103,13 @@ pub(crate) fn case_filter_input(input: &Value) -> String {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if let Some(inner) = crate::value::boxed_primitive(input) {
+        // `new String(..)` has a `length`; `new Number` / `new Boolean` do not.
+        return match inner {
+            Value::String(s) => Some(s.encode_utf16().count()),
+            _ => None,
+        };
+    }
     if is_nullish(input) || input == &Value::Bool(false) {
         return Some(0);
     }
@@ -347,12 +364,23 @@ fn utf16_units(s: &str) -> Vec<Value> {
 }
 
 fn string_units_or_array(input: &Value) -> Option<Vec<Value>> {
+    if let Some(Value::String(s)) = crate::value::boxed_primitive(input) {
+        return Some(utf16_units(s));
+    }
     match input {
         Value::Array(a) => Some(a.clone()),
         Value::String(s) => Some(utf16_units(s)),
         Value::Object(_) if is_marked_safe(input) => {
             Some(utf16_units(&value_to_string_raw(input)))
         }
+        _ => None,
+    }
+}
+
+/// Inner string of a boxed `new String(..)`.
+fn boxed_string(input: &Value) -> Option<String> {
+    match crate::value::boxed_primitive(input) {
+        Some(Value::String(s)) => Some(s.clone()),
         _ => None,
     }
 }
@@ -1112,6 +1140,10 @@ fn dump_normalize(v: &Value) -> Value {
             if crate::value::is_regexp_value(v) {
                 return Value::Object(serde_json::Map::new());
             }
+            if let Some(inner) = crate::value::boxed_primitive(v) {
+                // JSON.stringify on a boxed primitive serializes the primitive.
+                return dump_normalize(inner);
+            }
             if crate::value::date_display(v).is_some() {
                 // JSON.stringify(date) is the ISO string, or null for an Invalid Date.
                 return match v.get("iso").and_then(|x| x.as_str()) {
@@ -1601,9 +1633,18 @@ pub fn apply_builtin(
         }
         "default" | "d" => Ok(filter_default(input, args)),
         "batch" => filter_batch(input, args),
-        "first" => filter_first(input),
-        "last" => filter_last(input),
-        "reverse" => Ok(filter_reverse(input)),
+        "first" => match boxed_string(input) {
+            Some(s) => filter_first(&Value::String(s)),
+            None => filter_first(input),
+        },
+        "last" => match boxed_string(input) {
+            Some(s) => filter_last(&Value::String(s)),
+            None => filter_last(input),
+        },
+        "reverse" => Ok(match boxed_string(input) {
+            Some(s) => filter_reverse(&Value::String(s)),
+            None => filter_reverse(input),
+        }),
         "trim" => {
             check_trim_input(input)?;
             Ok(filter_trim(input))
@@ -1626,7 +1667,10 @@ pub fn apply_builtin(
         "dictsort" => filter_dictsort(input, args),
         "center" => Ok(filter_center(input, args)),
         "dump" => Ok(filter_dump(input, args)),
-        "list" => filter_list(input),
+        "list" => match boxed_string(input) {
+            Some(s) => filter_list(&Value::String(s)),
+            None => filter_list(input),
+        },
         "slice" => filter_slice_(input, args),
         "urlize" => filter_urlize(input, args),
         "selectattr" => filter_selectattr(input, args),

@@ -36,6 +36,27 @@ pub fn is_undefined_value(v: &Value) -> bool {
     )
 }
 
+/// Marker for a boxed primitive (`new String`, `new Number`, `new Boolean`) passed in the
+/// render context. Boxed primitives are objects, so they are always truthy, but they coerce
+/// to their primitive value for output, `dump`, arithmetic and comparisons.
+/// Shape: `{ "__runjucks_boxed": <primitive | non-finite marker> }`.
+pub const RJ_BOXED: &str = "__runjucks_boxed";
+
+/// The primitive value inside a boxed-primitive marker.
+pub fn boxed_primitive(v: &Value) -> Option<&Value> {
+    match v {
+        Value::Object(o) if o.len() == 1 => o.get(RJ_BOXED),
+        _ => None,
+    }
+}
+
+/// Wraps a primitive (or non-finite marker) as a boxed-primitive marker.
+pub fn mark_boxed(inner: Value) -> Value {
+    let mut m = Map::new();
+    m.insert(RJ_BOXED.to_string(), inner);
+    Value::Object(m)
+}
+
 /// Internal marker for a JS Date passed in the render context.
 /// Shape: { "__runjucks_date": Date.prototype.toString(), "iso": toISOString() | null }.
 pub const RJ_DATE: &str = "__runjucks_date";
@@ -280,6 +301,10 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
             }
             if let Some(d) = date_display(v) {
                 out.push_str(d);
+                return;
+            }
+            if let Some(inner) = boxed_primitive(v) {
+                push_js_to_string(out, inner);
                 return;
             }
             if let Some((p, f)) = regexp_pattern_flags(v) {

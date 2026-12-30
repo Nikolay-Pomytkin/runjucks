@@ -255,6 +255,9 @@ fn string_for_case_test(v: &Value) -> Option<String> {
 }
 
 fn is_test_iterable(v: &Value) -> bool {
+    if let Some(inner) = crate::value::boxed_primitive(v) {
+        return matches!(inner, Value::String(_));
+    }
     match v {
         Value::String(_) | Value::Array(_) => true,
         Value::Object(_) if is_marked_safe(v) => true,
