@@ -116,6 +116,8 @@ pub struct CtxStack {
     import_local_depth: usize,
     /// Saved `import_local_depth` values for enclosing macro and block bodies.
     import_scope_saves: Vec<usize>,
+    /// Module whose context this stack represents, when it is an imported macro's module stack.
+    pub(crate) module_owner: Option<usize>,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
     revision: u64,
@@ -141,6 +143,7 @@ impl CtxStack {
             revision: 0,
             import_local_depth: 0,
             import_scope_saves: Vec::new(),
+            module_owner: None,
         }
     }
 
@@ -159,6 +162,7 @@ impl CtxStack {
             revision: self.revision,
             import_local_depth: self.import_local_depth,
             import_scope_saves: self.import_scope_saves.clone(),
+            module_owner: self.module_owner,
         }
     }
 
@@ -843,10 +847,13 @@ pub struct RenderState<'a> {
     /// Import aliases published to the template context, in order. Macro bodies that may
     /// mutate outer scope run on an isolated stack copy, so context writes made there are
     /// replayed onto the caller's stack when the macro returns.
-    pub(crate) context_publications: Vec<(String, Value)>,
+    /// `(name, value, owning module pointer or None for the template context)`.
+    pub(crate) context_publications: Vec<(String, Value, Option<usize>)>,
     /// Modules whose macros are currently executing, innermost last. Context publications
     /// made by an imported macro belong to that module's stored context.
     pub(crate) active_modules: Vec<Arc<ModuleScope>>,
+    /// Saved `active_modules` while a separate module initializes.
+    pub(crate) suspended_modules: Vec<Vec<Arc<ModuleScope>>>,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
 }
@@ -886,6 +893,7 @@ impl<'a> RenderState<'a> {
             caller_saved: Vec::new(),
             context_publications: Vec::new(),
             active_modules: Vec::new(),
+            suspended_modules: Vec::new(),
             top_level_macro_cache: HashMap::new(),
         }
     }
@@ -4747,6 +4755,11 @@ pub(crate) fn begin_module_execution(
         parent_frame_reads: HashMap::new(),
     };
     let mut saved = saved;
+    // A newly imported template initializes its own context: imports it executes at top level
+    // belong to it, not to a module whose macro triggered the import.
+    state
+        .suspended_modules
+        .push(std::mem::take(&mut state.active_modules));
     let root = if matches!(with_context, Some(true)) {
         let mut root = context_snapshot_for_import(stack);
         // Module initialization can also read the importer's current loop, macro, and block
@@ -4792,6 +4805,9 @@ pub(crate) fn finish_module_execution(
     state.block_chain_owners = saved.block_chain_owners;
     // Publications inside the module belong to the module's own context.
     state.context_publications.truncate(saved.publications_len);
+    if let Some(active) = state.suspended_modules.pop() {
+        state.active_modules = active;
+    }
     let mut exports = Map::new();
     for name in exports_set.iter() {
         if let Some(v) = values.get(name) {
@@ -4951,7 +4967,10 @@ pub(crate) fn publish_context_binding(
     if !stack.frames.is_empty() {
         stack.set_local(name, value.clone());
     }
-    state.context_publications.push((name.to_string(), value));
+    let owner = stack.module_owner;
+    state
+        .context_publications
+        .push((name.to_string(), value, owner));
 }
 
 /// Replays context publications made since `mark` onto `stack`.
@@ -4960,8 +4979,12 @@ pub(crate) fn replay_context_publications(
     stack: &mut CtxStack,
     mark: usize,
 ) {
-    for (name, value) in &state.context_publications[mark..] {
-        stack.set_root_binding(name, value.clone());
+    for (name, value, owner) in &state.context_publications[mark..] {
+        // Only replay publications that belong to the context this stack represents, so a
+        // module's imports are not copied into an enclosing template macro's context.
+        if *owner == stack.module_owner {
+            stack.set_root_binding(name, value.clone());
+        }
     }
 }
 
@@ -4978,7 +5001,9 @@ pub(crate) fn enter_module_scope(
         macro_namespace_values: std::mem::take(&mut state.macro_namespace_values),
     });
     state.active_modules.push(Arc::clone(module));
-    CtxStack::from_root(module.values.borrow().clone())
+    let mut stack = CtxStack::from_root(module.values.borrow().clone());
+    stack.module_owner = Some(Arc::as_ptr(module) as usize);
+    stack
 }
 
 pub(crate) fn leave_module_scope(state: &mut RenderState<'_>) {

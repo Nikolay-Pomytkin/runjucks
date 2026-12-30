@@ -2119,5 +2119,21 @@
       }
     },
     "expected": "I|false"
+  },
+  {
+    "id": "scope_module_import_publication_stays_in_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'libo.njk' as l %}{% macro run() %}{{ l.load() }}{% endmacro %}{{ run() }}|{{ i is defined }}|{% import 'libo2.njk' as l2 %}{{ l2.load() }}{{ l2.use() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "innero.njk": "{% macro m() %}I{% endmacro %}",
+        "deepo.njk": "{% macro d() %}D{% endmacro %}",
+        "innero2.njk": "{% import 'deepo.njk' as j %}{% macro m() %}I{% endmacro %}",
+        "libo.njk": "{% macro load() %}{% import 'innero.njk' as i %}{% endmacro %}",
+        "libo2.njk": "{% macro load() %}{% import 'innero2.njk' as i %}{% endmacro %}{% macro use() %}{{ j is defined }}{% endmacro %}"
+      }
+    },
+    "expected": "|false|false"
   }
 ]
