@@ -597,6 +597,26 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   })()
 
   function encodeReturn(v) {
+    if (v && typeof v === 'object' && typeof v.then === 'function') {
+      // Match the native bridge: reject unsupported Promises and prevent an
+      // otherwise unhandled rejection from terminating the process.
+      try {
+        if (typeof v.catch === 'function') {
+          const handled = v.catch(() => {})
+          if (handled && typeof handled.catch === 'function') handled.catch(() => {})
+        } else {
+          Promise.resolve(v).catch(() => {})
+        }
+      } catch {
+        // Report the unsupported Promise even if attaching a handler fails.
+      }
+      throw new Error(
+        "async filter/global/extension callback returned a Promise. Callbacks " +
+        "registered via addAsyncFilter/addAsyncGlobal/addExtension must be " +
+        "synchronous functions, not async functions. The 'async' in the API name " +
+        "refers to the async rendering mode, not the callback itself.",
+      )
+    }
     if (v === undefined) return { __rj: 'undefined' }
     if (v && typeof v === 'object' && typeof v.val === 'string' && Object.prototype.hasOwnProperty.call(v, 'val')) {
       const proto = Object.getPrototypeOf(v)
@@ -774,7 +794,13 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
               if (settled) return
               settled = true
               if (err) respond({ error: err.message || String(err) })
-              else respond({ value: encodeReturn(res) })
+              else {
+                try {
+                  respond({ value: encodeReturn(res) })
+                } catch (e) {
+                  respond({ error: e.message })
+                }
+              }
             })
           } catch (e) {
             if (!settled) {

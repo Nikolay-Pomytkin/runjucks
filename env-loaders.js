@@ -66,22 +66,36 @@ class FileSystemLoader extends Loader {
 
   getSource(name) {
     let fullpath = null
+    let realpath = null
     const paths = this.searchPaths
+    const outside = (root, target) => {
+      const rel = path.relative(root, target)
+      return rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)
+    }
     for (let i = 0; i < paths.length; i++) {
       const basePath = path.resolve(paths[i])
       const p = path.resolve(paths[i], name)
-      // Only allow the current directory and anything underneath it to be searched
-      if (p.indexOf(basePath) === 0 && fs.existsSync(p)) {
-        fullpath = p
-        break
+      // Only allow the current directory and anything underneath it to be searched.
+      if (outside(basePath, p) || !fs.existsSync(p)) continue
+      let realBase, real
+      try {
+        realBase = fs.realpathSync(basePath)
+        real = fs.realpathSync(p)
+      } catch {
+        continue
       }
+      // Symbolic links must not lead outside the canonical search root either.
+      if (outside(realBase, real)) continue
+      fullpath = p
+      realpath = real
+      break
     }
     if (!fullpath) {
       return null
     }
     this.pathsToNames[fullpath] = name
     const source = {
-      src: fs.readFileSync(fullpath, 'utf-8'),
+      src: fs.readFileSync(realpath, 'utf-8'),
       path: fullpath,
       noCache: this.noCache,
     }
