@@ -876,6 +876,10 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                 }
                 Some((0, OpenKind::Comment { .. })) => {
                     self.cancel_nonadjacent_raw_strip();
+                    // A comment directly after `{% … %}` means no newline followed the tag, so a
+                    // pending `trimBlocks` newline skip ends here (Nunjucks skips it in the tokenizer
+                    // right at the block end).
+                    self.trim_block_newline = false;
                     self.skip_comment()?;
                     continue;
                 }
@@ -903,6 +907,9 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                 }
                 Some((0, OpenKind::Var { trim_open })) => {
                     self.cancel_nonadjacent_raw_strip();
+                    // Same as comments: a variable directly after `{% … %}` ends a pending
+                    // `trimBlocks` newline skip.
+                    self.trim_block_newline = false;
                     let start = self.position;
                     let t = self.consume_variable(trim_open)?;
                     self.record_start(start);

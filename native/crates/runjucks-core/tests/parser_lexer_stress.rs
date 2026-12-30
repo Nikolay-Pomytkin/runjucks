@@ -306,7 +306,7 @@ fn deep_cases() -> Vec<(&'static str, Gen, usize)> {
             |n| format!("{{{{ {}true }}}}", "true and ".repeat(n)),
             3000,
         ),
-        // Nested blocks clone their bodies during block collection; keep the depth moderate.
+        // Nested block bodies are shared (`Arc<[Node]>`), so deep nesting stays linear in memory.
         (
             "blocks",
             |n| {
@@ -316,7 +316,15 @@ fn deep_cases() -> Vec<(&'static str, Gen, usize)> {
                     "{% endblock %}".repeat(n)
                 )
             },
-            600,
+            4000,
+        ),
+        (
+            "blocks_unique_names",
+            |n| {
+                let open: String = (0..n).map(|i| format!("{{% block b{i} %}}")).collect();
+                format!("{}x{}", open, "{% endblock %}".repeat(n))
+            },
+            4000,
         ),
         (
             "macros",

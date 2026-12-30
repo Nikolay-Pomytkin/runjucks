@@ -5,7 +5,7 @@ use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::loader::TemplateLoader;
 use crate::renderer::{
-    collect_blocks_in_root, extends_parent_expr, Binding, CallerFrame, CtxStack, RenderState,
+    collect_blocks_in_root, extends_parent_expr, BlockBody, Binding, CallerFrame, CtxStack, RenderState,
 };
 use crate::value::undefined_value;
 use serde_json::Value;
@@ -228,7 +228,8 @@ fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
                 || nodes_contain_call(body)
                 || else_body.as_deref().is_some_and(nodes_contain_call)
         }
-        Node::Block { body, .. } | Node::Root(body) => nodes_contain_call(body),
+        Node::Block { body, .. } => nodes_contain_call(body),
+        Node::Root(body) => nodes_contain_call(body),
         Node::FilterBlock {
             args, kwargs, body, ..
         } => {
@@ -805,7 +806,7 @@ pub(super) async fn render_extends_async(
     env: &Environment,
     state: &mut RenderState<'_>,
     parent_name: &str,
-    blocks: HashMap<String, Vec<Node>>,
+    blocks: HashMap<String, BlockBody>,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
     let loader = state
@@ -885,7 +886,7 @@ fn build_block_chains_async<'a>(
     parent_name: &'a str,
     child_name: &'a str,
     parent_ast: Arc<Node>,
-    immediate_child_overrides: &'a HashMap<String, Vec<Node>>,
+    immediate_child_overrides: &'a HashMap<String, BlockBody>,
     loader: &'a (dyn TemplateLoader + Send + Sync),
     visited: &'a mut HashSet<String>,
     push_frame: bool,
@@ -913,7 +914,7 @@ async fn build_block_chains_inner(
     parent_name: &str,
     child_name: &str,
     parent_ast: Arc<Node>,
-    immediate_child_overrides: &HashMap<String, Vec<Node>>,
+    immediate_child_overrides: &HashMap<String, BlockBody>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
     push_frame: bool,
@@ -1021,7 +1022,7 @@ async fn build_block_chains_inner(
         let mut owners_out: HashMap<String, Vec<String>> = HashMap::new();
         let mut nested_out: HashMap<String, Vec<bool>> = HashMap::new();
         for name in all_names {
-            let mut chain: Vec<Vec<Node>> = Vec::new();
+            let mut chain: Vec<BlockBody> = Vec::new();
             let mut owners: Vec<String> = Vec::new();
             let mut nested_flags: Vec<bool> = Vec::new();
             if let Some(c) = immediate_child_overrides.get(&name) {

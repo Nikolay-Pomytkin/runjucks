@@ -90,7 +90,8 @@ pub enum Node {
     /// `{% extends expr %}` — template name from any expression (e.g. quoted string or variable); must appear before meaningful child content.
     Extends { parent: Expr },
     /// `{% block name %}…{% endblock %}` — default body when used in a base layout.
-    Block { name: String, body: Vec<Node> },
+    /// Body shared across clones so block collection and block rendering stay linear in nesting depth.
+    Block { name: String, body: Arc<[Node]> },
     /// `{% macro name(a, b) %}…{% endmacro %}` — emits no output; registers a macro for the current template.
     MacroDef(MacroDef),
     /// `{% import expr as alias %}` — loads a template and exposes its top-level macros under `alias` (`alias.macro()`).
@@ -372,7 +373,16 @@ mod iterative_drop {
                     take_nodes(d, out);
                 }
             }
-            Node::Block { body, .. } => take_nodes(body, out),
+            Node::Block { body, .. } => {
+                if let Some(nodes) = std::sync::Arc::get_mut(body) {
+                    for n in nodes.iter_mut() {
+                        out.push(Item::Node(std::mem::replace(
+                            n,
+                            Node::Text(std::sync::Arc::from("")),
+                        )));
+                    }
+                }
+            }
             Node::MacroDef(MacroDef { params, body, .. }) => {
                 take_params(params, out);
                 take_nodes(body, out);

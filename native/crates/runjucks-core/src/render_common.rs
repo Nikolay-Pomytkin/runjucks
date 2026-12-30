@@ -21,7 +21,7 @@ use crate::globals::{
 use ahash::AHashMap;
 
 /// Parent expression for an extending template, plus its block bodies.
-pub type ExtendsLayout = (Expr, std::collections::HashMap<String, Vec<crate::ast::Node>>);
+pub type ExtendsLayout = (Expr, std::collections::HashMap<String, std::sync::Arc<[crate::ast::Node]>>);
 
 /// Nunjucks truthiness: `null`, `false`, `0`/`NaN`, and `""` are falsy.
 pub fn is_truthy(v: &Value) -> bool {
