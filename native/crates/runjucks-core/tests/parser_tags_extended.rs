@@ -14,7 +14,7 @@ fn parse_switch_case_default_endswitch() {
     let tpl = r#"{% switch x %}{% case "a" %}A{% case "b" %}B{% default %}Z{% endswitch %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     assert_eq!(nodes.len(), 1);
@@ -36,7 +36,7 @@ fn parse_for_comma_vars_no_space() {
     let tpl = r#"{% for k,v in o %}{{ k }}{% endfor %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::For { vars, .. } = &nodes[0] else {
@@ -50,7 +50,7 @@ fn parse_for_three_tuple_unpack() {
     let tpl = r#"{% for a, b, c in rows %}{% endfor %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::For { vars, .. } = &nodes[0] else {
@@ -67,7 +67,7 @@ fn parse_set_multi_target() {
     let tpl = r#"{% set x, y = "foo" %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::Set {
@@ -88,7 +88,7 @@ fn parse_set_block_endset() {
     let tpl = r#"{% set cap %}hi{% endset %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::Set {
@@ -109,7 +109,7 @@ fn parse_include_without_context() {
     let tpl = r#"{% include "x.html" without context %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::Include {
@@ -129,7 +129,7 @@ fn parse_include_variable_and_ignore_missing() {
     let tpl = r#"{% include name ignore missing %}"#;
     let tokens = tokenize(tpl).unwrap();
     let root = parse(&tokens).unwrap();
-    let Node::Root(nodes) = root else {
+    let Node::Root(ref nodes) = root else {
         panic!("expected root");
     };
     let Node::Include {
