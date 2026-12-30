@@ -1096,6 +1096,15 @@ fn macro_body_import_alias_survives_macro_sync() {
         render_with_templates(&lib, "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{% for i in [1] %}{{ load() }}{% endfor %}{{ l.m() }}", json!({})),
         "M"
     );
+    // An imported macro's import is stored in its module for later calls into that module.
+    let mods = [
+        ("innerp.njk", "{% macro m() %}I{% endmacro %}"),
+        ("libp2.njk", "{% macro load() %}{% import 'innerp.njk' as i %}{% endmacro %}{% macro use() %}{{ i.m() }}{% endmacro %}"),
+    ];
+    assert_eq!(
+        render_with_templates(&mods, "{% import 'libp2.njk' as l %}{{ l.load() }}{{ l.use() }}|{{ i is defined }}", json!({})),
+        "I|false"
+    );
 }
 
 #[cfg(feature = "async")]
@@ -1237,6 +1246,14 @@ mod async_codex_private_and_macro_import {
         assert_eq!(
             render_async(&lib, "{% macro load() %}{% import 'libm.njk' as l %}{% endmacro %}{% for i in [1] %}{{ load() }}{% endfor %}{{ l.m() }}").await,
             "M"
+        );
+          let mods = [
+            ("innerp.njk", "{% macro m() %}I{% endmacro %}"),
+            ("libp2.njk", "{% macro load() %}{% import 'innerp.njk' as i %}{% endmacro %}{% macro use() %}{{ i.m() }}{% endmacro %}"),
+        ];
+        assert_eq!(
+            render_async(&mods, "{% import 'libp2.njk' as l %}{{ l.load() }}{{ l.use() }}|{{ i is defined }}").await,
+            "I|false"
         );
     }
 }

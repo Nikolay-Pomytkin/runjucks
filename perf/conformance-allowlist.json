@@ -374,6 +374,7 @@
     "fix_filter_block_autoescapes_captured_body",
     "fix_block_set_multi_target_same_value",
     "scope_with_context_keeps_private_module_assignment",
-    "scope_macro_body_import_alias_survives_macro"
+    "scope_macro_body_import_alias_survives_macro",
+    "scope_imported_macro_body_import_persists_in_module"
   ]
 }

@@ -2106,5 +2106,18 @@
       }
     },
     "expected": "M|M|M"
+  },
+  {
+    "id": "scope_imported_macro_body_import_persists_in_module",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% import 'libp2.njk' as l %}{{ l.load() }}{{ l.use() }}|{{ i is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "innerp.njk": "{% macro m() %}I{% endmacro %}",
+        "libp2.njk": "{% macro load() %}{% import 'innerp.njk' as i %}{% endmacro %}{% macro use() %}{{ i.m() }}{% endmacro %}"
+      }
+    },
+    "expected": "I|false"
   }
 ]

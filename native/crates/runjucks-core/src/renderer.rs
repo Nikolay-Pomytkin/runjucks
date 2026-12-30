@@ -844,6 +844,9 @@ pub struct RenderState<'a> {
     /// mutate outer scope run on an isolated stack copy, so context writes made there are
     /// replayed onto the caller's stack when the macro returns.
     pub(crate) context_publications: Vec<(String, Value)>,
+    /// Modules whose macros are currently executing, innermost last. Context publications
+    /// made by an imported macro belong to that module's stored context.
+    pub(crate) active_modules: Vec<Arc<ModuleScope>>,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
 }
@@ -882,6 +885,7 @@ impl<'a> RenderState<'a> {
             block_depth: 0,
             caller_saved: Vec::new(),
             context_publications: Vec::new(),
+            active_modules: Vec::new(),
             top_level_macro_cache: HashMap::new(),
         }
     }
@@ -4933,6 +4937,14 @@ pub(crate) fn publish_context_binding(
         }
     }
     stack.set_root_binding(name, value.clone());
+    // An imported macro runs on a temporary copy of its module context, so also store the
+    // publication in the module itself for later calls into the same module.
+    if let Some(module) = state.active_modules.last() {
+        module
+            .values
+            .borrow_mut()
+            .insert(name.to_string(), value.clone());
+    }
     // Nunjucks also binds the alias in the compile-time frame, so later references in the
     // same scope resolve to the import even when an existing frame binding (a macro
     // parameter, a previous `{% set %}`) would otherwise shadow the context.
@@ -4965,10 +4977,12 @@ pub(crate) fn enter_module_scope(
         macro_namespaces: std::mem::take(&mut state.macro_namespaces),
         macro_namespace_values: std::mem::take(&mut state.macro_namespace_values),
     });
+    state.active_modules.push(Arc::clone(module));
     CtxStack::from_root(module.values.borrow().clone())
 }
 
 pub(crate) fn leave_module_scope(state: &mut RenderState<'_>) {
+    state.active_modules.pop();
     if let Some(saved) = state.caller_saved.pop() {
         state.macro_scopes = saved.macro_scopes;
         state.macro_namespaces = saved.macro_namespaces;
