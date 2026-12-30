@@ -25,6 +25,7 @@
 //! ```
 
 pub mod ast;
+pub mod deferred;
 #[cfg(feature = "async")]
 pub mod async_renderer;
 pub mod environment;

@@ -112,6 +112,9 @@ pub(crate) fn str_utf16_len(s: &str) -> usize {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if crate::deferred::has_deferred(input) {
+        return value_length_nullable(&crate::deferred::materialize_level(input));
+    }
     if let Some(items) = crate::value::json_array_items(input) {
         return Some(items.len());
     }
@@ -1581,6 +1584,10 @@ pub fn set_tojson_resolver(resolver: ToJsonResolver) {
 }
 
 fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, String> {
+    if crate::deferred::id(v).is_some() {
+        let resolved = crate::deferred::resolve(v)?;
+        return resolve_tojson_refs(&resolved, key);
+    }
     if let Some(id) = tojson_ref(v) {
         let Some(resolver) = TOJSON_RESOLVER.get() else {
             return Ok(v.clone());
@@ -2299,6 +2306,31 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    let deferred_input;
+    let deferred_args;
+    let (input, args) = if crate::deferred::active()
+        && name != "dump"
+        && name != "default"
+        && name != "d"
+    {
+        deferred_input = crate::deferred::materialize(input).map_err(RunjucksError::new)?;
+        let input = deferred_input.as_ref();
+        if args
+            .iter()
+            .any(|a| matches!(a, Value::Array(_) | Value::Object(_)))
+        {
+            deferred_args = args
+                .iter()
+                .map(|a| crate::deferred::materialize(a).map(|v| v.into_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(RunjucksError::new)?;
+            (input, deferred_args.as_slice())
+        } else {
+            (input, args)
+        }
+    } else {
+        (input, args)
+    };
     let unwrapped_input;
     // `default` can return its input unchanged, so keep any toJSON wrapper on it.
     let input = if name != "dump" && name != "default" {

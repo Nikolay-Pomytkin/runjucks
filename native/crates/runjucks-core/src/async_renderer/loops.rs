@@ -58,6 +58,15 @@ pub(super) async fn render_for_async_into(
     }
 
     let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
+    let shared = if crate::deferred::has_deferred(shared.as_ref()) {
+        let materialized = crate::deferred::materialize_level(shared.as_ref());
+        if let Some(e) = crate::deferred::take_error() {
+            return Err(crate::errors::RunjucksError::new(e));
+        }
+        Arc::new(materialized)
+    } else {
+        shared
+    };
     // The shared fast path only iterates arrays. Strings, SafeStrings, boxed strings,
     // and objects need iterable_from_value, which the owned branch uses.
     let shared = if matches!(shared.as_ref(), Value::Array(_)) {

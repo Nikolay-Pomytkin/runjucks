@@ -136,7 +136,13 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
         ));
     }
     if let Some(a) = crate::value::json_array_items(container) {
-        return Ok(a.iter().any(|v| js_in_array_eq(v, key)));
+        return Ok(a.iter().any(|v| {
+            if crate::deferred::id(v).is_some() {
+                js_in_array_eq(&crate::deferred::resolve_or_record(v), key)
+            } else {
+                js_in_array_eq(v, key)
+            }
+        }));
     }
     match container {
         Value::Array(a) => Ok(a.iter().any(|v| js_in_array_eq(v, key))),
@@ -310,6 +316,11 @@ pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Ve
 
 /// Converts a `Value` to an `Iterable`.
 pub fn iterable_from_value(v: Value) -> Iterable {
+    let v = if crate::deferred::has_deferred(&v) {
+        crate::deferred::materialize_level(&v)
+    } else {
+        v
+    };
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
@@ -769,6 +780,9 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     rev_names: &[&str],
 ) -> Result<Value> {
     let unwrapped;
+    if crate::deferred::has_deferred(current.as_ref()) {
+        current = Cow::Owned(crate::deferred::materialize_level(current.as_ref()));
+    }
     if crate::value::json_array_items(current.as_ref()).is_some() && !rev_names.contains(&"dump") {
         unwrapped = crate::value::unwrap_json_array(current.as_ref()).clone();
         current = Cow::Owned(unwrapped);
@@ -1395,6 +1409,12 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
     use crate::value::undefined_value;
     if is_undefined_value(base) || base.is_null() {
         return undefined_value();
+    }
+    if crate::deferred::has_deferred(base) {
+        let k = crate::value::js_to_string(key);
+        if let Some(v) = crate::deferred::property(base, &k) {
+            return v;
+        }
     }
     if let Some(a) = crate::value::json_array_items(base) {
         let k = crate::value::js_to_string(key);

@@ -46,13 +46,33 @@ pub(crate) fn render_scope_active() -> bool {
     RENDER_NAPI_ENV.with(|c| c.get().is_some())
 }
 
-fn with_render_napi_env<T>(napi_env: sys::napi_env, f: impl FnOnce() -> T) -> T {
+trait DeferredRenderResult {
+    fn deferred_error(self, error: String) -> Self;
+}
+
+impl<T> DeferredRenderResult for Result<T> {
+    fn deferred_error(self, error: String) -> Self {
+        match self {
+            Ok(_) => Err(Error::from_reason(error)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn with_render_napi_env<T: DeferredRenderResult>(
+    napi_env: sys::napi_env,
+    f: impl FnOnce() -> T,
+) -> T {
     let previous = RENDER_NAPI_ENV.with(|c| c.replace(Some(napi_env)));
     let _g = RenderEnvGuard {
         previous,
         current: napi_env,
     };
-    f()
+    let result = f();
+    match runjucks_core::deferred::take_error() {
+        Some(error) => result.deferred_error(error),
+        None => result,
+    }
 }
 
 /// Holds a persistent [`sys::napi_ref`] to a JS function for synchronous calls during render.
@@ -101,6 +121,14 @@ impl JsFnRef {
             )?;
             let mut raw_args: Vec<sys::napi_value> = Vec::with_capacity(args.len());
             for a in args {
+                let materialized;
+                let a = if runjucks_core::deferred::active() {
+                    materialized = runjucks_core::deferred::materialize(a)
+                        .map_err(Error::from_reason)?;
+                    materialized.as_ref()
+                } else {
+                    a
+                };
                 let markers = callback_value::contains_markers(a);
                 raw_args.push(callback_value::to_napi(self.env, a, markers)?);
             }

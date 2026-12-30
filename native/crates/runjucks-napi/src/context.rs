@@ -48,6 +48,7 @@ impl FromNapiValue for JsContext {
             callback_return: false,
             skip_tojson_root: ptr::null_mut(),
             object_to_string: ptr::null_mut(),
+            lazy: LazyConversion::default(),
         };
         let v = unsafe { c.convert(napi_val, true) };
         CONVERT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
@@ -71,6 +72,7 @@ struct Converter {
     /// Replacement root whose own toJSON must not be captured again (dump only).
     skip_tojson_root: sys::napi_value,
     object_to_string: sys::napi_value,
+    lazy: LazyConversion,
 }
 
 /// Convert a JS callback result, preserving the same special values as render contexts.
@@ -94,6 +96,7 @@ pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> 
         callback_return: true,
         skip_tojson_root: ptr::null_mut(),
         object_to_string: ptr::null_mut(),
+        lazy: LazyConversion::default(),
     };
     unsafe { c.convert(v, false) }
 }
@@ -595,9 +598,101 @@ impl Converter {
                 // instead of failing the whole render.
                 Ok(undefined_value())
             }
-            6 => unsafe { self.convert_object(v) },
+            6 => {
+            let previous = std::mem::replace(&mut self.lazy.converting_root, root);
+            let result = unsafe { self.convert_object_prepared(v) };
+            self.lazy.converting_root = previous;
+            result
+        }
             _ => Ok(undefined_value()),
         }
+    }
+
+    unsafe fn convert_object_prepared(&mut self, obj: sys::napi_value) -> Result<Value> {
+        let root = std::mem::take(&mut self.lazy.converting_root);
+        if root {
+            return unsafe { self.convert_object(obj) };
+        }
+        let env = self.env;
+        let mut key = ptr::null_mut();
+        let mut tj = ptr::null_mut();
+        let mut has_tojson = false;
+        unsafe { sys::napi_create_string_utf8(env, c"toJSON".as_ptr(), 6, &mut key) };
+        if !key.is_null() {
+            if unsafe { sys::napi_get_property(env, obj, key, &mut tj) } == sys::Status::napi_ok {
+                has_tojson = unsafe { typeof_(env, tj) }.ok() == Some(7);
+            } else {
+                unsafe { clear_exception(env) };
+            }
+        }
+        let replacement = !self.skip_tojson_root.is_null()
+            && unsafe { strict_eq(env, obj, self.skip_tojson_root) };
+        let previous = self.lazy.current.replace(LazyObject {
+            obj,
+            has_tojson,
+            defer: has_tojson && !replacement,
+            owner_id: 0,
+        });
+        let result = unsafe { self.convert_object(obj) };
+        self.lazy.current = previous;
+        result
+    }
+
+    unsafe fn deferred_accessor_indices(
+        &mut self,
+        obj: sys::napi_value,
+        names: sys::napi_value,
+    ) -> std::collections::HashSet<u32> {
+        let mut found = std::collections::HashSet::new();
+        let enabled = self.lazy.current.as_ref().is_some_and(|p| {
+            p.defer && unsafe { strict_eq(self.env, p.obj, obj) }
+        });
+        if !enabled {
+            return found;
+        }
+        let env = self.env;
+        let helper = unsafe { accessor_helper(env) };
+        let Some(result) = (unsafe { try_call(env, Some(helper), obj, &[obj, names]) }) else {
+            return found;
+        };
+        let mut len = 0u32;
+        if unsafe { sys::napi_get_array_length(env, result, &mut len) } != sys::Status::napi_ok {
+            return found;
+        }
+        for i in 0..len {
+            let mut item = ptr::null_mut();
+            let mut index = 0u32;
+            unsafe { sys::napi_get_element(env, result, i, &mut item) };
+            if unsafe { sys::napi_get_value_uint32(env, item, &mut index) } == sys::Status::napi_ok {
+                found.insert(index);
+            }
+        }
+        found
+    }
+
+    unsafe fn deferred_marker(&mut self, obj: sys::napi_value, key: String) -> Value {
+        let mut owner_id = self.lazy.current.as_ref().map_or(0, |p| p.owner_id);
+        if owner_id == 0 {
+            owner_id = remember_tojson_object(self.env, obj);
+            if let Some(p) = self.lazy.current.as_mut() {
+                p.owner_id = owner_id;
+            }
+        }
+        let callback_return = self.callback_return;
+        let env = self.env;
+        let id = DEFERRED_PROPS.with(|props| {
+            let mut props = props.borrow_mut();
+            props.push(DeferredProperty {
+                env,
+                owner_id,
+                key,
+                callback_return,
+                cached: None,
+                reading: false,
+            });
+            props.len() as u64
+        });
+        runjucks_core::deferred::marker(id)
     }
 
     unsafe fn convert_object(&mut self, obj: sys::napi_value) -> Result<Value> {
@@ -610,7 +705,20 @@ impl Converter {
             unsafe { sys::napi_get_array_length(env, obj, &mut len) };
             let mut out = Vec::with_capacity(len as usize);
             let mut failure = None;
+            let mut deferred = std::collections::HashSet::new();
+            if len > 0 && self.lazy.current.as_ref().is_some_and(|p| p.defer) {
+                // An undefined names argument tells the helper to inspect array indices.
+                let mut undef = ptr::null_mut();
+                unsafe { sys::napi_get_undefined(env, &mut undef) };
+                deferred = unsafe { self.deferred_accessor_indices(obj, undef) };
+            }
+            let mut any_deferred = false;
             for i in 0..len {
+                if deferred.contains(&i) {
+                    out.push(unsafe { self.deferred_marker(obj, i.to_string()) });
+                    any_deferred = true;
+                    continue;
+                }
                 let mut el = ptr::null_mut();
                 if unsafe { sys::napi_get_element(env, obj, i, &mut el) } != sys::Status::napi_ok {
                     failure = Some(err("Failed to read JS array element"));
@@ -627,7 +735,18 @@ impl Converter {
             self.stack.pop();
             return match failure {
                 Some(e) => Err(e),
-                None => unsafe { self.capture_to_json(obj, Value::Array(out)) },
+                None => {
+                    let mut captured = unsafe { self.capture_to_json(obj, Value::Array(out)) }?;
+                    if any_deferred {
+                        if let Value::Object(m) = &mut captured {
+                            m.insert(
+                                runjucks_core::deferred::RJ_DEFERRED_PARENT.to_string(),
+                                Value::Bool(true),
+                            );
+                        }
+                    }
+                    Ok(captured)
+                }
             };
         }
 
@@ -660,6 +779,30 @@ impl Converter {
     /// Conversion itself must not call toJSON: Nunjucks only does that from dump.
     unsafe fn capture_to_json(&mut self, obj: sys::napi_value, converted: Value) -> Result<Value> {
         let env = self.env;
+        let prepared = self
+            .lazy
+            .current
+            .as_ref()
+            .filter(|p| unsafe { strict_eq(env, p.obj, obj) })
+            .map(|p| p.has_tojson);
+        if let Some(has_tojson) = prepared {
+            if !self.skip_tojson_root.is_null()
+                && unsafe { strict_eq(env, obj, self.skip_tojson_root) }
+            {
+                return Ok(converted);
+            }
+            let boxed = self.lazy_boxed_coercion(obj, &converted);
+            if boxed.is_none() && !has_tojson {
+                return Ok(converted);
+            }
+            let id = remember_tojson_object(env, obj);
+            if id != 0 {
+                if let Some(t) = boxed {
+                    BOXED_JSON_REFS.with(|refs| refs.borrow_mut().insert(id, t));
+                }
+            }
+            return Ok(attach_tojson_ref(converted, id));
+        }
         let mut key = ptr::null_mut();
         if unsafe { sys::napi_create_string_utf8(env, c"toJSON".as_ptr(), 6, &mut key) }
             != sys::Status::napi_ok
@@ -687,16 +830,9 @@ impl Converter {
         Ok(attach_tojson_ref(converted, id))
     }
 
-    /// Subclasses and foreign-realm wrappers defer JSON coercion until dump.
-    fn lazy_boxed_coercion(&mut self, obj: sys::napi_value, converted: &Value) -> Option<i32> {
-        let t = boxed_json_type(converted)?;
-        let base = if t == 4 { self.string_proto() } else { self.number_proto() };
-        let proto = unsafe { proto_of(self.env, obj) };
-        if unsafe { strict_eq(self.env, proto, base) } {
-            None
-        } else {
-            Some(t)
-        }
+    /// Number and String wrappers defer JSON coercion until dump.
+    fn lazy_boxed_coercion(&mut self, _obj: sys::napi_value, converted: &Value) -> Option<i32> {
+        boxed_json_type(converted)
     }
 
     /// Handles SafeString, Date, RegExp, and boxed primitives. Returns Ok(None) for ordinary objects.
@@ -851,6 +987,12 @@ impl Converter {
         }
         let mut len = 0u32;
         unsafe { sys::napi_get_array_length(env, names, &mut len) };
+        let deferred = if len > 0 {
+            unsafe { self.deferred_accessor_indices(obj, names) }
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut any_deferred = false;
         for i in 0..len {
             let mut k = ptr::null_mut();
             unsafe { sys::napi_get_element(env, names, i, &mut k) };
@@ -878,15 +1020,20 @@ impl Converter {
             {
                 continue;
             }
-            let mut val = ptr::null_mut();
-            if unsafe { sys::napi_get_property(env, obj, k, &mut val) } != sys::Status::napi_ok {
-                return Err(Error::from_reason("Failed to read JS object property"));
-            }
-            let vt = unsafe { typeof_(env, val) }?;
-            if vt == 0 || vt == 7 {
-                continue;
-            }
-            let converted = unsafe { self.convert(val, false) }?;
+            let converted = if deferred.contains(&i) {
+                any_deferred = true;
+                unsafe { self.deferred_marker(obj, key.clone()) }
+            } else {
+                let mut val = ptr::null_mut();
+                if unsafe { sys::napi_get_property(env, obj, k, &mut val) } != sys::Status::napi_ok {
+                    return Err(Error::from_reason("Failed to read JS object property"));
+                }
+                let vt = unsafe { typeof_(env, val) }?;
+                if vt == 0 || vt == 7 {
+                    continue;
+                }
+                unsafe { self.convert(val, false) }?
+            };
             if is_date {
                 let mut own = true;
                 if unsafe { sys::napi_has_own_property(env, obj, k, &mut own) } != sys::Status::napi_ok {
@@ -902,6 +1049,12 @@ impl Converter {
         if !inherited.is_empty() {
             m.insert(RJ_INHERITED.to_string(), Value::Array(inherited));
         }
+        if any_deferred {
+            m.insert(
+                runjucks_core::deferred::RJ_DEFERRED_PARENT.to_string(),
+                Value::Bool(true),
+            );
+        }
         Ok(Value::Object(m))
     }
 
@@ -915,6 +1068,12 @@ impl Converter {
         unsafe { sys::napi_get_array_length(env, names, &mut len) };
         let mut map = Map::new();
         let mut inherited: Vec<Value> = Vec::new();
+        let deferred = if len > 0 {
+            unsafe { self.deferred_accessor_indices(obj, names) }
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut any_deferred = false;
         for i in 0..len {
             let mut k = ptr::null_mut();
             unsafe { sys::napi_get_element(env, names, i, &mut k) };
@@ -922,6 +1081,20 @@ impl Converter {
             if unsafe { sys::napi_has_own_property(env, obj, k, &mut own) } != sys::Status::napi_ok {
                 unsafe { clear_exception(env) };
                 own = true;
+            }
+            if deferred.contains(&i) {
+                let key = if unsafe { typeof_(env, k) }? == 4 {
+                    unsafe { read_js_string(env, k) }?
+                } else {
+                    unsafe { coerce_to_string(env, k) }.unwrap_or_default()
+                };
+                let marker = unsafe { self.deferred_marker(obj, key.clone()) };
+                if !own {
+                    inherited.push(Value::String(key.clone()));
+                }
+                map.insert(key, marker);
+                any_deferred = true;
+                continue;
             }
             let mut val = ptr::null_mut();
             if unsafe { sys::napi_get_property(env, obj, k, &mut val) } != sys::Status::napi_ok {
@@ -947,6 +1120,12 @@ impl Converter {
         }
         if !inherited.is_empty() {
             map.insert(RJ_INHERITED.to_string(), Value::Array(inherited));
+        }
+        if any_deferred {
+            map.insert(
+                runjucks_core::deferred::RJ_DEFERRED_PARENT.to_string(),
+                Value::Bool(true),
+            );
         }
         Ok(Value::Object(map))
     }
@@ -1052,6 +1231,8 @@ fn attach_tojson_ref(converted: Value, id: u64) -> Value {
 /// Drop references retained for dump from the previous render.
 pub(crate) fn clear_tojson_refs(env: sys::napi_env) {
     BOXED_JSON_REFS.with(|refs| refs.borrow_mut().clear());
+    DEFERRED_PROPS.with(|props| props.borrow_mut().clear());
+    runjucks_core::deferred::reset();
     TOJSON_REFS.with(|refs| {
         for (_, reference) in refs.borrow_mut().drain(..) {
             unsafe { sys::napi_delete_reference(env, reference) };
@@ -1065,7 +1246,10 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
         return Err("toJSON reference is unavailable".into());
     }
     let reference = TOJSON_REFS.with(|refs| {
-        refs.borrow().iter().find(|(stored, _)| *stored == id).map(|(_, r)| *r)
+        let refs = refs.borrow();
+        refs.binary_search_by_key(&id, |(stored, _)| *stored)
+            .ok()
+            .map(|i| refs[i].1)
     });
     let Some(reference) = reference else {
         return Err("toJSON reference is unavailable".into());
@@ -1124,6 +1308,7 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
         callback_return: false,
         skip_tojson_root: replaced,
         object_to_string: ptr::null_mut(),
+        lazy: LazyConversion::default(),
     };
     let converted = unsafe { c.convert(replaced, false) }.map_err(|e| e.to_string())?;
     if let Some(t) = c.lazy_boxed_coercion(replaced, &converted) {
@@ -1138,6 +1323,7 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
 
 pub(crate) fn install_tojson_hook() {
     runjucks_core::filters::set_tojson_resolver(stringify_tojson_ref);
+    runjucks_core::deferred::set_resolver(resolve_deferred_property);
 }
 
 pub(crate) fn conversion_is_active() -> bool {
@@ -1175,4 +1361,150 @@ fn stringify_replacement_helper(env: sys::napi_env) -> sys::napi_value {
         STRINGIFY_REPLACEMENT.with(|slot| *slot.borrow_mut() = reference);
     }
     helper
+}
+
+#[derive(Default)]
+struct LazyConversion {
+    converting_root: bool,
+    current: Option<LazyObject>,
+}
+
+struct LazyObject {
+    obj: sys::napi_value,
+    has_tojson: bool,
+    defer: bool,
+    owner_id: u64,
+}
+
+struct DeferredProperty {
+    env: sys::napi_env,
+    owner_id: u64,
+    key: String,
+    callback_return: bool,
+    cached: Option<Value>,
+    reading: bool,
+}
+
+thread_local! {
+    static DEFERRED_PROPS: RefCell<Vec<DeferredProperty>> = const { RefCell::new(Vec::new()) };
+    static ACCESSOR_HELPERS: RefCell<std::collections::HashMap<usize, usize>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+unsafe extern "C" fn cleanup_accessor_helper(data: *mut std::ffi::c_void) {
+    ACCESSOR_HELPERS.with(|h| {
+        if let Some(r) = h.borrow_mut().remove(&(data as usize)) {
+            unsafe { sys::napi_delete_reference(data as sys::napi_env, r as sys::napi_ref) };
+        }
+    });
+}
+
+unsafe fn accessor_helper(env: sys::napi_env) -> sys::napi_value {
+    let existing = ACCESSOR_HELPERS.with(|h| h.borrow().get(&(env as usize)).copied());
+    if let Some(r) = existing {
+        let mut value = ptr::null_mut();
+        unsafe { sys::napi_get_reference_value(env, r as sys::napi_ref, &mut value) };
+        return value;
+    }
+    let source = c"(function(obj, names) { var out = []; var array = names === undefined; var len = array ? obj.length : names.length; for (var i = 0; i < len; i++) { var k = array ? String(i) : names[i]; var cur = obj; while (cur !== null && (typeof cur === 'object' || typeof cur === 'function')) { var d = Object.getOwnPropertyDescriptor(cur, k); if (d !== undefined) { if (d.get !== undefined || d.set !== undefined) out.push(i); break; } cur = Object.getPrototypeOf(cur); } } return out; })";
+    let mut script = ptr::null_mut();
+    let mut helper = ptr::null_mut();
+    let mut reference = ptr::null_mut();
+    if unsafe { sys::napi_create_string_utf8(env, source.as_ptr(), source.to_bytes().len() as isize, &mut script) } != sys::Status::napi_ok
+        || unsafe { sys::napi_run_script(env, script, &mut helper) } != sys::Status::napi_ok
+    {
+        unsafe { clear_exception(env) };
+        return ptr::null_mut();
+    }
+    if unsafe { sys::napi_create_reference(env, helper, 1, &mut reference) } == sys::Status::napi_ok {
+        ACCESSOR_HELPERS.with(|h| {
+            h.borrow_mut().insert(env as usize, reference as usize);
+        });
+        unsafe {
+            sys::napi_add_env_cleanup_hook(env, Some(cleanup_accessor_helper), env.cast());
+        }
+    }
+    helper
+}
+
+fn resolve_deferred_property(id: u64) -> std::result::Result<Value, String> {
+    let index = (id as usize).wrapping_sub(1);
+    enum Start {
+        Cached(Value),
+        Read(sys::napi_env, u64, String, bool),
+    }
+    let start = DEFERRED_PROPS.with(|props| -> std::result::Result<Start, String> {
+        let mut props = props.borrow_mut();
+        let p = props
+            .get_mut(index)
+            .ok_or_else(|| "Deferred property is unavailable".to_string())?;
+        if let Some(v) = &p.cached {
+            return Ok(Start::Cached(v.clone()));
+        }
+        if p.reading {
+            return Err("Render context contains a circular reference, which cannot be converted".into());
+        }
+        p.reading = true;
+        Ok(Start::Read(p.env, p.owner_id, p.key.clone(), p.callback_return))
+    })?;
+    let (env, owner_id, key, callback_return) = match start {
+        Start::Cached(v) => return Ok(v),
+        Start::Read(env, owner_id, key, callback_return) => (env, owner_id, key, callback_return),
+    };
+
+    CONVERT_DEPTH.with(|d| d.set(d.get() + 1));
+    let result = unsafe {
+        (|| -> std::result::Result<Value, String> {
+            let reference = TOJSON_REFS.with(|refs| {
+                let refs = refs.borrow();
+                refs.binary_search_by_key(&owner_id, |(stored, _)| *stored)
+                    .ok()
+                    .map(|i| refs[i].1)
+            });
+            let reference = reference.ok_or_else(|| "Deferred property is unavailable".to_string())?;
+            let mut obj = ptr::null_mut();
+            if sys::napi_get_reference_value(env, reference, &mut obj) != sys::Status::napi_ok {
+                return Err("Deferred property is unavailable".into());
+            }
+            let mut k = ptr::null_mut();
+            if sys::napi_create_string_utf8(env, key.as_ptr().cast(), key.len() as isize, &mut k)
+                != sys::Status::napi_ok
+            {
+                return Err("Failed to create deferred property key".into());
+            }
+            let mut value = ptr::null_mut();
+            if sys::napi_get_property(env, obj, k, &mut value) != sys::Status::napi_ok {
+                return Err(take_exception_message(env));
+            }
+            let vt = typeof_(env, value).map_err(|e| e.to_string())?;
+            if vt == 0 || (vt == 7 && !callback_return) {
+                return Ok(undefined_value());
+            }
+            let mut c = Converter {
+                env,
+                stack: Vec::new(),
+                string_proto: ptr::null_mut(),
+                regexp_proto: ptr::null_mut(),
+                date_proto: ptr::null_mut(),
+                object_proto: ptr::null_mut(),
+                number_proto: ptr::null_mut(),
+                boolean_proto: ptr::null_mut(),
+                callback_return,
+                skip_tojson_root: ptr::null_mut(),
+                object_to_string: ptr::null_mut(),
+                lazy: LazyConversion::default(),
+            };
+            c.convert(value, false).map_err(|e| e.to_string())
+        })()
+    };
+    CONVERT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    DEFERRED_PROPS.with(|props| {
+        if let Some(p) = props.borrow_mut().get_mut(index) {
+            p.reading = false;
+            if let Ok(v) = &result {
+                p.cached = Some(v.clone());
+            }
+        }
+    });
+    result
 }

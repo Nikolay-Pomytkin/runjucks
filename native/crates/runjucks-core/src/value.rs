@@ -412,6 +412,12 @@ pub fn js_to_string(v: &Value) -> String {
 
 /// Append [`js_to_string`] to `out`.
 pub fn push_js_to_string(out: &mut String, v: &Value) {
+    if crate::deferred::id(v).is_some() {
+        return push_js_to_string(out, &crate::deferred::resolve_or_record(v));
+    }
+    if crate::deferred::has_deferred(v) && json_array_items(v).is_some() {
+        return push_js_to_string(out, &crate::deferred::materialize_level(v));
+    }
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

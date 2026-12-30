@@ -2440,6 +2440,15 @@ fn render_for_into(
         }
     }
     let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
+    let shared = if crate::deferred::has_deferred(shared.as_ref()) {
+        let materialized = crate::deferred::materialize_level(shared.as_ref());
+        if let Some(e) = crate::deferred::take_error() {
+            return Err(RunjucksError::new(e));
+        }
+        Arc::new(materialized)
+    } else {
+        shared
+    };
     // Internal markers (Date, boxed primitives, RegExp, SafeString) follow the same
     // iteration rules as `iterable_from_value`, which the shared-Arc branch below skips.
     let shared = match Arc::try_unwrap(shared) {

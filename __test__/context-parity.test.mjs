@@ -1740,3 +1740,105 @@ test('numeric coercion treats arrays with toJSON as ordinary arrays', async () =
     }
   }
 })
+
+test('dump defers JSON coercion for direct Number and String instances', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    () => Object.assign(new Number(5), { [Symbol.toPrimitive]() { return 7 } }),
+    () => Object.assign(new String('a'), { [Symbol.toPrimitive](h) { return h === 'string' ? 'serialized' : 'other' } }),
+    () => Object.assign(new Number(5), { valueOf() { return '9' } }),
+    () => new Number(0),
+    () => new Number(NaN),
+    () => new Number(Infinity),
+    () => new String('abc'),
+    () => new Boolean(false),
+    () => ({ toJSON() { return Object.assign(new Number(5), { [Symbol.toPrimitive]() { return 8 } }) } }),
+  ]
+  for (const make of cases) {
+    const t = '{{ x | dump }}|{{ x | default("d") | dump }}'
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want)
+  }
+})
+
+test('serialization-aware objects defer accessor properties until they are used', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const fill = (calls) => ({
+    get a() { calls.push('a'); return calls.filter(c => c === 'a').length },
+    toJSON() { calls.push('toJSON'); return this },
+  })
+  const stable = (calls) => Object.defineProperties({}, {
+    a: { get() { calls.push('a'); return 3 }, enumerable: true },
+    toJSON: { value() { return 0 }, enumerable: false },
+  })
+  const cases = [
+    ['{{ x | dump }}', (calls) => ({ get ignored() { calls.push('ignored'); throw new Error('must not run') }, toJSON() { return 7 } })],
+    ['{{ x | dump }}', fill],
+    ['{{ x | default("d") | dump }}', fill],
+    ['{{ outer.x | dump }}|{{ x | dump }}', fill],
+    ['{{ x.a }}|{{ x["a"] }}', (calls) => ({ get a() { calls.push('a'); return 3 }, toJSON() { return 0 } })],
+    ['{{ x.a.b }}', (calls) => ({ get a() { calls.push('a'); return { b: 3 } }, toJSON() { return 0 } })],
+    ['{{ x.a | length }}', (calls) => ({ get a() { calls.push('a'); return 'abc' }, toJSON() { return 0 } })],
+    ['{{ x | dictsort | dump }}', stable],
+    ['{{ x | list | dump }}', stable],
+    ['{% for k, v in x %}{{ k }}={{ v }};{% endfor %}', stable],
+    ['{{ x | custom }}', stable],
+    ['{{ x.child | dump }}|{{ x | dump }}', (calls) => ({ child: fill(calls), toJSON() { return 'outer' } })],
+    ['{{ x | dump }}|{{ x[0] }}|{{ x }}', (calls) => {
+      const a = [0, 2]
+      Object.defineProperty(a, '0', { get() { calls.push('index'); return 1 }, enumerable: true })
+      a.toJSON = () => 'array'
+      return a
+    }],
+    ['{{ x | dump }}|{{ x.extra }}', (calls) => Object.defineProperty(new Date(0), 'extra', {
+      get() { calls.push('date'); return 'd' }, enumerable: true,
+    })],
+    ['{{ x.inherited }}', (calls) => {
+      const p = {}
+      Object.defineProperty(p, 'inherited', { get() { calls.push('inherited'); return 4 }, enumerable: true })
+      return Object.assign(Object.create(p), { toJSON() { return 0 } })
+    }],
+  ]
+  for (const e of [actual, expected]) e.addFilter('custom', (v) => JSON.stringify(Object.keys(v).map(k => [k, v[k]])))
+
+  const run = async (e, t, make, asyncMode) => {
+    const calls = []
+    try {
+      const x = make(calls)
+      const ctx = t.startsWith('{{ outer') ? { outer: { x }, x: { toJSON() { return 1 } } } : { x }
+      const value = asyncMode ? await e.renderStringAsync(t, ctx) : e.renderString(t, ctx)
+      return { value, calls: calls.length }
+    } catch (_) {
+      return { error: true, calls: calls.length }
+    }
+  }
+  for (const [t, make] of cases) {
+    const want = await run(expected, t, make, false)
+    const sync = await run(actual, t, make, false)
+    const asyncResult = await run(actual, t, make, true)
+    assert.deepEqual(sync.value, want.value, t)
+    assert.deepEqual(asyncResult.value, want.value, t + ' (async)')
+  }
+
+  // Replacement hooks must run before, and instead of, reading ignored accessors.
+  for (const asyncMode of [false, true]) {
+    for (const make of [
+      (calls) => ({ get ignored() { calls.push('ignored'); throw new Error('must not run') }, toJSON() { calls.push('toJSON'); return 7 } }),
+      fill,
+    ]) {
+      const want = await run(expected, '{{ x | dump }}', make, false)
+      assert.deepEqual(await run(actual, '{{ x | dump }}', make, asyncMode), want)
+    }
+  }
+
+  const throwing = () => ({ x: {
+    get bad() { throw new Error('getter failed') },
+    toJSON() { return 1 },
+  } })
+  assert.throws(() => expected.renderString('{{ x.bad }}', throwing()))
+  assert.throws(() => actual.renderString('{{ x.bad }}', throwing()))
+  await assert.rejects(async () => actual.renderStringAsync('{{ x.bad }}', throwing()))
+})
