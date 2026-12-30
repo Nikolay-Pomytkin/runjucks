@@ -610,9 +610,19 @@ async fn eval_to_value_inner(
                     if let Some(id) = stack.get_ref(name).and_then(crate::renderer::parse_macro_id) {
                         if let Some(inst) = state.macro_instance(id) {
                             let s = if let Some(module_id) = inst.module {
+                                let mut arg_vals = Vec::with_capacity(args.len());
+                                for a in args {
+                                    arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
+                                }
                                 let module = state.macro_modules[module_id].clone();
                                 let mut iso = CtxStack::from_root((*module).clone());
-                                render_macro_call_no_kwargs_async(env, state, inst.def.as_ref(), args, &mut iso, None).await?
+                                std::mem::swap(stack, &mut iso);
+                                state.saved_caller_stacks.push(iso);
+                                let rendered = render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &[], stack, None).await;
+                                if let Some(caller) = state.saved_caller_stacks.pop() {
+                                    *stack = caller;
+                                }
+                                rendered?
                             } else {
                                 render_macro_call_no_kwargs_async(env, state, inst.def.as_ref(), args, stack, None).await?
                             };
@@ -701,7 +711,13 @@ async fn eval_to_value_inner(
                         let s = if let Some(module_id) = inst.module {
                             let module = state.macro_modules[module_id].clone();
                             let mut iso = CtxStack::from_root((*module).clone());
-                            render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, &mut iso, None).await?
+                            std::mem::swap(stack, &mut iso);
+                            state.saved_caller_stacks.push(iso);
+                            let rendered = render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await;
+                            if let Some(caller) = state.saved_caller_stacks.pop() {
+                                *stack = caller;
+                            }
+                            rendered?
                         } else {
                             render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
                         };
@@ -814,7 +830,13 @@ async fn eval_to_value_inner(
                     let s = if let Some(module_id) = inst.module {
                         let module = state.macro_modules[module_id].clone();
                         let mut iso = CtxStack::from_root((*module).clone());
-                        render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, &mut iso, None).await?
+                        std::mem::swap(stack, &mut iso);
+                        state.saved_caller_stacks.push(iso);
+                        let rendered = render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await;
+                        if let Some(caller) = state.saved_caller_stacks.pop() {
+                            *stack = caller;
+                        }
+                        rendered?
                     } else {
                         render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
                     };

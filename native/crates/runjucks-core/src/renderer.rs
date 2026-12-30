@@ -738,6 +738,8 @@ pub struct RenderState<'a> {
     /// Runtime macro instances referenced by `__runjucks_macro` handles.
     pub macro_instances: Vec<MacroInstance>,
     pub macro_modules: Vec<Arc<Map<String, Value>>>,
+    /// Caller stacks saved while an imported macro body runs on its module snapshot.
+    pub saved_caller_stacks: Vec<CtxStack>,
     /// Compile-time frame parent tracking for macro/import assignment scope.
     pub macro_scope_stack: Vec<bool>,
     /// Export-name stacks while evaluating imported modules.
@@ -779,6 +781,7 @@ impl<'a> RenderState<'a> {
             rng,
             macro_instances: Vec::new(),
             macro_modules: Vec::new(),
+            saved_caller_stacks: Vec::new(),
             macro_scope_stack: Vec::new(),
             export_stack: Vec::new(),
             extension_context_cache: None,
@@ -1794,15 +1797,14 @@ fn render_node_into(
                     state.caller_stack.push(frame);
                     let res = if let Some(module_id) = module_snapshot {
                         let module = state.macro_modules[module_id].clone();
-                        let mut iso = CtxStack::from_root((*module).clone());
-                        render_macro_body_shared_into(
+                        render_imported_macro_body_into(
                             env,
                             state,
                             mdef.as_ref(),
                             arg_vals,
                             kw_vals,
-                            &mut iso,
-                            None,
+                            module,
+                            stack,
                             out,
                         )
                     } else {
@@ -3202,6 +3204,72 @@ pub(crate) fn execute_import_module(
     Ok(out)
 }
 
+
+fn render_macro_instance_evaluated_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    inst: &MacroInstance,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let positional: Vec<Binding> = arg_vals
+        .iter()
+        .cloned()
+        .map(|v| Binding::Owned(Arc::new(v)))
+        .collect();
+    let kw: Vec<(&str, Binding)> = kw_vals
+        .iter()
+        .map(|(k, v)| (k.as_str(), Binding::Owned(Arc::new(v.clone()))))
+        .collect();
+    if let Some(module_id) = inst.module {
+        let module = state.macro_modules[module_id].clone();
+        render_imported_macro_body_into(
+            env,
+            state,
+            inst.def.as_ref(),
+            &positional,
+            &kw,
+            module,
+            stack,
+            out,
+        )
+    } else {
+        render_macro_body_shared_into(
+            env,
+            state,
+            inst.def.as_ref(),
+            &positional,
+            &kw,
+            stack,
+            None,
+            out,
+        )
+    }
+}
+
+
+fn render_imported_macro_body_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    def: &MacroDef,
+    arg_vals: &[Binding],
+    kw_vals: &[(&str, Binding)],
+    module: Arc<Map<String, Value>>,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let mut iso = CtxStack::from_root((*module).clone());
+    std::mem::swap(stack, &mut iso);
+    state.saved_caller_stacks.push(iso);
+    let res = render_macro_body_shared_into(env, state, def, arg_vals, kw_vals, stack, None, out);
+    if let Some(caller) = state.saved_caller_stacks.pop() {
+        *stack = caller;
+    }
+    res
+}
+
 fn render_macro_instance_into(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -3213,16 +3281,15 @@ fn render_macro_instance_into(
 ) -> Result<()> {
     if let Some(module_id) = inst.module {
         let module = state.macro_modules[module_id].clone();
-        with_evaluated_macro_args(env, state, args, kwargs, stack, |state, _stack, arg_vals, kw_vals| {
-            let mut iso = CtxStack::from_root((*module).clone());
-            render_macro_body_shared_into(
+        with_evaluated_macro_args(env, state, args, kwargs, stack, |state, stack, arg_vals, kw_vals| {
+            render_imported_macro_body_into(
                 env,
                 state,
                 inst.def.as_ref(),
                 arg_vals,
                 kw_vals,
-                &mut iso,
-                None,
+                module.clone(),
+                stack,
                 out,
             )
         })
@@ -3360,7 +3427,11 @@ fn render_caller_invocation_shared_into(
         let _ = (&positional, &kwargs);
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         state.push_macro_scope(true);
+        let swapped = swap_to_caller_stack(state, stack);
         let res = render_children_into(env, state, &frame.body, stack, out);
+        if swapped {
+            swap_to_caller_stack(state, stack);
+        }
         state.pop_macro_scope();
         state.defining_template = prev_defining;
         return res;
@@ -3380,11 +3451,24 @@ fn render_caller_invocation_shared_into(
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     state.push_macro_scope(true);
+    let swapped = swap_to_caller_stack(state, stack);
     let res = render_children_into(env, state, &frame.body, stack, out);
+    if swapped {
+        swap_to_caller_stack(state, stack);
+    }
     state.pop_macro_scope();
     state.defining_template = prev_defining;
     stack.pop_frame();
     res
+}
+
+pub(crate) fn swap_to_caller_stack(state: &mut RenderState<'_>, stack: &mut CtxStack) -> bool {
+    if let Some(saved) = state.saved_caller_stacks.last_mut() {
+        std::mem::swap(stack, saved);
+        true
+    } else {
+        false
+    }
 }
 
 fn render_caller_call_shared_into(
@@ -4026,7 +4110,15 @@ fn eval_to_value(
 
             if let Some(inst) = try_macro_handle_from_expr(env, state, callee, stack)? {
                 let mut rendered = String::new();
-                render_macro_instance_into(env, state, &inst, args, kwargs, stack, &mut rendered)?;
+                render_macro_instance_evaluated_into(
+                    env,
+                    state,
+                    &inst,
+                    &arg_vals,
+                    &kw_vals,
+                    stack,
+                    &mut rendered,
+                )?;
                 return Ok(mark_safe(rendered));
             }
 

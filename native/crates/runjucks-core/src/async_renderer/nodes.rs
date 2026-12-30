@@ -375,7 +375,13 @@ async fn render_node_into_inner(
             let res = if let Some(mid) = module_id {
                 let module = state.macro_modules[mid].clone();
                 let mut iso = CtxStack::from_root((*module).clone());
-                render_macro_body_async(env, state, mdef.as_ref(), &arg_vals, &kw_vals, &mut iso, None).await
+                std::mem::swap(stack, &mut iso);
+                state.saved_caller_stacks.push(iso);
+                let rendered = render_macro_body_async(env, state, mdef.as_ref(), &arg_vals, &kw_vals, stack, None).await;
+                if let Some(caller) = state.saved_caller_stacks.pop() {
+                    *stack = caller;
+                }
+                rendered
             } else {
                 render_macro_body_async(
                     env,

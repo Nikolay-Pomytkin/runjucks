@@ -6,6 +6,56 @@
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 
+
+const SURROGATE_MARK_BASE: u32 = 0xE000;
+
+pub fn utf16_unit_string(unit: u16) -> String {
+    if (0xD800..=0xDFFF).contains(&unit) {
+        let marker = char::from_u32(SURROGATE_MARK_BASE + (unit as u32 - 0xD800)).unwrap();
+        marker.to_string()
+    } else {
+        char::from_u32(unit as u32).unwrap().to_string()
+    }
+}
+
+fn surrogate_from_marker(c: char) -> Option<u16> {
+    let n = c as u32;
+    if (SURROGATE_MARK_BASE..SURROGATE_MARK_BASE + 0x800).contains(&n) {
+        Some(0xD800 + (n - SURROGATE_MARK_BASE) as u16)
+    } else {
+        None
+    }
+}
+
+pub fn decode_surrogate_markers(s: String) -> String {
+    if !s.chars().any(|c| surrogate_from_marker(c).is_some()) {
+        return s;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(unit) = surrogate_from_marker(chars[i]) {
+            if (0xD800..=0xDBFF).contains(&unit) {
+                if let Some(next) = chars.get(i + 1).copied().and_then(surrogate_from_marker) {
+                    if (0xDC00..=0xDFFF).contains(&next) {
+                        let cp = 0x10000 + (((unit as u32 - 0xD800) << 10) | (next as u32 - 0xDC00));
+                        out.push(char::from_u32(cp).unwrap());
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            out.push('\u{FFFD}');
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Object key for HTML-safe output: not re-escaped when [`crate::Environment::autoescape`] is on.
 pub const RJ_SAFE: &str = "__runjucks_safe";
 

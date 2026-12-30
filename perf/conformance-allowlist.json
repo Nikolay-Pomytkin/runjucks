@@ -243,5 +243,7 @@
     "tag_macro_redefinition_order",
     "tag_for_string",
     "tag_block_set_isolated",
-    "tag_loop_set_context_var_stays_local"  ]
+    "tag_loop_set_context_var_stays_local",
+    "tag_for_string_surrogate_pair"
+  ]
 }

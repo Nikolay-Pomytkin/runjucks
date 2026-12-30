@@ -229,12 +229,7 @@ fn string_units_for_loop(v: &Value) -> Option<Vec<String>> {
         _ => return None,
     };
     let units: Vec<u16> = s.encode_utf16().collect();
-    Some(
-        units
-            .into_iter()
-            .map(|u| String::from_utf16_lossy(&[u]))
-            .collect(),
-    )
+    Some(units.into_iter().map(crate::value::utf16_unit_string).collect())
 }
 
 /// Like iterable_from_value, but also iterates strings the way Nunjucks for loops do:

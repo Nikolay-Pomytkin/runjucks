@@ -114,7 +114,11 @@ pub(super) async fn render_caller_invocation_async(
         let _ = (&positional, &kwargs);
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         state.push_macro_scope(true);
+        let swapped = crate::renderer::swap_to_caller_stack(state, stack);
         let res = render_children_async(env, state, &frame.body, stack).await;
+        if swapped {
+            crate::renderer::swap_to_caller_stack(state, stack);
+        }
         state.pop_macro_scope();
         state.defining_template = prev_defining;
         return res;
@@ -143,7 +147,11 @@ pub(super) async fn render_caller_invocation_async(
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     state.push_macro_scope(true);
+    let swapped = crate::renderer::swap_to_caller_stack(state, stack);
     let out = render_children_async(env, state, &frame.body, stack).await;
+    if swapped {
+        crate::renderer::swap_to_caller_stack(state, stack);
+    }
     state.pop_macro_scope();
     state.defining_template = prev_defining;
     let out = out?;

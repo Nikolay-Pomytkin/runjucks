@@ -110,4 +110,32 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
       assert.equal(ra, nj, 'async ' + name)
     }
   })
+
+  test('imported macro args, caller context, and surrogate pairs', async () => {
+    const map = {
+      'lib.njk': "{% macro m(x) %}{{ x }}{% endmacro %}{% macro wrap() %}[{{ caller() }}]{% endmacro %}",
+      'from.njk': "{% from 'lib.njk' import m %}{% set x='LOCAL' %}{{ m(x) }}",
+      'call.njk': "{% import 'lib.njk' as l %}{% set x='LOCAL' %}{% call l.wrap() %}{{ x }}{% endcall %}",
+      'cyc.njk': "{% import 'lib.njk' as l %}{% set c=cycler('a','b','c') %}{% set x=l.m(c.next()) %}{{ x }}|{{ c.current }}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: false }
+      },
+    })
+    const nenv = new nunjucks.Environment(new L(), { dev: true })
+    const renv = new runjucks.Environment()
+    renv.setDev(true)
+    renv.setTemplateMap(map)
+    for (const name of ['from.njk', 'call.njk', 'cyc.njk']) {
+      const nj = nenv.getTemplate(name).render({})
+      const rj = renv.renderTemplate(name, {})
+      assert.equal(rj, nj, name)
+      const ra = await renv.renderTemplateAsync(name, {})
+      assert.equal(ra, nj, 'async ' + name)
+    }
+    await assertSame("{% for c in '😀' %}{{ c }}{% endfor %}")
+    await assertSame("{% for c in '😀' %}x{% endfor %}")
+  })
 })

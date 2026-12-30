@@ -152,7 +152,7 @@
     },
     "expected": "",
     "compareWithNunjucks": false,
-    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags \u2192 Partial."
+    "divergenceNote": "Stock nunjucks 3.2.4 does not parse `without context` on include; see NUNJUCKS_PARITY.md Tags → Partial."
   },
   {
     "id": "tag_extends_layout_map",
@@ -891,5 +891,13 @@
     "context": {
       "y": "CTX"
     },
-    "expected": "CTX"  }
+    "expected": "CTX"
+  },
+  {
+    "id": "tag_for_string_surrogate_pair",
+    "source": "upstream_runtime",
+    "template": "{% for c in '😀' %}{{ c }}{% endfor %}",
+    "context": {},
+    "expected": "😀"
+  }
 ]
