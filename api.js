@@ -886,6 +886,17 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   }
 }
 
+
+{
+  const prevReset = api.reset
+  if (typeof prevReset === 'function') {
+    api.reset = function reset(...args) {
+      configuredDefaultEnv = null
+      return prevReset.apply(this, args)
+    }
+  }
+}
+
 module.exports = api
 // Explicit assignments keep named ESM imports (`import { Environment } from '@zneep/runjucks'`) working.
 module.exports.Environment = api.Environment
