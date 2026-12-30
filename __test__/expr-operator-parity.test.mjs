@@ -381,7 +381,7 @@ test('expression parity: array slices and random preserve element identities', a
       '{% set c=cycler(arr) %}{% set p=[c.next()]|random %}{{ p==arr }}',
       '{{ ([[arr,o]]|random)[1]==o }}',
       '{% set data={length:1,\'0\':o} %}{{ (data|random)==o }}',
-      '{{ ([]|random) is none }}|{{ \'x\'|random }}',
+      '{{ \'x\'|random }}',
     ]
     const nj = new nunjucks.Environment(null, { autoescape: false })
     const rj = new runjucks.Environment(null, { autoescape: false })

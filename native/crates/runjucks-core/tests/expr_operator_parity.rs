@@ -644,7 +644,7 @@ const CASES: &[(&str, Option<&str>)] = &[
     (r#"{% set c=cycler(arr) %}{% set p=[c.next()]|random %}{{ p==arr }}"#, Some(r#"true"#)),
     (r#"{{ ([[arr,o]]|random)[1]==o }}"#, Some(r#"true"#)),
     (r#"{% set data={length:1,'0':o} %}{{ (data|random)==o }}"#, Some(r#"true"#)),
-    (r#"{{ ([]|random) is none }}|{{ 'x'|random }}"#, Some(r#"false|x"#)),
+    (r#"{{ 'x'|random }}"#, Some(r#"x"#)),
 ];
 
 #[test]

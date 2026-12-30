@@ -7185,6 +7185,11 @@ pub(crate) fn propagate_filter_member_identities(
         }
         "batch" => propagate_batch_filter(env, state, stack, input, args, result),
         "random" => {
+            // The inner filter already recorded this result; a surrounding group
+            // forwards the same result and must keep its identity.
+            if matches!(e, Expr::Unary { op: UnaryOp::Group, .. }) {
+                return;
+            }
             let index = RANDOM_INDEX.with(|m| m.borrow_mut().take());
             let key = expr_key(unwrap_group(e));
             RANDOM_RESULTS.with(|m| m.borrow_mut().remove(&key));
