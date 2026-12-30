@@ -562,5 +562,120 @@
     "template": "{{ 2.5 is even }}|{{ 2.5 is odd }}|{{ -2 is even }}|{{ -3 is odd }}",
     "context": {},
     "expected": "false|false|true|false"
+  },
+  {
+    "id": "expr_plus_numeric_strings_concat",
+    "source": "nunjucks `+` concatenates when either primitive is a string",
+    "template": "{{ \"1\" + \"2\" }}|{{ \"1\" + 2 }}|{{ 1 + \"2\" }}|{{ 1 + 2 }}|{{ null + null }}|{{ [1,2] + 1 }}",
+    "context": {},
+    "expected": "12|12|12|3|0|1,21"
+  },
+  {
+    "id": "expr_arithmetic_undefined_is_nan",
+    "source": "nunjucks arithmetic on undefined yields NaN (JS ToNumber)",
+    "template": "{{ missing + 2 }}|{{ missing - 2 }}|{{ 2 * missing }}|{{ missing / 2 }}|{{ missing % 2 }}|{{ missing // 2 }}|{{ missing ** 2 }}|{{ -missing }}|{{ +missing }}",
+    "context": {},
+    "expected": "NaN|NaN|NaN|NaN|NaN|NaN|NaN|NaN|NaN"
+  },
+  {
+    "id": "expr_arithmetic_string_coercion",
+    "source": "nunjucks arithmetic coerces numeric strings and null",
+    "template": "{{ \"6\" / \"2\" }}|{{ \"7\" % \"3\" }}|{{ \"7\" // \"2\" }}|{{ \"2\" ** \"3\" }}|{{ null - 1 }}|{{ true * 2 }}|{{ \"abc\" - 1 }}|{{ -\"3\" }}|{{ -null }}",
+    "context": {},
+    "expected": "3|1|3|8|-1|2|NaN|-3|0"
+  },
+  {
+    "id": "expr_division_nonfinite",
+    "source": "nunjucks division by zero yields Infinity / NaN",
+    "template": "{{ 1/0 }}|{{ -1/0 }}|{{ 0/0 }}|{{ 5 % 0 }}|{{ 5 // 0 }}|{{ 1/0 > 5 }}|{% if 1/0 %}y{% else %}n{% endif %}",
+    "context": {},
+    "expected": "Infinity|-Infinity|NaN|NaN|Infinity|true|y"
+  },
+  {
+    "id": "expr_concat_undefined_null",
+    "source": "nunjucks `~` stringifies undefined/null and arrays",
+    "template": "{{ missing ~ 2 }}|{{ 2 ~ missing }}|{{ missing ~ missing }}|{{ null ~ 1 }}|{{ [1,2] ~ \"x\" }}|{{ {a:1} ~ \"\" }}",
+    "context": {},
+    "expected": "undefined2|2undefined|undefinedundefined|null1|1,2x|[object Object]"
+  },
+  {
+    "id": "expr_loose_equality_coercion",
+    "source": "nunjucks `==`/`!=` use JS abstract equality",
+    "template": "{{ \"1\" == 1 }}|{{ true == 1 }}|{{ false == 0 }}|{{ \"\" == 0 }}|{{ null == missing }}|{{ missing == null }}|{{ [] == false }}|{{ \"1,2\" == [1,2] }}|{{ missing != null }}",
+    "context": {},
+    "expected": "true|true|true|true|true|true|true|true|false"
+  },
+  {
+    "id": "expr_relational_mixed_types",
+    "source": "nunjucks relational operators use JS coercion",
+    "template": "{{ \"2\" < 10 }}|{{ 2 < \"10\" }}|{{ \"2\" < \"10\" }}|{{ null < 1 }}|{{ true < 2 }}|{{ null >= 0 }}|{{ \"abc\" < 1 }}|{{ \"abc\" >= 1 }}|{{ [1] < 2 }}",
+    "context": {},
+    "expected": "true|true|false|true|true|true|false|false|true"
+  },
+  {
+    "id": "expr_relational_null_bool",
+    "source": "nunjucks relational operators with null/booleans/empty string",
+    "template": "{{ null <= null }}|{{ false <= \"\" }}|{{ \"\" <= 0 }}|{{ true >= 1 }}|{{ missing < 1 }}|{{ missing > 1 }}",
+    "context": {},
+    "expected": "true|true|true|true|false|false"
+  },
+  {
+    "id": "expr_dict_literal_name_keys",
+    "source": "nunjucks dict literal bare-name keys are literal property names",
+    "template": "{{ {a: 1, b: a} | dump }}|{{ {\"a\": 2} | dump }}",
+    "context": {
+      "a": "K"
+    },
+    "expected": "{&quot;a&quot;:1,&quot;b&quot;:&quot;K&quot;}|{&quot;a&quot;:2}"
+  },
+  {
+    "id": "expr_output_array_object_tostring",
+    "source": "nunjucks output stringifies arrays/objects with JS toString",
+    "template": "{{ [1,2] }}|{{ [[1,2],[3]] }}|{{ [\"a\",\"b\"] }}|{{ o }}|{{ [missing, 1] }}|{{ [null, 1] }}",
+    "context": {
+      "o": {
+        "a": 1
+      }
+    },
+    "expected": "1,2|1,2,3|a,b|[object Object]|,1|,1"
+  },
+  {
+    "id": "expr_in_object_numeric_key",
+    "source": "nunjucks `in` on objects coerces the key with ToString",
+    "template": "{{ 2 in o }}|{{ \"2\" in o }}|{{ \"x\" in o }}|{{ \"toString\" in o }}|{{ 1 in \"a1\" }}",
+    "context": {
+      "o": {
+        "2": "two",
+        "x": 1
+      }
+    },
+    "expected": "true|true|true|true|true"
+  },
+  {
+    "id": "tests_js_relational_is_mixed",
+    "source": "nunjucks gt/lt/ge/le is-tests use JS relational comparison",
+    "template": "{{ \"\" is le(0) }}|{{ \"\" is ge(null) }}|{{ true is gt(\"\") }}|{{ \"2\" is lt(10) }}|{{ [1] is lt(2) }}|{{ emp is lt(arr) }}",
+    "context": {
+      "emp": "",
+      "arr": [
+        1,
+        2
+      ]
+    },
+    "expected": "true|true|true|true|true|true"
+  },
+  {
+    "id": "tests_js_even_odd_divisibleby_coercion",
+    "source": "nunjucks even/odd/divisibleby coerce operands with JS ToNumber",
+    "template": "{{ \"4\" is even }}|{{ \"5\" is odd }}|{{ null is even }}|{{ true is odd }}|{{ \"\" is even }}|{{ \"6\" is divisibleby(\"3\") }}|{{ 2.5 is divisibleby(1) }}|{{ 6 is divisibleby(\"x\") }}|{{ missing is even }}",
+    "context": {},
+    "expected": "true|true|true|true|true|true|false|false|false"
+  },
+  {
+    "id": "tests_js_safe_is_mapping",
+    "source": "nunjucks SafeString and RegExp are objects for `is mapping`",
+    "template": "{{ \"x\" | safe is mapping }}|{{ r/a/ is mapping }}|{{ [] is mapping }}|{{ {} is mapping }}",
+    "context": {},
+    "expected": "true|true|false|true"
   }
 ]

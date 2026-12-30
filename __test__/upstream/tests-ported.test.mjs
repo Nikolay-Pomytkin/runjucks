@@ -1,6 +1,6 @@
 /**
  * Ported from vendored `nunjucks/tests/tests.js` (Mocha → `node:test`).
- * Skipped cases: unknown `is` tests in Runjucks, `sameas` object identity, Map/Set/generator.
+ * Skipped cases: `sameas` object identity across distinct bindings (JSON boundary).
  * Callable case uses `addGlobal` because NAPI context is JSON-shaped (functions use P1 globals).
  */
 import test from 'node:test'
@@ -87,10 +87,16 @@ test.describe('upstream nunjucks/tests/tests.js (ported)', () => {
     )
   })
 
-  test.skip(
-    'undefined should detect undefinedness (needs `undefined` is test — NUNJUCKS_PARITY)',
-    () => {},
-  )
+  test('undefined should detect undefinedness', () => {
+    const env = createUpstreamEnvironment()
+    assertRendered(assert, renderUpstream(env, '{{ foo is undefined }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ foo is not undefined }}', {}), 'false')
+    assertRendered(
+      assert,
+      renderUpstream(env, '{{ foo is undefined }}', { foo: null }),
+      'false',
+    )
+  })
 
   test('none/null should detect strictly null values', () => {
     const env = createUpstreamEnvironment()
@@ -107,15 +113,25 @@ test.describe('upstream nunjucks/tests/tests.js (ported)', () => {
 
   test('divisibleby should detect divisibility', () => {
     const env = createUpstreamEnvironment()
-    // Nunjucks coerces string operands; Runjucks `is` tests require numeric LHS (see NUNJUCKS_PARITY).
+    // Nunjucks coerces string operands with JS ToNumber (Runjucks matches).
     assertRendered(assert, renderUpstream(env, '{{ 6 is divisibleby(3) }}', {}), 'true')
     assertRendered(assert, renderUpstream(env, '{{ 3 is not divisibleby(2) }}', {}), 'true')
   })
 
-  test.skip(
-    'escaped should test whether or not something is escaped (needs `escaped` is test)',
-    () => {},
-  )
+  test('escaped should test whether or not something is escaped', () => {
+    const env = createUpstreamEnvironment()
+    assertRendered(assert, renderUpstream(env, '{{ "foo" is escaped }}', {}), 'false')
+    assertRendered(
+      assert,
+      renderUpstream(env, '{{ "foo" | escape is escaped }}', {}),
+      'true',
+    )
+    assertRendered(
+      assert,
+      renderUpstream(env, '{{ "foo" | safe is escaped }}', {}),
+      'true',
+    )
+  })
 
   test('even should detect whether or not a number is even', () => {
     const env = createUpstreamEnvironment()
@@ -129,10 +145,12 @@ test.describe('upstream nunjucks/tests/tests.js (ported)', () => {
     assertRendered(assert, renderUpstream(env, '{{ 4 is not odd }}', {}), 'true')
   })
 
-  test.skip(
-    'mapping should detect Maps or hashes (needs `mapping` is test + Map in context)',
-    () => {},
-  )
+  test('mapping should detect Maps or hashes (JSON objects; Map is not JSON-shaped)', () => {
+    const env = createUpstreamEnvironment()
+    assertRendered(assert, renderUpstream(env, '{{ {} is mapping }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ [] is mapping }}', {}), 'false')
+    assertRendered(assert, renderUpstream(env, '{{ "str" is mapping }}', {}), 'false')
+  })
 
   test('falsy should detect whether or not a value is falsy', () => {
     const env = createUpstreamEnvironment()
@@ -146,15 +164,25 @@ test.describe('upstream nunjucks/tests/tests.js (ported)', () => {
     assertRendered(assert, renderUpstream(env, '{{ "pancakes" is not truthy }}', {}), 'false')
   })
 
-  test.skip(
-    'greaterthan / ge / lessthan / le / ne (needs Jinja-style comparison is tests)',
-    () => {},
-  )
+  test('greaterthan / ge / lessthan / le / ne', () => {
+    const env = createUpstreamEnvironment()
+    assertRendered(assert, renderUpstream(env, '{{ 2 is greaterthan(1) }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ 1 is gt(2) }}', {}), 'false')
+    assertRendered(assert, renderUpstream(env, '{{ 2 is ge(2) }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ 1 is lessthan(2) }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ 2 is lt(1) }}', {}), 'false')
+    assertRendered(assert, renderUpstream(env, '{{ 2 is le(2) }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ 2 is ne(2) }}', {}), 'false')
+    assertRendered(assert, renderUpstream(env, '{{ 2 is ne(3) }}', {}), 'true')
+  })
 
-  test.skip(
-    'iterable (needs `iterable` is test — parity backlog)',
-    () => {},
-  )
+  test('iterable', () => {
+    const env = createUpstreamEnvironment()
+    assertRendered(assert, renderUpstream(env, '{{ [] is iterable }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ "str" is iterable }}', {}), 'true')
+    assertRendered(assert, renderUpstream(env, '{{ {} is iterable }}', {}), 'false')
+    assertRendered(assert, renderUpstream(env, '{{ 1 is iterable }}', {}), 'false')
+  })
 
   test('number should detect whether a value is numeric', () => {
     const env = createUpstreamEnvironment()

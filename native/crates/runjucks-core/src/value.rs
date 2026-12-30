@@ -3,7 +3,6 @@
 //! Also defines internal runtime markers: Nunjucks-style **safe** strings
 //! ([`RJ_SAFE`]) and **undefined** ([`RJ_UNDEFINED`]) for lookup and `default` filter parity.
 
-use crate::globals::{RJ_BUILTIN, RJ_CALLABLE};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 
@@ -16,6 +15,10 @@ pub const RJ_UNDEFINED: &str = "__runjucks_undefined";
 
 /// Object marker for `r/…/…` regex literals (`.test(string)` in [`crate::renderer`]).
 pub const RJ_REGEXP: &str = "__runjucks_regexp";
+
+/// Marker for JavaScript `NaN` / `±Infinity`, which JSON cannot represent.
+/// Shape: `{ "__runjucks_nonfinite": "nan" | "inf" | "-inf" }`.
+pub const RJ_NONFINITE: &str = "__runjucks_nonfinite";
 
 /// `true` if `v` is a [`mark_safe`] wrapper.
 pub fn is_marked_safe(v: &Value) -> bool {
@@ -83,37 +86,11 @@ pub fn mark_safe(s: String) -> Value {
 /// | [`Value::Bool`] | `"true"` or `"false"` |
 /// | [`Value::Number`] | Default numeric string |
 /// | [`Value::String`] | Cloned |
-/// | [`Value::Array`] / plain [`Value::Object`] | JSON `Display` |
-/// User `__runjucks_callable` marker objects (no `__runjucks_builtin`) stringify to empty — like printing a JS function reference without a useful `toString` for templates.
-fn is_empty_callable_marker_object(v: &Value) -> bool {
-    match v {
-        Value::Object(o) => {
-            if o.get(RJ_BUILTIN).is_some() {
-                return false;
-            }
-            o.len() == 1 && o.get(RJ_CALLABLE) == Some(&Value::Bool(true))
-        }
-        _ => false,
-    }
-}
+/// | [`Value::Array`] | Comma-joined elements (JS `Array.prototype.toString`)
+/// | plain [`Value::Object`] | `"[object Object]"`
 
 pub fn value_to_string(v: &Value) -> String {
-    if is_undefined_value(v) {
-        return String::new();
-    }
-    if is_empty_callable_marker_object(v) {
-        return String::new();
-    }
-    if let Some(s) = safe_payload(v) {
-        return s.to_string();
-    }
-    match v {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(_) | Value::Object(_) => v.to_string(),
-    }
+    js_output_string(v)
 }
 
 /// Appends `v`'s display form directly into `out`, HTML-escaping when `autoescape` is true
@@ -123,10 +100,7 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
     match v {
         Value::Null => {}
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            use std::fmt::Write;
-            let _ = write!(out, "{n}");
-        }
+        Value::Number(n) => out.push_str(&js_number_to_string(n)),
         Value::String(s) => {
             if autoescape {
                 crate::filters::push_escaped_html(out, s);
@@ -134,34 +108,20 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
                 out.push_str(s);
             }
         }
-        Value::Object(o) => {
-            if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
+        Value::Array(_) | Value::Object(_) => {
+            if is_undefined_value(v) {
                 return;
             }
-            if o.len() == 1
-                && o.get(RJ_BUILTIN).is_none()
-                && o.get(RJ_CALLABLE) == Some(&Value::Bool(true))
-            {
-                return;
-            }
-            if let Some(safe_s) = o.get(RJ_SAFE).and_then(|x| x.as_str()) {
+            if let Some(safe_s) = safe_payload(v) {
                 out.push_str(safe_s);
                 return;
             }
-            let s = v.to_string();
-            if autoescape {
-                crate::filters::push_escaped_html(out, &s);
-            } else {
-                out.push_str(&s);
+            if !autoescape {
+                push_js_to_string(out, v);
+                return;
             }
-        }
-        Value::Array(_) => {
-            let s = v.to_string();
-            if autoescape {
-                crate::filters::push_escaped_html(out, &s);
-            } else {
-                out.push_str(&s);
-            }
+            let s = js_to_string(v);
+            crate::filters::push_escaped_html(out, &s);
         }
     }
 }
@@ -177,8 +137,143 @@ pub fn value_to_string_raw(v: &Value) -> Cow<'_, str> {
     match v {
         Value::Null => Cow::Borrowed(""),
         Value::Bool(b) => Cow::Owned(b.to_string()),
-        Value::Number(n) => Cow::Owned(n.to_string()),
+        Value::Number(n) => Cow::Owned(js_number_to_string(n)),
         Value::String(s) => Cow::Borrowed(s.as_str()),
-        Value::Array(_) | Value::Object(_) => Cow::Owned(v.to_string()),
+        Value::Array(_) | Value::Object(_) => Cow::Owned(js_to_string(v)),
     }
+}
+
+/// JavaScript non-finite number kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonFinite {
+    Nan,
+    Inf,
+    NegInf,
+}
+
+/// `Some` if `v` is a NaN / ±Infinity marker.
+pub fn nonfinite_kind(v: &Value) -> Option<NonFinite> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    match o.get(RJ_NONFINITE)?.as_str()? {
+        "nan" => Some(NonFinite::Nan),
+        "inf" => Some(NonFinite::Inf),
+        "-inf" => Some(NonFinite::NegInf),
+        _ => None,
+    }
+}
+
+/// Numeric value of a NaN / ±Infinity marker.
+pub fn nonfinite_f64(k: NonFinite) -> f64 {
+    match k {
+        NonFinite::Nan => f64::NAN,
+        NonFinite::Inf => f64::INFINITY,
+        NonFinite::NegInf => f64::NEG_INFINITY,
+    }
+}
+
+/// Build a marker for a non-finite float, or `None` for finite floats.
+pub fn nonfinite_value(x: f64) -> Option<Value> {
+    if x.is_nan() {
+        Some(json!({ RJ_NONFINITE: "nan" }))
+    } else if x.is_infinite() {
+        Some(json!({ RJ_NONFINITE: if x > 0.0 { "inf" } else { "-inf" } }))
+    } else {
+        None
+    }
+}
+
+/// JavaScript `Number.prototype.toString` formatting (differs from `serde_json` for
+/// `1e-6 <= |x| < 1e-5`, which JS prints in decimal form).
+pub fn js_number_to_string(n: &serde_json::Number) -> String {
+    if let Some(f) = n.as_f64() {
+        let a = f.abs();
+        if f.is_finite() && (1e-6..1e-5).contains(&a) {
+            return format!("{f}");
+        }
+    }
+    n.to_string()
+}
+
+fn nonfinite_str(k: NonFinite) -> &'static str {
+    match k {
+        NonFinite::Nan => "NaN",
+        NonFinite::Inf => "Infinity",
+        NonFinite::NegInf => "-Infinity",
+    }
+}
+
+fn is_function_marker(o: &Map<String, Value>) -> bool {
+    o.contains_key(crate::globals::RJ_BUILTIN)
+        || (o.len() == 1 && o.get(crate::globals::RJ_CALLABLE) == Some(&Value::Bool(true)))
+        || o.contains_key(crate::globals::RJ_JOINER)
+}
+
+/// JavaScript `ToString` for template values (Nunjucks `~`, `+` with strings, `Array#join`, …).
+///
+/// `undefined` → `"undefined"`, `null` → `"null"`, arrays → comma-joined elements
+/// (`null`/`undefined` elements → empty), plain objects → `"[object Object]"`.
+pub fn js_to_string(v: &Value) -> String {
+    let mut out = String::new();
+    push_js_to_string(&mut out, v);
+    out
+}
+
+/// Append [`js_to_string`] to `out`.
+pub fn push_js_to_string(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&js_number_to_string(n)),
+        Value::String(s) => out.push_str(s),
+        Value::Array(a) => push_js_array_join(out, a),
+        Value::Object(o) => {
+            if o.get(RJ_UNDEFINED) == Some(&Value::Bool(true)) {
+                out.push_str("undefined");
+                return;
+            }
+            if let Some(k) = nonfinite_kind(v) {
+                out.push_str(nonfinite_str(k));
+                return;
+            }
+            if let Some(safe_s) = o.get(RJ_SAFE).and_then(|x| x.as_str()) {
+                out.push_str(safe_s);
+                return;
+            }
+            if let Some((p, f)) = regexp_pattern_flags(v) {
+                out.push('/');
+                out.push_str(&p);
+                out.push('/');
+                out.push_str(&f);
+                return;
+            }
+            if is_function_marker(o) {
+                return;
+            }
+            out.push_str("[object Object]");
+        }
+    }
+}
+
+/// `Array.prototype.join(",")` semantics: `null` / `undefined` elements stringify to empty.
+fn push_js_array_join(out: &mut String, a: &[Value]) {
+    for (i, el) in a.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if el.is_null() || is_undefined_value(el) {
+            continue;
+        }
+        push_js_to_string(out, el);
+    }
+}
+
+/// String form used when a value is written to template output: like [`js_to_string`],
+/// except `undefined` and `null` render as empty (Nunjucks `suppressValue`).
+pub fn js_output_string(v: &Value) -> String {
+    if v.is_null() || is_undefined_value(v) {
+        return String::new();
+    }
+    js_to_string(v)
 }

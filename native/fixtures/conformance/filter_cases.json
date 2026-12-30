@@ -379,5 +379,126 @@
     "template": "{{ (\"<b>hi</b>\" | safe) | length }}|{{ missing | length }}",
     "context": {},
     "expected": "9|0"
+  },
+  {
+    "id": "filters_int_parseint_truncation",
+    "source": "nunjucks `int` uses parseInt (truncates, stops at first invalid char)",
+    "template": "{{ \"3.5\" | int }}|{{ 3.9 | int }}|{{ -3.9 | int }}|{{ \"  12abc\" | int }}|{{ \"0x10\" | int }}|{{ \"0x10\" | int(0, 16) }}|{{ \"1e3\" | int }}|{{ [\"7\"] | int }}|{{ \"3.5\" | int(0) }}",
+    "context": {},
+    "expected": "3|3|-3|12|0|16|1|7|3"
+  },
+  {
+    "id": "filters_float_parsefloat_prefix",
+    "source": "nunjucks `float` uses parseFloat (prefix parse)",
+    "template": "{{ \" 2.5x\" | float }}|{{ \"1,5\" | float }}|{{ \"1e3abc\" | float }}|{{ [1.5] | float }}|{{ \"0x10\" | float }}|{{ \"Infinity\" | float }}",
+    "context": {},
+    "expected": "2.5|1|1000|1.5|0|Infinity"
+  },
+  {
+    "id": "filters_round_negative_halves",
+    "source": "nunjucks `round` uses Math.round (negative halves toward +inf)",
+    "template": "{{ -0.5 | round }}|{{ -1.5 | round }}|{{ -2.5 | round }}|{{ 2.5 | round }}",
+    "context": {},
+    "expected": "0|-1|-2|3"
+  },
+  {
+    "id": "filters_round_abs_coercion",
+    "source": "nunjucks round/abs coerce via JS ToNumber",
+    "template": "[{{ missing | round }}][{{ null | round }}][{{ true | round }}][{{ \"abc\" | abs }}][{{ \"\" | abs }}][{{ [3] | abs }}][{{ missing | abs }}]",
+    "context": {},
+    "expected": "[NaN][0][1][NaN][0][3][NaN]"
+  },
+  {
+    "id": "filters_first_last_string",
+    "source": "nunjucks first/last index strings",
+    "template": "{{ \"abc\" | first }}|{{ \"abc\" | last }}|{{ \"\" | first }}",
+    "context": {},
+    "expected": "a|c|"
+  },
+  {
+    "id": "filters_string_slice_batch_sort",
+    "source": "nunjucks slice/batch/sort accept strings",
+    "template": "{{ \"abcdef\" | slice(2) }}|{{ \"abc\" | batch(2) }}|{{ \"cba\" | sort }}|{{ [\"10\",\"9\",\"1\"] | sort }}",
+    "context": {},
+    "expected": "abc,def|a,b,c|a,b,c|1,10,9"
+  },
+  {
+    "id": "filters_join_attr_array_index",
+    "source": "nunjucks join attr reads array indexes",
+    "template": "{{ [[1,\"a\"],[2,\"b\"]] | join(\",\",\"1\") }}",
+    "context": {},
+    "expected": "a,b"
+  },
+  {
+    "id": "filters_dump_undefined_and_safe",
+    "source": "nunjucks dump uses JSON.stringify (undefined → null in arrays, omitted in objects; SafeString shape)",
+    "template": "[{{ missing | dump }}]{{ [1, missing, null] | dump }}{{ {\"a\": missing, \"b\": 1} | dump }}{{ \"x\" | safe | dump }}",
+    "context": {},
+    "expected": "[][1,null,null]{&quot;b&quot;:1}{&quot;val&quot;:&quot;x&quot;,&quot;length&quot;:1}"
+  },
+  {
+    "id": "filters_sort_objects_stable",
+    "source": "nunjucks sort compares objects as \"[object Object]\" (stable)",
+    "template": "{{ [{a:1},{a:0},{a:2}] | sort | dump }}",
+    "context": {},
+    "expected": "[{&quot;a&quot;:1},{&quot;a&quot;:0},{&quot;a&quot;:2}]"
+  },
+  {
+    "id": "filters_wordcount_nullish_and_empty",
+    "source": "nunjucks wordcount returns null (renders empty) for undefined/null/empty",
+    "template": "[{{ missing | wordcount }}][{{ z | wordcount }}][{{ \"\" | wordcount }}][{{ \"a b\" | wordcount }}]",
+    "context": {
+      "z": null
+    },
+    "expected": "[][][][2]"
+  },
+  {
+    "id": "filters_urlencode_undefined_array_safe",
+    "source": "nunjucks urlencode: undefined → empty, arrays destructure pairs, SafeString → val/length",
+    "template": "[{{ missing | urlencode }}][{{ [1,2] | urlencode }}][{{ [[\"a\",\"b\"],[\"c\"]] | urlencode }}][{{ \"x\" | safe | urlencode }}]",
+    "context": {},
+    "expected": "[][undefined=undefined&amp;undefined=undefined][a=b&amp;c=undefined][val=x&amp;length=1]"
+  },
+  {
+    "id": "filters_center_array_length",
+    "source": "nunjucks center uses array length and JS toString; booleans/numbers returned unchanged",
+    "template": "[{{ [3,1,2] | center(5) }}][{{ [\"a\",\"b\"] | center(9) }}][{{ true | center(5) }}][{{ 3 | center(5) }}]",
+    "context": {},
+    "expected": "[ 3,1,2 ][   a,b    ][true][3]"
+  },
+  {
+    "id": "filters_length_without_length",
+    "source": "nunjucks length is undefined (renders empty) for booleans/numbers",
+    "template": "[{{ true | length }}][{{ 3 | length }}][{{ false | length }}][{{ missing | length }}]",
+    "context": {},
+    "expected": "[][][0][0]"
+  },
+  {
+    "id": "filters_reverse_sort_non_sequence",
+    "source": "nunjucks reverse/sort on booleans/numbers/SafeString yield []",
+    "template": "[{{ true | reverse }}][{{ 3 | reverse }}][{{ \"x\" | safe | reverse }}][{{ \"x\" | safe | sort }}][{{ \"cba\" | reverse }}]",
+    "context": {},
+    "expected": "[][][][][abc]"
+  },
+  {
+    "id": "filters_batch_safe_and_select_string",
+    "source": "nunjucks batch on SafeString is []; select/reject iterate strings",
+    "template": "[{{ \"x\" | safe | batch(2) }}][{{ \"b a\" | reject(\"odd\") }}][{{ \"abc\" | select(\"string\") }}]",
+    "context": {},
+    "expected": "[][b, ,a][a,b,c]"
+  },
+  {
+    "id": "filters_false_normalized_string_filters",
+    "source": "nunjucks normalizes false to empty string in upper/lower/capitalize/title/wordcount",
+    "template": "[{{ false | upper }}][{{ false | capitalize }}][{{ false | title }}][{{ false | wordcount }}][{{ missing | upper }}]",
+    "context": {},
+    "expected": "[][][][][]"
+  },
+  {
+    "id": "filters_int_float_js_parse",
+    "source": "nunjucks int/float follow parseInt/parseFloat on booleans, arrays, null",
+    "template": "[{{ true | int }}][{{ false | int }}][{{ null | int }}][{{ [\"12px\"] | int }}][{{ null | float }}][{{ true | float }}]",
+    "context": {},
+    "expected": "[][][][12][][]"
   }
 ]

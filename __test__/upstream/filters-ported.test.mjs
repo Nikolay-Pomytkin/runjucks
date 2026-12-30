@@ -187,8 +187,9 @@ test.describe('upstream nunjucks/tests/filters.js (cherry-picked)', () => {
 
   test('int', () => {
     const env = createUpstreamEnvironment()
-    // `int` uses integer parse for base 10 — `"3.5"` is not truncated like Nunjucks (parity partial).
     assertRendered(assert, renderUpstream(env, '{{ "3" | int }}', {}), '3')
+    // `int` uses JS parseInt, so `"3.5"` truncates to 3.
+    assertRendered(assert, renderUpstream(env, '{{ "3.5" | int }}', {}), '3')
     assertRendered(assert, renderUpstream(env, '{{ "0" | int }}', {}), '0')
     assertRendered(assert, renderUpstream(env, '{{ "foobar" | int("42") }}', {}), '42')
     // Keyword `base=` is not parsed; positional default + radix matches core (`filter_int`).

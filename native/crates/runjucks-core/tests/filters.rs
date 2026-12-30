@@ -278,7 +278,8 @@ fn selectattr_rejectattr_and_sort() {
     let rej = apply_builtin(&env, &mut rng, "rejectattr", &arr, &[json!("a")]).unwrap();
     assert_eq!(rej, json!([{"a": 0}]));
     let sorted = apply_builtin(&env, &mut rng, "sort", &arr, &[]).unwrap();
-    assert_eq!(sorted, json!([{"a": 0}, {"a": 1}, {"a": 2}]));
+    // Nunjucks `sort` compares objects via `<`/`>` after ToString ("[object Object]"), so order is stable.
+    assert_eq!(sorted, json!([{"a": 1}, {"a": 0}, {"a": 2}]));
 }
 
 #[test]

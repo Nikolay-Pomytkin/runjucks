@@ -33,40 +33,27 @@ pub fn is_truthy(v: &Value) -> bool {
         Value::Bool(true) => true,
         Value::Number(n) => n.as_f64().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(true),
         Value::String(s) => !s.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
+        Value::Array(_) => true,
+        Value::Object(_) => match crate::value::nonfinite_kind(v) {
+            Some(crate::value::NonFinite::Nan) => false,
+            _ => true,
+        },
     }
 }
 
-fn values_loose_safe_eq(left: &Value, right: &Value) -> bool {
-    if crate::value::is_marked_safe(left) {
-        if let Value::String(s) = right {
-            return crate::value::value_to_string_raw(left) == s.as_str();
-        }
-    } else if crate::value::is_marked_safe(right) {
-        if let Value::String(s) = left {
-            return s.as_str() == crate::value::value_to_string_raw(right);
-        }
-    }
-    left == right
-}
-
-/// Comparison operators.
+/// Comparison operators with JavaScript semantics (Nunjucks compiles them to JS operators).
 pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
     match op {
-        CompareOp::Eq => values_loose_safe_eq(left, right),
-        CompareOp::StrictEq => left == right,
-        CompareOp::Ne => !values_loose_safe_eq(left, right),
-        CompareOp::StrictNe => left != right,
-        CompareOp::Lt => json_partial_cmp(left, right) == Some(Ordering::Less),
-        CompareOp::Gt => json_partial_cmp(left, right) == Some(Ordering::Greater),
-        CompareOp::Le => matches!(
-            json_partial_cmp(left, right),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
-        CompareOp::Ge => matches!(
-            json_partial_cmp(left, right),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
+        CompareOp::Eq => js_loose_eq(left, right),
+        CompareOp::StrictEq => js_strict_eq(left, right),
+        CompareOp::Ne => !js_loose_eq(left, right),
+        CompareOp::StrictNe => !js_strict_eq(left, right),
+        CompareOp::Lt => js_relational(left, right) == Some(Ordering::Less),
+        CompareOp::Gt => js_relational(left, right) == Some(Ordering::Greater),
+        CompareOp::Le => js_relational(left, right)
+            .is_some_and(|o| matches!(o, Ordering::Less | Ordering::Equal)),
+        CompareOp::Ge => js_relational(left, right)
+            .is_some_and(|o| matches!(o, Ordering::Greater | Ordering::Equal)),
     }
 }
 
@@ -93,21 +80,16 @@ pub fn as_number(v: &Value) -> Option<f64> {
     }
 }
 
-/// Handles `+` operator: numeric add or string concat.
+/// Handles `+` operator with JavaScript semantics (see [`js_add`]).
 pub fn add_like_js(a: &Value, b: &Value) -> Value {
-    if let (Some(x), Some(y)) = (as_number(a), as_number(b)) {
-        json_num(x + y)
-    } else {
-        Value::String(format!(
-            "{}{}",
-            crate::value::value_to_string(a),
-            crate::value::value_to_string(b)
-        ))
-    }
+    js_add(a, b)
 }
 
 /// Converts float to int if no fractional part.
 pub fn json_num(x: f64) -> Value {
+    if let Some(v) = crate::value::nonfinite_value(x) {
+        return v;
+    }
     if x.fract() == 0.0 && x >= i64::MIN as f64 && x <= i64::MAX as f64 {
         json!(x as i64)
     } else {
@@ -115,21 +97,42 @@ pub fn json_num(x: f64) -> Value {
     }
 }
 
-/// Implements membership test: array element, string substring, object key.
+/// Implements membership test: array element (strict equality), string substring
+/// (needle coerced with ToString), object key (coerced with ToString, plus `Object.prototype` keys).
 pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if is_undefined_value(container) {
+        return Err(RunjucksError::new(
+            "Cannot use \"in\" operator to search in unexpected type",
+        ));
+    }
     match container {
-        Value::Array(a) => Ok(a.iter().any(|v| v == key)),
+        Value::Array(a) => Ok(a.iter().any(|v| js_strict_eq(v, key))),
         Value::String(s) => {
-            let frag = match key {
-                Value::String(k) => k.as_str(),
-                _ => return Ok(false),
-            };
-            Ok(s.contains(frag))
+            let frag = crate::value::js_to_string(key);
+            Ok(s.contains(&frag))
         }
-        Value::Object(o) => match key {
-            Value::String(k) => Ok(o.contains_key(k)),
-            _ => Ok(false),
-        },
+        Value::Object(o) => {
+            if crate::value::is_marked_safe(container) {
+                let frag = crate::value::js_to_string(key);
+                return Ok(crate::value::value_to_string_raw(container).contains(&frag));
+            }
+            let k = crate::value::js_to_string(key);
+            const PROTO: [&str; 12] = [
+                "constructor",
+                "hasOwnProperty",
+                "isPrototypeOf",
+                "propertyIsEnumerable",
+                "toLocaleString",
+                "toString",
+                "valueOf",
+                "__defineGetter__",
+                "__defineSetter__",
+                "__lookupGetter__",
+                "__lookupSetter__",
+                "__proto__",
+            ];
+            Ok(o.contains_key(&k) || PROTO.contains(&k.as_str()))
+        }
         _ => Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
         )),
@@ -508,6 +511,7 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     rev_names: &[&str],
 ) -> Result<Value> {
     for n in rev_names {
+        crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {
             "upper" => {
                 let t = crate::value::value_to_string(current.as_ref()).to_uppercase();
@@ -530,7 +534,10 @@ pub fn apply_builtin_filter_chain_on_cow_value(
                 current = Cow::Owned(t);
             }
             "length" => {
-                return Ok(json!(crate::filters::value_length(current.as_ref())));
+                return Ok(match crate::filters::value_length_nullable(current.as_ref()) {
+                    Some(n) => json!(n),
+                    None => crate::value::undefined_value(),
+                });
             }
             _ => unreachable!(),
         }
@@ -615,12 +622,19 @@ pub fn push_builtin_filter_chain_output(
     input: &Value,
     rev_names: &[&str],
     autoescape: bool,
-) {
+) -> Result<()> {
     use std::fmt::Write;
+    for &n in rev_names {
+        crate::filters::check_chain_filter_input(n, input)?;
+    }
     if rev_names.len() == 1 && rev_names[0] == "length" {
-        let n = crate::filters::value_length(input);
-        let _ = write!(out, "{n}");
-        return;
+        match crate::filters::value_length_nullable(input) {
+            Some(n) => {
+                let _ = write!(out, "{n}");
+            }
+            None => {}
+        }
+        return Ok(());
     }
 
     let mut result_safe = crate::value::is_marked_safe(input);
@@ -664,7 +678,7 @@ pub fn push_builtin_filter_chain_output(
             }
             "length" => {
                 let _ = write!(out, "{}", cur.chars().count());
-                return;
+                return Ok(());
             }
             _ => unreachable!(),
         }
@@ -675,4 +689,275 @@ pub fn push_builtin_filter_chain_output(
     } else {
         out.push_str(cur.as_ref());
     }
+    Ok(())
+}
+
+/// JavaScript ToNumber for a string (Nunjucks operators compile to JS operators).
+pub fn js_string_to_number(s: &str) -> f64 {
+    let t = s.trim_matches(|c: char| {
+        c.is_whitespace() || c == '\u{feff}' || c == '\u{a0}' || c == '\u{2028}' || c == '\u{2029}'
+    });
+    if t.is_empty() {
+        return 0.0;
+    }
+    let (sign, rest) = if let Some(r) = t.strip_prefix('-') {
+        (-1.0, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (1.0, r)
+    } else {
+        (1.0, t)
+    };
+    if rest == "Infinity" {
+        return sign * f64::INFINITY;
+    }
+    let radix = |body: &str, radix: u32| -> f64 {
+        if body.is_empty() || !body.chars().all(|c| c.is_digit(radix)) {
+            return f64::NAN;
+        }
+        let mut acc = 0.0;
+        for c in body.chars() {
+            acc = acc * radix as f64 + c.to_digit(radix).unwrap_or(0) as f64;
+        }
+        acc
+    };
+    if sign > 0.0 {
+        if let Some(b) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            return radix(b, 16);
+        }
+        if let Some(b) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            return radix(b, 8);
+        }
+        if let Some(b) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            return radix(b, 2);
+        }
+    }
+    // Decimal literal: digits [. digits] [e exponent]; reject Rust-only forms (inf, nan, ...).
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return f64::NAN;
+        }
+    }
+    if i != bytes.len() {
+        return f64::NAN;
+    }
+    sign * rest.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// JavaScript ToNumber over template values.
+pub fn js_to_number(v: &Value) -> f64 {
+    if is_undefined_value(v) {
+        return f64::NAN;
+    }
+    if let Some(k) = crate::value::nonfinite_kind(v) {
+        return crate::value::nonfinite_f64(k);
+    }
+    match v {
+        Value::Null => 0.0,
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => js_string_to_number(s),
+        Value::Array(_) => js_string_to_number(&crate::value::js_to_string(v)),
+        Value::Object(_) => {
+            if crate::value::is_marked_safe(v) {
+                js_string_to_number(&crate::value::value_to_string_raw(v))
+            } else {
+                // "[object Object]" / function source -> NaN
+                f64::NAN
+            }
+        }
+    }
+}
+
+/// JavaScript ToPrimitive with default hint.
+enum Prim<'a> {
+    Str(Cow<'a, str>),
+    Other(&'a Value),
+}
+
+fn to_primitive(v: &Value) -> Prim<'_> {
+    match v {
+        Value::String(s) => Prim::Str(Cow::Borrowed(s.as_str())),
+        Value::Array(_) => Prim::Str(Cow::Owned(crate::value::js_to_string(v))),
+        Value::Object(_) => {
+            if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
+                Prim::Other(v)
+            } else if crate::value::is_marked_safe(v) {
+                Prim::Str(crate::value::value_to_string_raw(v))
+            } else {
+                Prim::Str(Cow::Owned(crate::value::js_to_string(v)))
+            }
+        }
+        _ => Prim::Other(v),
+    }
+}
+
+fn prim_to_number(p: &Prim<'_>) -> f64 {
+    match p {
+        Prim::Str(s) => js_string_to_number(s),
+        Prim::Other(v) => js_to_number(v),
+    }
+}
+
+/// JavaScript abstract relational comparison: ordering, or None when undefined (NaN).
+fn js_relational(left: &Value, right: &Value) -> Option<Ordering> {
+    let a = to_primitive(left);
+    let b = to_primitive(right);
+    if let (Prim::Str(x), Prim::Str(y)) = (&a, &b) {
+        return Some(x.encode_utf16().cmp(y.encode_utf16()));
+    }
+    let x = prim_to_number(&a);
+    let y = prim_to_number(&b);
+    x.partial_cmp(&y)
+}
+
+fn is_object_like(v: &Value) -> bool {
+    match v {
+        Value::Array(_) => true,
+        Value::Object(_) => !is_undefined_value(v) && crate::value::nonfinite_kind(v).is_none(),
+        _ => false,
+    }
+}
+
+fn is_undef_or_null(v: &Value) -> bool {
+    v.is_null() || is_undefined_value(v)
+}
+
+/// JavaScript abstract equality. Object/array identity is approximated structurally
+/// (JS object identity is not tracked across the JSON model).
+pub fn js_loose_eq(left: &Value, right: &Value) -> bool {
+    if is_undefined_value(left) || is_undefined_value(right) {
+        return is_undef_or_null(left) && is_undef_or_null(right);
+    }
+    if let (Some(x), Some(y)) = (
+        crate::value::nonfinite_kind(left),
+        crate::value::nonfinite_kind(right),
+    ) {
+        return x == y && x != crate::value::NonFinite::Nan;
+    }
+    if crate::value::nonfinite_kind(left).is_some() || crate::value::nonfinite_kind(right).is_some()
+    {
+        let x = js_to_number(left);
+        let y = js_to_number(right);
+        return x == y;
+    }
+    match (left, right) {
+        (Value::Null, Value::Null) => return true,
+        (Value::Bool(a), Value::Bool(b)) => return a == b,
+        (Value::Number(a), Value::Number(b)) => return a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::String(b)) => return a == b,
+        _ => {}
+    }
+    // SafeString == string compares contents.
+    if (crate::value::is_marked_safe(left) && matches!(right, Value::String(_)))
+        || (crate::value::is_marked_safe(right) && matches!(left, Value::String(_)))
+    {
+        return crate::value::value_to_string_raw(left) == crate::value::value_to_string_raw(right);
+    }
+    if is_object_like(left)
+        && is_object_like(right)
+        && !(crate::value::is_marked_safe(left) && !crate::value::is_marked_safe(right))
+        && !(crate::value::is_marked_safe(right) && !crate::value::is_marked_safe(left))
+    {
+        return left == right;
+    }
+    // Boolean -> number
+    if let Value::Bool(b) = left {
+        return js_loose_eq(&json!(if *b { 1 } else { 0 }), right);
+    }
+    if let Value::Bool(b) = right {
+        return js_loose_eq(left, &json!(if *b { 1 } else { 0 }));
+    }
+    // Number vs string
+    if (left.is_number() && right.is_string()) || (left.is_string() && right.is_number()) {
+        return js_to_number(left) == js_to_number(right);
+    }
+    // Object vs primitive
+    if is_object_like(left) && !is_undef_or_null(right) {
+        let p = crate::value::js_to_string(left);
+        return js_loose_eq(&Value::String(p), right);
+    }
+    if is_object_like(right) && !is_undef_or_null(left) {
+        let p = crate::value::js_to_string(right);
+        return js_loose_eq(left, &Value::String(p));
+    }
+    false
+}
+
+/// JavaScript strict equality for JSON-shaped values (objects/arrays structural).
+pub fn js_strict_eq(left: &Value, right: &Value) -> bool {
+    if is_undefined_value(left) || is_undefined_value(right) {
+        return is_undefined_value(left) && is_undefined_value(right);
+    }
+    match (
+        crate::value::nonfinite_kind(left),
+        crate::value::nonfinite_kind(right),
+    ) {
+        (Some(a), Some(b)) => return a == b && a != crate::value::NonFinite::Nan,
+        (Some(_), None) | (None, Some(_)) => {
+            if left.is_number() || right.is_number() {
+                return js_to_number(left) == js_to_number(right);
+            }
+            return false;
+        }
+        _ => {}
+    }
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Array(a), Value::Array(b)) => a == b,
+        (Value::Object(_), Value::Object(_)) => left == right,
+        _ => false,
+    }
+}
+
+/// JavaScript +: string concatenation when either primitive is a string, otherwise numeric addition.
+pub fn js_add(a: &Value, b: &Value) -> Value {
+    let pa = to_primitive(a);
+    let pb = to_primitive(b);
+    if matches!(pa, Prim::Str(_)) || matches!(pb, Prim::Str(_)) {
+        let mut s = String::new();
+        match &pa {
+            Prim::Str(x) => s.push_str(x),
+            Prim::Other(v) => crate::value::push_js_to_string(&mut s, v),
+        }
+        match &pb {
+            Prim::Str(x) => s.push_str(x),
+            Prim::Other(v) => crate::value::push_js_to_string(&mut s, v),
+        }
+        return Value::String(s);
+    }
+    json_num(prim_to_number(&pa) + prim_to_number(&pb))
 }
