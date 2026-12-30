@@ -506,7 +506,12 @@ async fn render_caller_invocation_scoped_async(
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         state.push_macro_scope(true);
         let swapped = crate::renderer::swap_to_caller_stack(state, stack, frame);
+        // Caller bodies of imported macros write into an isolated copy of the caller context.
+        let restored_caller = swapped.then(|| std::mem::replace(stack, stack.fork_isolated()));
         let res = render_children_async(env, state, &frame.body, stack).await;
+        if let Some(original) = restored_caller {
+            *stack = original;
+        }
         if swapped {
             crate::renderer::swap_to_caller_stack(state, stack, frame);
         }
@@ -539,10 +544,14 @@ async fn render_caller_invocation_scoped_async(
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     state.push_macro_scope(true);
+    let restored_caller = swapped.then(|| std::mem::replace(stack, stack.fork_isolated()));
     let out = render_children_async(env, state, &frame.body, stack).await;
     state.pop_macro_scope();
     state.defining_template = prev_defining;
     stack.pop_frame();
+    if let Some(original) = restored_caller {
+        *stack = original;
+    }
     if swapped {
         crate::renderer::swap_to_caller_stack(state, stack, frame);
     }

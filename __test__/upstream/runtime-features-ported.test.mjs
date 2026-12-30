@@ -1304,6 +1304,57 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('caller bodies of imported macros do not write into the caller context', async () => {
+    const map = {
+      lib: "{% macro m() %}{{ caller() }}{% endmacro %}{% macro p(a) %}{{ caller(a) }}{% endmacro %}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: true }
+      },
+    })
+    const ne = new nunjucks.Environment(new L(), { autoescape: false })
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    for (const body of [
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call l.m() %}{% set x='CHANGED' %}{{ x }}{% endcall %}|{{ x }}",
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call(a) l.p('A') %}{% set x=a %}{{ x }}{% endcall %}|{{ x }}",
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call l.m() %}{% set x='C' %}{% call l.m() %}{% set x='D' %}{{ x }}{% endcall %}{{ x }}{% endcall %}|{{ x }}",
+    ]) {
+      map.t = body
+      env.setTemplateMap(map)
+      const expected = ne.render('t', {})
+      assert.equal(env.renderTemplate('t', {}), expected, body)
+      assert.equal(await env.renderTemplateAsync('t', {}), expected, 'async ' + body)
+    }
+  })
+
+  test('block imports and macros replace context-only names outside the block', async () => {
+    const map = { dep: "{% set y='Y' %}{% macro dm() %}D{% endmacro %}" }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: true }
+      },
+    })
+    const ne = new nunjucks.Environment(new L(), { autoescape: false })
+    const env = new runjucks.Environment()
+    for (const [body, ctx] of [
+      ["{% block b %}{% from 'dep' import y as x %}{{ x }}{% endblock %}|{{ x }}", { x: 'CTX' }],
+      ["{% set x='T' %}{% block b %}{% from 'dep' import y as x %}{{ x }}{% endblock %}|{{ x }}", { x: 'CTX' }],
+      ["{% block b %}{% import 'dep' as x %}{{ x.y }}{% endblock %}|{{ x.y }}", { x: 'CTX' }],
+      ["{% block b %}{% from 'dep' import dm as x %}{{ x() }}{% endblock %}|{{ x is defined }}", {}],
+      ["{% block b %}{% from 'dep' import y as x %}{% endblock %}|{{ x }}", {}],
+    ]) {
+      map.t = body
+      env.setTemplateMap(map)
+      const expected = ne.render('t', ctx)
+      assert.equal(env.renderTemplate('t', ctx), expected, body)
+      assert.equal(await env.renderTemplateAsync('t', ctx), expected, 'async ' + body)
+    }
+  })
+
   test('dynamic template loading decodes captured template names', async () => {
     for (const icon of ['\uE000', '\u0001', '\uE7FF', 'plain']) {
       const capture = '{% set name %}{{ icon }}.njk{% endset %}'

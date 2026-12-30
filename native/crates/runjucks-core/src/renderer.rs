@@ -100,7 +100,9 @@ pub(crate) fn assign_macro_binding(
     } else if state.block_scope_depth > 0 && !stack.frames_are_empty() {
         // Block bodies have an isolated frame. A macro/import binding stays local to the block
         // when the name already exists outside it, but a new name is also visible afterwards.
-        let existed = stack.defined(name);
+        // Names that only come from the input context do not make the binding block-local:
+        // the import/macro becomes visible after the block (Nunjucks).
+        let existed = stack.defined_in_frames(name) || stack.is_template_root_var(name);
         stack.set_local(name, value.clone());
         if !existed {
             stack.assign_root_var(name, value);
@@ -543,6 +545,16 @@ impl CtxStack {
             }
         }
         self.get_ref(name).cloned().unwrap_or(Value::Null)
+    }
+
+    /// `true` if `name` is bound in any frame (not just the root context).
+    pub(crate) fn defined_in_frames(&self, name: &str) -> bool {
+        self.frames.iter().rev().any(|f| f.contains_key(name))
+    }
+
+    /// `true` if `name` was assigned by the template (set, import, or macro declaration).
+    pub(crate) fn is_template_root_var(&self, name: &str) -> bool {
+        self.template_root_vars.contains(name)
     }
 
     pub fn defined(&self, name: &str) -> bool {
@@ -3713,7 +3725,12 @@ fn render_caller_invocation_scoped_into(
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         state.push_macro_scope(true);
         let swapped = swap_to_caller_stack(state, stack, frame);
+        // Caller bodies of imported macros write into an isolated copy of the caller context.
+        let restored_caller = swapped.then(|| std::mem::replace(stack, stack.fork_isolated()));
         let res = render_children_into(env, state, &frame.body, stack, out);
+        if let Some(original) = restored_caller {
+            *stack = original;
+        }
         if swapped {
             swap_to_caller_stack(state, stack, frame);
         }
@@ -3737,10 +3754,14 @@ fn render_caller_invocation_scoped_into(
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     state.push_macro_scope(true);
+    let restored_caller = swapped.then(|| std::mem::replace(stack, stack.fork_isolated()));
     let res = render_children_into(env, state, &frame.body, stack, out);
     state.pop_macro_scope();
     state.defining_template = prev_defining;
     stack.pop_frame();
+    if let Some(original) = restored_caller {
+        *stack = original;
+    }
     if swapped {
         swap_to_caller_stack(state, stack, frame);
     }
