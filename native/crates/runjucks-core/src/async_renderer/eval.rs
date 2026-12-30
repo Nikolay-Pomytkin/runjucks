@@ -673,6 +673,21 @@ async fn eval_to_value_inner(
                     }
                 }
             }
+            // JavaScript evaluates the callee before its arguments. Save the receiver
+            // for method calls and the callee itself for other dynamic calls.
+            let mut dynamic_callee: Option<Value> = None;
+            let mut dynamic_base: Option<Value> = None;
+            match callee.as_ref() {
+                Expr::Variable(_) => {}
+                Expr::GetAttr { base, attr }
+                    if attr == "test" || attr == "next" || attr == "reset" =>
+                {
+                    dynamic_base = Some(eval_to_value_async(env, state, base, stack).await?);
+                }
+                _ => {
+                    dynamic_callee = Some(eval_to_value_async(env, state, callee, stack).await?);
+                }
+            }
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
                 arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
@@ -683,7 +698,7 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value_async(env, state, base, stack).await?;
+                    let base_v = dynamic_base.clone().expect("evaluated method receiver");
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -705,7 +720,7 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && arg_vals.is_empty() && kw_vals.is_empty() {
-                    let b = eval_to_value_async(env, state, base, stack).await?;
+                    let b = dynamic_base.clone().expect("evaluated method receiver");
                     if let Some(id) = parse_cycler_id(&b) {
                         if let Some(c) = state.cyclers.get_mut(id) {
                             if attr == "reset" {
@@ -843,7 +858,17 @@ async fn eval_to_value_inner(
                     }
                 }
             }
-            let callee_v = eval_to_value_async(env, state, callee, stack).await?;
+            let callee_v = if let Some(v) = dynamic_callee {
+                v
+            } else if let (Some(base_v), Expr::GetAttr { attr, .. }) = (dynamic_base, callee.as_ref()) {
+                let resolved = Expr::GetAttr {
+                    base: Box::new(Expr::Literal(base_v)),
+                    attr: attr.clone(),
+                };
+                eval_to_value_async(env, state, &resolved, stack).await?
+            } else {
+                eval_to_value_async(env, state, callee, stack).await?
+            };
             if let Some(id) = crate::renderer::parse_macro_id(&callee_v) {
                 if let Some(inst) = state.macro_instance(id) {
                     let s = if let Some(module_id) = inst.module {

@@ -610,6 +610,7 @@ async fn execute_import_module_async(
     };
     let saved_scope = std::mem::take(&mut state.macro_scope_stack);
     state.export_stack.push(std::collections::HashSet::new());
+    let first_module_macro = state.macro_instances.len();
     let rendered = super::entry::render_entry_async(env, state, imported, &mut module_stack).await;
     let exports = state.export_stack.pop().unwrap_or_default();
     state.macro_scope_stack = saved_scope;
@@ -617,7 +618,7 @@ async fn execute_import_module_async(
     let mut root = module_stack.flatten();
     let module_id = state.macro_modules.len();
     state.macro_modules.push(std::sync::Arc::new(serde_json::Map::new()));
-    crate::renderer::bind_module_macros(state, &mut root, module_id);
+    crate::renderer::bind_module_macros(state, &mut root, module_id, first_module_macro);
     state.macro_modules[module_id] = std::sync::Arc::new(root.clone());
     let mut out = HashMap::new();
     for name in exports {

@@ -521,4 +521,62 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
       }
     }
   })
+
+  test('dump serializes nested encoded captures as strings', async () => {
+    for (const autoescape of [false, true]) {
+      for (const icon of ['\uE000', '\u0001', 'x', '\u{1F600}']) {
+        const pre = '{% set x %}{{ icon }}{% endset %}{% macro m() %}{{ icon }}{% endmacro %}'
+        for (const expr of ["x", "{'x':x}", "[x]", "{'outer': [x, {'inner': x}]}", "m()", "{'m': m()}", "[m()]"]) {
+          await assertSame(pre + '{{ ' + expr + '|dump|safe }}', { icon }, { autoescape })
+        }
+      }
+    }
+  })
+
+  test('imports with context preserve caller-owned macros', async () => {
+    const map = {
+      'lib.njk': "{% set x='MODULE' %}{% macro own() %}{{ x }}{% endmacro %}" +
+        "{% set f=read %}{% set fs=[read,own] %}{% set obj={'read':read,'own':own} %}",
+      'main.njk': "{% set x='CALLER' %}{% macro read() %}{{ x }}{% endmacro %}" +
+        "{% import 'lib.njk' as l with context %}" +
+        "{{ l.f() }}|{{ l.fs[0]() }}|{{ l.fs[1]() }}|{{ l.obj.read() }}|{{ l.obj.own() }}|{{ read() }}",
+      'names.njk': "{% macro next(x) %}N{{ x }}{% endmacro %}{% set test=next %}",
+      'named.njk': "{% import 'names.njk' as l %}{{ l.next(1) }}|{{ l.test(2) }}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: false }
+      },
+    })
+    const ne = new nunjucks.Environment(new L())
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    for (const name of ['main.njk', 'named.njk']) {
+      const expected = ne.getTemplate(name).render({})
+      if (name === 'main.njk') {
+        assert.equal(expected, 'CALLER|CALLER|MODULE|CALLER|MODULE|CALLER')
+      }
+      assert.equal(env.renderTemplate(name, {}), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, {}), expected, 'async ' + name)
+    }
+  })
+
+  test('dynamic calls evaluate their callee before arguments', async () => {
+    const pre = "{% macro a(x) %}A{{ x }}{% endmacro %}{% macro b(x) %}B{{ x }}{% endmacro %}" +
+      "{% set fs=[a,b] %}{% set c=cycler(0,1) %}{% set objs=[{'next':a},{'next':b}] %}"
+    for (const call of [
+      'fs[c.next()](c.next())',
+      'fs[c.next()](x=c.next())',
+      'objs[c.next()].next(c.next())',
+      'objs[c.next()].next()',
+    ]) {
+      await assertSame(pre + '{{ ' + call + ' }}')
+    }
+    const env = new runjucks.Environment()
+    const cyclers = "{% set c=cycler('x','y') %}{% set cs=[c] %}{{ cs[0].next() }}{{ cs[0].next() }}"
+    assert.equal(env.renderString(cyclers, {}), 'xy')
+    assert.equal(await env.renderStringAsync(cyclers, {}), 'xy')
+  })
+
 })

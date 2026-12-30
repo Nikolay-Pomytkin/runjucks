@@ -3224,6 +3224,7 @@ pub(crate) fn execute_import_module(
     };
     let saved_scope = std::mem::take(&mut state.macro_scope_stack);
     state.export_stack.push(HashSet::new());
+    let first_module_macro = state.macro_instances.len();
     let rendered = render_entry(env, state, imported, &mut module_stack);
     let exports = state.export_stack.pop().unwrap_or_default();
     state.macro_scope_stack = saved_scope;
@@ -3231,7 +3232,7 @@ pub(crate) fn execute_import_module(
     let mut root = module_stack.flatten();
     let module_id = state.macro_modules.len();
     state.macro_modules.push(Arc::new(Map::new()));
-    bind_module_macros(state, &mut root, module_id);
+    bind_module_macros(state, &mut root, module_id, first_module_macro);
     state.macro_modules[module_id] = Arc::new(root.clone());
     let mut out = HashMap::new();
     for name in exports {
@@ -3245,18 +3246,25 @@ pub(crate) fn execute_import_module(
 
 /// Bind macros stored in a module's root, including those inside arrays and objects,
 /// to the module that defines them. Macros already bound to another module keep that binding.
-pub(crate) fn bind_module_macros(state: &mut RenderState<'_>, root: &mut Map<String, Value>, module_id: usize) {
+pub(crate) fn bind_module_macros(
+    state: &mut RenderState<'_>,
+    root: &mut Map<String, Value>,
+    module_id: usize,
+    first_module_macro: usize,
+) {
     fn bind(
         state: &mut RenderState<'_>,
         v: &mut Value,
         module_id: usize,
+        first_module_macro: usize,
         rebound: &mut HashMap<usize, Value>,
     ) {
         if let Some(id) = parse_macro_id(v) {
             if let Some(handle) = rebound.get(&id) {
                 *v = handle.clone();
             } else if let Some(inst) = state.macro_instances.get(id) {
-                if inst.module.is_none() {
+                // Pre-existing handles came from the caller's context and retain their ownership.
+                if id >= first_module_macro && inst.module.is_none() {
                     let def = Arc::clone(&inst.def);
                     let handle = state.store_macro(def, Some(module_id));
                     rebound.insert(id, handle.clone());
@@ -3268,12 +3276,12 @@ pub(crate) fn bind_module_macros(state: &mut RenderState<'_>, root: &mut Map<Str
         match v {
             Value::Array(items) => {
                 for item in items {
-                    bind(state, item, module_id, rebound);
+                    bind(state, item, module_id, first_module_macro, rebound);
                 }
             }
             Value::Object(obj) => {
                 for item in obj.values_mut() {
-                    bind(state, item, module_id, rebound);
+                    bind(state, item, module_id, first_module_macro, rebound);
                 }
             }
             _ => {}
@@ -3282,7 +3290,7 @@ pub(crate) fn bind_module_macros(state: &mut RenderState<'_>, root: &mut Map<Str
 
     let mut rebound = HashMap::new();
     for v in root.values_mut() {
-        bind(state, v, module_id, &mut rebound);
+        bind(state, v, module_id, first_module_macro, &mut rebound);
     }
 }
 
@@ -3386,19 +3394,6 @@ fn render_macro_instance_into(
             out,
         )
     }
-}
-
-pub(crate) fn try_macro_handle_from_expr(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    callee: &Expr,
-    stack: &mut CtxStack,
-) -> Result<Option<MacroInstance>> {
-    let v = eval_to_value(env, state, callee, stack)?;
-    if let Some(id) = parse_macro_id(&v) {
-        return Ok(state.macro_instance(id));
-    }
-    Ok(None)
 }
 
 fn render_macro_call_shared_into(
@@ -4103,6 +4098,21 @@ fn eval_to_value(
                     }
                 }
             }
+            // JavaScript evaluates the callee before its arguments. Save the receiver
+            // for method calls and the callee itself for other dynamic calls.
+            let mut dynamic_callee: Option<Value> = None;
+            let mut dynamic_base: Option<Value> = None;
+            match callee.as_ref() {
+                Expr::Variable(_) => {}
+                Expr::GetAttr { base, attr }
+                    if attr == "test" || attr == "next" || attr == "reset" =>
+                {
+                    dynamic_base = Some(eval_to_value(env, state, base, stack)?);
+                }
+                _ => {
+                    dynamic_callee = Some(eval_to_value(env, state, callee, stack)?);
+                }
+            }
             let arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -4113,7 +4123,7 @@ fn eval_to_value(
                 .collect::<Result<_>>()?;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = eval_to_value(env, state, base, stack)?;
+                    let base_v = dynamic_base.clone().expect("evaluated method receiver");
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -4135,7 +4145,7 @@ fn eval_to_value(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && arg_vals.is_empty() && kw_vals.is_empty() {
-                    let b = eval_to_value(env, state, base, stack)?;
+                    let b = dynamic_base.clone().expect("evaluated method receiver");
                     if let Some(id) = parse_cycler_id(&b) {
                         if let Some(c) = state.cyclers.get_mut(id) {
                             if attr == "reset" {
@@ -4213,7 +4223,19 @@ fn eval_to_value(
                 }
             }
 
-            if let Some(inst) = try_macro_handle_from_expr(env, state, callee, stack)? {
+            let dynamic_value = if let Some(v) = dynamic_callee {
+                v
+            } else if let (Some(base_v), Expr::GetAttr { attr, .. }) = (dynamic_base, callee.as_ref()) {
+                let resolved = Expr::GetAttr {
+                    base: Box::new(Expr::Literal(base_v)),
+                    attr: attr.clone(),
+                };
+                eval_to_value(env, state, &resolved, stack)?
+            } else {
+                eval_to_value(env, state, callee, stack)?
+            };
+            let dynamic_inst = parse_macro_id(&dynamic_value).and_then(|id| state.macro_instance(id));
+            if let Some(inst) = dynamic_inst {
                 let mut rendered = String::new();
                 render_macro_instance_evaluated_into(
                     env,

@@ -1133,6 +1133,18 @@ fn dump_normalize(v: &Value) -> Value {
             if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
                 return Value::Null;
             }
+            if crate::value::encoded_output_of(v).is_some()
+                || crate::value::surrogate_unit_of(v).is_some()
+            {
+                let decoded = crate::value::decoded_surrogate_string(v).unwrap_or_default();
+                if is_marked_safe(v) {
+                    let mut m = serde_json::Map::new();
+                    m.insert("val".to_string(), Value::String(decoded.clone()));
+                    m.insert("length".to_string(), json!(decoded.encode_utf16().count()));
+                    return Value::Object(m);
+                }
+                return Value::String(decoded);
+            }
             if is_marked_safe(v) {
                 let inner = value_to_string_raw(v);
                 let mut m = serde_json::Map::new();
@@ -1555,6 +1567,7 @@ fn apply_surrogate_filter(
             // Structural filters return elements unchanged; keep tagged surrogate units.
             "first" | "last" | "reverse" | "sort" | "list" | "slice" | "batch" | "select"
             | "reject" | "random" => return apply_builtin_plain(env, rng, name, input, args),
+            "dump" => return Ok(filter_dump(input, args)),
             "join" => {
                 let sep = args.first().map(value_to_string).unwrap_or_default();
                 let attr = args.get(1).map(value_to_string);
