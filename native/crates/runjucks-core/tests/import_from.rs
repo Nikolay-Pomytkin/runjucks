@@ -921,3 +921,67 @@ mod async_codex_scope_followups {
         );
     }
 }
+
+#[test]
+fn joiner_dispatch_evaluates_indirect_callee_once_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set j=joiner(',') %}{% set c=cycler(a,b) %}{{ c.next()() }}|{{ c.next()() }}",
+            json!({}),
+        ),
+        "A|B"
+    );
+}
+
+#[test]
+fn module_macros_inside_containers_keep_module_scope_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[("lib.njk", "{% set secret='LIB' %}{% macro m() %}{{ secret }}{% endmacro %}{% set callbacks=[m] %}{% set obj={'k': m} %}{% set nested=[[m]] %}")],
+            "{% set secret='MAIN' %}{% import 'lib.njk' as lib %}{{ lib.callbacks[0]() }}|{{ lib.obj.k() }}|{{ lib.nested[0][0]() }}",
+            json!({}),
+        ),
+        "LIB|LIB|LIB"
+    );
+}
+
+#[cfg(feature = "async")]
+mod async_codex_container_followups {
+    use super::*;
+
+    async fn render_async(templates: &[(&str, &str)], src: &str) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_string_async(src.to_string(), json!({}))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn joiner_dispatch_evaluates_indirect_callee_once_async() {
+        assert_eq!(
+            render_async(
+                &[],
+                "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set j=joiner(',') %}{% set c=cycler(a,b) %}{{ c.next()() }}|{{ c.next()() }}",
+            )
+            .await,
+            "A|B"
+        );
+    }
+
+    #[tokio::test]
+    async fn module_macros_inside_containers_keep_module_scope_async() {
+        assert_eq!(
+            render_async(
+                &[("lib.njk", "{% set secret='LIB' %}{% macro m() %}{{ secret }}{% endmacro %}{% set callbacks=[m] %}{% set obj={'k': m} %}{% set nested=[[m]] %}")],
+                "{% set secret='MAIN' %}{% import 'lib.njk' as lib %}{{ lib.callbacks[0]() }}|{{ lib.obj.k() }}|{{ lib.nested[0][0]() }}",
+            )
+            .await,
+            "LIB|LIB|LIB"
+        );
+    }
+}

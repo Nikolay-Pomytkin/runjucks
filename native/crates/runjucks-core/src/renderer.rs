@@ -4075,6 +4075,7 @@ fn eval_to_value(
                 }
             }
 
+            let mut joiner_checked_callee: Option<Value> = None;
             if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
                 // Method calls above may already have evaluated their base. Only evaluate
                 // indirect callees that have not been evaluated by those branches.
@@ -4086,10 +4087,15 @@ fn eval_to_value(
                     if let Some(result) = crate::globals::call_joiner(state, &v) {
                         return Ok(result);
                     }
+                    // Reuse this value below so a stateful callee is not evaluated twice.
+                    joiner_checked_callee = Some(v);
                 }
             }
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
-                let callee_val = eval_to_value(env, state, callee, stack)?;
+                let callee_val = match joiner_checked_callee {
+                    Some(v) => v,
+                    None => eval_to_value(env, state, callee, stack)?,
+                };
                 if let Some(mref) = state.macro_ref(&callee_val) {
                     // Arguments were already evaluated above; do not evaluate them again.
                     let mut rendered = String::new();
@@ -4623,33 +4629,49 @@ pub(crate) fn execute_imported_module(
     Ok(result)
 }
 
-/// Attaches a module scope to every macro reference defined in that module.
+/// Attaches a module scope to every macro reference defined in that module, including macro
+/// references stored inside arrays or objects.
 pub(crate) fn attach_module_scope(
     state: &mut RenderState<'_>,
     module: &Arc<ModuleScope>,
     exports: &mut Map<String, Value>,
 ) {
     let mut values = module.values.borrow().clone();
-    let keys: Vec<String> = values.keys().cloned().collect();
-    for k in keys {
-        let v = values.get(&k).cloned().unwrap_or(Value::Null);
-        if let Some(r) = state.macro_ref(&v) {
-            if r.module.is_none() {
-                let nv = state.new_macro_ref(r.def, Some(Arc::clone(module)));
-                values.insert(k, nv);
-            }
-        }
+    for v in values.values_mut() {
+        attach_module_scope_in_value(state, module, v);
     }
     *module.values.borrow_mut() = values;
-    let keys: Vec<String> = exports.keys().cloned().collect();
-    for k in keys {
-        let v = exports.get(&k).cloned().unwrap_or(Value::Null);
-        if let Some(r) = state.macro_ref(&v) {
-            if r.module.is_none() {
-                let nv = state.new_macro_ref(r.def, Some(Arc::clone(module)));
-                exports.insert(k, nv);
+    for v in exports.values_mut() {
+        attach_module_scope_in_value(state, module, v);
+    }
+}
+
+fn attach_module_scope_in_value(
+    state: &mut RenderState<'_>,
+    module: &Arc<ModuleScope>,
+    v: &mut Value,
+) {
+    if let Some(r) = state.macro_ref(v) {
+        if r.module.is_none() {
+            *v = state.new_macro_ref(r.def, Some(Arc::clone(module)));
+        }
+        return;
+    }
+    if crate::value::module_ns_index(v).is_some() {
+        return;
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                attach_module_scope_in_value(state, module, item);
             }
         }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                attach_module_scope_in_value(state, module, item);
+            }
+        }
+        _ => {}
     }
 }
 

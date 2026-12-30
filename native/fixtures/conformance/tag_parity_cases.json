@@ -1893,5 +1893,24 @@
       }
     },
     "expected": "X|Y|M"
+  },
+  {
+    "id": "scope_joiner_indirect_macro_callee_once",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set j=joiner(',') %}{% set c=cycler(a,b) %}{{ c.next()() }}|{{ c.next()() }}",
+    "context": {},
+    "expected": "A|B"
+  },
+  {
+    "id": "scope_module_macros_inside_containers",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set secret='MAIN' %}{% import 'lib.njk' as lib %}{{ lib.callbacks[0]() }}|{{ lib.obj.k() }}|{{ lib.nested[0][0]() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set secret='LIB' %}{% macro m() %}{{ secret }}{% endmacro %}{% set callbacks=[m] %}{% set obj={'k': m} %}{% set nested=[[m]] %}"
+      }
+    },
+    "expected": "LIB|LIB|LIB"
   }
 ]

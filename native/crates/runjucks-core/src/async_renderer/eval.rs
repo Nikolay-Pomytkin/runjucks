@@ -1357,6 +1357,7 @@ async fn eval_to_value_inner(
                     }
                 }
             }
+            let mut joiner_checked_callee: Option<Value> = None;
             if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
                 // Method calls above may already have evaluated their base. Only evaluate
                 // indirect callees that have not been evaluated by those branches.
@@ -1368,10 +1369,15 @@ async fn eval_to_value_inner(
                     if let Some(result) = crate::globals::call_joiner(state, &v) {
                         return Ok(result);
                     }
+                    // Reuse this value below so a stateful callee is not evaluated twice.
+                    joiner_checked_callee = Some(v);
                 }
             }
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
-                let callee_val = eval_to_value_async(env, state, callee, stack).await?;
+                let callee_val = match joiner_checked_callee {
+                    Some(v) => v,
+                    None => eval_to_value_async(env, state, callee, stack).await?,
+                };
                 if let Some(mref) = state.macro_ref(&callee_val) {
                     // Arguments were already evaluated above; do not evaluate them again.
                     let s = call_macro_ref_values_async(env, state, mref, &arg_vals, &kw_vals, stack).await?;

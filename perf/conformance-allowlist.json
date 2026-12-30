@@ -352,6 +352,8 @@
     "scope_import_alias_in_loop_is_local",
     "scope_local_macro_callback_defining_scope",
     "scope_loop_local_macro_does_not_leak",
-    "scope_module_exports_after_macro_definition"
+    "scope_module_exports_after_macro_definition",
+    "scope_joiner_indirect_macro_callee_once",
+    "scope_module_macros_inside_containers"
   ]
 }
