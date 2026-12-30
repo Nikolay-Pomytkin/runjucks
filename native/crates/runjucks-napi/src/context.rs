@@ -622,7 +622,10 @@ impl Converter {
             if unsafe { sys::napi_get_property(env, obj, key, &mut tj) } == sys::Status::napi_ok {
                 has_tojson = unsafe { typeof_(env, tj) }.ok() == Some(7);
             } else {
+                // A throwing toJSON accessor is reported by dump, as JSON.stringify does.
+                // Keep the reference so serialization looks the hook up again and fails.
                 unsafe { clear_exception(env) };
+                has_tojson = true;
             }
         }
         let replacement = !self.skip_tojson_root.is_null()
@@ -810,12 +813,17 @@ impl Converter {
             return Ok(converted);
         }
         let mut tj = ptr::null_mut();
+        let mut lookup_threw = false;
         if unsafe { sys::napi_get_property(env, obj, key, &mut tj) } != sys::Status::napi_ok {
             unsafe { clear_exception(env) };
-            return Ok(converted);
+            lookup_threw = true;
         }
         if !self.skip_tojson_root.is_null() && unsafe { strict_eq(env, obj, self.skip_tojson_root) } {
             return Ok(converted);
+        }
+        if lookup_threw {
+            let id = remember_tojson_object(env, obj);
+            return Ok(attach_tojson_ref(converted, id));
         }
         let boxed = self.lazy_boxed_coercion(obj, &converted);
         if boxed.is_none() && unsafe { typeof_(env, tj) }.ok() != Some(7) {
@@ -1002,7 +1010,7 @@ impl Converter {
                 unsafe { coerce_to_string(env, k) }.unwrap_or_default()
             };
             // Skip before reading, so e.g. a SafeString `val` getter is not invoked again.
-            if m.contains_key(&key) || key.starts_with("__runjucks_") {
+            if m.contains_key(&key) {
                 continue;
             }
             // `val` is the payload marker itself. A SafeString's own `length` is kept as
@@ -1041,10 +1049,10 @@ impl Converter {
                     own = true;
                 }
                 if !own {
-                    inherited.push(Value::String(key.clone()));
+                    inherited.push(Value::String(runjucks_core::value::escape_user_key(&key).into_owned()));
                 }
             }
-            m.insert(key, converted);
+            m.insert(runjucks_core::value::escape_user_key(&key).into_owned(), converted);
         }
         if !inherited.is_empty() {
             m.insert(RJ_INHERITED.to_string(), Value::Array(inherited));
@@ -1090,9 +1098,9 @@ impl Converter {
                 };
                 let marker = unsafe { self.deferred_marker(obj, key.clone()) };
                 if !own {
-                    inherited.push(Value::String(key.clone()));
+                    inherited.push(Value::String(runjucks_core::value::escape_user_key(&key).into_owned()));
                 }
-                map.insert(key, marker);
+                map.insert(runjucks_core::value::escape_user_key(&key).into_owned(), marker);
                 any_deferred = true;
                 continue;
             }
@@ -1114,9 +1122,9 @@ impl Converter {
                 unsafe { coerce_to_string(env, k) }.unwrap_or_default()
             };
             if !own {
-                inherited.push(Value::String(key.clone()));
+                inherited.push(Value::String(runjucks_core::value::escape_user_key(&key).into_owned()));
             }
-            map.insert(key, converted);
+            map.insert(runjucks_core::value::escape_user_key(&key).into_owned(), converted);
         }
         if !inherited.is_empty() {
             map.insert(RJ_INHERITED.to_string(), Value::Array(inherited));

@@ -2064,3 +2064,66 @@ test('string conversion filters skip unused deferred object properties', async (
     else assert.throws(() => actual.renderString('{{ arr | string }}', { arr }), /array string failed/)
   }
 })
+
+test('ordinary user keys with the internal marker prefix are preserved', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  for (const e of [actual, expected]) {
+    e.addFilter('identPrefix', (v) => v)
+    e.addFilter('mutatePrefix', (v) => { v.added = 9; return v })
+  }
+  const templates = [
+    '{{ x | dump }}',
+    '{{ x | dump(2) }}',
+    '{{ x | length }}',
+    '{% for k, v in x %}{{ k }}={{ v }},{% endfor %}',
+    '{{ x | dictsort | dump }}',
+    '{{ x | list | dump }}',
+    '{{ x | urlencode }}',
+    '{{ x.__runjucks_user }}',
+    '{{ x["__runjucks_undefined"] }}',
+    '{{ x | identPrefix | dump }}',
+    '{{ x | mutatePrefix | dump }}',
+    '{{ nested | dump }}',
+    '{{ nested | identPrefix | dump }}',
+    '{% set y = { __runjucks_user: 3, a: 4 } %}{{ y | dump }}|{{ y | dictsort | dump }}',
+  ]
+  const make = () => ({
+    x: {
+      __runjucks_user: 1,
+      a: 2,
+      __runjucks_undefined: true,
+      __runjucks_safe: 's',
+      '__runjucks_u:x': 4,
+    },
+    nested: { o: { __runjucks_undefined: true }, arr: [{ __runjucks_safe: 's', __runjucks_user: 1 }] },
+  })
+  for (const t of templates) {
+    const want = expected.renderString(t, make())
+    assert.equal(actual.renderString(t, make()), want, t)
+    assert.equal(await actual.renderStringAsync(t, make()), want, t + ' (async)')
+  }
+  const json = JSON.stringify(make())
+  for (const t of ['{{ x | dump }}', '{{ nested | dump }}', '{{ x | dictsort | dump }}']) {
+    const want = expected.renderString(t, JSON.parse(json))
+    assert.equal(actual.renderStringFromJson(t, json), want, t + ' (json)')
+  }
+})
+
+test('throwing toJSON accessors fail dump', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const makers = [
+    () => Object.defineProperty({ a: 1 }, 'toJSON', { get() { throw new Error('bad hook') } }),
+    () => ({ n: Object.defineProperty({ a: 1 }, 'toJSON', { get() { throw new Error('bad hook') } }) }),
+    () => [Object.defineProperty({ a: 1 }, 'toJSON', { get() { throw new Error('bad hook') } })],
+    () => ({ a: 1, toJSON() { throw new Error('bad call') } }),
+  ]
+  for (const make of makers) {
+    for (const t of ['{{ x | dump }}', '{{ x | dump(2) }}']) {
+      assert.throws(() => expected.renderString(t, { x: make() }))
+      assert.throws(() => actual.renderString(t, { x: make() }), /bad (hook|call)/)
+      await assert.rejects(actual.renderStringAsync(t, { x: make() }), /bad (hook|call)/)
+    }
+  }
+})

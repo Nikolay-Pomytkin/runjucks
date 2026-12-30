@@ -7,6 +7,95 @@ use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 
 /// Object key for HTML-safe output: not re-escaped when [`crate::Environment::autoescape`] is on.
+
+/// Prefix shared by every internal runtime marker key.
+pub const RJ_INTERNAL_PREFIX: &str = "__runjucks_";
+/// Stored form of a user key that starts with the internal prefix.
+///
+/// User objects may legitimately contain keys such as __runjucks_user or even
+/// __runjucks_safe. Those keys are stored escaped so they are never mistaken for
+/// internal metadata, and unescaped whenever keys are exposed to templates.
+pub const RJ_ESCAPED_USER_KEY: &str = "__runjucks_u:";
+
+/// Stored key for a user-provided object key.
+pub fn escape_user_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.starts_with(RJ_INTERNAL_PREFIX) {
+        std::borrow::Cow::Owned(format!("{RJ_ESCAPED_USER_KEY}{key}"))
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
+/// User-visible key for a stored object key.
+pub fn public_key(key: &str) -> &str {
+    key.strip_prefix(RJ_ESCAPED_USER_KEY).unwrap_or(key)
+}
+
+/// True for internal runtime metadata keys, which templates never observe.
+pub fn is_internal_key(key: &str) -> bool {
+    key.starts_with(RJ_INTERNAL_PREFIX) && !key.starts_with(RJ_ESCAPED_USER_KEY)
+}
+
+fn is_internal_marker_object(o: &Map<String, Value>) -> bool {
+    o.keys().any(|k| is_internal_key(k))
+}
+
+/// Looks up a user-visible property name on a stored object.
+pub fn user_property<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if key.starts_with(RJ_INTERNAL_PREFIX) {
+        let escaped = format!("{RJ_ESCAPED_USER_KEY}{key}");
+        if let Some(v) = o.get(&escaped) {
+            return Some(v);
+        }
+        // Raw keys only occur for objects built outside JS conversion.
+        return o.get(key).filter(|_| !is_internal_marker_object(o));
+    }
+    o.get(key)
+}
+
+/// True if a stored object has a user-visible property name.
+pub fn has_user_property(o: &Map<String, Value>, key: &str) -> bool {
+    user_property(o, key).is_some()
+}
+
+/// Escapes user keys that collide with the internal prefix, recursively.
+pub fn escape_user_keys(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(escape_user_keys),
+        Value::Object(o) => {
+            for val in o.values_mut() {
+                escape_user_keys(val);
+            }
+            if o.keys().any(|k| k.starts_with(RJ_INTERNAL_PREFIX)) {
+                let old = std::mem::take(o);
+                for (k, val) in old {
+                    o.insert(escape_user_key(&k).into_owned(), val);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Restores user keys escaped by escape_user_keys, recursively.
+pub fn unescape_user_keys(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(unescape_user_keys),
+        Value::Object(o) => {
+            for val in o.values_mut() {
+                unescape_user_keys(val);
+            }
+            if o.keys().any(|k| k.starts_with(RJ_ESCAPED_USER_KEY)) {
+                let old = std::mem::take(o);
+                for (k, val) in old {
+                    o.insert(public_key(&k).to_string(), val);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub const RJ_SAFE: &str = "__runjucks_safe";
 
 /// Sentinel for “JavaScript `undefined`” (distinct from JSON `null`). Used when a name is not bound

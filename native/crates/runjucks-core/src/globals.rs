@@ -388,7 +388,7 @@ pub(crate) fn dynamic_path(
             owned = Some(v);
         } else {
             match cur {
-                Value::Object(o) => match o.get(attr) {
+                Value::Object(o) => match crate::value::user_property(o, attr) {
                     Some(v) if owned.is_some() => owned = Some(v.clone()),
                     Some(v) => {
                         cur = v;

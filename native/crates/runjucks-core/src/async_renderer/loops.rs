@@ -33,7 +33,7 @@ pub(super) async fn render_for_async_into(
         if let (false, Some(Binding::RootKey { root, key })) =
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
-            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+            if let Some(Value::Array(items)) = crate::value::user_property(root.as_ref(), key.as_ref()) {
                 let len = items.len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
@@ -219,21 +219,21 @@ pub(super) async fn render_for_async_into(
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !k.starts_with("__runjucks_")).enumerate() {
+                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !crate::value::is_internal_key(k)).enumerate() {
                             stack.set_loop_index(i);
-                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v.clone());
                             render_children_into_async(env, state, body, stack, out).await?;
                         }
                     } else {
                         let keys: Vec<&str> = crate::render_common::js_ordered_object_keys(obj)
                             .into_iter()
-                            .filter(|k| !k.starts_with("__runjucks_"))
+                            .filter(|k| !crate::value::is_internal_key(k))
                             .collect();
                         for (i, k) in keys.into_iter().enumerate() {
                             stack.set_loop_index(i);
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v);
                             render_children_into_async(env, state, body, stack, out).await?;
                         }

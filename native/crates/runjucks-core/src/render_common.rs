@@ -161,7 +161,7 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
                 const SAFE_PROTO: [&str; 4] = ["toString", "valueOf", "constructor", "hasOwnProperty"];
                 return Ok(k == "val"
                     || k == "length"
-                    || o.contains_key(&k)
+                    || crate::value::has_user_property(o, &k)
                     || SAFE_PROTO.contains(&k.as_str()));
             }
             let k = crate::value::js_to_string(key);
@@ -179,7 +179,7 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
                 "__lookupSetter__",
                 "__proto__",
             ];
-            Ok(o.contains_key(&k) || PROTO.contains(&k.as_str()))
+            Ok(crate::value::has_user_property(o, &k) || PROTO.contains(&k.as_str()))
         }
         _ => Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
@@ -349,14 +349,15 @@ pub fn iterable_from_value(v: Value) -> Iterable {
             if !object_has_js_array_index_key(&o) {
                 Iterable::Pairs(
                     o.into_iter()
-                        .filter(|(k, _)| !k.starts_with("__runjucks_"))
+                        .filter(|(k, _)| !crate::value::is_internal_key(k))
+                        .map(|(k, v)| (crate::value::public_key(&k).to_string(), v))
                         .collect(),
                 )
             } else {
                 let mut int_pairs: Vec<(u32, String, Value)> = Vec::new();
                 let mut str_pairs: Vec<(String, Value)> = Vec::with_capacity(o.len());
                 for (k, val) in o {
-                    if k.starts_with("__runjucks_") {
+                    if crate::value::is_internal_key(k.as_str()) {
                         continue;
                     }
                     if let Some(idx) = js_array_index(&k) {
@@ -369,6 +370,11 @@ pub fn iterable_from_value(v: Value) -> Iterable {
                 let mut pairs = Vec::with_capacity(int_pairs.len() + str_pairs.len());
                 pairs.extend(int_pairs.into_iter().map(|(_, k, val)| (k, val)));
                 pairs.extend(str_pairs);
+                for (k, _) in &mut pairs {
+                    if let Some(public) = k.strip_prefix(crate::value::RJ_ESCAPED_USER_KEY) {
+                        *k = public.to_string();
+                    }
+                }
                 Iterable::Pairs(pairs)
             }
         }
@@ -411,7 +417,7 @@ fn marker_iterable(v: Value) -> Iterable {
     let mut extras: Vec<(String, Value)> = o
         .into_iter()
         .filter(|(k, _)| {
-            if k.starts_with("__runjucks_") {
+            if crate::value::is_internal_key(k.as_str()) {
                 return false;
             }
             true
@@ -422,6 +428,11 @@ fn marker_iterable(v: Value) -> Iterable {
         return Iterable::Rows(chars);
     }
     extras.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, _) in &mut extras {
+        if let Some(public) = k.strip_prefix(crate::value::RJ_ESCAPED_USER_KEY) {
+            *k = public.to_string();
+        }
+    }
     Iterable::Pairs(extras)
 }
 
@@ -618,7 +629,7 @@ where
                     return Ok(None);
                 }
                 match plain {
-                    Value::Object(obj) => match obj.get(attr) {
+                    Value::Object(obj) => match crate::value::user_property(obj, attr) {
                         Some(v) => plain = v,
                         None => {
                             plain_ok = false;
@@ -647,7 +658,7 @@ where
                             return Ok(Some(Cow::Owned(crate::value::undefined_value())));
                         }
                         match c {
-                            Value::Object(obj) => match obj.get(attr) {
+                            Value::Object(obj) => match crate::value::user_property(obj, attr) {
                                 Some(v) => Cow::Borrowed(v),
                                 None => match crate::value::safe_string_attr(c, attr) {
                                     Some(v) => Cow::Owned(v),
@@ -669,7 +680,7 @@ where
                             return Ok(Some(Cow::Owned(crate::value::undefined_value())));
                         }
                         match &c {
-                            Value::Object(obj) => match obj.get(attr) {
+                            Value::Object(obj) => match crate::value::user_property(obj, attr) {
                                 Some(v) => Cow::Owned(v.clone()),
                                 None => match crate::value::safe_string_attr(&c, attr) {
                                     Some(v) => Cow::Owned(v),
@@ -711,7 +722,7 @@ where
                         && crate::value::nonfinite_kind(base_val).is_none()
                         && !crate::globals::has_dynamic_property(base_val) =>
                 {
-                    Ok(obj.get(k).map(Cow::Borrowed))
+                    Ok(crate::value::user_property(obj, k).map(Cow::Borrowed))
                 }
                 _ => Ok(None),
             }
@@ -1459,7 +1470,7 @@ pub fn js_member_lookup(base: &Value, key: &Value) -> Value {
         }
         Value::Object(o) => {
             let k = crate::value::js_to_string(key);
-            if let Some(found) = o.get(&k) {
+            if let Some(found) = crate::value::user_property(o, &k) {
                 return found.clone();
             }
             // SafeString exposes .val and .length, but not character indices.

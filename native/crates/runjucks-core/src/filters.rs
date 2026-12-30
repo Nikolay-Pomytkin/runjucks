@@ -146,7 +146,7 @@ pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
         Value::Array(a) => Some(a.len()),
         Value::Object(o) => Some(
             o.keys()
-                .filter(|k| !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k))
+                .filter(|k| !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k))
                 .count(),
         ),
         _ => None,
@@ -177,7 +177,7 @@ pub(crate) fn value_length(input: &Value) -> usize {
     match input {
         Value::String(s) => str_utf16_len(s),
         Value::Array(a) => a.len(),
-        Value::Object(o) => o.keys().filter(|k| !k.starts_with("__runjucks_")).count(),
+        Value::Object(o) => o.keys().filter(|k| !crate::value::is_internal_key(k)).count(),
         _ => 0,
     }
 }
@@ -369,7 +369,7 @@ fn get_attr_value_ref<'a>(v: &'a Value, attr: &str) -> Option<&'a Value> {
     let mut cur = v;
     for part in attr.split('.') {
         cur = match cur {
-            Value::Object(o) => o.get(part)?,
+            Value::Object(o) => crate::value::user_property(o, part)?,
             Value::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i))?,
 
             _ => return None,
@@ -387,7 +387,7 @@ fn get_attr_value(v: &Value, attr: &str) -> Value {
     while let Some(part) = parts.next() {
         match cur {
             Value::Object(o) => {
-                if let Some(next) = o.get(part) {
+                if let Some(next) = crate::value::user_property(o, part) {
                     cur = next;
                 } else if let Some(next) = crate::value::safe_string_attr(cur, part) {
                     let remaining: Vec<&str> = parts.collect();
@@ -995,7 +995,7 @@ fn safe_string_entries(input: &Value) -> Vec<(String, Value)> {
     let mut indices: Vec<(u32, String, Value)> = Vec::new();
     let mut extras: Vec<(String, Value)> = Vec::new();
     for (k, v) in o {
-        if k.starts_with("__runjucks_") || k == "val" || k == "length" {
+        if crate::value::is_internal_key(k) || k == "val" || k == "length" {
             continue;
         }
         if let Some(i) = index(k) {
@@ -1014,7 +1014,11 @@ fn safe_string_entries(input: &Value) -> Vec<(String, Value)> {
         "length".to_string(),
         Value::Number(s.encode_utf16().count().into()),
     ));
-    out.extend(extras);
+    out.extend(
+        extras
+            .into_iter()
+            .map(|(k, v)| (crate::value::public_key(&k).to_string(), v)),
+    );
     out
 }
 
@@ -1095,7 +1099,7 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
         }
         Value::Object(o) => {
             let visible = |k: &str| {
-                !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k)
+                !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k)
             };
             let keys: Vec<&String> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.keys().filter(|k| visible(k)).collect()
@@ -1111,7 +1115,7 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
                 .map(|k| {
                     format!(
                         "{}={}",
-                        encode_uri_component(k),
+                        encode_uri_component(crate::value::public_key(k)),
                         enc(o.get(k).unwrap_or(&Value::Null))
                     )
                 })
@@ -1364,8 +1368,9 @@ fn compare_sort_keys(a: &Value, b: &Value, case_sensitive: bool) -> std::cmp::Or
     use crate::ast::CompareOp;
     let (sa, sb);
     let (x, y) = if !case_sensitive && matches!(a, Value::String(_)) && matches!(b, Value::String(_)) {
-        sa = Value::String(crate::value::js_to_string(a).to_lowercase());
-        sb = Value::String(crate::value::js_to_string(b).to_lowercase());
+        // Nunjucks dictsort folds case with toUpperCase, which orders '_' after letters.
+        sa = Value::String(crate::value::js_to_string(a).to_uppercase());
+        sb = Value::String(crate::value::js_to_string(b).to_uppercase());
         (&sa, &sb)
     } else {
         (a, b)
@@ -1403,8 +1408,8 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
             } else {
                 let (mut a, mut b) = (k1.clone(), k2.clone());
                 if !case_sensitive {
-                    a = a.to_lowercase();
-                    b = b.to_lowercase();
+                    a = a.to_uppercase();
+                    b = b.to_uppercase();
                 }
                 a.cmp(&b)
             }
@@ -1433,16 +1438,18 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
         }
     };
 
-    let mut pairs: Vec<(&String, &Value)> = o.iter().filter(|(k, _)| !k.starts_with("__runjucks_")).collect();
+    let mut pairs: Vec<(&String, &Value)> = o.iter().filter(|(k, _)| !crate::value::is_internal_key(k)).collect();
 
     if by_value {
         pairs.sort_by(|(_, v1), (_, v2)| compare_sort_keys(v1, v2, case_sensitive));
     } else if case_sensitive {
-        pairs.sort_by_key(|(k, _)| *k);
+        pairs.sort_by(|(k1, _), (k2, _)| {
+            crate::value::public_key(k1).cmp(crate::value::public_key(k2))
+        });
     } else {
         let mut keyed: Vec<(String, &String, &Value)> = pairs
             .into_iter()
-            .map(|(k, v)| (k.to_lowercase(), k, v))
+            .map(|(k, v)| (crate::value::public_key(k).to_uppercase(), k, v))
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         pairs = keyed.into_iter().map(|(_, k, v)| (k, v)).collect();
@@ -1450,7 +1457,7 @@ fn filter_dictsort(input: &Value, args: &[Value]) -> Result<Value> {
 
     let out: Vec<Value> = pairs
         .into_iter()
-        .map(|(k, v)| Value::Array(vec![Value::String(k.clone()), v.clone()]))
+        .map(|(k, v)| Value::Array(vec![Value::String(crate::value::public_key(k).to_string()), v.clone()]))
         .collect();
     Ok(Value::Array(out))
 }
@@ -1675,7 +1682,7 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
                     out.push(',');
                 }
                 newline_indent(out, depth + 1);
-                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push_str(&serde_json::to_string(crate::value::public_key(k)).unwrap_or_default());
                 out.push(':');
                 if !indent.is_empty() {
                     out.push(' ');
@@ -1730,7 +1737,7 @@ fn dump_normalize(v: &Value) -> Value {
                     stored_len.unwrap_or_else(|| json!(inner.encode_utf16().count())),
                 );
                 for (k, val) in o {
-                    if k.starts_with("__runjucks_")
+                    if crate::value::is_internal_key(k)
                         || k == "val"
                         || k == "length"
                         || crate::value::is_inherited_key(v, k)
@@ -1752,7 +1759,7 @@ fn dump_normalize(v: &Value) -> Value {
                 // JSON.stringify(regexp) is {}, plus any user-defined enumerable properties.
                 let mut m = serde_json::Map::new();
                 for (k, val) in o {
-                    if k.starts_with("__runjucks_")
+                    if crate::value::is_internal_key(k)
                         || crate::value::is_inherited_key(v, k)
                         || is_undefined_value(val)
                         || tojson_is_undefined(val)
@@ -1783,7 +1790,7 @@ fn dump_normalize(v: &Value) -> Value {
                 if TOJSON_RESOLVER.get().is_some() {
                     let mut m = serde_json::Map::new();
                     for (k, val) in o {
-                        if k.starts_with("__runjucks_")
+                        if crate::value::is_internal_key(k)
                             || crate::value::is_inherited_key(v, k)
                             || is_undefined_value(val)
                             || tojson_is_undefined(val)
@@ -1807,7 +1814,7 @@ fn dump_normalize(v: &Value) -> Value {
             }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                if k.starts_with("__runjucks_")
+                if crate::value::is_internal_key(k)
                     || crate::value::is_inherited_key(v, k)
                     || is_undefined_value(val)
                     || tojson_is_undefined(val)
@@ -1854,7 +1861,7 @@ fn filter_list(input: &Value) -> Result<Value> {
             let mut indices: Vec<(u32, &String, &Value)> = Vec::new();
             let mut extras: Vec<(&String, &Value)> = Vec::new();
             for (k, v) in o {
-                if k.starts_with("__runjucks_") || k == "val" || k == "length" {
+                if crate::value::is_internal_key(k) || k == "val" || k == "length" {
                     continue;
                 }
                 if let Some(i) = index(k) {
@@ -1877,7 +1884,7 @@ fn filter_list(input: &Value) -> Result<Value> {
             out.extend(
                 extras
                     .into_iter()
-                    .map(|(k, v)| json!({ "key": k, "value": v })),
+                    .map(|(k, v)| json!({ "key": crate::value::public_key(k), "value": v })),
             );
             Ok(Value::Array(out))
         }
@@ -1888,11 +1895,11 @@ fn filter_list(input: &Value) -> Result<Value> {
             let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
                 o.iter()
                     .filter(|(k, _)| {
-                        !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k)
+                        !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k)
                     })
                     .map(|(k, v)| {
                         json!({
-                            "key": k,
+                            "key": crate::value::public_key(k),
                             "value": v.clone()
                         })
                     })
@@ -1900,10 +1907,10 @@ fn filter_list(input: &Value) -> Result<Value> {
             } else {
                 crate::render_common::js_ordered_object_keys(o)
                     .into_iter()
-                    .filter(|k| !k.starts_with("__runjucks_") && !crate::value::is_inherited_key(input, k))
+                    .filter(|k| !crate::value::is_internal_key(k) && !crate::value::is_inherited_key(input, k))
                     .map(|k| {
                         json!({
-                            "key": k,
+                            "key": crate::value::public_key(k),
                             "value": o[k].clone()
                         })
                     })
@@ -1968,7 +1975,7 @@ fn filter_slice_(input: &Value, args: &[Value]) -> Result<Value> {
 /// SafeString / boxed-string fallback for `val`, `length` and character indices.
 fn get_literal_attr_cow<'a>(v: &'a Value, attr: &str) -> std::borrow::Cow<'a, Value> {
     if let Value::Object(o) = v {
-        if let Some(found) = o.get(attr) {
+        if let Some(found) = crate::value::user_property(o, attr) {
             return std::borrow::Cow::Borrowed(found);
         }
     }

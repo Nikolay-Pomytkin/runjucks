@@ -96,7 +96,7 @@ pub fn property(base: &Value, key: &str) -> Option<Value> {
         let v = items.get(i)?;
         return id(v).map(|_| resolve_or_record(v));
     }
-    let v = o.get(key)?;
+    let v = crate::value::user_property(o, key)?;
     id(v).map(|_| resolve_or_record(v))
 }
 
@@ -149,7 +149,7 @@ fn materialize_owned(v: &Value) -> Result<Value, String> {
                 }
                 if id(val).is_some() {
                     let resolved = resolve(val)?;
-                    if crate::value::is_undefined_value(&resolved) && !k.starts_with("__runjucks_") {
+                    if crate::value::is_undefined_value(&resolved) && !crate::value::is_internal_key(k) {
                         // Undefined accessor results were omitted from the original snapshot.
                         // Keep callback functions: the native resolver preserves those.
                         continue;

@@ -63,8 +63,8 @@ impl Binding {
                 Value::Array(arr) => arr.get(*index as usize).unwrap_or(&NULL_VALUE),
                 _ => &NULL_VALUE,
             },
-            Binding::RootKey { root, key } => root.get(key.as_ref()).unwrap_or(&NULL_VALUE),
-            Binding::RootArrayElem { root, key, index } => match root.get(key.as_ref()) {
+            Binding::RootKey { root, key } => crate::value::user_property(root.as_ref(), key.as_ref()).unwrap_or(&NULL_VALUE),
+            Binding::RootArrayElem { root, key, index } => match crate::value::user_property(root.as_ref(), key.as_ref()) {
                 Some(Value::Array(arr)) => arr.get(*index as usize).unwrap_or(&NULL_VALUE),
                 _ => &NULL_VALUE,
             },
@@ -396,7 +396,7 @@ impl CtxStack {
                 return Some(v.as_ref());
             }
         }
-        self.root.get(name)
+        crate::value::user_property(&self.root, name)
     }
 
     #[inline]
@@ -473,7 +473,7 @@ impl CtxStack {
                 return Some(Arc::clone(v));
             }
         }
-        let value = self.root.get(name)?;
+        let value = crate::value::user_property(&self.root, name)?;
         let cache_cell = self
             .root_shared_cache
             .get_or_init(|| Arc::new(std::cell::RefCell::new(AHashMap::new())));
@@ -644,7 +644,7 @@ impl CtxStack {
                         },
                     );
                 }
-            } else if let Some(Value::Array(arr)) = root.get(key.as_ref()) {
+            } else if let Some(Value::Array(arr)) = crate::value::user_property(root.as_ref(), key.as_ref()) {
                 map.insert(
                     name.to_string(),
                     Binding::Owned(Arc::new(arr[index].clone())),
@@ -2416,7 +2416,7 @@ fn render_for_into(
         if let (false, Some(Binding::RootKey { root, key })) =
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
-            if let Some(Value::Array(items)) = root.get(key.as_ref()) {
+            if let Some(Value::Array(items)) = crate::value::user_property(root.as_ref(), key.as_ref()) {
                 let len = items.len();
                 if len == 0 {
                     return if let Some(eb) = else_body {
@@ -2549,7 +2549,7 @@ fn render_for_into(
             let empty = match arc_v.as_ref() {
                 Value::Array(a) => a.is_empty(),
                 // Internal metadata (e.g. a toJSON reference) is not an enumerable entry.
-                Value::Object(o) => o.keys().all(|k| k.starts_with("__runjucks_")),
+                Value::Object(o) => o.keys().all(|k| crate::value::is_internal_key(k)),
                 _ => true,
             };
             if empty {
@@ -2607,25 +2607,25 @@ fn render_for_into(
                 (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
                     // loop.length must count only the entries actually visited; internal
                     // metadata keys are filtered out below.
-                    let len = obj.keys().filter(|k| !k.starts_with("__runjucks_")).count();
+                    let len = obj.keys().filter(|k| !crate::value::is_internal_key(k)).count();
                     out.reserve(len.saturating_mul(16));
                     stack.push_loop_frame(len);
                     if !crate::render_common::object_has_js_array_index_key(obj) {
-                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !k.starts_with("__runjucks_")).enumerate() {
+                        for (i, (k, v)) in obj.iter().filter(|(k, _)| !crate::value::is_internal_key(k)).enumerate() {
                             stack.set_loop_index(i);
-                            stack.set_local(&names[0], Value::String(k.clone()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v.clone());
                             render_children_into(env, state, body, stack, out)?;
                         }
                     } else {
                         let keys: Vec<&str> = crate::render_common::js_ordered_object_keys(obj)
                             .into_iter()
-                            .filter(|k| !k.starts_with("__runjucks_"))
+                            .filter(|k| !crate::value::is_internal_key(k))
                             .collect();
                         for (i, k) in keys.into_iter().enumerate() {
                             stack.set_loop_index(i);
                             let v = obj.get(k).cloned().unwrap_or(Value::Null);
-                            stack.set_local(&names[0], Value::String(k.to_string()));
+                            stack.set_local(&names[0], Value::String(crate::value::public_key(k).to_string()));
                             stack.set_local(&names[1], v);
                             render_children_into(env, state, body, stack, out)?;
                         }
@@ -4082,8 +4082,7 @@ fn eval_to_value(
                 return Ok(v);
             }
             match b {
-                Value::Object(ref o) => Ok(o
-                    .get(attr)
+                Value::Object(ref o) => Ok(crate::value::user_property(o, attr)
                     .cloned()
                     .or_else(|| crate::value::safe_string_attr(&b, attr))
                     .unwrap_or_else(undefined_value)),
@@ -4604,7 +4603,7 @@ fn eval_to_value(
                                         return None;
                                     }
                                     match p {
-                                        Value::Object(o) => match o.get(attr) {
+                                        Value::Object(o) => match crate::value::user_property(o, attr) {
                                             Some(found) => Some(Cow::Borrowed(found)),
                                             None => missing(p, attr),
                                         },
@@ -4616,7 +4615,7 @@ fn eval_to_value(
                                         return None;
                                     }
                                     match &p {
-                                        Value::Object(o) => match o.get(attr) {
+                                        Value::Object(o) => match crate::value::user_property(o, attr) {
                                             Some(found) => Some(Cow::Owned(found.clone())),
                                             None => missing(&p, attr),
                                         },
@@ -4676,7 +4675,7 @@ fn eval_to_value(
                         other => crate::value::value_to_string(&other),
                     },
                 };
-                m.insert(key, eval_to_value(env, state, v, stack)?);
+                m.insert(crate::value::escape_user_key(&key).into_owned(), eval_to_value(env, state, v, stack)?);
             }
             Ok(Value::Object(m))
         }

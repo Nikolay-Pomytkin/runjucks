@@ -94,6 +94,13 @@ const FACTORY: &str = r#"
       const restored = restore(v[k]);
       if (!Object.is(restored, v[k])) set(v, k, restored);
     }
+    // User keys that collide with the internal marker prefix are stored escaped.
+    // Rename them only after marker detection above has finished.
+    if (Object.keys(v).some(k => k.startsWith('__runjucks_u:'))) {
+      const entries = Object.keys(v).map(k => [k.startsWith('__runjucks_u:') ? k.slice('__runjucks_u:'.length) : k, v[k]]);
+      for (const k of Object.keys(v)) delete v[k];
+      for (const [k, value] of entries) set(v, k, value);
+    }
     return v;
   }
   const restoredOriginals = new WeakMap();
@@ -397,7 +404,8 @@ pub(crate) fn contains_markers(v: &Value) -> bool {
             matches!(
                 k.as_str(),
                 RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE | "__runjucks_symbol" | "__runjucks_json_array" | "__runjucks_inherited" | "__runjucks_tojson_ref"
-            ) || contains_markers(child)
+            ) || k.starts_with(runjucks_core::value::RJ_ESCAPED_USER_KEY)
+                || contains_markers(child)
         }),
         _ => false,
     }
