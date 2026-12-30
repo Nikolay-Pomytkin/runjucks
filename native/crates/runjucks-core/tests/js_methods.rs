@@ -1101,6 +1101,22 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ (1234).toLocaleString('ja-JP', {style:'currency', currency:'JPY'}) }}", "{}", true, Some("￥1,234")),
     ("{{ (-1234.5).toLocaleString('nl-NL', {style:'currency', currency:'EUR'}) }}", "{}", true, Some("€ -1.234,50")),
     ("{{ (1234.5).toLocaleString('de-DE', {style:'currency', currency:'EUR', currencyDisplay:'code'}) }}", "{}", true, Some("1.234,50 EUR")),
+    ("{% set j = joiner(',') %}{% set c = cycler('trim','toUpperCase') %}{{ ' x '[c.next()]() }}", "{}", false, Some("x")),
+    ("{% set j = joiner(',') %}{% set c = cycler('toUpperCase','trim') %}{{ ' x '[c.next()]() }}|{{ c.current }}", "{}", false, Some(" X |toUpperCase")),
+    ("{% set m = 'banana'.match(r/a/) | default([]) %}{{ m.index }}", "{}", false, Some("1")),
+    ("{% set m = 'banana'.match(r/(?<n>a)/) | default([], true) %}{{ m.groups.n }}|{{ m.input }}", "{}", false, Some("a|banana")),
+    ("{% set m = 'banana'.match(r/a/) | list %}{{ m.index }}", "{}", false, Some("1")),
+    ("{% set m = 'banana'.match(r/a/) | list | default([]) %}{{ m.index }}", "{}", false, Some("1")),
+    ("{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:0}) }}", "{}", false, Some("$1")),
+    ("{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:1}) }}", "{}", false, Some("$1.3")),
+    ("{% set j = joiner(',') %}{% set c = cycler('trim','toUpperCase') %}{{ ' x '[c.next()]() }}", "{}", true, Some("x")),
+    ("{% set j = joiner(',') %}{% set c = cycler('toUpperCase','trim') %}{{ ' x '[c.next()]() }}|{{ c.current }}", "{}", true, Some(" X |toUpperCase")),
+    ("{% set m = 'banana'.match(r/a/) | default([]) %}{{ m.index }}", "{}", true, Some("1")),
+    ("{% set m = 'banana'.match(r/(?<n>a)/) | default([], true) %}{{ m.groups.n }}|{{ m.input }}", "{}", true, Some("a|banana")),
+    ("{% set m = 'banana'.match(r/a/) | list %}{{ m.index }}", "{}", true, Some("1")),
+    ("{% set m = 'banana'.match(r/a/) | list | default([]) %}{{ m.index }}", "{}", true, Some("1")),
+    ("{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:0}) }}", "{}", true, Some("$1")),
+    ("{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:1}) }}", "{}", true, Some("$1.3")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

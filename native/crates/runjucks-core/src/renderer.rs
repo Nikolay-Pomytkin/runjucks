@@ -3898,8 +3898,13 @@ pub(crate) fn eval_to_value(
                             let name = match attr {
                                 Some(name) => name,
                                 None => {
-                                    let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
-                                    crate::js_methods::member_key_name(&key)
+                                    if let Some(prepared) = prepared_member.clone() {
+                                        // Already evaluated during member-call preparation.
+                                        prepared
+                                    } else {
+                                        let key = eval_to_value(env, state, key_expr.unwrap(), stack)?;
+                                        crate::js_methods::member_key_name(&key)
+                                    }
                                 }
                             };
                             if let Some(result) = crate::globals::joiner_member_call(state, &recv, &name) {

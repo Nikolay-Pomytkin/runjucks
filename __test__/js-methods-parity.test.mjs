@@ -1103,6 +1103,22 @@ const cases = [
   ["{{ (1234).toLocaleString('ja-JP', {style:'currency', currency:'JPY'}) }}", {}, true],
   ["{{ (-1234.5).toLocaleString('nl-NL', {style:'currency', currency:'EUR'}) }}", {}, true],
   ["{{ (1234.5).toLocaleString('de-DE', {style:'currency', currency:'EUR', currencyDisplay:'code'}) }}", {}, true],
+  ["{% set j = joiner(',') %}{% set c = cycler('trim','toUpperCase') %}{{ ' x '[c.next()]() }}", {}, false],
+  ["{% set j = joiner(',') %}{% set c = cycler('toUpperCase','trim') %}{{ ' x '[c.next()]() }}|{{ c.current }}", {}, false],
+  ["{% set m = 'banana'.match(r/a/) | default([]) %}{{ m.index }}", {}, false],
+  ["{% set m = 'banana'.match(r/(?<n>a)/) | default([], true) %}{{ m.groups.n }}|{{ m.input }}", {}, false],
+  ["{% set m = 'banana'.match(r/a/) | list %}{{ m.index }}", {}, false],
+  ["{% set m = 'banana'.match(r/a/) | list | default([]) %}{{ m.index }}", {}, false],
+  ["{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:0}) }}", {}, false],
+  ["{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:1}) }}", {}, false],
+  ["{% set j = joiner(',') %}{% set c = cycler('trim','toUpperCase') %}{{ ' x '[c.next()]() }}", {}, true],
+  ["{% set j = joiner(',') %}{% set c = cycler('toUpperCase','trim') %}{{ ' x '[c.next()]() }}|{{ c.current }}", {}, true],
+  ["{% set m = 'banana'.match(r/a/) | default([]) %}{{ m.index }}", {}, true],
+  ["{% set m = 'banana'.match(r/(?<n>a)/) | default([], true) %}{{ m.groups.n }}|{{ m.input }}", {}, true],
+  ["{% set m = 'banana'.match(r/a/) | list %}{{ m.index }}", {}, true],
+  ["{% set m = 'banana'.match(r/a/) | list | default([]) %}{{ m.index }}", {}, true],
+  ["{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:0}) }}", {}, true],
+  ["{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:1}) }}", {}, true],
 ]
 
 function attempt(fn) {

@@ -1685,6 +1685,13 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let default_min = if currency { currency_digits } else { 0 };
     let mut max_frac = option_usize(opts, "maximumFractionDigits").unwrap_or(default_max);
     let mut min_frac = option_usize(opts, "minimumFractionDigits").unwrap_or(default_min);
+    if option_usize(opts, "minimumFractionDigits").is_none()
+        && option_usize(opts, "maximumFractionDigits").is_some()
+        && min_frac > max_frac
+    {
+        // An explicit maximum below the default minimum lowers the minimum.
+        min_frac = max_frac;
+    }
     if min_frac > max_frac {
         max_frac = min_frac;
     }

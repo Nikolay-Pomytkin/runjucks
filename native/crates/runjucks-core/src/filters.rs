@@ -1144,6 +1144,7 @@ fn filter_list(input: &Value) -> Result<Value> {
     match input {
         Value::String(s) => Ok(Value::Array(utf16_units(s))),
         Value::Array(a) => Ok(Value::Array(a.clone())),
+        _ if crate::value::match_items(input).is_some() => Ok(input.clone()),
         Value::Object(_) if is_marked_safe(input) => {
             Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
         }
@@ -1492,7 +1493,11 @@ pub fn apply_builtin(
     args: &[Value],
 ) -> Result<Value> {
     let unwrapped;
-    let input = if let Some(items) = crate::value::match_items(input) {
+    // `default` and `list` return an array input unchanged, so a non-global match
+    // result keeps its `index`/`input`/`groups` metadata through them.
+    let identity = matches!(name, "default" | "d" | "list");
+    let items = crate::value::match_items(input).filter(|_| !identity);
+    let input = if let Some(items) = items {
         unwrapped = Value::Array(items.to_vec());
         &unwrapped
     } else {
