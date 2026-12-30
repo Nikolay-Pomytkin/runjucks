@@ -225,17 +225,13 @@ pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
-        Value::Object(_) if crate::value::date_display(&v).is_some() => Iterable::Pairs(vec![]),
         Value::Object(_)
-            if crate::value::is_regexp_value(&v) || crate::value::is_marked_safe(&v) =>
+            if crate::value::is_regexp_value(&v)
+                || crate::value::is_marked_safe(&v)
+                || crate::value::date_display(&v).is_some()
+                || crate::value::boxed_primitive(&v).is_some() =>
         {
-            Iterable::Pairs(vec![])
-        }
-        Value::Object(_) if crate::value::boxed_primitive(&v).is_some() => {
-            match crate::value::boxed_primitive(&v) {
-                Some(inner @ Value::String(_)) => iterable_from_value(inner.clone()),
-                _ => Iterable::Rows(vec![]),
-            }
+            marker_iterable(v)
         }
         Value::Object(o) => {
             let mut keys: Vec<String> = o.keys().cloned().collect();
@@ -251,6 +247,33 @@ pub fn iterable_from_value(v: Value) -> Iterable {
         }
         _ => Iterable::Rows(vec![]),
     }
+}
+
+/// Iteration over internal marker objects (Date, boxed primitives, RegExp, SafeString).
+/// Marker keys are hidden. A boxed `new String(..)` iterates its characters (like an array of
+/// UTF-16 units); user-defined enumerable properties stored on the marker are yielded as
+/// key/value pairs, matching Nunjucks.
+fn marker_iterable(v: Value) -> Iterable {
+    let boxed_string = matches!(crate::value::boxed_primitive(&v), Some(Value::String(_)));
+    let chars: Vec<Value> = match crate::value::boxed_primitive(&v) {
+        Some(Value::String(s)) => s
+            .encode_utf16()
+            .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let Value::Object(o) = v else {
+        return Iterable::Rows(chars);
+    };
+    let mut extras: Vec<(String, Value)> = o
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with("__runjucks_") && k != "iso" && k != "pattern" && k != "flags")
+        .collect();
+    if boxed_string || extras.is_empty() {
+        return Iterable::Rows(chars);
+    }
+    extras.sort_by(|a, b| a.0.cmp(&b.0));
+    Iterable::Pairs(extras)
 }
 
 /// Checks if an iterable is empty.

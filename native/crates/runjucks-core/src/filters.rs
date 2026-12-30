@@ -103,6 +103,10 @@ pub(crate) fn case_filter_input(input: &Value) -> String {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if crate::value::date_display(input).is_some() || crate::value::is_regexp_value(input) {
+        // Date / RegExp objects have no `length`.
+        return None;
+    }
     if let Some(inner) = crate::value::boxed_primitive(input) {
         // `new String(..)` has a `length`; `new Number` / `new Boolean` do not.
         return match inner {
@@ -1138,7 +1142,14 @@ fn dump_normalize(v: &Value) -> Value {
                 return Value::Object(m);
             }
             if crate::value::is_regexp_value(v) {
-                return Value::Object(serde_json::Map::new());
+                // JSON.stringify(regexp) is {}, plus any user-defined enumerable properties.
+                let mut m = serde_json::Map::new();
+                for (k, val) in o {
+                    if !k.starts_with("__runjucks_") && k != "pattern" && k != "flags" && !is_undefined_value(val) {
+                        m.insert(k.clone(), dump_normalize(val));
+                    }
+                }
+                return Value::Object(m);
             }
             if let Some(inner) = crate::value::boxed_primitive(v) {
                 // JSON.stringify on a boxed primitive serializes the primitive.

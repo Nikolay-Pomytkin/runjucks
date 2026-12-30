@@ -4,7 +4,7 @@
 
 use napi::bindgen_prelude::FromNapiValue;
 use napi::{sys, Error, Result, Status};
-use runjucks_core::value::{mark_boxed, mark_safe, nonfinite_value, undefined_value, RJ_REGEXP};
+use runjucks_core::value::{mark_boxed, RJ_BOXED, mark_safe, nonfinite_value, undefined_value, RJ_REGEXP};
 use serde_json::{Map, Value};
 use std::ptr;
 
@@ -410,7 +410,10 @@ impl Converter {
             || unsafe { strict_eq(env, proto, self.object_proto()) };
         if !plain_proto {
             if let Some(v) = unsafe { self.convert_exotic(obj) }? {
-                return Ok(v);
+                self.enter(obj)?;
+                let result = unsafe { self.with_extra_properties(obj, v) };
+                self.stack.pop();
+                return result;
             }
         }
 
@@ -492,6 +495,58 @@ impl Converter {
         Ok(None)
     }
 
+
+    /// Copies user-defined enumerable properties of an exotic object (Date, RegExp, boxed
+    /// primitive, SafeString) onto its marker so `{{ x.label }}` and `for` still see them.
+    /// Marker keys and a boxed string's own character indices are skipped.
+    unsafe fn with_extra_properties(
+        &mut self,
+        obj: sys::napi_value,
+        marker: Value,
+    ) -> Result<Value> {
+        let Value::Object(mut m) = marker else {
+            return Ok(marker);
+        };
+        let env = self.env;
+        let is_safe = m.contains_key(runjucks_core::value::RJ_SAFE);
+        let boxed_string = matches!(m.get(RJ_BOXED), Some(Value::String(_)));
+        let mut names = ptr::null_mut();
+        if unsafe { sys::napi_get_property_names(env, obj, &mut names) } != sys::Status::napi_ok {
+            return Err(err("Failed to get property names of given object"));
+        }
+        let mut len = 0u32;
+        unsafe { sys::napi_get_array_length(env, names, &mut len) };
+        for i in 0..len {
+            let mut k = ptr::null_mut();
+            unsafe { sys::napi_get_element(env, names, i, &mut k) };
+            let key = if unsafe { typeof_(env, k) }? == 4 {
+                unsafe { read_js_string(env, k) }?
+            } else {
+                unsafe { coerce_to_string(env, k) }.unwrap_or_default()
+            };
+            // Skip before reading, so e.g. a SafeString `val` getter is not invoked again.
+            if m.contains_key(&key) || key.starts_with("__runjucks_") {
+                continue;
+            }
+            if is_safe && (key == "val" || key == "length") {
+                continue;
+            }
+            if boxed_string && key.parse::<usize>().is_ok_and(|i| i.to_string() == key) {
+                continue;
+            }
+            let mut val = ptr::null_mut();
+            if unsafe { sys::napi_get_property(env, obj, k, &mut val) } != sys::Status::napi_ok {
+                return Err(Error::from_reason("Failed to read JS object property"));
+            }
+            let vt = unsafe { typeof_(env, val) }?;
+            if vt == 0 || vt == 7 {
+                continue;
+            }
+            let converted = unsafe { self.convert(val, false) }?;
+            m.insert(key, converted);
+        }
+        Ok(Value::Object(m))
+    }
 
     unsafe fn convert_plain_object(&mut self, obj: sys::napi_value) -> Result<Value> {
         let env = self.env;

@@ -2142,6 +2142,16 @@ fn render_for_into(
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
                                 stack.set_local(name, cell);
                             }
+                        } else if let Value::String(s) = row {
+                            // Nunjucks unpacks a string row into its characters.
+                            let units: Vec<Value> = s
+                                .encode_utf16()
+                                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                                .collect();
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = units.get(u).cloned().unwrap_or_else(crate::value::undefined_value);
+                                stack.set_local(name, cell);
+                            }
                         } else {
                             for name in names {
                                 stack.set_local(name, Value::Null);
@@ -2213,6 +2223,16 @@ fn render_for_into(
                         if let Value::Array(cols) = row {
                             for (u, name) in names.iter().enumerate() {
                                 let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else if let Value::String(s) = row {
+                            // Nunjucks unpacks a string row into its characters.
+                            let units: Vec<Value> = s
+                                .encode_utf16()
+                                .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+                                .collect();
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = units.get(u).cloned().unwrap_or_else(crate::value::undefined_value);
                                 stack.set_local(name, cell);
                             }
                         } else {

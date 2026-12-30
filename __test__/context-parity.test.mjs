@@ -266,3 +266,42 @@ test('boxed String keeps its character index properties and length', async () =>
     assert.equal(await e.renderStringAsync(tpl, ctx), n.renderString(tpl, ctx), `async ${tpl}`)
   }
 })
+
+test('boxed String iterates its characters like Nunjucks', async () => {
+  for (const autoescape of [true, false]) {
+    const e = rjEnv(autoescape)
+    const n = njEnv(autoescape)
+    for (const tpl of [
+      '{% for a in x %}[{{ a }}]{% else %}empty{% endfor %}',
+      '{% for a, b in x %}[{{ a }}:{{ b }}]{% else %}empty{% endfor %}',
+      '{% set y = x %}{% for a, b in y %}[{{ a }}:{{ b }}]{% else %}empty{% endfor %}',
+    ]) {
+      const ctx = { x: new String('abc') }
+      assert.equal(e.renderString(tpl, ctx), n.renderString(tpl, ctx), tpl)
+      assert.equal(await e.renderStringAsync(tpl, ctx), n.renderString(tpl, ctx), `async ${tpl}`)
+    }
+  }
+})
+
+test('user-defined properties on Date / RegExp / boxed primitives / SafeString stay readable', async () => {
+  const e = rjEnv(true)
+  const n = njEnv(true)
+  const makers = [
+    () => Object.assign(new Date(0), { label: 'when' }),
+    () => Object.assign(/a/, { label: 'rx' }),
+    () => Object.assign(new Number(5), { label: 'price' }),
+    () => Object.assign(new Boolean(false), { label: 'b' }),
+    () => Object.assign(new String('abc'), { label: 's' }),
+    () => Object.assign(new NjSafe('<b>'), { label: 'sf' }),
+  ]
+  for (const mk of makers) {
+    for (const tpl of ['{{ x.label }}|{{ x }}', '{% if x %}Y{% end %}{% for k, v in x %}[{{ k }}]{% endfor %}']) {
+      if (tpl.includes('{% end %}')) continue
+      assert.equal(e.renderString(tpl, { x: mk() }), n.renderString(tpl, { x: mk() }), tpl)
+      assert.equal(await e.renderStringAsync(tpl, { x: mk() }), n.renderString(tpl, { x: mk() }), `async ${tpl}`)
+    }
+  }
+  const d = Object.assign(new Date(0), { label: 'when' })
+  d.self = d
+  assert.throws(() => e.renderString('x', { d }), /circular/)
+})

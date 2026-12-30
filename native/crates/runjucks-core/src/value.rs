@@ -45,7 +45,7 @@ pub const RJ_BOXED: &str = "__runjucks_boxed";
 /// The primitive value inside a boxed-primitive marker.
 pub fn boxed_primitive(v: &Value) -> Option<&Value> {
     match v {
-        Value::Object(o) if o.len() == 1 => o.get(RJ_BOXED),
+        Value::Object(o) => o.get(RJ_BOXED),
         _ => None,
     }
 }
@@ -64,7 +64,7 @@ pub const RJ_DATE: &str = "__runjucks_date";
 /// Display string (Date.prototype.toString()) if `v` is a Date marker.
 pub fn date_display(v: &Value) -> Option<&str> {
     match v {
-        Value::Object(o) if o.len() == 2 => o.get(RJ_DATE).and_then(|x| x.as_str()),
+        Value::Object(o) => o.get(RJ_DATE).and_then(|x| x.as_str()),
         _ => None,
     }
 }
@@ -74,7 +74,7 @@ pub fn date_dump_json(v: &Value) -> Option<String> {
     let Value::Object(o) = v else {
         return None;
     };
-    if o.len() != 2 || !o.get(RJ_DATE).is_some_and(|x| x.is_string()) {
+    if !o.get(RJ_DATE).is_some_and(|x| x.is_string()) {
         return None;
     }
     Some(match o.get("iso").and_then(|x| x.as_str()) {
