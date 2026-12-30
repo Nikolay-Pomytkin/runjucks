@@ -574,3 +574,43 @@ test('filter-block regex replacements operate on original UTF-16 units', async (
     await both(rj, t, {}, expected)
   }
 })
+
+test('literal replacement ignores encoded and plain SafeString needles', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1), 'plain']) {
+    for (const input of ['icon', 'x', 'm()']) {
+      for (const needle of ['m()', 'm()|safe', "('plain'|safe)"]) {
+        const t = "{% macro m() %}{{ icon }}{% endmacro %}{% set x %}{{ icon }}{% endset %}{{ " + input + "|replace(" + needle + ", 'X') }}"
+        await both(rj, t, { icon }, nj.renderString(t, { icon }))
+      }
+      const t = "{% macro m() %}{{ icon }}{% endmacro %}{% set x %}{{ icon }}{% endset %}{{ " + input + "|replace(x, 'X') }}"
+      await both(rj, t, { icon }, nj.renderString(t, { icon }))
+    }
+  }
+  for (const needle of ['c|safe', "(c|escape)"]) {
+    const t = "{% for c in '😀' %}{{ c|replace(" + needle + ", 'X') }}{% endfor %}"
+    await both(rj, t, {}, nj.renderString(t, {}))
+  }
+  const t = "{% for c in '😀' %}{{ c|replace('missing'|safe, c) }}{% endfor %}"
+  await both(rj, t, {}, nj.renderString(t, {}))
+})
+
+test('string loops isolate else bodies and register caller-visible loop variables', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const s of ['', 'ab', String.fromCharCode(0xE000), String.fromCharCode(1), '😀']) {
+    for (const setup of ['', '{% set s %}{{ original }}{% endset %}']) {
+      for (const body of [
+        "{% for c in s %}{% else %}{% set leaked='YES' %}{% endfor %}{{ leaked }}",
+        "{% for k, c in s %}{% else %}{% set leaked='YES' %}{% endfor %}{{ leaked }}",
+        "{% macro w() %}{{ caller() }}{% endmacro %}{% for c in s %}{% call w() %}{% set c='X' %}{% endcall %}{{ c }}{% endfor %}",
+        "{% macro w() %}{{ caller() }}{% endmacro %}{% for k, c in s %}{% call w() %}{% set k='X' %}{% set c='Y' %}{% endcall %}{{ k }}{{ c }}{% endfor %}",
+      ]) {
+        const t = setup + body
+        const ctx = { s, original: s }
+        await both(rj, t, ctx, nj.renderString(t, ctx))
+      }
+    }
+  }
+})

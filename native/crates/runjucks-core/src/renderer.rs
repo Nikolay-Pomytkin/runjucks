@@ -3776,7 +3776,11 @@ fn render_for_into(
             );
             if iterable_empty(&it) {
                 return if let Some(eb) = else_body {
-                    render_children_into(env, state, eb, stack, out)
+                    // Nunjucks renders the else body inside the loop's frame.push() frame.
+                    stack.push_frame();
+                    let res = render_children_into(env, state, eb, stack, out);
+                    stack.pop_frame();
+                    res
                 } else {
                     Ok(())
                 };
@@ -3786,6 +3790,7 @@ fn render_for_into(
                 (ForVars::Single(x), Iterable::Rows(items)) => {
                     let len = items.len();
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for (i, item) in items.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(x, item);
@@ -3796,6 +3801,7 @@ fn render_for_into(
                 (ForVars::Multi(names), Iterable::Pairs(pairs)) => {
                     let len = pairs.len();
                     stack.push_loop_frame(len);
+                    stack.mark_top_frame_loop(vars);
                     for (i, (k, v)) in pairs.into_iter().enumerate() {
                         stack.set_loop_index(i);
                         stack.set_local(&names[0], Value::String(k));

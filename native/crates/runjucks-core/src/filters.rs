@@ -2481,6 +2481,9 @@ fn replace_with_surrogate_args(input: &Value, args: &[Value]) -> Result<Value> {
         ));
     }
     let needle = &args[0];
+    if is_marked_safe(needle) {
+        return Ok(input.clone());
+    }
     if !matches!(needle, Value::String(_) | Value::Number(_))
         && !is_internal_filter_string(needle)
     {
@@ -2690,6 +2693,10 @@ fn apply_builtin_with_args(
             }
         }
         let mut decoded: Vec<Value> = args.iter().map(decode_filter_string_arg).collect();
+        // Literal replacement ignores non-string needles, including SafeString objects.
+        if !custom && name == "replace" && is_marked_safe(&args[0]) {
+            decoded[0] = args[0].clone();
+        }
         // Numeric conversion returns its fallback value unchanged.
         if !custom && matches!(name, "int" | "float") {
             decoded[0] = args[0].clone();
