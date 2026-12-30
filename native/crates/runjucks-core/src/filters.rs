@@ -133,6 +133,9 @@ pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
         return Some(0);
     }
     if is_marked_safe(input) {
+        if let Some(len) = input.get("length").and_then(|l| l.as_u64()) {
+            return Some(len as usize);
+        }
         return Some(str_utf16_len(&value_to_string_raw(input)));
     }
     match input {
@@ -1712,7 +1715,11 @@ fn dump_normalize(v: &Value) -> Value {
                 let inner = value_to_string_raw(v);
                 let mut m = serde_json::Map::new();
                 m.insert("val".to_string(), Value::String(inner.to_string()));
-                m.insert("length".to_string(), json!(inner.encode_utf16().count()));
+                let stored_len = o.get("length").cloned();
+                m.insert(
+                    "length".to_string(),
+                    stored_len.unwrap_or_else(|| json!(inner.encode_utf16().count())),
+                );
                 for (k, val) in o {
                     if k.starts_with("__runjucks_")
                         || k == "val"
@@ -1752,8 +1759,12 @@ fn dump_normalize(v: &Value) -> Value {
                 }
                 return Value::Object(m);
             }
-            if let Some(inner) = crate::value::boxed_primitive(v) {
-                // JSON.stringify on a boxed primitive serializes the primitive.
+            if crate::value::boxed_primitive(v).is_some() {
+                // JSON.stringify on a boxed primitive serializes the primitive, using a
+                // boxed Boolean's internal slot rather than an overridden valueOf.
+                let inner = v
+                    .get(crate::value::RJ_BOXED)
+                    .expect("boxed primitive marker");
                 return dump_normalize(inner);
             }
             if crate::value::date_display(v).is_some() {
@@ -2242,7 +2253,8 @@ pub fn apply_builtin(
     args: &[Value],
 ) -> Result<Value> {
     let unwrapped_input;
-    let input = if name != "dump" {
+    // `default` can return its input unchanged, so keep any toJSON wrapper on it.
+    let input = if name != "dump" && name != "default" {
         unwrapped_input = crate::value::unwrap_json_array(input).clone();
         &unwrapped_input
     } else {

@@ -5,7 +5,7 @@
 use napi::bindgen_prelude::FromNapiValue;
 use napi::{sys, Error, Result, Status};
 use runjucks_core::value::{
-    mark_boxed, mark_safe, nonfinite_value, undefined_value, RJ_BOXED, RJ_REGEXP,
+    mark_boxed, mark_safe, nonfinite_value, undefined_value, RJ_BOXED, RJ_BOXED_DISPLAY, RJ_REGEXP,
 };
 use serde_json::{Map, Value};
 use std::cell::RefCell;
@@ -743,11 +743,47 @@ impl Converter {
                         }
                         continue;
                     }
-                    let Some(ret) = (unsafe { call_value_of(env, obj) }) else {
+                    // JSON serialization reads a boxed Boolean's internal slot, so use the
+                    // prototype's valueOf rather than an own override.
+                    let own_ret = if primitive_type == 2 {
+                        unsafe { call_value_of(env, obj) }
+                    } else {
+                        None
+                    };
+                    let ret = if primitive_type == 2 {
+                        match unsafe { named(env, base, "valueOf") } {
+                            Some(f) if unsafe { typeof_(env, f) }.ok() == Some(7) => {
+                                let mut result = ptr::null_mut();
+                                let status = unsafe {
+                                    sys::napi_call_function(env, obj, f, 0, ptr::null(), &mut result)
+                                };
+                                if status != sys::Status::napi_ok {
+                                    unsafe { clear_exception(env) };
+                                    None
+                                } else {
+                                    Some(result)
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        unsafe { call_value_of(env, obj) }
+                    };
+                    let Some(ret) = ret else {
                         continue;
                     };
                     if let Some(v) = unsafe { boxed_from_napi(env, ret, primitive_type) } {
-                        return Ok(Some(mark_boxed(v)));
+                        let mut marker = mark_boxed(v.clone());
+                        if let Some(own) = own_ret {
+                            if let Some(display) = unsafe { boxed_from_napi(env, own, primitive_type) } {
+                                if display != v {
+                                    if let Value::Object(m) = &mut marker {
+                                        m.insert(RJ_BOXED_DISPLAY.to_string(), display);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(Some(marker));
                     }
                 } else if let Some(value_of) = unsafe { named(env, base, "valueOf") } {
                     // Use the base prototype's valueOf to verify the internal primitive slot.
@@ -807,7 +843,9 @@ impl Converter {
             if m.contains_key(&key) || key.starts_with("__runjucks_") {
                 continue;
             }
-            if is_safe && (key == "val" || key == "length") {
+            // `val` is the payload marker itself. A SafeString's own `length` is kept as
+            // stored: it is writable and may differ from the payload length.
+            if is_safe && key == "val" {
                 continue;
             }
             if boxed_string

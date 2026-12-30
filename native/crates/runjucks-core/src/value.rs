@@ -43,7 +43,16 @@ pub fn is_undefined_value(v: &Value) -> bool {
 pub const RJ_BOXED: &str = "__runjucks_boxed";
 
 /// The primitive value inside a boxed-primitive marker.
+/// Boxed Boolean whose own `valueOf` differs from its internal slot: the value that
+/// ordinary coercion (display) sees. dump uses the internal slot instead.
+pub const RJ_BOXED_DISPLAY: &str = "__runjucks_boxed_display";
+
 pub fn boxed_primitive(v: &Value) -> Option<&Value> {
+    if let Value::Object(o) = v {
+        if let Some(d) = o.get(RJ_BOXED_DISPLAY) {
+            return Some(d);
+        }
+    }
     match v {
         Value::Object(o) => o.get(RJ_BOXED),
         _ => None,
@@ -125,7 +134,11 @@ pub fn safe_string_attr(v: &Value, attr: &str) -> Option<Value> {
     if let Some(inner) = safe_payload(v) {
         return match attr {
             "val" => Some(Value::String(inner.to_string())),
-            "length" => Some(Value::Number(inner.encode_utf16().count().into())),
+            "length" => Some(
+                v.get("length")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Number(inner.encode_utf16().count().into())),
+            ),
             _ => None,
         };
     }
