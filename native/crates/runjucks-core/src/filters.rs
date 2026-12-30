@@ -2315,8 +2315,17 @@ pub fn apply_builtin(
     {
         let preserves_nested = !env.custom_filters.contains_key(name)
             && matches!(name, "length" | "first" | "last" | "reverse" | "slice" | "batch");
+        let converts_to_string = !env.custom_filters.contains_key(name)
+            && (matches!(name, "string" | "escape" | "e" | "safe" | "forceescape")
+                // join stringifies its elements unless an attribute selects properties.
+                || (name == "join"
+                    && !args
+                        .get(1)
+                        .is_some_and(|a| crate::render_common::is_truthy(a))));
         deferred_input = if preserves_nested {
             crate::deferred::materialize_for_selection(input, name != "length")
+        } else if converts_to_string {
+            crate::deferred::materialize_for_string(input)
         } else {
             crate::deferred::materialize(input)
         }

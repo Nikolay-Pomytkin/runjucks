@@ -1958,3 +1958,109 @@ test('array slices resolve selected deferred elements', async () => {
     else assert.throws(() => actual.renderString('{{ arr[:] | dump }}', { arr }), /slice getter failed/)
   }
 })
+
+test('restored serialization hooks observe callback mutations', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  for (const e of [actual, expected]) {
+    e.addFilter('mutateSerialized', (v) => { v.a = 2; return v })
+    e.addFilter('deleteSerialized', (v) => { delete v.a; v.c = 3; return v })
+    e.addFilter('nestedMutateSerialized', (v) => { v.nested.b = 4; v.list.push(3); return v })
+    e.addFilter('jsonMutateSerialized', (v) => { v.a = 2; return JSON.stringify(v) })
+  }
+  const cases = [
+    () => {
+      class X {
+        constructor() { this.a = 1; this.nested = { b: 1 }; this.list = [1, 2] }
+        toJSON() { return { a: this.a, c: this.c, nested: this.nested, list: this.list } }
+      }
+      return new X()
+    },
+    () => {
+      class X {
+        #secret = 5
+        constructor() { this.a = 1; this.nested = { b: 1 }; this.list = [1, 2] }
+        toJSON() { return { secret: this.#secret, a: this.a, c: this.c, b: this.nested.b, list: this.list.join(',') } }
+      }
+      return new X()
+    },
+    () => {
+      const arr = [1, 2]
+      Object.defineProperty(arr, 'toJSON', { value() { return JSON.stringify(Array.from(this)) + ':' + this.a + ':' + this.c } })
+      arr.a = 1
+      arr.nested = { b: 1 }
+      arr.list = [1, 2]
+      return arr
+    },
+    () => Object.assign(new Date(0), {
+      a: 1, nested: { b: 1 }, list: [1, 2],
+      toJSON() { return { a: this.a, c: this.c, b: this.nested.b, list: this.list } },
+    }),
+  ]
+  for (const make of cases) {
+    for (const f of ['mutateSerialized', 'deleteSerialized', 'nestedMutateSerialized', 'jsonMutateSerialized']) {
+      const t = '{{ x | ' + f + ' | dump }}'
+      const want = expected.renderString(t, { x: make() })
+      assert.equal(actual.renderString(t, { x: make() }), want, t)
+      assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+    }
+  }
+  const dates = []
+  for (const e of [actual, expected]) {
+    e.addFilter('moveDate', (v) => { v.setTime(86400000); return v })
+  }
+  for (const e of [expected, actual]) {
+    const x = new Date(0)
+    Object.defineProperty(x, 'toJSON', { value() { return this.getTime() } })
+    dates.push(e.renderString('{{ x | moveDate | dump }}', { x }))
+  }
+  assert.equal(dates[1], dates[0])
+})
+
+test('string conversion filters skip unused deferred object properties', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const make = (calls) => Object.defineProperties({}, {
+    ignored: { enumerable: true, get() { calls.push('ignored'); throw new Error('unused') } },
+    toJSON: { value() { return 7 } },
+  })
+  for (const autoescape of [false, true]) {
+    const a = rjEnv(autoescape)
+    const e = njEnv(autoescape)
+    for (const filter of ['string', 'escape', 'e', 'safe', 'forceescape', 'join']) {
+      for (const t of [
+        '{{ x | ' + filter + ' }}',
+        '{{ x.child | ' + filter + ' }}',
+        '{{ [x, x] | ' + filter + ' }}',
+        '{{ arr | ' + filter + ' }}',
+      ]) {
+        const run = async (env, asyncMode) => {
+          const calls = []
+          const x = make(calls)
+          const arr = [1]
+          Object.defineProperty(arr, '1', { enumerable: true, get() { calls.push('index'); return x } })
+          Object.defineProperty(arr, '2', { enumerable: true, get() { calls.push('undefined'); return undefined } })
+          Object.defineProperty(arr, 'toJSON', { value() { return 8 } })
+          const ctx = { x: t.includes('x.child') ? { child: x } : x, arr }
+          try {
+            const value = asyncMode ? await env.renderStringAsync(t, ctx) : env.renderString(t, ctx)
+            return { value, calls }
+          } catch (_) {
+            return { error: true, calls }
+          }
+        }
+        const want = await run(e, false)
+        assert.deepEqual(await run(a, false), want, t)
+        assert.deepEqual(await run(a, true), want, t + ' (async)')
+      }
+    }
+  }
+  for (const asyncMode of [false, true]) {
+    const calls = []
+    const arr = []
+    Object.defineProperty(arr, '0', { enumerable: true, get() { calls.push(0); throw new Error('array string failed') } })
+    Object.defineProperty(arr, 'toJSON', { value() { return 1 } })
+    if (asyncMode) await assert.rejects(actual.renderStringAsync('{{ arr | string }}', { arr }), /array string failed/)
+    else assert.throws(() => actual.renderString('{{ arr | string }}', { arr }), /array string failed/)
+  }
+})

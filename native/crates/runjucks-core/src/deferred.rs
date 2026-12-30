@@ -165,6 +165,42 @@ fn materialize_owned(v: &Value) -> Result<Value, String> {
     }
 }
 
+/// Resolve only array elements that contribute to a value's string representation.
+pub fn materialize_for_string(v: &Value) -> Result<Cow<'_, Value>, String> {
+    if !active() {
+        return Ok(Cow::Borrowed(v));
+    }
+    if id(v).is_some() {
+        let resolved = resolve(v)?;
+        return Ok(Cow::Owned(materialize_for_string(&resolved)?.into_owned()));
+    }
+    let items = match v {
+        Value::Array(items) => items,
+        _ => match crate::value::json_array_items(v) {
+            Some(items) => items,
+            None => return Ok(Cow::Borrowed(v)),
+        },
+    };
+    let mut out: Option<Vec<Value>> = None;
+    for (i, item) in items.iter().enumerate() {
+        let resolved = materialize_for_string(item)?;
+        match resolved {
+            Cow::Owned(value) => {
+                let out = out.get_or_insert_with(|| items.clone());
+                out[i] = value;
+            }
+            Cow::Borrowed(_) => {}
+        }
+    }
+    Ok(match out {
+        Some(items) => Cow::Owned(Value::Array(items)),
+        None if crate::value::json_array_items(v).is_some() => {
+            Cow::Borrowed(crate::value::unwrap_json_array(v))
+        }
+        None => Cow::Borrowed(v),
+    })
+}
+
 /// Shallow materialization for iteration and string conversion.
 pub fn materialize_level(v: &Value) -> Value {
     if !active() {

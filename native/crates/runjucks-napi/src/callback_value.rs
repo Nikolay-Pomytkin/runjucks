@@ -96,6 +96,132 @@ const FACTORY: &str = r#"
     }
     return v;
   }
+  const restoredOriginals = new WeakMap();
+  const baselines = new WeakMap();
+  const objectLike = v => v !== null && (typeof v === 'object' || typeof v === 'function');
+  const objectTag = v => Object.prototype.toString.call(v);
+
+  // Accessors copied from an original array stay lazy: record the getter
+  // instead of reading it, and compare getters rather than their results.
+  function snapshot(v, k) {
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    if (d && !has(d, 'value')) return { accessor: d.get };
+    const val = v[k];
+    return { value: val };
+  }
+
+  function remember(v, seen) {
+    if (!objectLike(v)) return;
+    if (!seen) {
+      if (baselines.has(v)) return;
+    } else {
+      if (seen.has(v)) return;
+      seen.add(v);
+    }
+    const props = new Map();
+    const base = { props, time: undefined, isDate: false };
+    baselines.set(v, base);
+    try {
+      if (objectTag(v) === '[object Date]') {
+        base.time = Date.prototype.getTime.call(v);
+        base.isDate = true;
+      }
+    } catch (_) {}
+    for (const k of Object.getOwnPropertyNames(v)) {
+      if (k === 'toJSON') continue;
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      if (!d || !d.enumerable) {
+        if (!(Array.isArray(v) && k === 'length')) continue;
+      }
+      const snap = snapshot(v, k);
+      props.set(k, snap);
+      if (has(snap, 'value')) remember(snap.value, seen);
+    }
+    if (Array.isArray(v)) props.set('length', { value: v.length });
+  }
+
+  function write(o, k, v) {
+    if (k === '__proto__') {
+      Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
+    } else {
+      o[k] = v;
+    }
+  }
+
+  function changed(copy, seen = new WeakSet()) {
+    const base = baselines.get(copy);
+    if (!base || seen.has(copy)) return false;
+    seen.add(copy);
+    if (base.isDate && !Object.is(base.time, Date.prototype.getTime.call(copy))) return true;
+    const current = new Set(Object.keys(copy).filter(k => k !== 'toJSON'));
+    if (Array.isArray(copy)) current.add('length');
+    for (const k of base.props.keys()) if (!current.has(k)) return true;
+    for (const k of current) {
+      if (!base.props.has(k)) return true;
+      const before = base.props.get(k);
+      const now = snapshot(copy, k);
+      if (has(before, 'accessor') || has(now, 'accessor')) {
+        if (!Object.is(before.accessor, now.accessor)) return true;
+        continue;
+      }
+      if (!Object.is(before.value, now.value)) return true;
+      if (objectLike(now.value) && changed(now.value, seen)) return true;
+    }
+    return false;
+  }
+
+  function mapped(v) {
+    return objectLike(v) && restoredOriginals.has(v) ? restoredOriginals.get(v) : v;
+  }
+
+  // Transfer only changes made by callbacks, retaining the original receiver
+  // so class methods and private fields continue to work.
+  function syncChanges(original, copy, seen) {
+    const base = baselines.get(copy);
+    if (!base || !objectLike(original) || seen.has(copy)) return;
+    seen.add(copy);
+    if (base.isDate) {
+      const time = Date.prototype.getTime.call(copy);
+      if (!Object.is(base.time, time)) Date.prototype.setTime.call(original, time);
+    }
+    for (const k of base.props.keys()) {
+      if (k === 'length' && Array.isArray(copy)) continue;
+      if (!has(copy, k)) delete original[k];
+    }
+    if (Array.isArray(copy) && base.props.get('length').value !== copy.length && copy.length < base.props.get('length').value) {
+      original.length = copy.length;
+    }
+    const keys = Object.keys(copy).filter(k => k !== 'toJSON');
+    for (const k of keys) {
+      const before = base.props.get(k);
+      const snap = snapshot(copy, k);
+      if (has(snap, 'accessor') || (before && has(before, 'accessor'))) {
+        if (!before || !Object.is(before.accessor, snap.accessor)) {
+          const d = Object.getOwnPropertyDescriptor(copy, k);
+          try { Object.defineProperty(original, k, d); } catch (_) {}
+        }
+        continue;
+      }
+      const now = snap.value;
+      if (!before || !Object.is(before.value, now)) {
+        write(original, k, mapped(now));
+      } else if (objectLike(now) && changed(now)) {
+        const target = restoredOriginals.has(now) ? restoredOriginals.get(now) : original[k];
+        syncChanges(target, now, seen);
+      }
+    }
+    if (Array.isArray(copy) && base.props.get('length').value !== copy.length && copy.length > base.props.get('length').value) {
+      original.length = copy.length;
+    }
+  }
+
+  function applyChanges(original, copy) {
+    if (changed(copy)) {
+      syncChanges(original, copy, new WeakSet());
+      remember(copy, new WeakSet());
+    }
+  }
+
   function restore(v) {
     // restoreInner removes internal metadata from plain objects.
     const ref = v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -114,6 +240,20 @@ const FACTORY: &str = r#"
     const coercedBox = typeof boxed === 'string' || typeof boxed === 'number'
       || (boxed !== null && typeof boxed === 'object' && has(boxed, '__runjucks_nonfinite'));
     const date = has(v, '__runjucks_date');
+    // Arrays are converted without their extra named properties; copy those
+    // from the original so callbacks observe and mutate the same properties.
+    if (Array.isArray(out) && Array.isArray(original)) {
+      for (const k of Object.getOwnPropertyNames(original)) {
+        if (k === 'length' || k === 'toJSON' || has(out, k)) continue;
+        if (/^(0|[1-9][0-9]*)$/.test(k) && Number(k) < 4294967295) continue;
+        const d = Object.getOwnPropertyDescriptor(original, k);
+        if (d) {
+          try { Object.defineProperty(out, k, d); } catch (_) {}
+        }
+      }
+    }
+    restoredOriginals.set(out, original);
+    remember(out);
     // Look up the original hook only when serialization or conversion needs it.
     Object.defineProperty(out, 'toJSON', {
       get() {
@@ -121,6 +261,7 @@ const FACTORY: &str = r#"
         if (date && current === Date.prototype.toJSON) return Date.prototype.toJSON;
         if (typeof current === 'function') {
           return function (...args) {
+            applyChanges(original, out);
             const result = current.apply(original, args);
             if (result === original) return out;
             return result;
