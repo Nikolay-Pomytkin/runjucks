@@ -1426,6 +1426,19 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('filters keep nested arrays intact when they contain captured strings', async () => {
+    for (const icon of ['\uE000', '\u0001', '\uE7FF']) {
+      for (const shape of ['[[x]]', '[[x], ["z"]]', '["z", [x]]', '[[x, "z"]]', '[[{a: x}]]']) {
+        for (const f of ['replace("z", "y")', 'rejectattr("a")', 'dump']) {
+          const template = '{% set x %}{{ icon }}{% endset %}{{ ' + shape + '|' + f + '|dump|safe }}'
+          const expected = nunjucks.renderString(template, { icon })
+          assert.equal(runjucks.renderString(template, { icon }), expected, template)
+          assert.equal(await new runjucks.Environment().renderStringAsync(template, { icon }), expected, 'async ' + template)
+        }
+      }
+    }
+  })
+
   test('call block parameters do not leak out of imported macro calls', async () => {
     const map = {
       lib: "{% macro m() %}{{ caller('ARG') }}{% endmacro %}{% macro n(y) %}{{ caller(y) }}{% endmacro %}",

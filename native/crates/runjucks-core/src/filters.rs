@@ -1799,22 +1799,12 @@ fn apply_surrogate_filter(
             }
             _ => {}
         }
-        let decoded: Vec<Value> = if name == "urlencode" {
-            // Query-pair arrays (`[['a', x]]`) must keep their nested arrays; decode the
-            // encoded strings inside them individually instead of stringifying each pair.
-            items
-                .iter()
-                .map(|el| crate::value::decode_custom_filter_value(el.clone()))
-                .collect()
-        } else {
-            items
-                .iter()
-                .map(|el| match crate::value::decoded_surrogate_string(el) {
-                    Some(s) => Value::String(s),
-                    None => el.clone(),
-                })
-                .collect()
-        };
+        // Decode encoded strings wherever they sit, keeping nested arrays and objects
+        // intact so builtins see the same structure Nunjucks does.
+        let decoded: Vec<Value> = items
+            .iter()
+            .map(|el| crate::value::decode_custom_filter_value(el.clone()))
+            .collect();
         return apply_builtin(env, rng, name, &Value::Array(decoded), args);
     }
     if crate::value::surrogate_unit_of(input).is_some() {
