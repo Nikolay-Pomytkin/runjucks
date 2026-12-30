@@ -733,8 +733,8 @@ async fn eval_to_binding_async(
             }
             if let Some(b) = stack.get_binding(name) {
                 Ok(b)
-            } else if let Some(v) = env.globals.get(name) {
-                Ok(Binding::Owned(std::sync::Arc::new(v.clone())))
+            } else if let Some(v) = env.global_value(name) {
+                Ok(Binding::Owned(std::sync::Arc::new(v.into_owned())))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Binding::Owned(std::sync::Arc::new(v.clone())))
             } else {
@@ -764,8 +764,8 @@ pub(super) async fn eval_to_shared_value_async(
             }
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
-            } else if let Some(v) = env.globals.get(name) {
-                Ok(std::sync::Arc::new(v.clone()))
+            } else if let Some(v) = env.global_value(name) {
+                Ok(std::sync::Arc::new(v.into_owned()))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(std::sync::Arc::new(v.clone()))
             } else {

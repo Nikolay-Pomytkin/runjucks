@@ -150,6 +150,14 @@ fn tag_object(o: &mut Map<String, Value>) {
     }
 }
 
+pub(crate) fn root_needs_identity(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => !a.last().is_some_and(is_rid_marker),
+        Value::Object(o) => !is_primitive_marker(o) && !o.contains_key(RJ_RID),
+        _ => false,
+    }
+}
+
 /// Give every untagged object reachable from the context a fresh identity tag.
 pub fn tag_refs(v: &mut Value) {
     match v {

@@ -2135,6 +2135,10 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    // Custom filters receive the original value, including regex match metadata.
+    if let Some(f) = env.custom_filters.get(name) {
+        return f(input, args);
+    }
     let unwrapped;
     // `default` and `list` return an array input unchanged, so a non-global match
     // result keeps its `index`/`input`/`groups` metadata through them.
@@ -2146,9 +2150,6 @@ pub fn apply_builtin(
     } else {
         input
     };
-    if let Some(f) = env.custom_filters.get(name) {
-        return f(input, args);
-    }
     if let Some(v) = utf16_filter(name, input) {
         return Ok(v);
     }

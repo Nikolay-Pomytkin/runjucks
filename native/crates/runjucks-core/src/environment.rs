@@ -183,6 +183,7 @@ pub struct Environment {
     /// Extension name → per-extension autoescape flag. Missing entries mean `true` (Nunjucks default).
     pub(crate) extension_autoescape: HashMap<String, bool>,
     inline_parse_cache: Arc<Mutex<AHashMap<u64, CachedParse>>>,
+    direct_global_cache: Arc<Mutex<HashMap<String, (Value, Value)>>>,
     named_parse_cache: Arc<Mutex<AHashMap<String, CachedParse>>>,
     #[cfg(feature = "async")]
     pub(crate) async_custom_filters: HashMap<String, AsyncCustomFilter>,
@@ -355,6 +356,7 @@ impl Default for Environment {
             custom_extensions: HashMap::new(),
             extension_autoescape: HashMap::new(),
             inline_parse_cache: Arc::new(Mutex::new(AHashMap::new())),
+            direct_global_cache: Arc::new(Mutex::new(HashMap::new())),
             named_parse_cache: Arc::new(Mutex::new(AHashMap::new())),
             #[cfg(feature = "async")]
             async_custom_filters: HashMap::new(),
@@ -634,8 +636,9 @@ impl Environment {
     /// Registers or replaces a global value (Nunjucks `addGlobal`). Names still lose to template context keys with the same name.
     ///
     /// Replacing a global with a JSON value clears any registered [`Environment::add_global_callable`] for that name.
-    pub fn add_global(&mut self, name: impl Into<String>, value: Value) -> &mut Self {
+    pub fn add_global(&mut self, name: impl Into<String>, mut value: Value) -> &mut Self {
         let name = name.into();
+        crate::value::tag_refs(&mut value);
         self.custom_globals.remove(&name);
         self.globals.insert(name, value);
         self
@@ -871,6 +874,28 @@ impl Environment {
         }
     }
 
+    /// Return a global value with stable identities, including containers inserted
+    /// directly into the public globals map.
+    pub(crate) fn global_value<'a>(&'a self, name: &str) -> Option<Cow<'a, Value>> {
+        let v = self.globals.get(name)?;
+        if !needs_global_identity(v) {
+            return Some(Cow::Borrowed(v));
+        }
+        let mut cache = self
+            .direct_global_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((original, tagged)) = cache.get(name) {
+            if original == v {
+                return Some(Cow::Owned(tagged.clone()));
+            }
+        }
+        let mut tagged = v.clone();
+        crate::value::tag_refs(&mut tagged);
+        cache.insert(name.to_string(), (v.clone(), tagged.clone()));
+        Some(Cow::Owned(tagged))
+    }
+
     /// Resolves a name: template context first (any frame), then [`Environment::globals`].
     ///
     /// Unbound names yield [`crate::value::undefined_value`] unless [`Environment::throw_on_undefined`] is set.
@@ -888,8 +913,8 @@ impl Environment {
         }
         if let Some(v) = stack.get_ref(name) {
             Ok(Cow::Borrowed(v))
-        } else if let Some(v) = self.globals.get(name) {
-            Ok(Cow::Borrowed(v))
+        } else if let Some(v) = self.global_value(name) {
+            Ok(v)
         } else if let Some(v) = crate::globals::jinja_compat_value(name) {
             Ok(Cow::Borrowed(v))
         } else {
@@ -1092,4 +1117,9 @@ fn locate_in_source(
 fn with_render_template_name(stack: &[String], entry: &str, err: RunjucksError) -> RunjucksError {
     let name = stack.last().map(String::as_str).unwrap_or(entry);
     with_template_name(name, err)
+}
+
+
+pub(crate) fn needs_global_identity(v: &Value) -> bool {
+    !crate::globals::value_is_callable(v) && crate::value::root_needs_identity(v)
 }

@@ -554,6 +554,9 @@ where
             let mut cur = if let Some(v) = stack.get_ref(root_name) {
                 v
             } else if let Some(v) = env.globals.get(root_name) {
+                if crate::environment::needs_global_identity(v) {
+                    return Ok(None);
+                }
                 v
             } else if let Some(v) = crate::globals::jinja_compat_value(root_name) {
                 v

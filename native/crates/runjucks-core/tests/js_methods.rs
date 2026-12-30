@@ -1910,6 +1910,30 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{{ (-12).toLocaleString('en-US', {style:'decimal',currencySign:'accounting'}) }}", "{}", false, Some("-12")),
     ("{{ (-12000).toLocaleString('en-US', {style:'currency',currency:'USD',currencySign:'accounting',notation:'compact'}) }}", "{}", false, Some("-$12K")),
     ("{{ (-12).toLocaleString('en-US', {style:'currency',currency:'USD',currencySign:'accounting',notation:'compact'}) }}", "{}", false, Some("($12)")),
+    ("{{ (1000000000000000100.0).toString() }}", "{}", false, Some("1000000000000000100")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1.0000000000000001e+18}", false, Some("1000000000000000100|1000000000000000100|x1000000000000000100")),
+    ("{{ (-1000000000000000100.0).toString() }}", "{}", false, Some("-1000000000000000100")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": -1.0000000000000001e+18}", false, Some("-1000000000000000100|-1000000000000000100|x-1000000000000000100")),
+    ("{{ (9007199254740991.0).toString() }}", "{}", false, Some("9007199254740991")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 9007199254740991.0}", false, Some("9007199254740991|9007199254740991|x9007199254740991")),
+    ("{{ (9007199254740992.0).toString() }}", "{}", false, Some("9007199254740992")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 9007199254740992.0}", false, Some("9007199254740992|9007199254740992|x9007199254740992")),
+    ("{{ (9007199254740994.0).toString() }}", "{}", false, Some("9007199254740994")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 9007199254740994.0}", false, Some("9007199254740994|9007199254740994|x9007199254740994")),
+    ("{{ (123456789012345680000.0).toString() }}", "{}", false, Some("123456789012345680000")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1.2345678901234568e+20}", false, Some("123456789012345680000|123456789012345680000|x123456789012345680000")),
+    ("{{ (1.0).toString() }}", "{}", false, Some("1")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1.0}", false, Some("1|1|x1")),
+    ("{{ (-1.0).toString() }}", "{}", false, Some("-1")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": -1.0}", false, Some("-1|-1|x-1")),
+    ("{{ (0.0).toString() }}", "{}", false, Some("0")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 0.0}", false, Some("0|0|x0")),
+    ("{{ (1.5).toString() }}", "{}", false, Some("1.5")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1.5}", false, Some("1.5|1.5|x1.5")),
+    ("{{ (1000000000000000000000.0).toString() }}", "{}", false, Some("1e+21")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1e+21}", false, Some("1e+21|1e+21|x1e+21")),
+    ("{{ (0.0000001).toString() }}", "{}", false, Some("1e-7")),
+    ("{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", "{\"n\": 1e-07}", false, Some("1e-7|1e-7|x1e-7")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {
@@ -1975,4 +1999,84 @@ async fn js_value_methods_match_nunjucks_async() {
         CASES.len(),
         failures.join("\n")
     );
+}
+
+fn environment_with_registrations(direct: bool) -> Environment {
+    use std::sync::Arc;
+    let mut env = Environment::default();
+    env.autoescape = false;
+    for (name, value) in [
+        ("ga", serde_json::json!([1])),
+        ("go", serde_json::json!({"name": "global", "nested": [[2]]})),
+    ] {
+        if direct {
+            env.globals.insert(name.to_string(), value);
+        } else {
+            env.add_global(name, value);
+        }
+    }
+    let index = Arc::new(|v: &Value, _: &[Value]| {
+        Ok(v.get("index").cloned().unwrap_or_else(|| Value::String("undefined".into())))
+    });
+    env.add_filter("idx", index.clone());
+    env.add_filter("length", index);
+    env.add_filter("custom", Arc::new(|v: &Value, _: &[Value]| Ok(v.clone())));
+    env.add_filter(
+        "details",
+        Arc::new(|v: &Value, _: &[Value]| {
+            let display = |x: Option<&Value>| match x {
+                Some(Value::String(s)) => s.clone(),
+                Some(x) => x.to_string(),
+                None => "undefined".into(),
+            };
+            Ok(Value::String(format!(
+                "{}/{}/{}/{}",
+                display(v.get("index")),
+                display(v.get("input")),
+                display(v.get("groups").and_then(|g| g.get("x"))),
+                display(v.get("__runjucks_match").and_then(Value::as_array).map(|a| Value::from(a.len())).as_ref())
+            )))
+        }),
+    );
+    env
+}
+
+const REGISTRATION_CASES: &[(&str, &str)] = &[
+    ("{{ [ga].includes(ga) }}|{{ [ga].indexOf(ga) }}|{{ [ga].lastIndexOf(ga) }}", "true|0|0"),
+    ("{{ [ga, [1], ga].lastIndexOf(ga) }}|{{ [ga].includes([1]) }}", "2|false"),
+    ("{{ [go].includes(go) }}|{{ [go.nested].includes(go.nested) }}|{{ [go.nested[0]].indexOf(go.nested[0]) }}", "true|true|0"),
+    ("{% set b=ga %}{% for x in [ga] %}{{ [x].includes(b) }},{% endfor %}{{ ga == b }}", "true,true"),
+    ("{{ ga }},{{ go.nested }},{{ go.name }}", "1,2,global"),
+    ("{{ 'banana'.match(r/a/) | idx }}", "1"),
+    ("{{ 'banana'.match(r/(?<x>a)/) | details }}", "1/banana/a/2"),
+    ("{{ 'banana'.match(r/a/g) | idx }}", "undefined"),
+    ("{{ 'banana'.match(r/(?<x>a)/) | length }}", "1"),
+    ("{{ 'banana'.match(r/(?<x>a)/) | first | custom }}", "a"),
+    ("{% set m='banana'.match(r/(?<x>a)/) %}{{ m | details }}", "1/banana/a/2"),
+];
+
+#[test]
+fn registered_globals_and_custom_filters_match_nunjucks() {
+    for direct in [false, true] {
+        let env = environment_with_registrations(direct);
+        for (template, expected) in REGISTRATION_CASES {
+            let actual = env.render_string(template.to_string(), serde_json::json!({})).unwrap();
+            assert_eq!(&actual, expected, "direct={direct}: {template}");
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn registered_globals_and_custom_filters_match_nunjucks_async() {
+    for direct in [false, true] {
+        let env = environment_with_registrations(direct);
+        for (template, expected) in REGISTRATION_CASES {
+            let actual = env
+                .render_string_async(template.to_string(), serde_json::json!({}))
+                .await
+                .unwrap();
+            assert_eq!(&actual, expected, "direct={direct}: {template}");
+        }
+    }
 }

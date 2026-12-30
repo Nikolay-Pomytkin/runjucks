@@ -1912,6 +1912,30 @@ const cases = [
   ["{{ (-12).toLocaleString('en-US', {style:'decimal',currencySign:'accounting'}) }}",{},false],
   ["{{ (-12000).toLocaleString('en-US', {style:'currency',currency:'USD',currencySign:'accounting',notation:'compact'}) }}",{},false],
   ["{{ (-12).toLocaleString('en-US', {style:'currency',currency:'USD',currencySign:'accounting',notation:'compact'}) }}",{},false],
+  ["{{ (1000000000000000100.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1.0000000000000001e+18}, false],
+  ["{{ (-1000000000000000100.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": -1.0000000000000001e+18}, false],
+  ["{{ (9007199254740991.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 9007199254740991.0}, false],
+  ["{{ (9007199254740992.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 9007199254740992.0}, false],
+  ["{{ (9007199254740994.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 9007199254740994.0}, false],
+  ["{{ (123456789012345680000.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1.2345678901234568e+20}, false],
+  ["{{ (1.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1.0}, false],
+  ["{{ (-1.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": -1.0}, false],
+  ["{{ (0.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 0.0}, false],
+  ["{{ (1.5).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1.5}, false],
+  ["{{ (1000000000000000000000.0).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1e+21}, false],
+  ["{{ (0.0000001).toString() }}", {}, false],
+  ["{{ n.toString() }}|{{ [n].join(',') }}|{{ 'x'.concat(n) }}", {"n": 1e-07}, false],
 ]
 
 function attempt(fn) {
@@ -1941,12 +1965,16 @@ test('JavaScript value methods match Nunjucks 3.2.4 (sync and async)', async () 
     // Current ECMA-402 uses decimal precision for currency in scientific and
     // engineering notation. Older runtimes (including Node 22) retain the
     // currency's fraction digits, so verify this case against the current spec.
-    const currencyNotation = "notation: 'scientific', style: 'currency', currency: 'USD'"
     let reference = expected
-    if (template.includes(currencyNotation)) {
-      const specTemplate = template.replaceAll(
-        currencyNotation,
-        currencyNotation + ', minimumFractionDigits: 0, maximumFractionDigits: 3',
+    const scientificCurrency = /notation:\s*'(scientific|engineering)'/
+    if (
+      scientificCurrency.test(template) &&
+      /style:\s*'currency'/.test(template) &&
+      !template.includes('minimumFractionDigits')
+    ) {
+      const specTemplate = template.replace(
+        scientificCurrency,
+        '$&' + ', minimumFractionDigits: 0, maximumFractionDigits: 3',
       )
       reference = attempt(() => njEnv.renderString(specTemplate, structuredClone(context)))
     }
@@ -2023,4 +2051,40 @@ test('registered JS callbacks observe match results, surrogate strings, and unde
   rjEnv.setAutoescape(false)
   assert.equal(rjEnv.renderString(template, context), expected)
   assert.equal(await rjEnv.renderStringAsync(template, context), expected)
+})
+
+test('registered globals and custom filters preserve identity and match metadata', async () => {
+ const templates = [
+  "{{ [ga].includes(ga) }}|{{ [ga].indexOf(ga) }}|{{ [ga].lastIndexOf(ga) }}",
+  "{{ [ga, [1], ga].lastIndexOf(ga) }}|{{ [ga].includes([1]) }}",
+  "{{ [go].includes(go) }}|{{ [go.nested].includes(go.nested) }}|{{ [go.nested[0]].indexOf(go.nested[0]) }}",
+  "{% set b=ga %}{% for x in [ga] %}{{ [x].includes(b) }},{% endfor %}{{ ga == b }}",
+  "{{ ga }},{{ go.nested }},{{ go.name }}",
+  "{{ 'banana'.match(r/a/) | idx }}",
+  "{{ 'banana'.match(r/(?<x>a)/) | details }}",
+  "{{ 'banana'.match(r/a/g) | idx }}",
+  "{{ 'banana'.match(r/(?<x>a)/) | length }}",
+  "{{ 'banana'.match(r/(?<x>a)/) | first | custom }}",
+  "{% set m='banana'.match(r/(?<x>a)/) %}{{ m | details }}"
+];
+
+const setup = (env) => {
+  const idx = (v) => v.index === undefined ? 'undefined' : v.index
+  env.addGlobal('ga', [1])
+  env.addGlobal('go', { name: 'global', nested: [[2]] })
+  env.addFilter('idx', idx)
+  env.addFilter('length', idx)
+  env.addFilter('custom', (v) => v)
+  env.addFilter('details', (v) => [String(v.index), String(v.input), v.groups.x, String(v.length)].join('/'))
+  return env
+}
+
+ const reference = setup(new nunjucks.Environment(null, { autoescape: false }))
+ const env = setup(new runjucks.Environment())
+ env.setAutoescape(false)
+ for (const template of templates) {
+   const expected = reference.renderString(template, {})
+   assert.equal(env.renderString(template, {}), expected, 'sync: ' + template)
+   assert.equal(await env.renderStringAsync(template, {}), expected, 'async: ' + template)
+ }
 })

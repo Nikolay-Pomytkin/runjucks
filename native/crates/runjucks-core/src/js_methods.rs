@@ -84,15 +84,6 @@ const STRING_ONLY: &[&str] = &[
 /// JavaScript `ToString`. Numeric literals such as `0.0` are stored as JSON floats and
 /// serialize as `"0.0"`; JavaScript prints them as `"0"`.
 fn js_str(v: &Value) -> String {
-    if let Value::Number(n) = v {
-        if n.is_f64() {
-            if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e21 {
-                    return format!("{}", f as i128);
-                }
-            }
-        }
-    }
     crate::value::js_to_string(v)
 }
 
