@@ -411,12 +411,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   }
 
   function templateFromInfo(env, info, eagerCompile) {
-    const src = info.src
-    let text
-    if (typeof src === 'string') text = src
-    else if (src instanceof String) text = String(src)
-    else if (src && typeof src === 'object' && src.type === 'string' && typeof src.obj === 'string') text = src.obj
-    else throw new Error('src must be a string or an object describing the source')
+    const text = loadersLib.sourceText(info.src)
     const tmpl = api.compile(text, env, info.path)
     templateSources.set(tmpl, { src: text, env, path: info.path })
     if (eagerCompile) tmpl.compile()

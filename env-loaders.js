@@ -245,15 +245,16 @@ function lookupAsync(state, name, parentName, cb) {
   next()
 }
 
+function sourceText(src) {
+  if (typeof src === 'string') return src
+  if (src instanceof String) return String(src)
+  if (src && typeof src === 'object' && src.type === 'string' && typeof src.obj === 'string') return src.obj
+  throw new Error('src must be a string or an object describing the source')
+}
+
 function sourceResult(info) {
   if (!info) return null
-  const src = info.src
-  if (typeof src !== 'string') {
-    // Nunjucks passes info.src to Template, which rejects non-strings.
-    if (typeof src === 'string' || src instanceof String) return String(src)
-    throw new Error('src must be a string or an object describing the source')
-  }
-  const out = { src }
+  const out = { src: sourceText(info.src) }
   if (typeof info.path === 'string' && info.path !== '') out.path = info.path
   if (typeof info.resolvedName === 'string') out.resolvedName = info.resolvedName
   return out
@@ -271,4 +272,5 @@ module.exports = {
   lookupAsync,
   resolveTemplate,
   sourceResult,
+  sourceText,
 }
