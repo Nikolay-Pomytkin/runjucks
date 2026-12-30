@@ -1859,7 +1859,7 @@ fn render_switch_into(
                     }
                 }
             };
-            if case_val.as_ref() == disc.as_ref() {
+            if crate::render_common::js_strict_eq(case_val.as_ref(), disc.as_ref()) {
                 start = Some(i);
                 break;
             }
@@ -2502,29 +2502,12 @@ fn eval_for_output_into(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(());
                     }
-                    match (base_val.as_ref(), index.as_ref()) {
-                        (Value::Array(a), Expr::Literal(Value::Number(n))) => {
-                            let idx = n
-                                .as_u64()
-                                .or_else(|| n.as_f64().map(|x| x as u64))
-                                .unwrap_or(0) as usize;
-                            if let Some(item) = a.get(idx) {
-                                push_value_for_output(out, item, env.autoescape);
-                            }
-                            return Ok(());
-                        }
-                        (Value::Object(o), Expr::Literal(Value::String(k))) => {
-                            if let Some(item) =
-                                crate::globals::dynamic_property(state, base_val.as_ref(), k)
-                            {
-                                push_value_for_output(out, &item, env.autoescape);
-                            } else if let Some(item) = o.get(k) {
-                                push_value_for_output(out, item, env.autoescape);
-                            }
-                            return Ok(());
-                        }
-                        _ => return Ok(()),
+                    if let Expr::Literal(k @ (Value::Number(_) | Value::String(_))) = index.as_ref()
+                    {
+                        let item = crate::render_common::js_member_lookup_in_state(state, base_val.as_ref(), k);
+                        push_value_for_output(out, &item, env.autoescape);
                     }
+                    return Ok(());
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
@@ -2770,18 +2753,14 @@ fn populate_macro_frame(
             frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
         }
     }
-    if kwargs.is_empty() {
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                v.clone()
-            } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
-            } else {
-                Binding::Owned(Arc::new(Value::Null))
-            };
-            frame.insert(p.name.clone(), val);
-        }
-    } else {
+    // Nunjucks binds arguments left to right, so a default expression sees earlier
+    // parameters (and `undefined` for an omitted one without a value). Defaults are still
+    // evaluated against the caller's scope for every other name.
+    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
+    if needs_param_scope {
+        outer.frames.push(Arc::new(frame.clone()));
+    }
+    let res = (|| -> Result<()> {
         for (i, p) in m.params.iter().enumerate() {
             let val = if let Some(v) = positional.get(i) {
                 v.clone()
@@ -2790,12 +2769,19 @@ fn populate_macro_frame(
             } else if let Some(ref d) = p.default {
                 Binding::Owned(Arc::new(eval_to_value(env, state, d, outer)?))
             } else {
-                Binding::Owned(Arc::new(Value::Null))
+                Binding::Owned(Arc::new(undefined_value()))
             };
+            if needs_param_scope {
+                outer.insert_local_binding(&p.name, val.clone());
+            }
             frame.insert(p.name.clone(), val);
         }
+        Ok(())
+    })();
+    if needs_param_scope {
+        outer.pop_frame();
     }
-    Ok(())
+    res
 }
 
 fn render_macro_body_shared_into(
@@ -3224,16 +3210,43 @@ fn eval_to_value(
                 let v = eval_to_value(env, state, expr, stack)?;
                 Ok(json_num(js_to_number(&v)))
             }
+            UnaryOp::Group => eval_to_value(env, state, expr, stack),
         },
         Expr::Binary { op, left, right } => match op {
             BinOp::Add => {
                 eval_binary_pair(env, state, stack, left, right, |a, b| Ok(add_like_js(a, b)))
             }
-            BinOp::Concat => eval_binary_pair(env, state, stack, left, right, |a, b| {
-                let mut s = crate::value::js_to_string(a);
-                s.push_str(&crate::value::js_to_string(b));
-                Ok(Value::String(s))
-            }),
+            BinOp::Concat => {
+                if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
+                    let mut acc =
+                        Value::String(crate::value::js_to_string(&eval_to_value(
+                            env, state, left, stack,
+                        )?));
+                    for step in steps {
+                        match step {
+                            crate::render_common::ConcatChainStep::First(e) => {
+                                let v = eval_to_value(env, state, e, stack)?;
+                                acc = crate::render_common::concat_chain_add(acc, &v);
+                            }
+                            crate::render_common::ConcatChainStep::Add(e) => {
+                                let v = eval_to_value(env, state, e, stack)?;
+                                acc = crate::render_common::concat_chain_add(acc, &v);
+                            }
+                            crate::render_common::ConcatChainStep::Sub(e) => {
+                                let v = eval_to_value(env, state, e, stack)?;
+                                acc = crate::render_common::concat_chain_sub(&acc, &v);
+                            }
+                        }
+                    }
+                    Ok(acc)
+                } else {
+                    eval_binary_pair(env, state, stack, left, right, |a, b| {
+                        let mut s = crate::value::js_to_string(a);
+                        s.push_str(&crate::value::js_to_string(b));
+                        Ok(Value::String(s))
+                    })
+                }
+            }
             BinOp::Sub => eval_binary_pair(env, state, stack, left, right, |a, b| {
                 let x = js_to_number(a);
                 let y = js_to_number(b);
@@ -3463,29 +3476,13 @@ fn eval_to_value(
                         return Ok(undefined_value());
                     }
                     match idx_e {
-                        Expr::Literal(Value::Number(n)) => {
-                            let idx = n
-                                .as_u64()
-                                .or_else(|| n.as_f64().map(|x| x as u64))
-                                .unwrap_or(0) as usize;
-                            match base_val.as_ref() {
-                                Value::Array(a) => {
-                                    return Ok(a.get(idx).cloned().unwrap_or_else(undefined_value));
-                                }
-                                _ => return Ok(undefined_value()),
-                            }
+                        Expr::Literal(k @ (Value::Number(_) | Value::String(_))) => {
+                            return Ok(crate::render_common::js_member_lookup_in_state(
+                                state,
+                                base_val.as_ref(),
+                                k,
+                            ));
                         }
-                        Expr::Literal(Value::String(k)) => match base_val.as_ref() {
-                            Value::Object(o) => {
-                                if let Some(v) =
-                                    crate::globals::dynamic_property(state, base_val.as_ref(), k)
-                                {
-                                    return Ok(v);
-                                }
-                                return Ok(o.get(k).cloned().unwrap_or_else(undefined_value));
-                            }
-                            _ => return Ok(undefined_value()),
-                        },
                         _ => {}
                     }
                 }
@@ -3494,22 +3491,7 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
-                match (&b, &i) {
-                    (Value::Array(a), Value::Number(n)) => {
-                        let idx = n
-                            .as_u64()
-                            .or_else(|| n.as_f64().map(|x| x as u64))
-                            .unwrap_or(0) as usize;
-                        Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
-                    }
-                    (Value::Object(o), Value::String(k)) => {
-                        if let Some(v) = crate::globals::dynamic_property(state, &b, k) {
-                            return Ok(v);
-                        }
-                        Ok(o.get(k).cloned().unwrap_or_else(undefined_value))
-                    }
-                    _ => Ok(undefined_value()),
-                }
+                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(

@@ -7,6 +7,7 @@ use crate::loader::TemplateLoader;
 use crate::renderer::{
     collect_blocks_in_root, extends_parent_expr, Binding, CallerFrame, CtxStack, RenderState,
 };
+use crate::value::undefined_value;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -40,57 +41,53 @@ pub(super) async fn render_macro_body_shared_async(
     outer: &mut CtxStack,
     module_closure: Option<&HashMap<String, Value>>,
 ) -> Result<String> {
+    // Defaults are evaluated against the caller's context and may run caller() (or another
+    // macro that does), which can assign outer variables. The isolated snapshot must be taken
+    // before that happens so the macro body does not observe those assignments.
     let mut stack = outer.fork_isolated();
-    stack.push_frame_with_capacity(module_closure.map_or(0, HashMap::len) + m.params.len());
-    if kwargs.is_empty() {
-        let inner = Arc::make_mut(
-            stack
-                .frames
-                .last_mut()
-                .expect("macro body requires an active local frame"),
-        );
-        if let Some(mc) = module_closure {
-            for (k, v) in mc {
-                inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
-            }
-        }
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Arc::clone(v)
-            } else if let Some(ref d) = p.default {
-                Arc::new(eval_to_value_async(env, state, d, outer).await?)
-            } else {
-                Arc::new(Value::Null)
-            };
-            inner.insert(p.name.clone(), Binding::Owned(val));
-        }
-    } else {
-        let kw_lookup: HashMap<&str, &Arc<Value>> =
-            kwargs.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let inner = Arc::make_mut(
-            stack
-                .frames
-                .last_mut()
-                .expect("macro body requires an active local frame"),
-        );
-        if let Some(mc) = module_closure {
-            for (k, v) in mc {
-                inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
-            }
-        }
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                Arc::clone(v)
-            } else if let Some(v) = kw_lookup.get(p.name.as_str()) {
-                Arc::clone(*v)
-            } else if let Some(ref d) = p.default {
-                Arc::new(eval_to_value_async(env, state, d, outer).await?)
-            } else {
-                Arc::new(Value::Null)
-            };
-            inner.insert(p.name.clone(), Binding::Owned(val));
+    let mut frame: ahash::AHashMap<String, Binding> = ahash::AHashMap::with_capacity(
+        module_closure.map_or(0, HashMap::len) + m.params.len(),
+    );
+    if let Some(mc) = module_closure {
+        for (k, v) in mc {
+            frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
         }
     }
+    // Nunjucks binds arguments left to right, so a default expression sees earlier
+    // parameters (and `undefined` for an omitted one without a value). The partially bound
+    // frame is pushed onto the caller's stack while defaults are evaluated.
+    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
+    if needs_param_scope {
+        outer.push_frame_with_capacity(frame.len() + m.params.len());
+        for (k, v) in &frame {
+            outer.insert_local_binding(k, v.clone());
+        }
+    }
+    let bind_res = async {
+        for (i, p) in m.params.iter().enumerate() {
+            let val = if let Some(v) = positional.get(i) {
+                Binding::Owned(Arc::clone(v))
+            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| k.as_str() == p.name.as_str()) {
+                Binding::Owned(Arc::clone(v))
+            } else if let Some(ref d) = p.default {
+                Binding::Owned(Arc::new(eval_to_value_async(env, state, d, outer).await?))
+            } else {
+                Binding::Owned(Arc::new(undefined_value()))
+            };
+            if needs_param_scope {
+                outer.insert_local_binding(&p.name, val.clone());
+            }
+            frame.insert(p.name.clone(), val);
+        }
+        Ok::<(), RunjucksError>(())
+    }
+    .await;
+    if needs_param_scope {
+        outer.pop_frame();
+    }
+    bind_res?;
+    stack.frames.push(Arc::new(frame));
+    stack.bump_revision();
     let owner = state.macro_owner(m);
     let prev_defining = if owner.is_some() {
         Some(std::mem::replace(&mut state.defining_template, owner))

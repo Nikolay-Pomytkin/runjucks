@@ -191,6 +191,10 @@ pub enum UnaryOp {
     Not,
     Neg,
     Pos,
+    /// Parenthesized `+`/`-` chain, e.g. `(1 + 2)`. Evaluates to its inner expression;
+    /// it only records that the parentheses stop the JS-level reassociation of a
+    /// preceding `~` (compiled as `+ "" +`) with the chain.
+    Group,
 }
 
 /// Expression inside a variable tag or tag body (when wired up).
