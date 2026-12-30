@@ -386,6 +386,12 @@ pub(crate) fn replace_value(
             _ if crate::value::is_marked_safe(input) => {
                 crate::value::value_to_string_raw(input).into_owned()
             }
+            _ if matches!(crate::value::boxed_primitive(input), Some(Value::String(_))) => {
+                crate::value::boxed_primitive(input)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            }
             _ => {
                 return Err(RunjucksError::new(
                     "replace with a regular expression requires a string",

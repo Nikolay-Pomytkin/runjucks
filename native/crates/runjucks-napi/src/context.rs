@@ -746,7 +746,14 @@ impl Converter {
             if is_safe && (key == "val" || key == "length") {
                 continue;
             }
-            if boxed_string && key.parse::<usize>().is_ok_and(|i| i.to_string() == key) {
+            if boxed_string
+                && key.parse::<usize>().is_ok_and(|i| {
+                    i.to_string() == key
+                        && m.get(RJ_BOXED)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| i < s.encode_utf16().count())
+                })
+            {
                 continue;
             }
             let mut val = ptr::null_mut();

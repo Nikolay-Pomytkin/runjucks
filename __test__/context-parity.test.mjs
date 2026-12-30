@@ -962,3 +962,70 @@ test('list filter enumerates SafeString properties (sync and async)', async () =
     JSON.stringify([{ key: 'val', value: 'ab' }, { key: 'length', value: 2 }]),
   )
 })
+
+test('boxed strings support substring membership and numeric indexing (sync and async)', async () => {
+  const actual = rjEnv(true)
+  const expected = njEnv(true)
+  const vm = require('vm')
+  const boxed = [
+    new String('<abc>'),
+    new String(''),
+    Object.assign(new String('abc'), { extra: 'value', 5: 'five' }),
+    vm.runInNewContext('new String("abc")'),
+  ]
+  for (const x of [...boxed, 'abc', { a: 1, length: 3 }, ['a', 'abc']]) {
+    for (const k of ['a', 'abc', 'length', 'extra', 0, null]) {
+      for (const t of [
+        '{{ "a" in x }}',
+        '{{ "z" in x }}',
+        '{{ not ("a" in x) }}',
+        '{{ "" in x }}',
+        '{{ k in x }}',
+      ]) {
+        const want = expected.renderString(t, { x, k })
+        assert.equal(actual.renderString(t, { x, k }), want, t)
+        assert.equal(await actual.renderStringAsync(t, { x, k }), want, t + ' (async)')
+      }
+    }
+  }
+  for (const x of boxed) {
+    for (const i of [0, 1, 2, 5, 20, -1, 1.5]) {
+      for (const t of [
+        '{{ x[0] }}|{{ x[1] }}|{{ x[5] }}',
+        '{{ [x[0], x[1], x[5]] | dump }}',
+        '{{ x[i] | default("missing") }}',
+        '{% set y = x[i] %}{{ y | default("missing") }}',
+      ]) {
+        const want = expected.renderString(t, { x, i })
+        assert.equal(actual.renderString(t, { x, i }), want, t)
+        assert.equal(await actual.renderStringAsync(t, { x, i }), want, t + ' (async)')
+      }
+    }
+  }
+})
+
+test('regular-expression replacement accepts boxed strings (sync and async)', async () => {
+  const actual = rjEnv(true)
+  const expected = njEnv(true)
+  const vm = require('vm')
+  const templates = [
+    '{{ x | replace(r/a/g, "X") }}',
+    '{{ x | replace(r/(a)(b)/g, "$2$1") }}',
+    '{{ x | replace(pattern, "<") | dump }}',
+    '{{ x | replace(r/a/g, "$&") is string }}',
+  ]
+  for (const x of [
+    new String('aba'),
+    new String(''),
+    Object.assign(new String('abab'), { extra: true }),
+    vm.runInNewContext('new String("aba")'),
+    'aba',
+    new NjSafe('aba'),
+  ]) {
+    for (const t of templates) {
+      const want = expected.renderString(t, { x, pattern: /a/g })
+      assert.equal(actual.renderString(t, { x, pattern: /a/g }), want, t)
+      assert.equal(await actual.renderStringAsync(t, { x, pattern: /a/g }), want, t + ' (async)')
+    }
+  }
+})

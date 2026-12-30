@@ -569,6 +569,10 @@ async fn eval_to_value_inner(
                                 Value::Array(a) => {
                                     return Ok(a.get(idx).cloned().unwrap_or_else(undefined_value));
                                 }
+                                v if matches!(crate::value::boxed_primitive(v), Some(Value::String(_))) => {
+                                    return Ok(crate::value::boxed_string_numeric_index(v, n)
+                                        .unwrap_or_else(undefined_value));
+                                }
                                 _ => return Ok(undefined_value()),
                             }
                         }
@@ -598,6 +602,11 @@ async fn eval_to_value_inner(
                             .or_else(|| n.as_f64().map(|x| x as u64))
                             .unwrap_or(0) as usize;
                         Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
+                    }
+                    (Value::Object(_), Value::Number(n))
+                        if matches!(crate::value::boxed_primitive(&b), Some(Value::String(_))) =>
+                    {
+                        Ok(crate::value::boxed_string_numeric_index(&b, n).unwrap_or_else(undefined_value))
                     }
                     (Value::Object(o), Value::String(k)) => {
                         if let Some(v) = crate::globals::dynamic_property(state, &b, k) {

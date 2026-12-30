@@ -2548,6 +2548,14 @@ fn eval_for_output_into(
                             }
                             return Ok(());
                         }
+                        (v, Expr::Literal(Value::Number(n)))
+                            if matches!(crate::value::boxed_primitive(v), Some(Value::String(_))) =>
+                        {
+                            if let Some(item) = crate::value::boxed_string_numeric_index(v, n) {
+                                push_value_for_output(out, &item, env.autoescape);
+                            }
+                            return Ok(());
+                        }
                         (Value::Object(o), Expr::Literal(Value::String(k))) => {
                             if let Some(item) =
                                 crate::globals::dynamic_property(state, base_val.as_ref(), k)
@@ -3515,6 +3523,10 @@ fn eval_to_value(
                                 Value::Array(a) => {
                                     return Ok(a.get(idx).cloned().unwrap_or_else(undefined_value));
                                 }
+                                v if matches!(crate::value::boxed_primitive(v), Some(Value::String(_))) => {
+                                    return Ok(crate::value::boxed_string_numeric_index(v, n)
+                                        .unwrap_or_else(undefined_value));
+                                }
                                 _ => return Ok(undefined_value()),
                             }
                         }
@@ -3544,6 +3556,11 @@ fn eval_to_value(
                             .or_else(|| n.as_f64().map(|x| x as u64))
                             .unwrap_or(0) as usize;
                         Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
+                    }
+                    (Value::Object(_), Value::Number(n))
+                        if matches!(crate::value::boxed_primitive(&b), Some(Value::String(_))) =>
+                    {
+                        Ok(crate::value::boxed_string_numeric_index(&b, n).unwrap_or_else(undefined_value))
                     }
                     (Value::Object(o), Value::String(k)) => {
                         if let Some(v) = crate::globals::dynamic_property(state, &b, k) {

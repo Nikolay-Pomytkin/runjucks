@@ -112,6 +112,10 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
             Ok(s.contains(&frag))
         }
         Value::Object(o) => {
+            if let Some(Value::String(s)) = crate::value::boxed_primitive(container) {
+                let frag = crate::value::js_to_string(key);
+                return Ok(s.contains(&frag));
+            }
             if crate::value::is_marked_safe(container) {
                 let frag = crate::value::js_to_string(key);
                 return Ok(crate::value::value_to_string_raw(container).contains(&frag));

@@ -135,6 +135,18 @@ pub fn undefined_value() -> Value {
     json!({ RJ_UNDEFINED: true })
 }
 
+/// Numeric subscript access to a boxed string, such as x[0] for new String("abc").
+pub fn boxed_string_numeric_index(v: &Value, n: &serde_json::Number) -> Option<Value> {
+    if !matches!(boxed_primitive(v), Some(Value::String(_))) {
+        return None;
+    }
+    let key = js_to_string(&Value::Number(n.clone()));
+    v.as_object()
+        .and_then(|o| o.get(&key))
+        .cloned()
+        .or_else(|| safe_string_attr(v, &key))
+}
+
 fn safe_payload(v: &Value) -> Option<&str> {
     match v {
         Value::Object(o) => o.get(RJ_SAFE).and_then(|x| x.as_str()),
