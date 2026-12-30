@@ -3,7 +3,7 @@ title: Rust API (rustdoc)
 description: How to browse the Runjucks engine crate documentation and repository layout.
 ---
 
-The npm package is a thin binding layer over the **`runjucks_core`** crate in `native/crates/runjucks-core/`. Most users only need the [Node.js API](../../api/) and the [JavaScript API guide](../guides/javascript-api/).
+The npm package is a thin binding layer over the **`runjucks_core`** crate in `native/crates/runjucks-core/`. Most users only need the [Node.js API](../../api/) and the [JavaScript API guide](../../guides/javascript-api/).
 
 ## Workspace layout (contributors)
 
