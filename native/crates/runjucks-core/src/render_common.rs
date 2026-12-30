@@ -1018,31 +1018,35 @@ pub fn concat_rhs_additive_chain(right: &Expr) -> Option<Vec<ConcatChainStep<'_>
         return None;
     }
     let mut steps = Vec::new();
-    let mut cur = right;
-    loop {
-        match cur {
-            Expr::Binary {
-                op: op @ (BinOp::Add | BinOp::Sub),
-                left,
-                right,
-            } => {
-                steps.push(if *op == BinOp::Add {
-                    ConcatChainStep::Add(right)
-                } else {
-                    ConcatChainStep::Sub(right)
-                });
-                cur = left;
-            }
-            // Anything else, including parenthesized sub-chains (`(1 + 2) + 3`),
-            // evaluates as one operand.
-            _ => {
-                steps.push(ConcatChainStep::First(cur));
-                break;
-            }
-        }
-    }
-    steps.reverse();
+    flatten_additive_chain(right, None, &mut steps);
     Some(steps)
+}
+
+/// Walks an unparenthesized `+`/`-` tree in source order. `parse_add` nests a following
+/// subtraction in the addition's right operand (`0 + 1 - 1` is `Add(0, Sub(1, 1))`), so both
+/// children are flattened. `UnaryOp::Group` is not a binary node, so parenthesized
+/// sub-chains stay one operand.
+fn flatten_additive_chain<'a>(
+    expr: &'a Expr,
+    incoming: Option<BinOp>,
+    steps: &mut Vec<ConcatChainStep<'a>>,
+) {
+    match expr {
+        Expr::Binary {
+            op: op @ (BinOp::Add | BinOp::Sub),
+            left,
+            right,
+        } => {
+            flatten_additive_chain(left, incoming, steps);
+            flatten_additive_chain(right, Some(*op), steps);
+        }
+        _ => steps.push(match incoming {
+            None => ConcatChainStep::First(expr),
+            Some(BinOp::Add) => ConcatChainStep::Add(expr),
+            Some(BinOp::Sub) => ConcatChainStep::Sub(expr),
+            Some(_) => unreachable!("additive chain only records + or -"),
+        }),
+    }
 }
 
 /// Applies one `+` step of a concat chain with JavaScript `+` semantics.

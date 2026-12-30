@@ -97,7 +97,8 @@
     "fix_negative_array_subscript_undefined",
     "fix_negative_subscript_object_and_string",
     "fix_whole_number_float_literal_prints_as_int",
-    "fix_whole_number_float_literal_dump_and_string"
+    "fix_whole_number_float_literal_dump_and_string",
+    "fix_concat_tilde_mixed_add_sub_chain"
   ],
   "filter_cases": [
     "filters_join_simple",
