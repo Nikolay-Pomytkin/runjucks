@@ -1166,6 +1166,15 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% set a = arr | default([1]) %}{{ [arr].includes(a) }}", "{\"arr\":[2,1],\"s\":\"ab\"}", false, Some("true")),
     ("{% for k, v in empty %}bad{% else %}empty{% endfor %}|{% for x in empty %}bad{% else %}empty{% endfor %}", "{\"empty\":{}}", false, Some("empty|empty")),
     ("{% set e = {} %}{% for k, v in e %}bad{% else %}empty{% endfor %}|{% set e = {a: 1} %}{% for k, v in e %}{{ k }}{% else %}empty{% endfor %}", "{}", false, Some("empty|a")),
+    ("{{ (1/0).toLocaleString() }}|{{ (-1/0).toLocaleString() }}|{{ (0/0).toLocaleString() }}", "{}", false, Some("∞|-∞|NaN")),
+    ("{{ (1/0).toLocaleString('en-US', {style: 'currency', currency: 'USD'}) }}|{{ (-1/0).toLocaleString('en-US', {style: 'currency', currency: 'USD'}) }}|{{ (0/0).toLocaleString('de-DE', {style: 'currency', currency: 'EUR'}) }}", "{}", false, Some("$∞|-$∞|NaN €")),
+    ("{{ (1/0).toLocaleString('en-US', {style: 'percent'}) }}|{{ (1/0).toLocaleString('de-DE', {style: 'percent'}) }}|{{ (1/0).toLocaleString('en-US', {style: 'currency', currency: 'USD', currencyDisplay: 'code'}) }}", "{}", false, Some("∞%|∞ %|USD∞")),
+    ("{{ (1).toLocaleString('en-US', {maximumFractionDigits: -1}) }}", "{}", false, None),
+    ("{{ (1).toLocaleString('en-US', {minimumFractionDigits: -1}) }}", "{}", false, None),
+    ("{{ (1).toLocaleString('en-US', {minimumFractionDigits: 101}) }}", "{}", false, None),
+    ("{{ (1).toLocaleString('en-US', {maximumFractionDigits: 101}) }}", "{}", false, None),
+    ("{{ (1).toLocaleString('en-US', {maximumFractionDigits: 'x'}) }}", "{}", false, None),
+    ("{{ (1/0).toLocaleString('en-US', {minimumFractionDigits: 101}) }}", "{}", false, None),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

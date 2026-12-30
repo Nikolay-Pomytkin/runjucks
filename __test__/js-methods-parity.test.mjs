@@ -1168,6 +1168,15 @@ const cases = [
   ["{% set a = arr | default([1]) %}{{ [arr].includes(a) }}", { arr: [2, 1], s: 'ab' }, false],
   ["{% for k, v in empty %}bad{% else %}empty{% endfor %}|{% for x in empty %}bad{% else %}empty{% endfor %}", { "empty": {} }, false],
   ["{% set e = {} %}{% for k, v in e %}bad{% else %}empty{% endfor %}|{% set e = {a: 1} %}{% for k, v in e %}{{ k }}{% else %}empty{% endfor %}", {}, false],
+  ["{{ (1/0).toLocaleString() }}|{{ (-1/0).toLocaleString() }}|{{ (0/0).toLocaleString() }}", {}, false],
+  ["{{ (1/0).toLocaleString('en-US', {style: 'currency', currency: 'USD'}) }}|{{ (-1/0).toLocaleString('en-US', {style: 'currency', currency: 'USD'}) }}|{{ (0/0).toLocaleString('de-DE', {style: 'currency', currency: 'EUR'}) }}", {}, false],
+  ["{{ (1/0).toLocaleString('en-US', {style: 'percent'}) }}|{{ (1/0).toLocaleString('de-DE', {style: 'percent'}) }}|{{ (1/0).toLocaleString('en-US', {style: 'currency', currency: 'USD', currencyDisplay: 'code'}) }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {maximumFractionDigits: -1}) }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {minimumFractionDigits: -1}) }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {minimumFractionDigits: 101}) }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {maximumFractionDigits: 101}) }}", {}, false],
+  ["{{ (1).toLocaleString('en-US', {maximumFractionDigits: 'x'}) }}", {}, false],
+  ["{{ (1/0).toLocaleString('en-US', {minimumFractionDigits: 101}) }}", {}, false],
 ]
 
 function attempt(fn) {

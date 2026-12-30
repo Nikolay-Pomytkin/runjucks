@@ -1662,10 +1662,25 @@ fn currency_symbol(tag: &str, code: &str) -> String {
     s.map(str::to_string).unwrap_or(code)
 }
 
-fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
-    if !x.is_finite() {
-        return Ok(number_to_locale_string(x));
+/// Read an explicit fraction-digit option, rejecting values outside 0..=100 like Intl.
+fn fraction_digits_option(opts: Option<&Value>, key: &str) -> Result<Option<usize>> {
+    let Some(v) = opts.and_then(|o| o.get(key)) else {
+        return Ok(None);
+    };
+    if is_undefined_value(v) {
+        return Ok(None);
     }
+    let n = crate::render_common::js_to_number(v);
+    let t = n.trunc();
+    if !n.is_finite() || t < 0.0 || t > 100.0 {
+        return Err(RunjucksError::new(format!(
+            "RangeError: {key} value is out of range."
+        )));
+    }
+    Ok(Some(t as usize))
+}
+
+fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let tag = requested_locale(args)?;
     let spec = locale_spec(&tag);
     let opts = args.get(1).filter(|v| v.is_object() && !is_undefined_value(v));
@@ -1689,20 +1704,19 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         3
     };
     let default_min = if currency { currency_digits } else { 0 };
-    let mut max_frac = option_usize(opts, "maximumFractionDigits").unwrap_or(default_max);
-    let mut min_frac = option_usize(opts, "minimumFractionDigits").unwrap_or(default_min);
-    if let (Some(lo), Some(hi)) = (
-        option_usize(opts, "minimumFractionDigits"),
-        option_usize(opts, "maximumFractionDigits"),
-    ) {
+    let explicit_max = fraction_digits_option(opts, "maximumFractionDigits")?;
+    let explicit_min = fraction_digits_option(opts, "minimumFractionDigits")?;
+    let mut max_frac = explicit_max.unwrap_or(default_max);
+    let mut min_frac = explicit_min.unwrap_or(default_min);
+    if let (Some(lo), Some(hi)) = (explicit_min, explicit_max) {
         if lo > hi {
             return Err(RunjucksError::new(
                 "RangeError: maximumFractionDigits value is out of range.",
             ));
         }
     }
-    if option_usize(opts, "minimumFractionDigits").is_none()
-        && option_usize(opts, "maximumFractionDigits").is_some()
+    if explicit_min.is_none()
+        && explicit_max.is_some()
         && min_frac > max_frac
     {
         // An explicit maximum below the default minimum lowers the minimum.
@@ -1732,7 +1746,8 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     };
     let grouping = option_bool(opts, "useGrouping", true);
 
-    let neg = x.is_sign_negative();
+    let non_finite = !x.is_finite();
+    let neg = x.is_sign_negative() && !x.is_nan();
     let dec = format!("{}", x.abs());
     let (mut int_part, mut frac_part) = match dec.split_once('.') {
         Some((i, f)) => (i.to_string(), f.to_string()),
@@ -1756,10 +1771,14 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         int
     };
     let mut number = String::new();
-    number.push_str(&grouped);
-    if !frac.is_empty() {
-        number.push_str(spec.decimal);
-        number.push_str(&frac);
+    if non_finite {
+        number.push_str(if x.is_nan() { "NaN" } else { "∞" });
+    } else {
+        number.push_str(&grouped);
+        if !frac.is_empty() {
+            number.push_str(spec.decimal);
+            number.push_str(&frac);
+        }
     }
     let sign = if neg { spec.minus } else { "" };
     let mut out = String::new();
@@ -1785,7 +1804,7 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
             CurrencyLayout::Prefix => {
                 out.push_str(sign);
                 out.push_str(&symbol);
-                if code_like {
+                if code_like && !non_finite {
                     out.push('\u{00a0}');
                 }
                 out.push_str(&number);
