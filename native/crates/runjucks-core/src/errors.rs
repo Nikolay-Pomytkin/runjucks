@@ -151,7 +151,11 @@ impl fmt::Display for RunjucksError {
             (None, None) => f.write_str(&self.inner.message),
             (Some(name), None) => write!(f, "({name})\n  {}", self.inner.message),
             (None, Some((line, column))) => {
-                write!(f, "[Line {line}, Column {column}]\n  {}", self.inner.message)
+                write!(
+                    f,
+                    "[Line {line}, Column {column}]\n  {}",
+                    self.inner.message
+                )
             }
             (Some(name), Some((line, column))) => write!(
                 f,

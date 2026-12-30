@@ -476,7 +476,6 @@ impl<'a> Lexer<'a> {
 
 #[derive(Debug, Clone)]
 struct LexerInner<'a, const RECORD: bool> {
-
     input: &'a str,
     position: usize,
     mode: LexerMode,

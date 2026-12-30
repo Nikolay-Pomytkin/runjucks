@@ -116,7 +116,9 @@ fn lexer_errors_with_custom_tags_report_position() {
         comment_start: "[#".into(),
         comment_end: "#]".into(),
     });
-    let err = env.render_string("a\nb [[ x".into(), json!({})).unwrap_err();
+    let err = env
+        .render_string("a\nb [[ x".into(), json!({}))
+        .unwrap_err();
     assert!(err.raw_message().contains("unclosed variable tag"), "{err}");
     assert_eq!(loc(&err), (Some(2), Some(3)));
 }
@@ -158,7 +160,10 @@ fn parser_unexpected_tag_reports_tag_position() {
 #[test]
 fn parser_invalid_expression_reports_token_position() {
     let err = render_err("\n\n  {{ x + }}");
-    assert!(err.raw_message().contains("expression parse error"), "{err}");
+    assert!(
+        err.raw_message().contains("expression parse error"),
+        "{err}"
+    );
     assert_eq!(loc(&err), (Some(3), Some(3)));
 
     let err = render_err("ab\ncd {% if %}x{% endif %}");
@@ -192,7 +197,10 @@ fn direct_parse_api_keeps_plain_messages() {
     // unchanged from before.
     let tokens = tokenize("{% if true %}x").unwrap();
     let err = parse(&tokens).unwrap_err();
-    assert_eq!(err.to_string(), "unclosed `{% if %}`: missing `{% endif %}`");
+    assert_eq!(
+        err.to_string(),
+        "unclosed `{% if %}`: missing `{% endif %}`"
+    );
     let err = parse_expr("x +").unwrap_err();
     assert!(err.to_string().starts_with("expression parse error"));
 }
@@ -201,8 +209,14 @@ fn named_env() -> Environment {
     let mut m = HashMap::new();
     m.insert("bad.njk".to_string(), "line1\nxy {{ oops".to_string());
     m.insert("unclosed.njk".to_string(), "{% if true %}x".to_string());
-    m.insert("inc.njk".to_string(), "a\n{% include \"bad.njk\" %}".to_string());
-    m.insert("ext.njk".to_string(), "x\n{% extends \"bad.njk\" %}".to_string());
+    m.insert(
+        "inc.njk".to_string(),
+        "a\n{% include \"bad.njk\" %}".to_string(),
+    );
+    m.insert(
+        "ext.njk".to_string(),
+        "x\n{% extends \"bad.njk\" %}".to_string(),
+    );
     m.insert(
         "imp.njk".to_string(),
         "{% import \"unclosed.njk\" as b %}".to_string(),
@@ -211,7 +225,10 @@ fn named_env() -> Environment {
         "from.njk".to_string(),
         "{% from \"bad.njk\" import x %}".to_string(),
     );
-    m.insert("runtime.njk".to_string(), "{{ 1 | nosuchfilter }}".to_string());
+    m.insert(
+        "runtime.njk".to_string(),
+        "{{ 1 | nosuchfilter }}".to_string(),
+    );
     let mut env = Environment::default();
     env.loader = Some(map_loader(m));
     env
