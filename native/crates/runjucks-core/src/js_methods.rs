@@ -1499,6 +1499,124 @@ impl Rounding {
     }
 }
 
+fn rounding_increment_option(opts: Option<&Value>) -> Result<u32> {
+    let Some(v) = opts.and_then(|o| o.get("roundingIncrement")) else {
+        return Ok(1);
+    };
+    if is_undefined_value(v) {
+        return Ok(1);
+    }
+    let n = crate::render_common::js_to_number(v);
+    let valid = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000];
+    if n.is_finite() && (1.0..=5000.0).contains(&n) {
+        let increment = n.trunc() as u32;
+        if valid.contains(&increment) {
+            return Ok(increment);
+        }
+    }
+    Err(RunjucksError::new(
+        "RangeError: roundingIncrement value is out of range.",
+    ))
+}
+
+fn multiply_decimal(digits: &[u8], multiplier: u32) -> Vec<u8> {
+    let mut out = vec![b'0'; digits.len()];
+    let mut carry = 0;
+    for i in (0..digits.len()).rev() {
+        let n = u32::from(digits[i] - b'0') * multiplier + carry;
+        out[i] = b'0' + (n % 10) as u8;
+        carry = n / 10;
+    }
+    let mut prefix = Vec::new();
+    while carry > 0 {
+        prefix.push(b'0' + (carry % 10) as u8);
+        carry /= 10;
+    }
+    prefix.reverse();
+    prefix.extend(out);
+    prefix
+}
+
+fn round_decimal_increment(
+    int: &str,
+    frac: &str,
+    digits: usize,
+    increment: u32,
+    rounding: Rounding,
+) -> (String, String) {
+    let mut kept = int.as_bytes().to_vec();
+    kept.extend(frac.as_bytes().iter().take(digits).copied());
+    kept.resize(int.len() + digits, b'0');
+    let rest = if frac.len() > digits { &frac.as_bytes()[digits..] } else { &[] };
+
+    let mut quotient = Vec::with_capacity(kept.len());
+    let mut remainder = 0;
+    for &d in &kept {
+        let n = remainder * 10 + u32::from(d - b'0');
+        quotient.push(b'0' + (n / increment) as u8);
+        remainder = n % increment;
+    }
+
+    let mut numerator = remainder.to_string().into_bytes();
+    numerator.extend_from_slice(rest);
+    let mut doubled = multiply_decimal(&numerator, 2);
+    let mut denominator = increment.to_string().into_bytes();
+    denominator.resize(denominator.len() + rest.len(), b'0');
+    fn normalize(v: &[u8]) -> &[u8] {
+        let start = v.iter().position(|&b| b != b'0').unwrap_or(v.len());
+        &v[start..]
+    }
+    doubled = normalize(&doubled).to_vec();
+    let denominator = normalize(&denominator);
+    let comparison = doubled
+        .len()
+        .cmp(&denominator.len())
+        .then_with(|| doubled.as_slice().cmp(denominator));
+    let fractional = if normalize(&numerator).is_empty() {
+        [b'0']
+    } else {
+        match comparison {
+            std::cmp::Ordering::Less => [b'1'],
+            std::cmp::Ordering::Equal => [b'5'],
+            std::cmp::Ordering::Greater => [b'6'],
+        }
+    };
+    if rounding.up(quotient.last().copied(), &fractional) {
+        let mut carry = true;
+        for d in quotient.iter_mut().rev() {
+            if *d == b'9' {
+                *d = b'0';
+            } else {
+                *d += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            quotient.insert(0, b'1');
+        }
+    }
+    let mut result = multiply_decimal(&quotient, increment);
+    if result.len() < digits + 1 {
+        let missing = digits + 1 - result.len();
+        result.splice(0..0, std::iter::repeat_n(b'0', missing));
+    }
+    let fractional_result = result.split_off(result.len() - digits);
+    let integer_result = normalize(&result);
+    let integer_result = if integer_result.is_empty() {
+        "0".to_string()
+    } else {
+        String::from_utf8(integer_result.to_vec()).unwrap()
+    };
+    (
+        integer_result,
+        String::from_utf8(fractional_result)
+            .unwrap()
+            .trim_end_matches('0')
+            .to_string(),
+    )
+}
+
 /// Round a non-negative decimal (`int` + `frac`) to at most `digits` fractional digits,
 /// half away from zero, then drop trailing fractional zeros.
 fn round_decimal_to(int: &str, frac: &str, digits: usize) -> (String, String) {
@@ -1719,9 +1837,13 @@ enum CurrencyLayout {
 
 fn currency_fraction_digits(code: &str) -> usize {
     match code {
-        "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
-        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF"
-        | "ITL" | "UGX" | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "CLF" | "UYW" => 4,
+        "BHD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
+        "ADP" | "AFN" | "ALL" | "BIF" | "BYR" | "CLP" | "COP" | "DJF" | "ESP" | "GNF"
+        | "HUF" | "IDR" | "IQD" | "IRR" | "ISK" | "ITL" | "JPY" | "KMF" | "KPW" | "KRW"
+        | "LAK" | "LBP" | "LUF" | "MGA" | "MGF" | "MMK" | "MRO" | "PKR" | "PYG" | "RWF"
+        | "SLL" | "SOS" | "STD" | "SYP" | "TMM" | "TRL" | "UGX" | "UYI" | "VND" | "VUV"
+        | "XAF" | "XOF" | "XPF" | "YER" | "ZMK" | "ZWD" => 0,
         _ => 2,
     }
 }
@@ -2157,6 +2279,17 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         && significant.is_none()
         && explicit_max.is_none()
         && explicit_min.is_none();
+    let rounding_increment = rounding_increment_option(opts)?;
+    if rounding_increment != 1 {
+        if min_frac != max_frac {
+            return Err(RunjucksError::new(
+                "RangeError: maximumFractionDigits value is out of range.",
+            ));
+        }
+        if significant.is_some() {
+            return Err(RunjucksError::new("TypeError: RoundingType is not fractionDigits"));
+        }
+    }
     let rounding = Rounding {
         mode: locale_enum_option(
             opts,
@@ -2186,7 +2319,11 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
                 round_significant_digits(i, f, 1, 2, rounding)
             }
         } else {
-            let (i, mut f) = round_decimal_mode(i, f, max_frac, rounding);
+            let (i, mut f) = if rounding_increment == 1 {
+                round_decimal_mode(i, f, max_frac, rounding)
+            } else {
+                round_decimal_increment(i, f, max_frac, rounding_increment, rounding)
+            };
             while f.len() < min_frac {
                 f.push('0');
             }
