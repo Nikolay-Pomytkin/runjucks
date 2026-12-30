@@ -985,3 +985,91 @@ mod async_codex_container_followups {
         );
     }
 }
+
+#[test]
+fn nested_macro_definition_shadows_outer_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% macro m() %}OUT{% endmacro %}{% macro outer() %}{% macro m() %}IN{% endmacro %}X{% endmacro %}{{ outer() }}|{{ m() }}",
+            json!({}),
+        ),
+        "X|OUT"
+    );
+}
+
+#[test]
+fn indirect_macro_callee_evaluates_before_arguments_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[],
+            "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set c=cycler(a,b) %}{{ c.next()(c.next()) }}|{{ c.next()() }}",
+            json!({}),
+        ),
+        "A|A"
+    );
+}
+
+#[test]
+fn with_context_import_keeps_caller_macro_scope_sync() {
+    assert_eq!(
+        render_with_templates(
+            &[("lib.njk", "{% set title='LIB' %}{% macro apply() %}{{ cb() }}{% endmacro %}")],
+            "{% set title='MAIN' %}{% macro cb() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib with context %}{{ lib.apply() }}",
+            json!({}),
+        ),
+        "MAIN"
+    );
+}
+
+#[cfg(feature = "async")]
+mod async_codex_order_followups {
+    use super::*;
+
+    async fn render_async(templates: &[(&str, &str)], src: &str) -> String {
+        let mut m = HashMap::new();
+        for (k, v) in templates {
+            m.insert((*k).to_string(), (*v).to_string());
+        }
+        env_with_map(m)
+            .render_string_async(src.to_string(), json!({}))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn nested_macro_definition_shadows_outer_async() {
+        assert_eq!(
+            render_async(
+                &[],
+                "{% macro m() %}OUT{% endmacro %}{% macro outer() %}{% macro m() %}IN{% endmacro %}X{% endmacro %}{{ outer() }}|{{ m() }}",
+            )
+            .await,
+            "X|OUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn indirect_macro_callee_evaluates_before_arguments_async() {
+        assert_eq!(
+            render_async(
+                &[],
+                "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set c=cycler(a,b) %}{{ c.next()(c.next()) }}|{{ c.next()() }}",
+            )
+            .await,
+            "A|A"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_context_import_keeps_caller_macro_scope_async() {
+        assert_eq!(
+            render_async(
+                &[("lib.njk", "{% set title='LIB' %}{% macro apply() %}{{ cb() }}{% endmacro %}")],
+                "{% set title='MAIN' %}{% macro cb() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib with context %}{{ lib.apply() }}",
+            )
+            .await,
+            "MAIN"
+        );
+    }
+}

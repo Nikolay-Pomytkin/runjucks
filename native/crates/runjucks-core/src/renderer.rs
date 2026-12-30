@@ -700,6 +700,8 @@ pub(crate) struct MacroRef {
     /// Number of module scopes entered when a module-less macro reference was created.
     /// A local macro passed into an imported module runs in the scope where it was defined.
     pub scope_depth: usize,
+    /// `true` if the reference was created while an imported module was executing.
+    pub defined_in_module: bool,
 }
 
 /// Runtime scope of an imported template (Nunjucks `getExported` context).
@@ -1792,14 +1794,14 @@ fn render_node_into(
                             .lookup_macro(name)
                             .cloned()
                             .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?;
-                        MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len() }
+                        MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len(), defined_in_module: state.module_capture.is_some() }
                     } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
                         if let Expr::Variable(ns) = base.as_ref() {
                             let mdef = state
                                 .lookup_namespaced_macro(ns, attr)
                                 .cloned()
                                 .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?;
-                            MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len() }
+                            MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len(), defined_in_module: state.module_capture.is_some() }
                         } else {
                             return Err(RunjucksError::new(
                                 "`{% call %}` only supports simple macro or `namespace.macro()` calls",
@@ -3973,6 +3975,16 @@ fn eval_to_value(
                     }
                 }
             }
+            // JavaScript (and Nunjucks) evaluate the callee before the arguments.
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
+                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
+            {
+                None
+            } else {
+                Some(eval_to_value(env, state, callee, stack)?)
+            };
             let arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -4010,7 +4022,10 @@ fn eval_to_value(
                 }
             }
             if crate::globals::is_direct_joiner_call(callee) {
-                let v = eval_to_value(env, state, callee, stack)?;
+                let v = match pre_evaluated_callee.clone() {
+                    Some(v) => v,
+                    None => eval_to_value(env, state, callee, stack)?,
+                };
                 if let Some(result) = crate::globals::call_joiner(state, &v) {
                     return Ok(result);
                 }
@@ -4083,7 +4098,10 @@ fn eval_to_value(
                     if attr == "test"
                         || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
                 if !repeated {
-                    let v = eval_to_value(env, state, callee, stack)?;
+                    let v = match pre_evaluated_callee.clone() {
+                        Some(v) => v,
+                        None => eval_to_value(env, state, callee, stack)?,
+                    };
                     if let Some(result) = crate::globals::call_joiner(state, &v) {
                         return Ok(result);
                     }
@@ -4092,7 +4110,7 @@ fn eval_to_value(
                 }
             }
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
-                let callee_val = match joiner_checked_callee {
+                let callee_val = match joiner_checked_callee.or(pre_evaluated_callee) {
                     Some(v) => v,
                     None => eval_to_value(env, state, callee, stack)?,
                 };
@@ -4427,10 +4445,12 @@ impl<'a> RenderState<'a> {
         module: Option<Arc<ModuleScope>>,
     ) -> Value {
         let scope_depth = self.caller_saved.len();
+        let defined_in_module = self.module_capture.is_some();
         self.macro_refs.push(MacroRef {
             def,
             module,
             scope_depth,
+            defined_in_module,
         });
         crate::value::macro_ref_value(self.macro_refs.len() - 1)
     }
@@ -4486,6 +4506,13 @@ impl CtxStack {
     pub(crate) fn isolated_frame_count(&self) -> usize {
         self.isolated_write_frames.len()
     }
+
+    /// `true` when a loop or macro frame (not just the implicit top-level frame or a block
+    /// frame) is active.
+    pub(crate) fn has_local_scope_frame(&self) -> bool {
+        let base = usize::from(self.top_level_frame) + self.isolated_write_frames.len();
+        self.frames.len() > base
+    }
 }
 
 /// Binds a macro definition as a value in the current scope, recording it as a module export
@@ -4509,8 +4536,9 @@ pub(crate) fn bind_macro_definition(
     if in_block_only {
         // Block macros become context variables in Nunjucks (compile-time block frames have no parent).
         stack.set_root_binding(&def.name, value);
-    } else if !stack.loop_stack.is_empty() {
-        // Macros defined inside a loop are local to that loop iteration.
+    } else if !stack.loop_stack.is_empty() || stack.has_local_scope_frame() {
+        // Macros defined inside a loop or another macro body belong to that frame, so a
+        // nested definition shadows rather than replaces an outer binding of the same name.
         stack.set_local(&def.name, value);
     } else {
         stack.set(&def.name, value);
@@ -4652,7 +4680,8 @@ fn attach_module_scope_in_value(
     v: &mut Value,
 ) {
     if let Some(r) = state.macro_ref(v) {
-        if r.module.is_none() {
+        // Macros copied in from the importer (`with context`) keep their own defining scope.
+        if r.module.is_none() && r.defined_in_module {
             *v = state.new_macro_ref(r.def, Some(Arc::clone(module)));
         }
         return;

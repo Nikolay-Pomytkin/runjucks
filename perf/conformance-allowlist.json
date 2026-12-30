@@ -354,6 +354,9 @@
     "scope_loop_local_macro_does_not_leak",
     "scope_module_exports_after_macro_definition",
     "scope_joiner_indirect_macro_callee_once",
-    "scope_module_macros_inside_containers"
+    "scope_module_macros_inside_containers",
+    "scope_nested_macro_definition_shadows_outer",
+    "scope_indirect_macro_callee_before_arguments",
+    "scope_with_context_import_keeps_caller_macro_scope"
   ]
 }

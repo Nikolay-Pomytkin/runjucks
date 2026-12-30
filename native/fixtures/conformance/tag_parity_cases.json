@@ -1912,5 +1912,31 @@
       }
     },
     "expected": "LIB|LIB|LIB"
+  },
+  {
+    "id": "scope_nested_macro_definition_shadows_outer",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro m() %}OUT{% endmacro %}{% macro outer() %}{% macro m() %}IN{% endmacro %}X{% endmacro %}{{ outer() }}|{{ m() }}",
+    "context": {},
+    "expected": "X|OUT"
+  },
+  {
+    "id": "scope_indirect_macro_callee_before_arguments",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% macro a() %}A{% endmacro %}{% macro b() %}B{% endmacro %}{% set c=cycler(a,b) %}{{ c.next()(c.next()) }}|{{ c.next()() }}",
+    "context": {},
+    "expected": "A|A"
+  },
+  {
+    "id": "scope_with_context_import_keeps_caller_macro_scope",
+    "source": "nunjucks 3.2.4 import/macro scoping parity",
+    "template": "{% set title='MAIN' %}{% macro cb() %}{{ title }}{% endmacro %}{% import 'lib.njk' as lib with context %}{{ lib.apply() }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set title='LIB' %}{% macro apply() %}{{ cb() }}{% endmacro %}"
+      }
+    },
+    "expected": "MAIN"
   }
 ]

@@ -396,6 +396,7 @@ async fn render_node_into_inner(
                     def: resolve_macro_target(state, macro_target)?,
                     module: None,
                     scope_depth: state.caller_saved.len(),
+                    defined_in_module: state.module_capture.is_some(),
                 }
             };
             let mdef = std::sync::Arc::clone(&mref.def);

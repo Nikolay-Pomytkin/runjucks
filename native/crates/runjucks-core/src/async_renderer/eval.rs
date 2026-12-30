@@ -1215,6 +1215,16 @@ async fn eval_to_value_inner(
                     }
                 }
             }
+            // JavaScript (and Nunjucks) evaluate the callee before the arguments.
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
+                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
+            {
+                None
+            } else {
+                Some(eval_to_value_async(env, state, callee, stack).await?)
+            };
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
                 arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
@@ -1252,7 +1262,10 @@ async fn eval_to_value_inner(
                 }
             }
             if crate::globals::is_direct_joiner_call(callee) {
-                let v = eval_to_value_async(env, state, callee, stack).await?;
+                let v = match pre_evaluated_callee.clone() {
+                    Some(v) => v,
+                    None => eval_to_value_async(env, state, callee, stack).await?,
+                };
                 if let Some(result) = crate::globals::call_joiner(state, &v) {
                     return Ok(result);
                 }
@@ -1365,7 +1378,10 @@ async fn eval_to_value_inner(
                     if attr == "test"
                         || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
                 if !repeated {
-                    let v = eval_to_value_async(env, state, callee, stack).await?;
+                    let v = match pre_evaluated_callee.clone() {
+                        Some(v) => v,
+                        None => eval_to_value_async(env, state, callee, stack).await?,
+                    };
                     if let Some(result) = crate::globals::call_joiner(state, &v) {
                         return Ok(result);
                     }
@@ -1374,7 +1390,7 @@ async fn eval_to_value_inner(
                 }
             }
             if !matches!(callee.as_ref(), Expr::Variable(_)) {
-                let callee_val = match joiner_checked_callee {
+                let callee_val = match joiner_checked_callee.or(pre_evaluated_callee) {
                     Some(v) => v,
                     None => eval_to_value_async(env, state, callee, stack).await?,
                 };
