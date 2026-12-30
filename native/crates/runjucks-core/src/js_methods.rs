@@ -1454,14 +1454,65 @@ fn number_to_locale_string(x: f64) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+struct Rounding {
+    mode: &'static str,
+    negative: bool,
+}
+
+impl Rounding {
+    const DEFAULT: Self = Self {
+        mode: "halfExpand",
+        negative: false,
+    };
+
+    fn up(&self, last: Option<u8>, rest: &[u8]) -> bool {
+        if rest.iter().all(|&b| b == b'0') {
+            return false;
+        }
+        let first = rest[0];
+        let above_half = first > b'5' || (first == b'5' && rest[1..].iter().any(|&b| b != b'0'));
+        let half = first == b'5' && !above_half;
+        match self.mode {
+            "ceil" => !self.negative,
+            "floor" => self.negative,
+            "expand" => true,
+            "trunc" => false,
+            mode => {
+                if above_half {
+                    true
+                } else if !half {
+                    false
+                } else {
+                    match mode {
+                        "halfCeil" => !self.negative,
+                        "halfFloor" => self.negative,
+                        "halfTrunc" => false,
+                        "halfEven" => last
+                            .map(|b| (b - b'0') % 2 == 1)
+                            .unwrap_or(false),
+                        _ => true,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Round a non-negative decimal (`int` + `frac`) to at most `digits` fractional digits,
 /// half away from zero, then drop trailing fractional zeros.
 fn round_decimal_to(int: &str, frac: &str, digits: usize) -> (String, String) {
+    round_decimal_mode(int, frac, digits, Rounding::DEFAULT)
+}
+
+fn round_decimal_mode(int: &str, frac: &str, digits: usize, rounding: Rounding) -> (String, String) {
     if frac.len() <= digits {
         return (int.to_string(), frac.trim_end_matches('0').to_string());
     }
-    let mut kept: Vec<u8> = frac.as_bytes()[..digits].to_vec();
-    let round_up = frac.as_bytes()[digits] >= b'5';
+    let kept: Vec<u8> = frac.as_bytes()[..digits].to_vec();
+    let last = kept.last().or_else(|| int.as_bytes().last()).copied();
+    let round_up = rounding.up(last, &frac.as_bytes()[digits..]);
+    let mut kept = kept;
     let mut int_digits: Vec<u8> = int.as_bytes().to_vec();
     if round_up {
         let mut carry = true;
@@ -1704,13 +1755,23 @@ fn currency_layout(tag: &str) -> CurrencyLayout {
 
 /// Currency symbol as ICU/CLDR renders it for `locale` (symbol display).
 fn currency_symbol(tag: &str, code: &str) -> String {
+    currency_symbol_mode(tag, code, false)
+}
+
+fn currency_symbol_mode(tag: &str, code: &str, narrow: bool) -> String {
     type Symbols = std::collections::HashMap<
         &'static str,
         (&'static str, std::collections::HashMap<&'static str, &'static str>),
     >;
     static DATA: std::sync::OnceLock<Symbols> = std::sync::OnceLock::new();
-    let data = DATA.get_or_init(|| {
-        include_str!("js_currency_symbols.tsv")
+    static NARROW: std::sync::OnceLock<Symbols> = std::sync::OnceLock::new();
+    let (cell, source) = if narrow {
+        (&NARROW, include_str!("js_currency_narrow_symbols.tsv"))
+    } else {
+        (&DATA, include_str!("js_currency_symbols.tsv"))
+    };
+    let data = cell.get_or_init(|| {
+        source
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| {
@@ -1803,7 +1864,7 @@ fn significant_digits(opts: Option<&Value>) -> Result<Option<(usize, usize)>> {
     Ok(Some((min, max)))
 }
 
-fn round_significant_digits(int: &str, frac: &str, min: usize, max: usize) -> (String, String) {
+fn round_significant_digits(int: &str, frac: &str, min: usize, max: usize, rounding: Rounding) -> (String, String) {
     let mut all = Vec::with_capacity(int.len() + frac.len());
     all.extend_from_slice(int.as_bytes());
     all.extend_from_slice(frac.as_bytes());
@@ -1814,7 +1875,8 @@ fn round_significant_digits(int: &str, frac: &str, min: usize, max: usize) -> (S
     let mut point = int.len() as isize - first as isize;
     let mut digits = all[first..].to_vec();
     if digits.len() > max {
-        let round_up = digits[max] >= b'5';
+        let last = if max > 0 { Some(digits[max - 1]) } else { None };
+        let round_up = rounding.up(last, &digits[max..]);
         digits.truncate(max);
         if round_up {
             let mut carry = true;
@@ -2095,17 +2157,36 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         && significant.is_none()
         && explicit_max.is_none()
         && explicit_min.is_none();
+    let rounding = Rounding {
+        mode: locale_enum_option(
+            opts,
+            "roundingMode",
+            &[
+                "ceil",
+                "floor",
+                "expand",
+                "trunc",
+                "halfCeil",
+                "halfFloor",
+                "halfExpand",
+                "halfTrunc",
+                "halfEven",
+            ],
+            "halfExpand",
+        )?,
+        negative: neg,
+    };
     let round = |i: &str, f: &str| -> (String, String) {
         if let Some((min, max)) = significant {
-            round_significant_digits(i, f, min, max)
+            round_significant_digits(i, f, min, max, rounding)
         } else if default_compact_rounding {
             if crate::js_locale::magnitude(i, f).is_some_and(|m| m >= 2) {
-                round_decimal_to(i, f, 0)
+                round_decimal_mode(i, f, 0, rounding)
             } else {
-                round_significant_digits(i, f, 1, 2)
+                round_significant_digits(i, f, 1, 2, rounding)
             }
         } else {
-            let (i, mut f) = round_decimal_to(i, f, max_frac);
+            let (i, mut f) = round_decimal_mode(i, f, max_frac, rounding);
             while f.len() < min_frac {
                 f.push('0');
             }
@@ -2327,6 +2408,8 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
             .unwrap_or("symbol");
         let symbol = if display == "code" {
             currency_code.clone()
+        } else if display == "narrowSymbol" {
+            currency_symbol_mode(&tag, &currency_code, true)
         } else {
             currency_symbol(&tag, &currency_code)
         };
