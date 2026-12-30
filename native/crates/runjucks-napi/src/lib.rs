@@ -307,41 +307,60 @@ struct JsTemplateLoader {
     paths: Mutex<HashMap<String, String>>,
 }
 
+impl JsTemplateLoader {
+    fn clear_path(&self, name: &str) {
+        self.paths.lock().unwrap().remove(name);
+    }
+}
+
 impl TemplateLoader for JsTemplateLoader {
     fn load(&self, name: &str) -> runjucks_core::errors::Result<String> {
-        let v = self
-            .get_source
-            .call(&[serde_json::json!(name)])
-            .map_err(|e| RunjucksError::new(e.to_string()))?;
+        let v = match self.get_source.call(&[serde_json::json!(name)]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.clear_path(name);
+                return Err(RunjucksError::new(e.to_string()));
+            }
+        };
+        let v = if runjucks_core::value::is_undefined_value(&v) {
+            serde_json::Value::Null
+        } else {
+            v
+        };
         match v {
             serde_json::Value::Null => {
+                self.clear_path(name);
                 Err(RunjucksError::new(format!("template not found: {name}")))
             }
             serde_json::Value::String(s) => {
-                self.paths.lock().unwrap().remove(name);
+                self.clear_path(name);
                 Ok(s)
             }
             serde_json::Value::Object(o) => {
+                let Some(serde_json::Value::String(src)) = o.get("src") else {
+                    self.clear_path(name);
+                    return Err(RunjucksError::new(
+                        "loader callback must return a string, null, or { src: string }",
+                    ));
+                };
                 let mut paths = self.paths.lock().unwrap();
                 match o.get("path") {
-                    Some(serde_json::Value::String(p)) if Path::new(p).is_absolute() => {
+                    // Nunjucks permits both absolute and logical relative path metadata.
+                    Some(serde_json::Value::String(p)) if !p.is_empty() => {
                         paths.insert(name.to_string(), p.clone());
                     }
                     _ => {
                         paths.remove(name);
                     }
                 }
-                drop(paths);
-                match o.get("src") {
-                Some(serde_json::Value::String(s)) => Ok(s.clone()),
-                _ => Err(RunjucksError::new(
-                    "loader callback must return a string, null, or { src: string }",
-                )),
+                Ok(src.clone())
             }
-            },
-            _ => Err(RunjucksError::new(
-                "loader callback must return a string, null, or { src: string }",
-            )),
+            _ => {
+                self.clear_path(name);
+                Err(RunjucksError::new(
+                    "loader callback must return a string, null, or { src: string }",
+                ))
+            }
         }
     }
 
