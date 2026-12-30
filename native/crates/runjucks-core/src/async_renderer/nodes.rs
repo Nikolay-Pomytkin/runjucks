@@ -304,7 +304,7 @@ async fn render_node_into_inner(
             }
             let v = crate::filters::apply_builtin(
                 env,
-                &mut state.rng,
+                state.rng(),
                 name,
                 &Value::String(captured),
                 &arg_vals,

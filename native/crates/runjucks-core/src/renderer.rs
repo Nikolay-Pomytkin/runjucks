@@ -185,7 +185,7 @@ pub struct CtxStack {
     /// Shared snapshots of root bindings handed out by get_shared, so repeated snapshots of a
     /// large root container clone an Arc instead of deep-cloning the value. Entries are
     /// dropped when that root name is reassigned.
-    root_shared_cache: Arc<std::cell::RefCell<AHashMap<String, Arc<Value>>>>,
+    root_shared_cache: std::cell::OnceCell<Arc<std::cell::RefCell<AHashMap<String, Arc<Value>>>>>,
     pub(crate) frames: Vec<Arc<AHashMap<String, Binding>>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
     /// Frame depths (index into frames) whose writes are isolated, like Nunjucks block frames
@@ -210,7 +210,7 @@ impl CtxStack {
         Self {
             root: Arc::new(root),
             root_overlay: None,
-            root_shared_cache: Arc::new(std::cell::RefCell::new(AHashMap::new())),
+            root_shared_cache: std::cell::OnceCell::new(),
             frames: Vec::new(),
             loop_stack: Vec::new(),
             isolate_frames: Vec::new(),
@@ -225,7 +225,7 @@ impl CtxStack {
         Self {
             root: Arc::clone(&self.root),
             root_overlay: self.root_overlay.clone(),
-            root_shared_cache: Arc::clone(&self.root_shared_cache),
+            root_shared_cache: self.root_shared_cache.clone(),
             frames: self.frames.clone(),
             loop_stack: self.loop_stack.clone(),
             isolate_frames: self.isolate_frames.clone(),
@@ -417,8 +417,10 @@ impl CtxStack {
             if let Some(root) = Arc::get_mut(&mut self.root) {
                 // Only an in-place change of the shared root invalidates cached snapshots;
                 // overlay writes in an isolated fork leave the caller's root untouched.
-                if !self.root_shared_cache.borrow().is_empty() {
-                    self.root_shared_cache.borrow_mut().remove(name);
+                if let Some(cache) = self.root_shared_cache.get() {
+                    if !cache.borrow().is_empty() {
+                        cache.borrow_mut().remove(name);
+                    }
                 }
                 root.insert(name.to_string(), value);
                 return;
@@ -466,7 +468,10 @@ impl CtxStack {
             }
         }
         let value = self.root.get(name)?;
-        let mut cache = self.root_shared_cache.borrow_mut();
+        let cache_cell = self
+            .root_shared_cache
+            .get_or_init(|| Arc::new(std::cell::RefCell::new(AHashMap::new())));
+        let mut cache = cache_cell.borrow_mut();
         if let Some(shared) = cache.get(name) {
             return Some(Arc::clone(shared));
         }
@@ -719,6 +724,7 @@ pub struct CallerFrame {
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
 pub struct RenderState<'a> {
     pub loader: Option<&'a (dyn TemplateLoader + Send + Sync)>,
+    pub root_template: Option<&'a str>,
     pub stack: Vec<String>,
     pub macro_scopes: Vec<Arc<MacroScopeMap>>,
     /// `{% import "x" as ns %}` — macros callable as `ns.macro_name()`.
@@ -754,8 +760,9 @@ pub struct RenderState<'a> {
     pub cyclers: Vec<CyclerState>,
     /// Stateful `joiner(...)` instances.
     pub joiners: Vec<JoinerState>,
-    /// PRNG for `| random` (seed from [`Environment::random_seed`] when set).
-    pub rng: SmallRng,
+    /// PRNG for `| random` (lazily initialized using `rng_seed` or entropy on first use).
+    rng: Option<SmallRng>,
+    rng_seed: Option<u64>,
     /// Runtime macro instances referenced by `__runjucks_macro` handles.
     pub macro_instances: Vec<MacroInstance>,
     pub macro_modules: Vec<Arc<Map<String, Value>>>,
@@ -781,12 +788,9 @@ impl<'a> RenderState<'a> {
         loader: Option<&'a (dyn TemplateLoader + Send + Sync)>,
         rng_seed: Option<u64>,
     ) -> Self {
-        let rng = match rng_seed {
-            Some(s) => SmallRng::seed_from_u64(s),
-            None => SmallRng::from_entropy(),
-        };
         Self {
             loader,
+            root_template: None,
             stack: Vec::new(),
             macro_scopes: Vec::new(),
             macro_namespaces: HashMap::new(),
@@ -801,7 +805,8 @@ impl<'a> RenderState<'a> {
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
             joiners: Vec::new(),
-            rng,
+            rng: None,
+            rng_seed,
             macro_instances: Vec::new(),
             macro_modules: Vec::new(),
             saved_caller_stacks: Vec::new(),
@@ -814,8 +819,32 @@ impl<'a> RenderState<'a> {
         }
     }
 
+    #[inline]
+    pub fn rng(&mut self) -> &mut SmallRng {
+        let seed = self.rng_seed;
+        self.rng.get_or_insert_with(|| match seed {
+            Some(s) => SmallRng::seed_from_u64(s),
+            None => SmallRng::from_entropy(),
+        })
+    }
+
+    #[inline]
+    pub fn set_root_template(&mut self, name: &'a str) {
+        self.root_template = Some(name);
+    }
+
+    #[inline]
+    pub fn clear_root_template(&mut self) {
+        self.root_template = None;
+    }
+
+    #[inline]
+    pub fn current_template(&self) -> Option<&str> {
+        self.stack.last().map(|s| s.as_str()).or(self.root_template)
+    }
+
     pub fn push_template(&mut self, name: &str) -> Result<()> {
-        if self.stack.iter().any(|s| s == name) {
+        if self.root_template == Some(name) || self.stack.iter().any(|s| s == name) {
             return Err(RunjucksError::new(format!(
                 "circular template reference: {name}"
             )));
@@ -831,7 +860,7 @@ impl<'a> RenderState<'a> {
     /// Pushes `name` unless it is already on the stack (inheritance cycles are reported by the
     /// extends visitor). Returns whether a frame was pushed.
     pub fn push_template_lenient(&mut self, name: &str) -> bool {
-        if self.stack.iter().any(|s| s == name) {
+        if self.root_template == Some(name) || self.stack.iter().any(|s| s == name) {
             return false;
         }
         self.stack.push(name.to_string());
@@ -851,7 +880,7 @@ impl<'a> RenderState<'a> {
     pub fn current_template_name(&self) -> Option<String> {
         self.defining_template
             .clone()
-            .or_else(|| self.stack.last().cloned())
+            .or_else(|| self.current_template().map(str::to_string))
     }
 
     /// Records the defining template for each macro in a freshly collected scope.
@@ -899,10 +928,14 @@ impl<'a> RenderState<'a> {
         if crate::loader::is_relative_template_ref(name) {
             let parent = self
                 .defining_template
-                .as_ref()
-                .or_else(|| self.stack.last());
+                .as_deref()
+                .or_else(|| self.current_template());
             if let Some(parent) = parent {
-                let parent = self.resolved_paths.get(parent).unwrap_or(parent);
+                let parent = self
+                    .resolved_paths
+                    .get(parent)
+                    .map(String::as_str)
+                    .unwrap_or(parent);
                 return crate::loader::resolve_relative_template_name(parent, name);
             }
         }
@@ -1239,13 +1272,14 @@ fn render_extends(
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
-    let child_name = state
-        .stack
-        .iter()
-        .rev()
-        .nth(1)
-        .cloned()
-        .unwrap_or_default();
+    // The root named template is stored separately; when the first stack entry is its
+    // parent, the child overriding these blocks is that root template.
+    let child_name = match state.stack.len() {
+        1 => state.root_template.map(str::to_string),
+        len if len >= 2 => Some(state.stack[len - 2].clone()),
+        _ => None,
+    }
+    .unwrap_or_default();
     let (chains, owners, root_ast) = match build_block_chains(
         parent_name,
         &child_name,
@@ -1315,7 +1349,7 @@ fn can_cache_top_level_macros(state: &RenderState<'_>) -> bool {
             if !loader.cache_keys_are_stable() {
                 return false;
             }
-            match state.stack.last() {
+            match state.current_template() {
                 Some(name) => loader.cache_key_cow(name).is_some(),
                 None => false,
             }
@@ -1741,7 +1775,7 @@ fn render_node_into(
             }
             let v = crate::filters::apply_builtin(
                 env,
-                &mut state.rng,
+                state.rng(),
                 name,
                 &Value::String(captured),
                 &arg_vals,
@@ -4276,7 +4310,7 @@ fn eval_to_value(
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
                     if crate::value::carries_surrogates(input_v.as_ref()) {
-                        return crate::filters::apply_builtin(env, &mut state.rng, name, input_v.as_ref(), &[]);
+                        return crate::filters::apply_builtin(env, state.rng(), name, input_v.as_ref(), &[]);
                     }
                     match name.as_str() {
                         "upper" => {
@@ -4367,7 +4401,7 @@ fn eval_to_value(
                 };
                 return crate::filters::apply_builtin(
                     env,
-                    &mut state.rng,
+                    state.rng(),
                     name,
                     input_v.as_ref(),
                     &[],
@@ -4385,7 +4419,7 @@ fn eval_to_value(
                         .collect::<Result<_>>()?;
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
-                return crate::filters::apply_builtin(env, &mut state.rng, name, lit, &arg_vals);
+                return crate::filters::apply_builtin(env, state.rng(), name, lit, &arg_vals);
             }
             // Literal arguments cannot mutate the input, so it can remain borrowed.
             if !env.throw_on_undefined
@@ -4415,7 +4449,7 @@ fn eval_to_value(
                 )? {
                     return crate::filters::apply_builtin(
                         env,
-                        &mut state.rng,
+                        state.rng(),
                         name,
                         input_v.as_ref(),
                         &arg_vals,
@@ -4489,7 +4523,7 @@ fn eval_to_value(
             } else {
                 &owned_input
             };
-            crate::filters::apply_builtin(env, &mut state.rng, name, input_v, &arg_vals)
+            crate::filters::apply_builtin(env, state.rng(), name, input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());

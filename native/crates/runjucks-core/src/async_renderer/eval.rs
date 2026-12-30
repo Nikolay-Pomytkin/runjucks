@@ -911,7 +911,7 @@ async fn eval_to_value_inner(
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
                     if crate::value::carries_surrogates(input_v.as_ref()) {
-                        return crate::filters::apply_builtin(env, &mut state.rng, name, input_v.as_ref(), &[]);
+                        return crate::filters::apply_builtin(env, state.rng(), name, input_v.as_ref(), &[]);
                     }
                     match name.as_str() {
                         "upper" => {
@@ -1009,7 +1009,7 @@ async fn eval_to_value_inner(
                 }
                 crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
-            crate::filters::apply_builtin(env, &mut state.rng, name, &input_v, &arg_vals)
+            crate::filters::apply_builtin(env, state.rng(), name, &input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
