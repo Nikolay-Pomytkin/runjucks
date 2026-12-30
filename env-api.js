@@ -353,14 +353,25 @@ function install(P, helpers) {
 
   const origAddGlobal = P.addGlobal
   P.addGlobal = function (name, value) {
+    const box = { value }
     if (value !== undefined) {
-      origAddGlobal.call(this, name, typeof value === 'function' ? value : safeGlobalValue(value))
+      const converted = typeof value === 'function' ? value : safeGlobalValue(value)
+      origAddGlobal.call(this, name, converted)
+      if (typeof value !== 'function') {
+        try {
+          // Native registration copies the value. Keep the original object for
+          // getGlobal(), but transfer the same registration-time value to workers.
+          box.snapshot = structuredClone(converted)
+        } catch {
+          // Preserve the previous transfer behavior for values that cannot be cloned.
+        }
+      }
     }
     else {
       // Native globals cannot store undefined; null renders as an empty string, like Nunjucks.
       origAddGlobal.call(this, name, null)
     }
-    reg(this).globals[name] = { value }
+    reg(this).globals[name] = box
     return this
   }
   define(P, 'getGlobal', function getGlobal(name) {

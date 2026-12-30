@@ -666,7 +666,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
           fns.globals.set(gid, value)
         } else if (value !== undefined) {
           // Structured clone drops SafeString prototypes; transfer the safe marker instead.
-          setup.globals.push({ name, callable: false, value: markSafeStrings(value, new Set()) })
+          const transferred = Object.prototype.hasOwnProperty.call(box, 'snapshot')
+            ? box.snapshot
+            : markSafeStrings(value, new Set())
+          setup.globals.push({ name, callable: false, value: transferred })
         }
       }
     }
@@ -991,7 +994,8 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
   if (typeof origCompile === 'function') {
     api.compile = function compile(src, env, path, eager) {
       const tmpl = origCompile.apply(this, arguments)
-      if (tmpl && env) templateSources.set(tmpl, { src: normalizeTemplateSource(src), env, path })
+      const owner = env || (tmpl && tmpl.env)
+      if (tmpl && owner) templateSources.set(tmpl, { src: normalizeTemplateSource(src), env: owner, path })
       return tmpl
     }
   }
@@ -1000,7 +1004,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     api.Template = new Proxy(OrigTemplate, {
       construct(target, args, newTarget) {
         const tmpl = Reflect.construct(target, args, newTarget === api.Template ? target : newTarget)
-        const env = args[1]
+        const env = args[1] || tmpl.env
         if (env) templateSources.set(tmpl, { src: normalizeTemplateSource(args[0]), env, path: args[2] })
         return tmpl
       },
