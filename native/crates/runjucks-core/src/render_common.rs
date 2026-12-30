@@ -88,9 +88,8 @@ fn surrogate_strict_eq(left: &Value, right: &Value) -> bool {
             if comparison_container(left) && comparison_container(right) =>
         {
             a.len() == b.len()
-                && a.iter().all(|(k, x)| {
-                    b.get(k).is_some_and(|y| surrogate_strict_eq(x, y))
-                })
+                && a.iter()
+                    .all(|(k, x)| b.get(k).is_some_and(|y| surrogate_strict_eq(x, y)))
         }
         _ => js_strict_eq(left, right),
     }
@@ -227,15 +226,55 @@ pub fn json_num(x: f64) -> Value {
     }
 }
 
-/// Implements membership test: array element (strict equality), string substring
-/// (needle coerced with ToString), object key (coerced with ToString, plus `Object.prototype` keys).
-pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
-    if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
-        if let Value::Array(items) = container {
-            return Ok(items
-                .iter()
-                .any(|item| surrogate_strict_eq(item, key)));
+/// JavaScript `Array.prototype.indexOf` element equality (`===` with reference identity for
+/// non-primitives). Primitives (`undefined`, `null`, `bool`, numbers including `±Infinity` with
+/// `NaN !== NaN`, and `string`) compare by value; arrays, plain objects, `SafeString`, and
+/// `RegExp` values never match by structural equality (matching Nunjucks 3.2.4 `[1] in [[1]]`
+/// -> `false`).
+pub fn js_in_array_eq(elem: &Value, key: &Value) -> bool {
+    if std::ptr::eq(elem, key) {
+        return crate::value::nonfinite_kind(key) != Some(crate::value::NonFinite::Nan);
+    }
+    if is_undefined_value(elem) || is_undefined_value(key) {
+        return is_undefined_value(elem) && is_undefined_value(key);
+    }
+    match (
+        crate::value::nonfinite_kind(elem),
+        crate::value::nonfinite_kind(key),
+    ) {
+        (Some(a), Some(b)) => return a == b && a != crate::value::NonFinite::Nan,
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    match (elem, key) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::String(b)) => a == b,
+        _ => {
+            let encoded = |v: &Value| {
+                crate::value::surrogate_unit_of(v).is_some()
+                    || (crate::value::encoded_output_of(v).is_some()
+                        && !crate::value::is_marked_safe(v))
+            };
+            if encoded(elem) || encoded(key) {
+                let string = |v: &Value| matches!(v, Value::String(_)) || encoded(v);
+                string(elem) && string(key) && comparison_utf16(elem) == comparison_utf16(key)
+            } else {
+                false
+            }
         }
+    }
+}
+
+/// Implements membership test: array element (`Array.prototype.indexOf` semantics), string
+/// substring (needle coerced with ToString), object key (coerced with ToString, plus
+/// `Object.prototype` keys).
+pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
+    if let Value::Array(items) = container {
+        return Ok(items.iter().any(|item| js_in_array_eq(item, key)));
+    }
+    if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
         if crate::value::has_unpaired_surrogates(key)
             || crate::value::has_unpaired_surrogates(container)
             || matches!(key, Value::Array(a) if a.iter().any(crate::value::has_unpaired_surrogates))
@@ -253,19 +292,30 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
         }
     }
     if crate::value::carries_surrogates(key) || crate::value::carries_surrogates(container) {
-        let k = crate::value::normalize_surrogate_compare(key);
+        // String and object membership coerce the key to a string, including arrays.
+        let k = if key.is_array() {
+            if crate::value::carries_surrogates(key) {
+                Some(crate::value::filter_value_from_utf16(
+                    &comparison_utf16(key),
+                    false,
+                ))
+            } else {
+                None
+            }
+        } else {
+            crate::value::normalize_surrogate_compare(key)
+        };
         let c = crate::value::normalize_surrogate_compare(container);
         if k.is_some() || c.is_some() {
             return eval_in(k.as_ref().unwrap_or(key), c.as_ref().unwrap_or(container));
         }
     }
-    if is_undefined_value(container) {
+    if is_undefined_value(container) || crate::value::nonfinite_kind(container).is_some() {
         return Err(RunjucksError::new(
             "Cannot use \"in\" operator to search in unexpected type",
         ));
     }
     match container {
-        Value::Array(a) => Ok(a.iter().any(|v| js_strict_eq(v, key))),
         Value::String(s) => {
             let frag = crate::value::js_to_string(key);
             Ok(s.contains(&frag))
@@ -379,6 +429,52 @@ pub enum Iterable {
     Pairs(Vec<(String, Value)>),
 }
 
+/// Returns `Some(n)` if `key` is an ECMAScript array index (`0..=u32::MAX - 1` in canonical
+/// decimal form, with no leading zeros except `"0"` itself).
+#[inline]
+pub fn js_array_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = key.parse::<u32>().ok()?;
+    if n == u32::MAX {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// Returns `true` if `obj` contains any ECMAScript array-index key (requiring numeric-first
+/// enumeration instead of raw insertion order).
+#[inline]
+pub fn object_has_js_array_index_key(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.keys().any(|k| js_array_index(k).is_some())
+}
+
+/// Returns object keys in ECMAScript `OrdinaryOwnPropertyKeys` order: canonical integer-index
+/// keys (`0..=2^32-2`) in ascending numeric order first, followed by all other keys in
+/// insertion order.
+pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Vec<&'a str> {
+    let mut int_keys: Vec<(u32, &'a str)> = Vec::new();
+    let mut str_keys: Vec<&'a str> = Vec::with_capacity(obj.len());
+    for k in obj.keys() {
+        if let Some(idx) = js_array_index(k) {
+            int_keys.push((idx, k.as_str()));
+        } else {
+            str_keys.push(k.as_str());
+        }
+    }
+    int_keys.sort_unstable_by_key(|&(idx, _)| idx);
+    let mut out = Vec::with_capacity(obj.len());
+    out.extend(int_keys.into_iter().map(|(_, k)| k));
+    out.extend(str_keys);
+    out
+}
+
 /// Converts a `Value` to an `Iterable`.
 /// UTF-16 code units of a string (or marked-safe string), as Nunjucks iterates strings.
 fn string_units_for_loop(v: &Value) -> Option<Vec<Value>> {
@@ -418,16 +514,24 @@ pub fn iterable_from_value(v: Value) -> Iterable {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
         Value::Object(o) => {
-            let mut keys: Vec<String> = o.keys().cloned().collect();
-            keys.sort();
-            let pairs: Vec<(String, Value)> = keys
-                .into_iter()
-                .map(|k| {
-                    let val = o.get(&k).cloned().unwrap_or(Value::Null);
-                    (k, val)
-                })
-                .collect();
-            Iterable::Pairs(pairs)
+            if !object_has_js_array_index_key(&o) {
+                Iterable::Pairs(o.into_iter().collect())
+            } else {
+                let mut int_pairs: Vec<(u32, String, Value)> = Vec::new();
+                let mut str_pairs: Vec<(String, Value)> = Vec::with_capacity(o.len());
+                for (k, val) in o {
+                    if let Some(idx) = js_array_index(&k) {
+                        int_pairs.push((idx, k, val));
+                    } else {
+                        str_pairs.push((k, val));
+                    }
+                }
+                int_pairs.sort_unstable_by_key(|(idx, _, _)| *idx);
+                let mut pairs = Vec::with_capacity(int_pairs.len() + str_pairs.len());
+                pairs.extend(int_pairs.into_iter().map(|(_, k, val)| (k, val)));
+                pairs.extend(str_pairs);
+                Iterable::Pairs(pairs)
+            }
         }
         _ => Iterable::Rows(vec![]),
     }
@@ -644,6 +748,34 @@ where
             }
 
             Ok(Some(Cow::Borrowed(cur)))
+        }
+        Expr::GetItem { base, index } => {
+            let Some(Cow::Borrowed(base_val)) =
+                resolve_plain_value_or_attr_chain_ref(env, stack, base, skip_root)?
+            else {
+                return Ok(None);
+            };
+            match (base_val, index.as_ref()) {
+                (Value::Array(arr), Expr::Literal(Value::Number(n))) => {
+                    let Some(f) = n.as_f64() else {
+                        return Ok(None);
+                    };
+                    if f >= 0.0 && f.fract() == 0.0 && f < arr.len() as f64 {
+                        Ok(Some(Cow::Borrowed(&arr[f as usize])))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                (Value::Object(obj), Expr::Literal(Value::String(k)))
+                    if !is_undefined_value(base_val)
+                        && !crate::value::is_marked_safe(base_val)
+                        && crate::value::nonfinite_kind(base_val).is_none()
+                        && !crate::globals::has_dynamic_property(base_val) =>
+                {
+                    Ok(obj.get(k).map(Cow::Borrowed))
+                }
+                _ => Ok(None),
+            }
         }
         _ => Ok(None),
     }

@@ -1173,4 +1173,50 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('membership coerces arrays containing encoded captures to strings', async () => {
+    const ctx = { icon: '\uE000', obj: { '\uE000': 1, '\uE000,a': 2 }, list: ['\uE000'] }
+    for (const expr of [
+      '[x] in icon',
+      "[x, 'a'] in 'prefix' + icon + ',a'",
+      '[[x]] not in icon',
+      '[x] in obj',
+      "[x, 'a'] in obj",
+      '[x, null, missing] in icon',
+      'x in [icon]',
+      'icon in [x]',
+      'x in list',
+      '[x] in [[x]]',
+      'arr in [arr]',
+      'arr in list2',
+    ]) {
+      await assertSame('{% set x %}{{ icon }}{% endset %}{{ ' + expr + ' }}', {
+        ...ctx,
+        arr: [1],
+        list2: [[1]],
+      })
+    }
+    for (const expr of [
+      '[c] in c',
+      "[c, 'a'] in (c + ',a')",
+      '[[c]] in c',
+      "[c] not in 'abc'",
+      '[c] in [c]',
+      'c in [c]',
+    ]) {
+      await assertSame(
+        "{% for c in '😀' %}{% if loop.first %}{{ " + expr + " }}|{% set x %}{{ c }}{% endset %}{{ " +
+          expr.replaceAll('c]', 'x]') + ' }}{% endif %}{% endfor %}',
+      )
+    }
+  })
+
+  test('root assignments preserve shared object identity and exports', async () => {
+    await assertSame(
+      '{% set x = {a: 1} %}{% set y = x %}{{ y in [x] }}|{% for i in [1] %}{% set x = y %}{% endfor %}{{ x in [y] }}',
+    )
+    await assertSame(
+      "{% set x = [1] %}{{ x }}{% block b %}{% for i in [1] %}{% set x = [2] %}{% endfor %}{% endblock %}|{{ x }}",
+    )
+  })
+
 })

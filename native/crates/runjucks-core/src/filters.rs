@@ -721,18 +721,16 @@ fn filter_urlencode(input: &Value, _args: &[Value]) -> Result<Value> {
             ))
         }
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    format!(
-                        "{}={}",
-                        encode_uri_component(k),
-                        enc(o.get(k).unwrap_or(&Value::Null))
-                    )
-                })
-                .collect();
+            let parts: Vec<String> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.iter()
+                    .map(|(k, v)| format!("{}={}", encode_uri_component(k), enc(v)))
+                    .collect()
+            } else {
+                crate::render_common::js_ordered_object_keys(o)
+                    .into_iter()
+                    .map(|k| format!("{}={}", encode_uri_component(k), enc(&o[k])))
+                    .collect()
+            };
             Value::String(parts.join("&"))
         }
         _ => Value::String(String::new()),
@@ -1134,10 +1132,13 @@ fn dump_write(v: &Value, spaces: usize, depth: usize, out: &mut String) {
         Value::Object(o) if !o.is_empty() => {
             out.push('{');
             let safe = o.contains_key("val") && o.contains_key("length") && o.len() == 2;
-            let mut keys: Vec<&String> = o.keys().collect();
-            if safe {
-                keys.sort_by_key(|k| if k.as_str() == "val" { 0 } else { 1 });
-            }
+            let keys: Vec<&str> = if safe {
+                vec!["val", "length"]
+            } else if crate::render_common::object_has_js_array_index_key(o) {
+                crate::render_common::js_ordered_object_keys(o)
+            } else {
+                o.keys().map(String::as_str).collect()
+            };
             for (i, k) in keys.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -1244,17 +1245,26 @@ fn filter_list(input: &Value) -> Result<Value> {
             Ok(Value::Array(utf16_units(&value_to_string_raw(input))))
         }
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
-            let out: Vec<Value> = keys
-                .into_iter()
-                .map(|k| {
-                    json!({
-                        "key": k,
-                        "value": o.get(k).cloned().unwrap_or(Value::Null)
+            let out: Vec<Value> = if !crate::render_common::object_has_js_array_index_key(o) {
+                o.iter()
+                    .map(|(k, v)| {
+                        json!({
+                            "key": k,
+                            "value": v.clone()
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                crate::render_common::js_ordered_object_keys(o)
+                    .into_iter()
+                    .map(|k| {
+                        json!({
+                            "key": k,
+                            "value": o[k].clone()
+                        })
+                    })
+                    .collect()
+            };
             Ok(Value::Array(out))
         }
         _ => Err(RunjucksError::new(
