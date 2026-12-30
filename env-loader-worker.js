@@ -33,20 +33,19 @@ function rpc(message) {
   return response
 }
 
-function decodeValue(v) {
-  if (v && typeof v === 'object' && v.__rj) {
-    if (v.__rj === 'undefined') return undefined
-    if (v.__rj === 'safe') {
-      const s = new String(v.value)
+function decodeValue(envelope) {
+  if (envelope && typeof envelope === 'object') {
+    if (envelope.kind === 'value') return envelope.value
+    if (envelope.kind === 'safe') {
       // Mimic Nunjucks SafeString shape closely enough for the native SafeString check:
       // own string val whose prototype's prototype is String.prototype.
       const proto = Object.create(String.prototype)
       const obj = Object.create(proto)
-      obj.val = v.value
+      obj.val = envelope.value
       return obj
     }
   }
-  return v
+  return undefined
 }
 
 function buildEnv(setup) {
@@ -96,7 +95,7 @@ function buildEnv(setup) {
 }
 
 function encodeArgs(args) {
-  return args.map((a) => (a === undefined ? { __rj: 'undefined' } : a))
+  return args.map((a) => (a === undefined ? { kind: 'undefined' } : { kind: 'value', value: a }))
 }
 
 const port = workerData.port

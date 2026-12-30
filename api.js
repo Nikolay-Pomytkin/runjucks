@@ -615,17 +615,19 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
         "refers to the async rendering mode, not the callback itself.",
       )
     }
-    if (v === undefined) return { __rj: 'undefined' }
+    // Every value is wrapped so user-controlled object properties cannot be
+    // mistaken for transport metadata or confer SafeString trust.
+    if (v === undefined) return { kind: 'undefined' }
     if (v && typeof v === 'object' && typeof v.val === 'string' && Object.prototype.hasOwnProperty.call(v, 'val')) {
       const proto = Object.getPrototypeOf(v)
-      if (proto && Object.getPrototypeOf(proto) === String.prototype) return { __rj: 'safe', value: v.val }
+      if (proto && Object.getPrototypeOf(proto) === String.prototype) return { kind: 'safe', value: v.val }
     }
-    if (typeof v === 'function') return null
-    return v
+    if (typeof v === 'function') return { kind: 'value', value: null }
+    return { kind: 'value', value: v }
   }
 
   function decodeArgs(args) {
-    return (args || []).map((a) => (a && typeof a === 'object' && a.__rj === 'undefined' ? undefined : a))
+    return (args || []).map((a) => (a.kind === 'undefined' ? undefined : a.value))
   }
 
   function setupFor(env) {
@@ -922,7 +924,14 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     else if (typeof cb === 'function') callback = cb
     const path = opts && typeof opts === 'object' ? opts.path : undefined
     if (callback && (usesAsyncLoader(this) || hasDeferredAsyncFilter(this))) {
-      runInWorker(this, 'string', src, typeof ctx === 'function' ? {} : ctx, callback, path)
+      let normalized
+      try {
+        normalized = require('./template-compat.js').sourceString(src)
+      } catch (err) {
+        process.nextTick(() => callback(err))
+        return null
+      }
+      runInWorker(this, 'string', normalized, typeof ctx === 'function' ? {} : ctx, callback, path)
       return null
     }
     return prevRenderString.call(this, src, ctx, opts, cb)
