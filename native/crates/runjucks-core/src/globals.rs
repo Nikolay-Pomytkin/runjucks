@@ -346,6 +346,23 @@ pub(crate) fn call_joiner(
         .map(JoinerState::invoke_value)
 }
 
+/// Call a joiner stored under a property whose base was already evaluated for method dispatch.
+pub(crate) fn call_joiner_property(
+    state: &mut crate::renderer::RenderState<'_>,
+    base: &Value,
+    attr: &str,
+) -> Option<Value> {
+    if state.joiners.is_empty() {
+        return None;
+    }
+    if parse_cycler_id(base).is_some() {
+        let value = dynamic_property(state, base, attr)?;
+        return call_joiner(state, &value);
+    }
+    let value = base.as_object()?.get(attr)?;
+    call_joiner(state, value)
+}
+
 /// Resolve a dotted path through a snapshot if it crosses a cycler or regex.
 pub(crate) fn dynamic_path(
     state: &crate::renderer::RenderState<'_>,

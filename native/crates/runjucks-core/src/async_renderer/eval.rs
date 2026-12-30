@@ -660,6 +660,9 @@ async fn eval_to_value_inner(
                         }
                         return crate::js_regex::test_value(state, &base_v, &arg_vals);
                     }
+                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr) {
+                        return Ok(result);
+                    }
                 }
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
@@ -667,6 +670,9 @@ async fn eval_to_value_inner(
                     let b = eval_to_value_async(env, state, base, stack).await?;
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
+                    }
+                    if let Some(result) = crate::globals::call_joiner_property(state, &b, attr) {
+                        return Ok(result);
                     }
                 }
             }
@@ -780,7 +786,8 @@ async fn eval_to_value_inner(
                 // Method calls above may already have evaluated their base. Only evaluate
                 // indirect callees that have not been evaluated by those branches.
                 let repeated = matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
-                    if matches!(attr.as_str(), "next" | "reset" | "test"));
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
                 if !repeated {
                     let v = eval_to_value_async(env, state, callee, stack).await?;
                     if let Some(result) = crate::globals::call_joiner(state, &v) {

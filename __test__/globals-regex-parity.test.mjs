@@ -404,3 +404,11 @@ test('range limits cumulative memory used by growing string values', () => {
   }
   check('{{ range("0", 3) | dump }}')
 })
+
+test('joiners stored under method-like property names are callable', async () => {
+  const env = new runjucks.Environment()
+  for (const template of ["{% set box={\"next\":joiner(\";\")} %}{{ box.next() }}a{{ box.next() }}b","{% set box={\"reset\":joiner(\"|\")} %}{{ box.reset(ignored=1) }}a{{ box.reset() }}b","{% set box={\"test\":joiner(\":\")} %}{{ box.test() }}a{{ box.test() }}b","{% set c=cycler({\"next\":joiner(\"-\")}) %}{{ c.next() | length }}{{ c.current.next() }}a{{ c.current.next() }}b"]) {
+    const expected = check(template)
+    assert.deepEqual({ output: await env.renderStringAsync(template, {}) }, expected, template)
+  }
+})

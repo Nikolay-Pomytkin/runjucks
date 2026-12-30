@@ -401,3 +401,16 @@ fn range_bounds_cumulative_string_storage() {
         assert!(builtin_range(&args).is_err());
     }
 }
+
+#[test]
+fn joiners_stored_under_method_like_property_names() {
+    let cases = [
+        (r#"{% set box={"next":joiner(";")} %}{{ box.next() }}a{{ box.next() }}b"#, "a;b"),
+        (r#"{% set box={"reset":joiner("|")} %}{{ box.reset(ignored=1) }}a{{ box.reset() }}b"#, "a|b"),
+        (r#"{% set box={"test":joiner(":")} %}{{ box.test() }}a{{ box.test() }}b"#, "a:b"),
+        (r#"{% set c=cycler({"next":joiner("-")}) %}{{ c.next() | length }}{{ c.current.next() }}a{{ c.current.next() }}b"#, "1a-b"),
+    ];
+    for ((template, expected)) in cases {
+        assert_eq!(render(template), expected, "{template}");
+    }
+}
