@@ -1379,10 +1379,13 @@ impl<'de> serde::Deserialize<'de> for JsJsonValue {
     }
 }
 
-/// Detects integer literals outside the 64-bit range.
+/// Rewrites integer literals outside the 64-bit range in normalized scientific notation.
 /// JSON.stringify emits such literals for JavaScript numbers between 10^19 and 10^21.
+/// simd-json can reject the integer form or misread long decimal significands.
 #[cfg(feature = "fast-json")]
-fn has_out_of_range_js_integer(buf: &[u8]) -> bool {
+fn normalize_out_of_range_js_integers(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0;
     let mut i = 0;
     while i < buf.len() {
         match buf[i] {
@@ -1415,27 +1418,32 @@ fn has_out_of_range_js_integer(buf: &[u8]) -> bool {
                         text.parse::<u64>().is_ok()
                     };
                     if !fits {
-                        return true;
+                        if let Ok(value) = text.parse::<f64>() {
+                            if value.is_finite() {
+                                use std::io::Write;
+                                let rewritten =
+                                    out.get_or_insert_with(|| Vec::with_capacity(buf.len() + 8));
+                                rewritten.extend_from_slice(&buf[copied..start]);
+                                write!(rewritten, "{value:e}").expect("writing to a Vec cannot fail");
+                                copied = i;
+                            }
+                        }
                     }
                 }
             }
             _ => i += 1,
         }
     }
-    false
+    if let Some(rewritten) = out.as_mut() {
+        rewritten.extend_from_slice(&buf[copied..]);
+    }
+    out
 }
 
 fn parse_js_context_json(bytes: Vec<u8>) -> napi::Result<serde_json::Value> {
     #[cfg(feature = "fast-json")]
     {
-        if has_out_of_range_js_integer(&bytes) {
-            // Use serde_json for rare integers outside the 64-bit range: simd-json can
-            // reject these literals or misread very long floating-point literals.
-            return serde_json::from_slice::<JsJsonValue>(&bytes)
-                .map(|v| v.0)
-                .map_err(|e| Error::from_reason(format!("JSON parse: {e}")));
-        }
-        let mut bytes = bytes;
+        let mut bytes = normalize_out_of_range_js_integers(&bytes).unwrap_or(bytes);
         simd_json::serde::from_slice::<JsJsonValue>(&mut bytes)
             .map(|v| v.0)
             .map_err(|e| Error::from_reason(format!("JSON parse: {e}")))

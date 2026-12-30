@@ -256,3 +256,24 @@ test('numbers have the same representation and values on every context conversio
     text + '|number:-10000000000000000000',
   )
 })
+
+test('large numbers do not reduce the supported context nesting depth', () => {
+  const env = new Environment()
+  env.addFilter('largeNumberProbe', (v) => String(v))
+  for (const depth of [126, 128, 130, 200]) {
+    let nested = { x: 193596027976442300000 }
+    for (let i = 0; i < depth; i++) nested = { child: nested }
+    const path = 'payload' + '.child'.repeat(depth) + '.x'
+    const tpl = '{{ label }}|{{ ' + path + ' | largeNumberProbe }}'
+    const small = { label: 'ok', payload: nested }
+    const large = { ...small }
+    for (let i = 0; i < 20; i++) large['k' + i] = i
+    for (const ctx of [small, large]) {
+      assert.equal(
+        env.renderString(tpl, ctx),
+        'ok|193596027976442300000',
+        'depth ' + depth,
+      )
+    }
+  }
+})
