@@ -682,7 +682,7 @@ async fn build_block_chains_inner(
                     for child in children {
                         if let Node::Extends { parent } = child {
                             if gp_name.is_none() {
-                                gp_name = Some(crate::value::value_to_string(
+                                gp_name = Some(crate::value::template_name_from_value(
                                     &eval_to_value_async(env, state, parent, ctx_stack).await?,
                                 ));
                             }

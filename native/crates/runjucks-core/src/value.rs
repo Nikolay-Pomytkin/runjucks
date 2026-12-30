@@ -596,6 +596,11 @@ pub fn value_to_string(v: &Value) -> String {
     js_output_string(v)
 }
 
+/// Template name for dynamic include, import, and extends tags.
+pub fn template_name_from_value(v: &Value) -> String {
+    decoded_surrogate_string(v).unwrap_or_else(|| value_to_string(v))
+}
+
 /// Appends `v`'s display form directly into `out`, HTML-escaping when `autoescape` is true
 /// and `v` is not marked safe. Avoids intermediate `String` allocations for primitives and strings.
 #[inline]

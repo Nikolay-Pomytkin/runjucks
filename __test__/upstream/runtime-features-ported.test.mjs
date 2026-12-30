@@ -1219,4 +1219,71 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('dynamic template loading decodes captured template names', async () => {
+    for (const icon of ['\uE000', '\u0001', '\uE7FF', 'plain']) {
+      const capture = '{% set name %}{{ icon }}.njk{% endset %}'
+      const bodies = [
+        capture + '{% include name %}',
+        capture + '{% extends name %}',
+        capture + '{% extends "middle.njk" %}',
+        '{% include icon ~ ".njk" %}',
+      ]
+      const map = {
+        [icon + '.njk']: 'OK',
+        'middle.njk': '{% extends name %}',
+      }
+      const L = nunjucks.Loader.extend({
+        getSource(name) {
+          const src = map[name]
+          return src === undefined ? null : { src, path: name, noCache: true }
+        },
+      })
+      const ne = new nunjucks.Environment(new L(), { autoescape: false })
+      const env = new runjucks.Environment()
+      env.configure({ autoescape: false })
+      bodies.forEach((body, i) => {
+        map['main' + i] = body
+      })
+      env.setTemplateMap(map)
+      for (let i = 0; i < bodies.length; i++) {
+        const expected = ne.getTemplate('main' + i).render({ icon, name: [icon + '.njk'] })
+        assert.equal(expected, 'OK', bodies[i])
+        assert.equal(
+          env.renderTemplate('main' + i, { icon, name: [icon + '.njk'] }),
+          expected,
+          bodies[i],
+        )
+        assert.equal(
+          await env.renderTemplateAsync('main' + i, { icon, name: [icon + '.njk'] }),
+          expected,
+          'async ' + bodies[i],
+        )
+      }
+    }
+  })
+
+  test('dynamic imports decode captured template names', async () => {
+    const icon = '\uE000'
+    const map = {
+      [icon + '.njk']: '{% macro m() %}OK{% endmacro %}',
+      a: '{% set name %}{{ icon }}.njk{% endset %}{% import name as lib %}{{ lib.m() }}',
+      b: '{% set name %}{{ icon }}.njk{% endset %}{% from name import m %}{{ m() }}',
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: true }
+      },
+    })
+    const ne = new nunjucks.Environment(new L(), { autoescape: false })
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    for (const name of ['a', 'b']) {
+      const expected = ne.render(name, { icon })
+      assert.equal(expected, 'OK')
+      assert.equal(env.renderTemplate(name, { icon }), expected)
+      assert.equal(await env.renderTemplateAsync(name, { icon }), expected)
+    }
+  })
+
 })

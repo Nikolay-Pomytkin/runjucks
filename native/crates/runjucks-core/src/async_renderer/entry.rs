@@ -42,7 +42,7 @@ pub async fn render_entry_async(
                                 env, state, &parent_expr, ctx_stack,
                             )
                             .await?;
-                            parent_value = Some(crate::value::value_to_string(&value));
+                            parent_value = Some(crate::value::template_name_from_value(&value));
                         }
                     } else {
                         super::macros::render_inheritance_setup_node_async(

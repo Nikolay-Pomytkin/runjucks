@@ -1090,7 +1090,7 @@ pub fn render_entry(
                 for child in children {
                     if matches!(child, Node::Extends { .. }) {
                         if parent_value.is_none() {
-                            parent_value = Some(crate::value::value_to_string(&eval_to_value(
+                            parent_value = Some(crate::value::template_name_from_value(&eval_to_value(
                                 env, state, &parent_expr, ctx_stack,
                             )?));
                         }
@@ -1269,7 +1269,7 @@ fn build_block_chains(
                     for child in children {
                         if let Node::Extends { parent } = child {
                             if gp_name.is_none() {
-                                gp_name = Some(crate::value::value_to_string(&eval_to_value(
+                                gp_name = Some(crate::value::template_name_from_value(&eval_to_value(
                                     env, state, parent, ctx_stack,
                                 )?));
                             }
@@ -1734,7 +1734,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
@@ -1772,7 +1772,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -1800,7 +1800,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);

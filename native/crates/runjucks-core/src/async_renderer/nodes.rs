@@ -170,7 +170,7 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
-            let name = crate::value::value_to_string(
+            let name = crate::value::template_name_from_value(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
             let name = state.resolve_template_ref(&name);
@@ -209,7 +209,7 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::value_to_string(
+            let name = crate::value::template_name_from_value(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
             let name = state.resolve_template_ref(&name);
@@ -239,7 +239,7 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::value_to_string(
+            let name = crate::value::template_name_from_value(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
             let name = state.resolve_template_ref(&name);
