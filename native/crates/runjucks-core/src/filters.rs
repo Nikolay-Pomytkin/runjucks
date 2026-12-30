@@ -2092,13 +2092,23 @@ fn apply_surrogate_filter(
         // intact so builtins see the same structure Nunjucks does.
         let decoded: Vec<Value> = items
             .iter()
-            .map(|el| crate::value::decode_custom_filter_value(el.clone()))
+            .map(|el| {
+                // URL encoding destructures array elements directly. A SafeString
+                // is an object, so preserve its type rather than indexing its text.
+                let decoded = crate::value::decode_custom_filter_value(el.clone());
+                if name == "urlencode" && is_marked_safe(el) {
+                    if let Value::String(text) = decoded {
+                        return crate::value::mark_safe(text);
+                    }
+                }
+                decoded
+            })
             .collect();
         return apply_builtin(env, rng, name, &Value::Array(decoded), args);
     }
     if crate::value::surrogate_unit_of(input).is_some() {
         match name {
-            "urlencode" if !is_marked_safe(input) => {
+            "urlencode" => {
                 return Err(RunjucksError::new("URI malformed"));
             }
             "length" => return Ok(Value::from(1)),
@@ -2136,7 +2146,7 @@ fn apply_surrogate_filter(
         if name == "dump" {
             return Ok(filter_dump(input, args));
         }
-        if name == "urlencode" && !is_marked_safe(input) {
+        if name == "urlencode" {
             return Err(RunjucksError::new("URI malformed"));
         }
         if let Some(result) = apply_filter_preserving_surrogates(env, rng, name, input, args) {
@@ -2761,9 +2771,9 @@ fn validate_urlencode_input(input: &Value) -> Result<()> {
                             validate_urlencode_value(v)?;
                         }
                     }
-                    _ if is_internal_filter_string(pair)
-                        || matches!(pair, Value::String(_))
-                        || is_marked_safe(pair) =>
+                    // A SafeString is an object without indexed elements.
+                    _ if is_marked_safe(pair) => {}
+                    _ if is_internal_filter_string(pair) || matches!(pair, Value::String(_)) =>
                     {
                         if crate::js_regex::regex_utf16(pair)
                             .iter()
@@ -2778,10 +2788,9 @@ fn validate_urlencode_input(input: &Value) -> Result<()> {
             }
         }
         _ if crate::value::carries_surrogates(input) => {
-            // Preserve the existing behavior for direct safe input values.
-            if !is_marked_safe(input) {
-                validate_urlencode_value(input)?;
-            }
+            // Nunjucks encodes a SafeString as an object, but its contents
+            // must still be valid UTF-16.
+            validate_urlencode_value(input)?;
         }
         Value::Object(o) if !is_marked_safe(input) => {
             if o.contains_key(crate::value::RJ_UNDEFINED) {
