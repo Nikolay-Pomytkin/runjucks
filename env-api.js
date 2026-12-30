@@ -166,6 +166,21 @@ function install(P, helpers) {
 
   const origAddFilter = P.addFilter
   const origAddAsyncFilter = P.addAsyncFilter
+  if (typeof origAddAsyncFilter === 'function') {
+    P.addAsyncFilter = function (name, func) {
+      const result = origAddAsyncFilter.call(this, name, func)
+      reg(this).filters[name] = func
+      return result
+    }
+  }
+  const origAddAsyncGlobal = P.addAsyncGlobal
+  if (typeof origAddAsyncGlobal === 'function') {
+    P.addAsyncGlobal = function (name, value) {
+      const result = origAddAsyncGlobal.call(this, name, value)
+      reg(this).globals[name] = { value }
+      return result
+    }
+  }
   P.addFilter = function (name, func, async) {
     if (async) {
       // Nunjucks async filters use the callback style (input, ...args, callback).
@@ -208,6 +223,10 @@ function install(P, helpers) {
   const origAddGlobal = P.addGlobal
   P.addGlobal = function (name, value) {
     if (value !== undefined) origAddGlobal.call(this, name, value)
+    else {
+      // Native globals cannot store undefined; null renders as an empty string, like Nunjucks.
+      origAddGlobal.call(this, name, null)
+    }
     reg(this).globals[name] = { value }
     return this
   }
@@ -273,6 +292,7 @@ function install(P, helpers) {
     const r = reg(this)
     const objectStyle = Object.prototype.hasOwnProperty.call(r.extensions, name)
     delete r.extensions[name]
+    delete r.declarativeExtensions[name]
     const existed = origRemoveExtension.call(this, name)
     // Nunjucks removeExtension returns undefined; declarative registrations keep the boolean.
     return objectStyle || r.sawObjectExtension ? undefined : existed

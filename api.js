@@ -551,16 +551,13 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
       return { src: String(got.src), path: got.path == null ? resolved : got.path }
     }
     if (snap.method === 'setLoaderRoot') {
-      const fs = require('node:fs')
-      const path = require('node:path')
-      const roots = Array.isArray(snap.args[0]) ? snap.args[0] : [snap.args[0]]
-      for (const root of roots) {
-        const full = path.resolve(String(root), resolved)
-        try {
-          if (fs.statSync(full).isFile()) return { src: fs.readFileSync(full, 'utf8'), path: full }
-        } catch {}
+      if (!snap.loader) {
+        const roots = Array.isArray(snap.args[0]) ? snap.args[0] : [snap.args[0]]
+        snap.loader = createMultiRootLoader(roots)
       }
-      return null
+      const got = snap.loader(resolved)
+      if (!got) return null
+      return { src: got.src, path: got.path }
     }
     return null
   }
