@@ -11,7 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 // The factory is static: no user data is evaluated as JavaScript.
 const FACTORY: &str = r#"
-(function (SafeString) {
+(function (SafeString, getOriginal) {
   if (typeof SafeString !== 'function') {
     SafeString = function SafeString(val) {
       this.val = val;
@@ -39,7 +39,7 @@ const FACTORY: &str = r#"
     }
     return out;
   }
-  function restore(v) {
+  function restoreInner(v) {
     if (v === null || typeof v !== 'object') return v;
     if (Array.isArray(v)) {
       for (let i = 0; i < v.length; i++) v[i] = restore(v[i]);
@@ -96,6 +96,53 @@ const FACTORY: &str = r#"
     }
     return v;
   }
+  function restore(v) {
+    // restoreInner removes internal metadata from plain objects.
+    const ref = v !== null && typeof v === 'object' && !Array.isArray(v)
+      && has(v, '__runjucks_tojson_ref') ? v.__runjucks_tojson_ref : undefined;
+    const out = restoreInner(v);
+    if (ref === undefined
+        || out === null || (typeof out !== 'object' && typeof out !== 'function')) {
+      return out;
+    }
+    const original = getOriginal(ref);
+    if (original === null || original === undefined
+        || (typeof original !== 'object' && typeof original !== 'function')) {
+      return out;
+    }
+    const boxed = has(v, '__runjucks_boxed') ? v.__runjucks_boxed : undefined;
+    const coercedBox = typeof boxed === 'string' || typeof boxed === 'number'
+      || (boxed !== null && typeof boxed === 'object' && has(boxed, '__runjucks_nonfinite'));
+    const date = has(v, '__runjucks_date');
+    // Look up the original hook only when serialization or conversion needs it.
+    Object.defineProperty(out, 'toJSON', {
+      get() {
+        const current = original.toJSON;
+        if (date && current === Date.prototype.toJSON) return Date.prototype.toJSON;
+        if (typeof current === 'function') {
+          return function (...args) {
+            const result = current.apply(original, args);
+            if (result === original) return out;
+            return result;
+          };
+        }
+        if (coercedBox) {
+          return function () {
+            return typeof boxed === 'string' ? String(original) : Number(original);
+          };
+        }
+        return date ? undefined : current;
+      },
+      set(value) {
+        Object.defineProperty(out, 'toJSON', {
+          value, writable: true, configurable: true, enumerable: false
+        });
+      },
+      configurable: true,
+      enumerable: false
+    });
+    return out;
+  }
   return restore;
 })
 "#;
@@ -144,10 +191,20 @@ unsafe fn install(env: sys::napi_env, constructor: sys::napi_value) -> Result<()
         } else {
             constructor
         };
+        let mut get_original = ptr::null_mut();
+        check_status!(sys::napi_create_function(
+            env,
+            c"getOriginal".as_ptr(),
+            11,
+            Some(get_serialization_original),
+            ptr::null_mut(),
+            &mut get_original
+        ))?;
+        let factory_args = [arg, get_original];
         let mut converter = ptr::null_mut();
         check_pending_exception!(
             env,
-            sys::napi_call_function(env, undefined, factory, 1, &arg, &mut converter),
+            sys::napi_call_function(env, undefined, factory, 2, factory_args.as_ptr(), &mut converter),
             "initialize callback converter"
         )?;
         let mut reference = ptr::null_mut();
@@ -235,5 +292,35 @@ pub(crate) unsafe fn to_napi(
             "restore callback argument"
         )?;
         Ok(restored)
+    }
+}
+
+unsafe extern "C" fn get_serialization_original(
+    env: sys::napi_env,
+    info: sys::napi_callback_info,
+) -> sys::napi_value {
+    unsafe {
+        let mut argc = 1usize;
+        let mut arg = ptr::null_mut();
+        let mut fallback = ptr::null_mut();
+        sys::napi_get_undefined(env, &mut fallback);
+        if sys::napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            &mut arg,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) != sys::Status::napi_ok
+            || argc == 0
+            || arg.is_null()
+        {
+            return fallback;
+        }
+        let mut id = 0f64;
+        if sys::napi_get_value_double(env, arg, &mut id) != sys::Status::napi_ok || id < 0.0 {
+            return fallback;
+        }
+        crate::context::serialization_original(env, id as u64).unwrap_or(fallback)
     }
 }

@@ -173,6 +173,7 @@ pub struct Environment {
     /// Custom delimiter strings (Nunjucks `tags` key in `configure`). `None` uses default delimiters.
     pub tags: Option<Tags>,
     pub(crate) custom_filters: HashMap<String, CustomFilter>,
+    pub(crate) wrapped_array_filters: HashSet<String>,
     pub(crate) custom_tests: HashMap<String, CustomTest>,
     /// Nunjucks `addGlobal` with a callable (Node: JS function; tests: [`Environment::add_global_callable`]).
     pub(crate) custom_globals: HashMap<String, CustomGlobalFn>,
@@ -336,6 +337,7 @@ impl Default for Environment {
             lstrip_blocks: false,
             tags: None,
             custom_filters: HashMap::new(),
+            wrapped_array_filters: HashSet::new(),
             custom_tests: HashMap::new(),
             custom_globals: HashMap::new(),
             extension_tags: HashMap::new(),
@@ -643,7 +645,22 @@ impl Environment {
 
     /// Registers or replaces a custom filter (Nunjucks `addFilter`). Overrides a built-in with the same name.
     pub fn add_filter(&mut self, name: impl Into<String>, filter: CustomFilter) -> &mut Self {
-        self.custom_filters.insert(name.into(), filter);
+        let name = name.into();
+        self.wrapped_array_filters.remove(&name);
+        self.custom_filters.insert(name, filter);
+        self
+    }
+
+    /// Registers a filter that accepts array values carrying serialization metadata.
+    #[doc(hidden)]
+    pub fn add_filter_preserving_json_arrays(
+        &mut self,
+        name: impl Into<String>,
+        filter: CustomFilter,
+    ) -> &mut Self {
+        let name = name.into();
+        self.add_filter(name.clone(), filter);
+        self.wrapped_array_filters.insert(name);
         self
     }
 

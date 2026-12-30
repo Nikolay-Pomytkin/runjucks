@@ -1383,7 +1383,7 @@ impl JsEnvironment {
             .inner
             .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
-        inner.add_filter(name, napi_custom_filter(js));
+        inner.add_filter_preserving_json_arrays(name, napi_custom_filter(js));
         Ok(())
     }
 

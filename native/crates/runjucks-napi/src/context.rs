@@ -1321,6 +1321,26 @@ pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Op
 
 }
 
+/// Original JS object behind a serialization reference, used to preserve hidden hooks
+/// on values passed to JS callbacks.
+pub(crate) fn serialization_original(env: sys::napi_env, id: u64) -> Option<sys::napi_value> {
+    if TOJSON_ENV.with(|e| *e.borrow()) != env {
+        return None;
+    }
+    let reference = TOJSON_REFS.with(|refs| {
+        let refs = refs.borrow();
+        refs.binary_search_by_key(&id, |(stored, _)| *stored)
+            .ok()
+            .map(|i| refs[i].1)
+    })?;
+    let mut obj = ptr::null_mut();
+    if unsafe { sys::napi_get_reference_value(env, reference, &mut obj) } == sys::Status::napi_ok {
+        Some(obj)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn install_tojson_hook() {
     runjucks_core::filters::set_tojson_resolver(stringify_tojson_ref);
     runjucks_core::deferred::set_resolver(resolve_deferred_property);

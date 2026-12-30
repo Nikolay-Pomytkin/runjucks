@@ -2338,6 +2338,8 @@ pub fn apply_builtin(
     } else {
         (input, args)
     };
+    let original_input = input;
+    let original_args = args;
     let unwrapped_input;
     // `default` can return its input unchanged, so keep any toJSON wrapper on it.
     let input = if name != "dump" && name != "default" {
@@ -2357,6 +2359,9 @@ pub fn apply_builtin(
         args
     };
     if let Some(f) = env.custom_filters.get(name) {
+        if !env.wrapped_array_filters.is_empty() && env.wrapped_array_filters.contains(name) {
+            return f(original_input, original_args);
+        }
         return f(input, args);
     }
     match name {

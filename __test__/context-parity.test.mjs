@@ -1877,3 +1877,84 @@ test('length and selection filters preserve unread deferred properties', async (
     assert.deepEqual(await run(actual, true), want, t + ' (async)')
   }
 })
+
+test('callback round-trips preserve custom serialization without exposing metadata', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  for (const e of [actual, expected]) {
+    e.addFilter('identityRoundTrip', (v) => v)
+    e.addFilter('secondRoundTrip', (v, w) => w)
+    e.addFilter('jsonRoundTrip', (v) => JSON.stringify(v))
+    e.addGlobal('identityGlobal', (v) => v)
+    e.addFilter('wrapRoundTrip', (v) => [v])
+  }
+  const cases = [
+    () => { class X { constructor() { this.a = 1 } toJSON() { return { b: 2 } } }; return new X() },
+    () => Object.assign({ a: 1 }, { toJSON(k) { return 'key:' + k } }),
+    () => Object.assign([1, 2], { toJSON() { return 'array' } }),
+    () => ({ nested: [Object.assign({ a: 1 }, { toJSON() { return 3 } })] }),
+    () => new Date(0),
+    () => Object.assign(new Date(0), { toJSON: null, a: 1 }),
+    () => Object.defineProperty(new Number(5), Symbol.toPrimitive, { value() { return 9 } }),
+    () => { const o = { a: 1 }; Object.defineProperty(o, 'toJSON', { value() { return this } }); return o },
+  ]
+  for (const make of cases) {
+    for (const t of [
+      '{{ x | identityRoundTrip | dump }}',
+      '{{ 0 | secondRoundTrip(x) | dump }}',
+      '{{ identityGlobal(x) | dump }}',
+      '{{ x | wrapRoundTrip | dump }}',
+      '{{ x | identityRoundTrip | identityRoundTrip | dump }}',
+    ]) {
+      const want = expected.renderString(t, { x: make() })
+      assert.equal(actual.renderString(t, { x: make() }), want, t)
+      assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+    }
+  }
+  const x = cases[0]()
+  assert.equal(actual.renderString('{{ x | jsonRoundTrip }}', { x }), expected.renderString('{{ x | jsonRoundTrip }}', { x }))
+})
+
+test('array slices resolve selected deferred elements', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const make = (calls) => {
+    const arr = [false, true, 3]
+    Object.defineProperty(arr, '0', { get() { calls.push(0); return false }, enumerable: true })
+    Object.defineProperty(arr, '2', { get() { calls.push(2); return 3 }, enumerable: true })
+    Object.defineProperty(arr, 'toJSON', { value() { return 7 } })
+    return arr
+  }
+  const templates = [
+    ['{% for v in arr[:] %}{% if v %}T{% else %}F{% endif %}{% endfor %}', [false, true, 3]],
+    ['{% for v in holder.arr[:2] %}{% if v %}T{% else %}F{% endif %}{% endfor %}', [false, true]],
+    ['{{ arr[1:] | dump }}', [true, 3]],
+    ['{{ holder.arr[::-1] | dump }}', [3, true, false]],
+    ['{% set y = arr[:1] %}{{ y | dump }}', [false]],
+  ]
+  for (const [t, sliced] of templates) {
+    const reference = t
+      .replaceAll('holder.arr[:2]', 'ref')
+      .replaceAll('holder.arr[::-1]', 'ref')
+      .replaceAll('arr[:]', 'ref')
+      .replaceAll('arr[1:]', 'ref')
+      .replaceAll('arr[:1]', 'ref')
+    const want = expected.renderString(reference, { ref: sliced })
+    assert.equal(actual.renderString(t, { arr: make([]), holder: { arr: make([]) } }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { arr: make([]), holder: { arr: make([]) } }), want, t + ' (async)')
+  }
+  const calls = []
+  const want = expected.renderString('{{ arr | dump }}', { arr: [false] })
+  assert.equal(actual.renderString('{{ arr[:1] | dump }}', { arr: make(calls) }), want)
+  assert.deepEqual(calls, [0])
+  calls.length = 0
+  assert.equal(await actual.renderStringAsync('{{ arr[:1] | dump }}', { arr: make(calls) }), want)
+  assert.deepEqual(calls, [0])
+
+  for (const isAsync of [false, true]) {
+    const arr = make([])
+    Object.defineProperty(arr, '0', { get() { throw new Error('slice getter failed') }, enumerable: true })
+    if (isAsync) await assert.rejects(actual.renderStringAsync('{{ arr[:] | dump }}', { arr }), /slice getter failed/)
+    else assert.throws(() => actual.renderString('{{ arr[:] | dump }}', { arr }), /slice getter failed/)
+  }
+})

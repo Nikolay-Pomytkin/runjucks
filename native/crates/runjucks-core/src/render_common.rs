@@ -255,7 +255,11 @@ pub fn jinja_slice_array(
             break;
         }
         if let Some(item) = obj.get(i as usize) {
-            results.push(item.clone());
+            if crate::deferred::id(item).is_some() {
+                results.push(crate::deferred::resolve_or_record(item));
+            } else {
+                results.push(item.clone());
+            }
         }
         i += step;
     }
