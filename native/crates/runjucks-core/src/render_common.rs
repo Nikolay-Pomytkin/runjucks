@@ -942,7 +942,7 @@ pub fn push_builtin_filter_chain_output(
                 cur = Cow::Owned(crate::filters::title_string_slice(cur.as_ref()));
             }
             "length" => {
-                let _ = write!(out, "{}", cur.chars().count());
+                let _ = write!(out, "{}", crate::filters::str_utf16_len(&cur));
                 return Ok(());
             }
             _ => unreachable!(),

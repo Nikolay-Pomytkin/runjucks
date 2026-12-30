@@ -2518,7 +2518,7 @@ fn try_apply_peeled_builtin_filter_chain_value(
                         "title" => {
                             current = crate::filters::title_string_slice(&current);
                         }
-                        "length" => return Some(Ok(json!(current.chars().count()))),
+                        "length" => return Some(Ok(json!(crate::filters::str_utf16_len(&current)))),
                         _ => unreachable!(),
                     }
                 }
@@ -4101,7 +4101,7 @@ fn eval_to_value(
                     match name.as_str() {
                         "upper" => return Ok(Value::String(s.to_uppercase())),
                         "lower" => return Ok(Value::String(s.to_lowercase())),
-                        "length" => return Ok(json!(s.chars().count())),
+                        "length" => return Ok(json!(crate::filters::str_utf16_len(s))),
                         "capitalize" => {
                             return Ok(Value::String(crate::filters::capitalize_string_slice(s)));
                         }
