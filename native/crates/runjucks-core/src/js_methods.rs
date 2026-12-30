@@ -1905,10 +1905,76 @@ fn currency_uses_accounting(tag: &str) -> bool {
     )
 }
 
+fn requested_numbering(tag: &str, opts: Option<&Value>) -> Result<Option<(&'static str, &'static str)>> {
+    let requested = match opts.and_then(|o| o.get("numberingSystem")) {
+        Some(v) if !is_undefined_value(v) => {
+            let name = js_str(v);
+            if !name.split('-').all(|p| {
+                (3..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric())
+            }) {
+                return Err(RunjucksError::new(format!(
+                    "RangeError: Invalid numberingSystem : {name}"
+                )));
+            }
+            // An explicit option takes precedence over the locale extension.
+            Some(name)
+        }
+        _ => {
+            let parts: Vec<&str> = tag.split('-').collect();
+            let mut found = None;
+            let mut in_unicode = false;
+            for (i, p) in parts.iter().enumerate().skip(1) {
+                if p.len() == 1 {
+                    if in_unicode || p.eq_ignore_ascii_case("x") {
+                        break;
+                    }
+                    in_unicode = p.eq_ignore_ascii_case("u");
+                } else if in_unicode && p.eq_ignore_ascii_case("nu") {
+                    found = parts
+                        .get(i + 1)
+                        .filter(|v| v.len() > 2)
+                        .map(|v| v.to_ascii_lowercase());
+                    break;
+                }
+            }
+            found
+        }
+    };
+    Ok(requested.as_deref().and_then(|name| {
+        crate::js_locale::numbering_system(name)
+    }))
+}
+
+fn map_numbering_digits(s: &str, digits: &str) -> String {
+    let digits: Vec<char> = digits.chars().collect();
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_digit() {
+                digits[(c as u8 - b'0') as usize]
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let tag = requested_locale(args)?;
-    let spec = locale_spec(&tag);
+    let mut spec = locale_spec(&tag);
     let opts = args.get(1).filter(|v| v.is_object() && !is_undefined_value(v));
+    let numbering = requested_numbering(&tag, opts)?;
+    let numbering_name = numbering.map(|(name, _)| name).unwrap_or("");
+    match numbering_name {
+        "arab" => {
+            spec.group = "\u{066c}";
+            spec.decimal = "\u{066b}";
+        }
+        "arabext" => {
+            spec.group = "\u{066c}";
+            spec.decimal = "\u{066b}";
+        }
+        _ => {}
+    }
     let style = opts
         .and_then(|o| o.get("style"))
         .and_then(|v| v.as_str())
@@ -2156,7 +2222,19 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         }
     }
     if let Some(exp) = exponent {
-        number.push_str(&crate::js_locale::exponent(&loc, exp));
+        match numbering_name {
+            "arab" if exp < 0 => number.push_str(&format!("\u{0627}\u{0633}\u{061c}-{}", exp.unsigned_abs())),
+            "arab" => number.push_str(&format!("\u{0627}\u{0633}{exp}")),
+            "arabext" if exp < 0 => number.push_str(&format!(
+                "\u{00d7}\u{06f1}\u{06f0}^\u{200e}-\u{200e}{}",
+                exp.unsigned_abs()
+            )),
+            "arabext" => number.push_str(&format!("\u{00d7}\u{06f1}\u{06f0}^{exp}")),
+            _ => number.push_str(&crate::js_locale::exponent(&loc, exp)),
+        }
+    }
+    if let Some((_, digits)) = numbering {
+        number = map_numbering_digits(&number, digits);
     }
     if let Some(pattern) = compact_pattern {
         number = pattern.replacen("{0}", &number, 1);
@@ -2188,13 +2266,25 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         .and_then(|o| o.get("currencyDisplay"))
         .and_then(Value::as_str);
     let accounting = currency
+        && numbering_name != "arab"
         && currency_sign == "accounting"
         && neg
         && !sign.is_empty()
         && compact_pattern.is_none()
         && currency_display != Some("name")
         && currency_uses_accounting(&tag);
-    let sign = if accounting { "" } else { sign };
+    let localized_sign;
+    let sign = if accounting {
+        ""
+    } else if !sign.is_empty() && numbering_name == "arab" {
+        localized_sign = format!("\u{061c}{sign}");
+        localized_sign.as_str()
+    } else if !sign.is_empty() && numbering_name == "arabext" {
+        localized_sign = format!("\u{200e}{sign}\u{200e}");
+        localized_sign.as_str()
+    } else {
+        sign
+    };
 
     let mut out = String::new();
     if currency
@@ -2244,7 +2334,12 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         // in prefix layouts that otherwise abut the symbol.
         let code_like = symbol == currency_code
             || symbol.chars().last().is_some_and(|c| c.is_alphabetic() || c == '.');
-        match currency_layout(&tag) {
+        let layout = if numbering_name == "arab" {
+            CurrencyLayout::Suffix
+        } else {
+            currency_layout(&tag)
+        };
+        match layout {
             CurrencyLayout::Prefix => {
                 out.push_str(sign);
                 out.push_str(&symbol);
@@ -2291,7 +2386,29 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     if accounting {
         out = format!("({out})");
     }
-    if percent {
+    if percent && numbering_name == "arab" {
+        out.push_str("\u{066a}\u{061c}");
+    } else if percent && numbering_name == "arabext" {
+        let lower = tag.to_ascii_lowercase();
+        let mut parts = lower.split(['-', '_']);
+        let lang = parts.next().unwrap_or("");
+        let region = parts.next().unwrap_or("");
+        // Some regional variants attach the percent sign directly to the number.
+        let attached = match lang {
+            "de" | "fr" => region == "ch" || (lang == "de" && region == "li"),
+            "es" => matches!(
+                region,
+                "ar" | "bo" | "cl" | "co" | "ec" | "py" | "uy" | "ve"
+                    | "br" | "bz" | "cu" | "do" | "gt" | "hn" | "mx" | "ni" | "pa"
+                    | "pe" | "pr" | "pz" | "sv" | "us" | "cr" | "419"
+            ),
+            _ => false,
+        };
+        if matches!(lang, "de" | "fr" | "es" | "ru") && !attached {
+            out.push('\u{00a0}');
+        }
+        out.push('\u{066a}');
+    } else if percent {
         let lower = tag.to_ascii_lowercase();
         let mut parts = lower.split(['-', '_']);
         let lang = parts.next().unwrap_or("");
@@ -2337,8 +2454,7 @@ fn locale_case(s: &str, args: &[Value], upper: bool) -> String {
         };
     }
     if !upper {
-        // Preserve contextual mappings such as Greek final sigma.
-        return s.replace('I', "ı").replace('İ', "i").to_lowercase();
+        return crate::js_locale::turkic_lowercase(s);
     }
     let mut out = String::new();
     for c in s.chars() {
