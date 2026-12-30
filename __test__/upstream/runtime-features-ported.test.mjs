@@ -1219,6 +1219,28 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('builtin filters preserve direct loop surrogate units', async () => {
+    for (const expr of [
+      'c|list',
+      'c|list|join',
+      "c|list|join('-')",
+      'c|sort',
+      'c|slice(1)',
+      'c|batch(1)',
+      "c|batch(1, 'x')",
+      'c|list|first',
+      'c|list|reverse|join',
+      'c|list|sort|join',
+      'c|list|batch(1)|first|join',
+      "c|replace('\ufffd', 'X')",
+      "c|replace('a', 'z')",
+    ]) {
+      await assertSame("{% for c in '😀' %}{{ " + expr + " }}{% endfor %}")
+      await assertSame("{% set x %}😀{% endset %}{% for c in x %}{{ " + expr + " }}{% endfor %}")
+      await assertSame("{% for c in 'a😀b' %}{{ " + expr + " }}{% endfor %}")
+    }
+  })
+
   test('dynamic template loading decodes captured template names', async () => {
     for (const icon of ['\uE000', '\u0001', '\uE7FF', 'plain']) {
       const capture = '{% set name %}{{ icon }}.njk{% endset %}'

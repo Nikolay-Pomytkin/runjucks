@@ -1657,6 +1657,11 @@ fn apply_surrogate_filter(
             "dump" => return Ok(crate::value::dump_surrogate_unit(input)),
             _ => {}
         }
+        // Run the builtin on UTF-16 units (masked placeholders) so array results and genuine
+        // U+FFFD arguments keep the original surrogate unit instead of a replacement character.
+        if let Some(result) = apply_filter_preserving_surrogates(env, rng, name, input, args) {
+            return result;
+        }
         let decoded_text = crate::value::decoded_surrogate_string(input).unwrap_or_default();
         let result = apply_builtin(env, rng, name, &Value::String(decoded_text.clone()), args)?;
         // If the filter left the unit unchanged, keep the surrogate representation.
