@@ -2016,6 +2016,15 @@ fn collect_blocks_into(
     nested_out: &mut HashMap<String, bool>,
     nested: bool,
 ) {
+    crate::stack_guard::grow(|| collect_blocks_into_deep(nodes, out, nested_out, nested))
+}
+
+fn collect_blocks_into_deep(
+    nodes: &[Node],
+    out: &mut HashMap<String, Vec<Node>>,
+    nested_out: &mut HashMap<String, bool>,
+    nested: bool,
+) {
     for n in nodes {
         match n {
             Node::Block { name, body } => {
@@ -2060,6 +2069,10 @@ fn collect_blocks_into(
 }
 
 fn expr_contains_super(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_super_deep(expr))
+}
+
+fn expr_contains_super_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -2112,10 +2125,18 @@ fn expr_contains_super(expr: &Expr) -> bool {
 
 /// Whether Nunjucks' `liftSuper` walk would find a `super()` call in these nodes.
 pub(crate) fn nodes_contain_super(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_super_deep(nodes))
+}
+
+pub(crate) fn nodes_contain_super_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(node_contains_super)
 }
 
 fn node_contains_super(node: &Node) -> bool {
+    crate::stack_guard::grow(|| node_contains_super_deep(node))
+}
+
+fn node_contains_super_deep(node: &Node) -> bool {
     match node {
         Node::Root(children) => nodes_contain_super(children),
         Node::Output(exprs) => exprs.iter().any(expr_contains_super),
@@ -2196,6 +2217,10 @@ fn node_contains_super(node: &Node) -> bool {
 }
 
 pub(crate) fn nodes_contain_extends(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_extends_deep(nodes))
+}
+
+pub(crate) fn nodes_contain_extends_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| match n {
         Node::Extends { .. } => true,
         Node::Root(c) => nodes_contain_extends(c),
@@ -2862,6 +2887,16 @@ fn render_node(
 }
 
 fn render_node_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    n: &Node,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| render_node_into_deep(env, state, n, stack, out))
+}
+
+fn render_node_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     n: &Node,
@@ -3607,6 +3642,10 @@ fn render_switch_into(
 }
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -3660,6 +3699,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -3754,6 +3797,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),
@@ -4145,6 +4192,15 @@ fn eval_is_truthy(
     expr: &Expr,
     stack: &mut CtxStack,
 ) -> Result<bool> {
+    crate::stack_guard::grow(|| eval_is_truthy_deep(env, state, expr, stack))
+}
+
+fn eval_is_truthy_deep(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<bool> {
     match expr {
         Expr::Literal(v) => Ok(is_truthy(v)),
         Expr::Variable(_) | Expr::GetAttr { .. } => {
@@ -4189,6 +4245,16 @@ fn eval_is_truthy(
 }
 
 fn eval_for_output_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    crate::stack_guard::grow(|| eval_for_output_into_deep(env, state, e, stack, out))
+}
+
+fn eval_for_output_into_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -4745,6 +4811,10 @@ fn render_macro_body_with_owner(
 
 /// Returns true if the expression contains any call, which may run caller() indirectly.
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -5204,6 +5274,15 @@ pub(crate) fn macro_function_marker() -> Value {
 }
 
 fn eval_to_value(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
+    crate::stack_guard::grow(|| eval_to_value_deep(env, state, e, stack))
+}
+
+fn eval_to_value_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -6137,7 +6216,7 @@ fn eval_to_value(
             for it in items {
                 out.push(eval_to_value(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             use serde_json::Map;
@@ -6152,7 +6231,7 @@ fn eval_to_value(
                 };
                 m.insert(key, eval_to_value(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -6519,6 +6598,14 @@ pub(crate) fn attach_module_scope(
 }
 
 fn attach_module_scope_in_value(
+    state: &mut RenderState<'_>,
+    module: &Arc<ModuleScope>,
+    v: &mut Value,
+) {
+    crate::stack_guard::grow(|| attach_module_scope_in_value_deep(state, module, v))
+}
+
+fn attach_module_scope_in_value_deep(
     state: &mut RenderState<'_>,
     module: &Arc<ModuleScope>,
     v: &mut Value,

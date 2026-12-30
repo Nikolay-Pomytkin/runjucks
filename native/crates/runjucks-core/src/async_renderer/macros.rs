@@ -16,6 +16,10 @@ use super::eval::eval_to_value_async;
 use super::nodes::{render_children_async, render_children_into_async};
 
 fn expr_calls_caller(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_calls_caller_deep(expr))
+}
+
+fn expr_calls_caller_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -69,6 +73,10 @@ fn expr_calls_caller(expr: &Expr) -> bool {
 }
 
 fn expr_contains_call(expr: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_contains_call_deep(expr))
+}
+
+fn expr_contains_call_deep(expr: &Expr) -> bool {
     match expr {
         Expr::Call { .. } => true,
         Expr::Unary { expr, .. } => expr_contains_call(expr),
@@ -111,6 +119,10 @@ fn expr_contains_call(expr: &Expr) -> bool {
 }
 
 fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_may_mutate_outer_deep(nodes))
+}
+
+fn nodes_may_mutate_outer_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_calls_caller),
@@ -172,6 +184,10 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
+    crate::stack_guard::grow(|| nodes_contain_call_deep(nodes))
+}
+
+fn nodes_contain_call_deep(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Node::Text(_) | Node::MacroDef(_) => false,
         Node::Output(exprs) => exprs.iter().any(expr_contains_call),

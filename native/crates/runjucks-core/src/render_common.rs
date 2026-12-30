@@ -437,6 +437,18 @@ pub fn resolve_plain_value_or_attr_chain_ref<'a, F>(
     env: &'a Environment,
     stack: &'a CtxStack,
     expr: &'a Expr,
+    skip_root: F,
+) -> Result<Option<Cow<'a, Value>>>
+where
+    F: FnMut(&str) -> bool,
+{
+    crate::stack_guard::grow(|| resolve_plain_value_or_attr_chain_ref_deep(env, stack, expr, skip_root))
+}
+
+fn resolve_plain_value_or_attr_chain_ref_deep<'a, F>(
+    env: &'a Environment,
+    stack: &'a CtxStack,
+    expr: &'a Expr,
     mut skip_root: F,
 ) -> Result<Option<Cow<'a, Value>>>
 where
@@ -1139,6 +1151,14 @@ pub fn concat_rhs_additive_chain(right: &Expr) -> Option<Vec<ConcatChainStep<'_>
 /// children are flattened. `UnaryOp::Group` is not a binary node, so parenthesized
 /// sub-chains stay one operand.
 fn flatten_additive_chain<'a>(
+    expr: &'a Expr,
+    incoming: Option<BinOp>,
+    steps: &mut Vec<ConcatChainStep<'a>>,
+) {
+    crate::stack_guard::grow(|| flatten_additive_chain_deep(expr, incoming, steps))
+}
+
+fn flatten_additive_chain_deep<'a>(
     expr: &'a Expr,
     incoming: Option<BinOp>,
     steps: &mut Vec<ConcatChainStep<'a>>,

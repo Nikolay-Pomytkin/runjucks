@@ -132,7 +132,7 @@ pub(super) fn eval_to_value_async<'a>(
     e: &'a Expr,
     stack: &'a mut CtxStack,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + 'a>> {
-    Box::pin(eval_to_value_inner(env, state, e, stack))
+    crate::stack_guard::grow_future(Box::pin(eval_to_value_inner(env, state, e, stack)))
 }
 
 async fn eval_binary_pair_async<F>(
@@ -245,6 +245,10 @@ async fn render_macro_call_no_kwargs_async(
 /// globals, or async callbacks, so the async evaluator would only run plain
 /// synchronous computation. Calls are excluded conservatively.
 pub(super) fn expr_is_pure_sync_pub(env: &Environment, e: &Expr) -> bool {
+    crate::stack_guard::grow(|| expr_is_pure_sync_pub_deep(env, e))
+}
+
+pub(super) fn expr_is_pure_sync_pub_deep(env: &Environment, e: &Expr) -> bool {
     match e {
         Expr::Literal(_) | Expr::Variable(_) | Expr::RegexLiteral { .. } => true,
         Expr::Unary { expr, .. } => expr_is_pure_sync_pub(env, expr),
@@ -333,6 +337,15 @@ where
 /// Synchronous evaluator for expressions accepted by [expr_is_pure_sync].
 /// Mirrors the async evaluator arm for arm without allocating boxed futures.
 fn eval_pure_sync(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    e: &Expr,
+    stack: &mut CtxStack,
+) -> Result<Value> {
+    crate::stack_guard::grow(|| eval_pure_sync_deep(env, state, e, stack))
+}
+
+fn eval_pure_sync_deep(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -649,7 +662,7 @@ fn eval_pure_sync(
             for it in items {
                 out.push(eval_pure_sync(env, state, it, stack)?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             let mut m = Map::new();
@@ -663,7 +676,7 @@ fn eval_pure_sync(
                 };
                 m.insert(key, eval_pure_sync(env, state, v, stack)?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -1588,7 +1601,7 @@ async fn eval_to_value_inner(
             for it in items {
                 out.push(eval_to_value_async(env, state, it, stack).await?);
             }
-            Ok(Value::Array(out))
+            crate::value::checked_literal(Value::Array(out))
         }
         Expr::Dict(pairs) => {
             let mut m = Map::new();
@@ -1602,7 +1615,7 @@ async fn eval_to_value_inner(
                 };
                 m.insert(key, eval_to_value_async(env, state, v, stack).await?);
             }
-            Ok(Value::Object(m))
+            crate::value::checked_literal(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
             crate::js_regex::literal_value(state, pattern, flags)
@@ -1752,7 +1765,7 @@ pub(super) fn eval_for_output_into_async<'a>(
     stack: &'a mut CtxStack,
     out: &'a mut String,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
-    Box::pin(eval_for_output_into_inner(env, state, e, stack, out))
+    crate::stack_guard::grow_future(Box::pin(eval_for_output_into_inner(env, state, e, stack, out)))
 }
 
 async fn eval_for_output_into_inner(

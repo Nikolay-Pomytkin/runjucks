@@ -5,7 +5,7 @@ use runjucks_core::parser::{parse, parse_expr};
 #[test]
 fn parse_empty_token_list_yields_empty_root() {
     let ast = parse(&[]).unwrap();
-    match ast {
+    match &ast {
         Node::Root(nodes) => assert!(nodes.is_empty()),
         _ => panic!("expected Root"),
     }
@@ -19,7 +19,7 @@ fn parse_concatenates_adjacent_text_tokens_into_sequential_nodes() {
         Token::Text("c".into()),
     ])
     .unwrap();
-    match ast {
+    match &ast {
         Node::Root(nodes) => {
             assert_eq!(nodes.len(), 3);
             assert!(matches!(&nodes[0], Node::Text(s) if s.as_ref() == "a"));
@@ -32,7 +32,7 @@ fn parse_concatenates_adjacent_text_tokens_into_sequential_nodes() {
 
 #[test]
 fn parse_expr_single_identifier() {
-    match parse_expr("  name  ").unwrap() {
+    match &parse_expr("  name  ").unwrap() {
         Expr::Variable(s) => assert_eq!(s, "name"),
         _ => panic!("expected Variable"),
     }
