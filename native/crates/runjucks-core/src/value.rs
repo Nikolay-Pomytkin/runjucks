@@ -20,6 +20,27 @@ pub const RJ_REGEXP: &str = "__runjucks_regexp";
 /// Shape: `{ "__runjucks_nonfinite": "nan" | "inf" | "-inf" }`.
 pub const RJ_NONFINITE: &str = "__runjucks_nonfinite";
 
+/// Marker for a non-global `String.prototype.match` result, which is an array with
+/// own `index`, `input`, and `groups` properties.
+/// Shape: `{ "__runjucks_match": [items...], "index": n, "input": s, "groups": ... }`.
+pub const RJ_MATCH: &str = "__runjucks_match";
+
+/// Items of a match-result wrapper, if `v` is one.
+pub fn match_items(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Object(o) => o.get(RJ_MATCH).and_then(Value::as_array).map(Vec::as_slice),
+        _ => None,
+    }
+}
+
+/// Array elements, including non-global match results.
+pub fn array_like(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Array(a) => Some(a.as_slice()),
+        _ => match_items(v),
+    }
+}
+
 /// `true` if `v` is a [`mark_safe`] wrapper.
 pub fn is_marked_safe(v: &Value) -> bool {
     matches!(
@@ -260,6 +281,10 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
                 return;
             }
             if is_function_marker(o) {
+                return;
+            }
+            if let Some(items) = o.get(RJ_MATCH).and_then(Value::as_array) {
+                push_js_array_join(out, items);
                 return;
             }
             out.push_str("[object Object]");

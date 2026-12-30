@@ -3552,7 +3552,7 @@ pub(crate) fn eval_to_value(
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
                         return Ok(undefined_value());
                     }
-                    if let Value::Array(a) = base_val.as_ref() {
+                    if let Some(a) = crate::value::array_like(base_val.as_ref()) {
                         return Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)));
                     }
                     return Ok(Value::Null);
@@ -3561,7 +3561,7 @@ pub(crate) fn eval_to_value(
                 if is_undefined_value(&b) || b.is_null() {
                     return Ok(undefined_value());
                 }
-                let Value::Array(a) = &b else {
+                let Some(a) = crate::value::array_like(&b) else {
                     return Ok(Value::Null);
                 };
                 Ok(Value::Array(jinja_slice_array(a, start_v, stop_v, step_v)))
@@ -3746,6 +3746,7 @@ pub(crate) fn eval_to_value(
                 }
             }
 
+            let mut prepared_member: Option<String> = None;
             if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
                 // Method calls above may already have evaluated their base. Only evaluate
                 // indirect callees that have not been evaluated by those branches.
@@ -3753,15 +3754,43 @@ pub(crate) fn eval_to_value(
                     if attr == "test"
                         || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
                 if !repeated {
-                    let v = eval_to_value(env, state, callee, stack)?;
-                    if let Some(result) = crate::globals::call_joiner(state, &v) {
-                        return Ok(result);
+                    let member = matches!(callee.as_ref(), Expr::GetAttr { .. })
+                        || matches!(callee.as_ref(), Expr::GetItem { index, .. }
+                            if !matches!(index.as_ref(), Expr::Slice { .. }));
+                    if member {
+                        // Evaluate the receiver once. Evaluating the callee itself would
+                        // run a call in the receiver (`j().concat`) and then run it again.
+                        if let Some((base, name)) =
+                            crate::js_methods::member_call_target(env, state, callee, stack)?
+                        {
+                            let recv = match method_base.take() {
+                                Some(v) => v,
+                                None => eval_to_value(env, state, base, stack)?,
+                            };
+                            if let Some(result) = crate::globals::joiner_member_call(state, &recv, &name) {
+                                return Ok(result);
+                            }
+                            method_base = Some(recv);
+                            prepared_member = Some(name);
+                        }
+                    } else {
+                        let v = eval_to_value(env, state, callee, stack)?;
+                        if let Some(result) = crate::globals::call_joiner(state, &v) {
+                            return Ok(result);
+                        }
                     }
                 }
             }
-            if let Some((base, name)) =
+            let member_target = if let Some(name) = prepared_member {
+                let base = match callee.as_ref() {
+                    Expr::GetAttr { base, .. } | Expr::GetItem { base, .. } => base.as_ref(),
+                    _ => callee.as_ref(),
+                };
+                Some((base, name))
+            } else {
                 crate::js_methods::member_call_target(env, state, callee, stack)?
-            {
+            };
+            if let Some((base, name)) = member_target {
                 let recv = match method_base {
                     Some(v) => v,
                     None => eval_to_value(env, state, base, stack)?,

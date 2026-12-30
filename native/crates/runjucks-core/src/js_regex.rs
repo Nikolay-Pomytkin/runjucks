@@ -440,7 +440,7 @@ fn find_at_or_after(re: &JsRegex, text: &[u16], start: usize) -> Option<regress:
     }
 }
 
-fn match_array(text: &[u16], m: &regress::Match) -> Value {
+fn match_array(text: &[u16], m: &regress::Match, input: &str) -> Value {
     let mut out = vec![Value::String(String::from_utf16_lossy(&text[m.range()]))];
     for c in &m.captures {
         out.push(match c {
@@ -448,7 +448,31 @@ fn match_array(text: &[u16], m: &regress::Match) -> Value {
             None => crate::value::undefined_value(),
         });
     }
-    Value::Array(out)
+    let mut groups = serde_json::Map::new();
+    let mut has_named = false;
+    for (name, range) in m.named_groups() {
+        has_named = true;
+        groups.insert(
+            name.to_string(),
+            match range {
+                Some(r) => Value::String(String::from_utf16_lossy(&text[r])),
+                None => crate::value::undefined_value(),
+            },
+        );
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert(crate::value::RJ_MATCH.to_string(), Value::Array(out));
+    obj.insert("index".to_string(), json!(m.start()));
+    obj.insert("input".to_string(), Value::String(input.to_string()));
+    obj.insert(
+        "groups".to_string(),
+        if has_named {
+            Value::Object(groups)
+        } else {
+            crate::value::undefined_value()
+        },
+    );
+    Value::Object(obj)
 }
 
 /// `String.prototype.match`.
@@ -462,14 +486,18 @@ pub(crate) fn regexp_match(state: &mut RenderState<'_>, re_v: &Value, s: &str) -
         let found = re.exec(&text, &mut index);
         store_index(state, re_v, index);
         return Ok(match found {
-            Some(m) => match_array(&text, &m),
+            Some(m) => match_array(&text, &m, s),
             None => Value::Null,
         });
     }
     store_index(state, re_v, 0);
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let sticky = flags.contains('y');
     while let Some(m) = find_at_or_after(&re, &text, pos) {
+        if sticky && m.start() != pos {
+            break;
+        }
         out.push(Value::String(String::from_utf16_lossy(&text[m.range()])));
         pos = if m.start() == m.end() {
             re.advance(&text, m.end())
@@ -522,11 +550,16 @@ pub(crate) fn regexp_split(re_v: &Value, s: &str, limit: u32) -> Result<Value> {
     let mut p = 0usize;
     let mut q = 0usize;
     while q < size {
-        let m = find_at_or_after(&re, &text, q).filter(|m| m.start() == q);
-        let Some(m) = m else {
-            q += 1;
-            continue;
+        let Some(found) = find_at_or_after(&re, &text, q) else {
+            break;
         };
+        if found.start() >= size {
+            break;
+        }
+        if found.start() > q {
+            q = found.start();
+        }
+        let m = found;
         let e = m.end();
         if e == p {
             q += 1;

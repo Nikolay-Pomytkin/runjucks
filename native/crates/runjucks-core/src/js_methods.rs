@@ -134,6 +134,8 @@ fn kind_of(v: &Value) -> Kind {
                 Kind::Num
             } else if is_regexp_value(v) {
                 Kind::Regexp
+            } else if crate::value::match_items(v).is_some() {
+                Kind::Arr
             } else {
                 Kind::Obj
             }
@@ -166,7 +168,12 @@ fn own_property_shadows(recv: &Value, kind: Kind, name: &str) -> bool {
                 return true;
             }
             if kind == Kind::Arr {
-                if let (Some(i), Value::Array(a)) = (canonical_index(name), recv) {
+                if crate::value::match_items(recv).is_some()
+                    && matches!(name, "index" | "input" | "groups")
+                {
+                    return true;
+                }
+                if let (Some(i), Some(a)) = (canonical_index(name), crate::value::array_like(recv)) {
                     return i < a.len();
                 }
             }
@@ -337,7 +344,7 @@ fn dispatch(
             if kind != Kind::Arr {
                 return Err(not_callable(name));
             }
-            let Value::Array(a) = recv else {
+            let Some(a) = crate::value::array_like(recv) else {
                 return Err(not_callable(name));
             };
             if name == "join" {
@@ -362,7 +369,7 @@ fn dispatch(
             let idx = to_integer(args.first(), 0.0);
             match kind {
                 Kind::Arr => {
-                    let a = recv.as_array().unwrap();
+                    let a = crate::value::array_like(recv).unwrap();
                     let len = a.len() as f64;
                     let k = if idx < 0.0 { len + idx } else { idx };
                     if k < 0.0 || k >= len {
@@ -385,7 +392,7 @@ fn dispatch(
             }
         }
         "slice" | "includes" | "indexOf" | "lastIndexOf" | "concat" => match kind {
-            Kind::Arr => array_method(recv.as_array().unwrap(), name, args),
+            Kind::Arr => array_method(crate::value::array_like(recv).unwrap(), name, args),
             Kind::Str | Kind::Safe => string_method(state, &value_to_string_raw(recv), name, args),
             _ => Err(not_callable(name)),
         },
@@ -409,7 +416,12 @@ fn has_own_property(recv: &Value, kind: Kind, key: Option<&Value>) -> bool {
             if k == "length" {
                 return true;
             }
-            match (canonical_index(&k), recv.as_array()) {
+            if crate::value::match_items(recv).is_some()
+                && matches!(k.as_str(), "index" | "input" | "groups")
+            {
+                return true;
+            }
+            match (canonical_index(&k), crate::value::array_like(recv)) {
                 (Some(i), Some(a)) => i < a.len(),
                 _ => false,
             }
@@ -447,7 +459,7 @@ fn to_locale_string(recv: &Value, kind: Kind) -> Result<Value> {
             Ok(Value::String(number_to_locale_string(x)))
         }
         Kind::Arr => {
-            let a = recv.as_array().unwrap();
+            let a = crate::value::array_like(recv).unwrap();
             let mut parts = Vec::with_capacity(a.len());
             for el in a {
                 if el.is_null() || is_undefined_value(el) {
@@ -510,7 +522,9 @@ fn array_join(a: &[Value], sep: &str) -> String {
 fn flatten_into(a: &[Value], depth: f64, out: &mut Vec<Value>) {
     for el in a {
         match el {
-            Value::Array(inner) if depth > 0.0 => flatten_into(inner, depth - 1.0, out),
+            _ if depth > 0.0 && crate::value::array_like(el).is_some() => {
+                flatten_into(crate::value::array_like(el).unwrap(), depth - 1.0, out)
+            }
             _ => out.push(el.clone()),
         }
     }
@@ -548,7 +562,9 @@ fn array_method(a: &[Value], name: &str, args: &[Value]) -> Result<Value> {
             let mut out = a.to_vec();
             for arg in args {
                 match arg {
-                    Value::Array(inner) => out.extend(inner.iter().cloned()),
+                    other if crate::value::array_like(other).is_some() => {
+                        out.extend(crate::value::array_like(other).unwrap().iter().cloned())
+                    }
                     other => out.push(other.clone()),
                 }
             }
@@ -594,9 +610,9 @@ fn array_method(a: &[Value], name: &str, args: &[Value]) -> Result<Value> {
             if len == 0 {
                 return Ok(json_i(-1));
             }
+            // Omitted fromIndex starts at the end; explicit undefined coerces to 0.
             let from = match args.get(1) {
                 None => len as f64 - 1.0,
-                Some(v) if is_undefined_value(v) => len as f64 - 1.0,
                 Some(v) => to_integer(Some(v), 0.0),
             };
             let start = if from >= 0.0 {
@@ -1311,26 +1327,20 @@ pub(crate) async fn member_call_target_async<'e>(
 
 /// en-US `Number.prototype.toLocaleString()` with default options
 /// (maximumFractionDigits 3, grouping).
+///
+/// Locale rounding uses the shortest decimal representation (`ToString`), not the
+/// exact binary value used by `toFixed`. So `(1.2345).toLocaleString()` is `1.235`.
 fn number_to_locale_string(x: f64) -> String {
     if !x.is_finite() {
         return js_str(&crate::render_common::json_num(x));
     }
-    let neg = x < 0.0;
-    let fixed = if x.abs() >= 1e21 {
-        // Large doubles are integers; expand exactly instead of using exponent notation.
-        let (m, e) = decompose(x);
-        let mut big = Big::from_u64(m);
-        if e >= 0 {
-            big.mul_pow2(e as u32);
-        }
-        big.to_decimal()
-    } else {
-        number_to_fixed(x.abs(), 3)
+    let neg = x.is_sign_negative() && x != 0.0 || (x == 0.0 && x.is_sign_negative());
+    let dec = format!("{}", x.abs());
+    let (int_part, frac_part) = match dec.split_once('.') {
+        Some((i, f)) => (i.to_string(), f.to_string()),
+        None => (dec, String::new()),
     };
-    let (int, frac) = match fixed.split_once('.') {
-        Some((i, f)) => (i.to_string(), f.trim_end_matches('0').to_string()),
-        None => (fixed.clone(), String::new()),
-    };
+    let (int, frac) = round_decimal_to(&int_part, &frac_part, 3);
     let grouped = group_en_us(&int);
     let mut out = String::new();
     if neg {
@@ -1342,4 +1352,48 @@ fn number_to_locale_string(x: f64) -> String {
         out.push_str(&frac);
     }
     out
+}
+
+/// Round a non-negative decimal (`int` + `frac`) to at most `digits` fractional digits,
+/// half away from zero, then drop trailing fractional zeros.
+fn round_decimal_to(int: &str, frac: &str, digits: usize) -> (String, String) {
+    if frac.len() <= digits {
+        return (int.to_string(), frac.trim_end_matches('0').to_string());
+    }
+    let mut kept: Vec<u8> = frac.as_bytes()[..digits].to_vec();
+    let round_up = frac.as_bytes()[digits] >= b'5';
+    let mut int_digits: Vec<u8> = int.as_bytes().to_vec();
+    if round_up {
+        let mut carry = true;
+        for d in kept.iter_mut().rev() {
+            if !carry {
+                break;
+            }
+            if *d == b'9' {
+                *d = b'0';
+            } else {
+                *d += 1;
+                carry = false;
+            }
+        }
+        if carry {
+            for d in int_digits.iter_mut().rev() {
+                if *d == b'9' {
+                    *d = b'0';
+                } else {
+                    *d += 1;
+                    carry = false;
+                    break;
+                }
+            }
+            if carry {
+                int_digits.insert(0, b'1');
+            }
+        }
+    }
+    let frac = String::from_utf8(kept).unwrap_or_default();
+    (
+        String::from_utf8(int_digits).unwrap_or_else(|_| int.to_string()),
+        frac.trim_end_matches('0').to_string(),
+    )
 }

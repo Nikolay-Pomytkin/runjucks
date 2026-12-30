@@ -107,6 +107,10 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
     }
     match container {
         Value::Array(a) => Ok(a.iter().any(|v| js_strict_eq(v, key))),
+        _ if crate::value::match_items(container).is_some() => {
+            let a = crate::value::match_items(container).unwrap();
+            Ok(a.iter().any(|v| js_strict_eq(v, key)))
+        }
         Value::String(s) => {
             let frag = crate::value::js_to_string(key);
             Ok(s.contains(&frag))
@@ -225,6 +229,9 @@ pub fn iterable_from_value(v: Value) -> Iterable {
     match v {
         Value::Null => Iterable::Rows(vec![]),
         Value::Array(a) => Iterable::Rows(a),
+        _ if crate::value::match_items(&v).is_some() => {
+            Iterable::Rows(crate::value::match_items(&v).unwrap().to_vec())
+        }
         Value::Object(o) => {
             let mut keys: Vec<String> = o.keys().cloned().collect();
             keys.sort();

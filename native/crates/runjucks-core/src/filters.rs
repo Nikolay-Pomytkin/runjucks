@@ -1478,6 +1478,13 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    let unwrapped;
+    let input = if let Some(items) = crate::value::match_items(input) {
+        unwrapped = Value::Array(items.to_vec());
+        &unwrapped
+    } else {
+        input
+    };
     if let Some(f) = env.custom_filters.get(name) {
         return f(input, args);
     }
