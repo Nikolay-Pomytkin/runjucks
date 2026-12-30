@@ -412,8 +412,11 @@ async fn render_node_into_inner(
             } else {
                 None
             };
+            // Drop any stale flag left by a host callback that failed after marking its output.
+            let _ = crate::extension::take_last_extension_output_safe();
             let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
-            if env.should_escape_extension_output(extension_name) {
+            let output_marked_safe = crate::extension::take_last_extension_output_safe();
+            if !output_marked_safe && env.should_escape_extension_output(extension_name) {
                 crate::filters::push_escaped_html(out, &rendered);
             } else {
                 crate::value::push_genuine_output(out, &rendered);
