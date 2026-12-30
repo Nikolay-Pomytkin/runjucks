@@ -11,7 +11,7 @@ use crate::render_common::{
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
-use crate::value::{is_undefined_value, mark_safe, push_value_for_output, undefined_value};
+use crate::value::{is_undefined_value, mark_safe, undefined_value};
 use ahash::AHashMap;
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -2557,12 +2557,12 @@ fn eval_for_output_into(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            push_value_for_output(out, v, false);
+            crate::render_common::push_output_value(env, out, v, false)?;
             Ok(())
         }
         Expr::Variable(name) => {
             let v = env.resolve_variable_ref(stack, name)?;
-            push_value_for_output(out, v.as_ref(), env.autoescape);
+            crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
             Ok(())
         }
         Expr::GetAttr { base, attr } => {
@@ -2582,7 +2582,10 @@ fn eval_for_output_into(
                             "length" => { let _ = write!(out, "{len}"); }
                             "revindex" => { let _ = write!(out, "{}", len.saturating_sub(i)); }
                             "revindex0" => { let _ = write!(out, "{}", len.saturating_sub(1).saturating_sub(i)); }
-                            _ => {}
+                            // Unknown `loop` attributes are `undefined` in Nunjucks.
+                            _ => {
+                                crate::render_common::check_output_defined(env, &undefined_value())?
+                            }
                         }
                         return Ok(());
                     }
@@ -2594,11 +2597,11 @@ fn eval_for_output_into(
                     || state.macro_namespace_values.contains_key(root_name)
             };
             if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
-                push_value_for_output(out, v.as_ref(), env.autoescape);
+                crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
                 return Ok(());
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::GetItem { base, index } => {
@@ -2614,18 +2617,19 @@ fn eval_for_output_into(
                     resolve_plain_value_or_attr_chain_ref(env, stack, base, skip_root)?
                 {
                     if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
+                        crate::render_common::check_output_defined(env, base_val.as_ref())?;
                         return Ok(());
                     }
                     if let Expr::Literal(k @ (Value::Number(_) | Value::String(_))) = index.as_ref()
                     {
                         let item = crate::render_common::js_member_lookup_in_state(state, base_val.as_ref(), k);
-                        push_value_for_output(out, &item, env.autoescape);
+                        crate::render_common::push_output_value(env, out, &item, env.autoescape)?;
                     }
                     return Ok(());
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::InlineIf {
@@ -2657,7 +2661,7 @@ fn eval_for_output_into(
             if let Expr::Literal(v) = selected {
                 // Only a directly rendered literal skips escaping; a conditional
                 // renders the selected value with the environment's autoescape.
-                push_value_for_output(out, v, env.autoescape);
+                crate::render_common::push_output_value(env, out, v, env.autoescape)?;
                 Ok(())
             } else {
                 eval_for_output_into(env, state, selected, stack, out)
@@ -2744,7 +2748,7 @@ fn eval_for_output_into(
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         Expr::Filter {
@@ -2802,12 +2806,12 @@ fn eval_for_output_into(
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
         _ => {
             let v = eval_to_value(env, state, e, stack)?;
-            push_value_for_output(out, &v, env.autoescape);
+            crate::render_common::push_output_value(env, out, &v, env.autoescape)?;
             Ok(())
         }
     }
@@ -3255,8 +3259,6 @@ fn eval_to_binding(
                 Ok(Binding::Owned(Arc::new(v.clone())))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Binding::Owned(Arc::new(v.clone())))
-            } else if env.throw_on_undefined {
-                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
                 Ok(Binding::Owned(Arc::new(undefined_value())))
             }
@@ -3285,8 +3287,6 @@ fn eval_to_shared_value(
                 Ok(Arc::new(v.clone()))
             } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
-            } else if env.throw_on_undefined {
-                Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
                 Ok(Arc::new(undefined_value()))
             }

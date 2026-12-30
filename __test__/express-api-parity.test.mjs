@@ -859,7 +859,9 @@ test('Jinja compatibility affects functions imported before installation', async
     const env = new runjucks.Environment()
     assert.equal(env.renderString('{{ True }}|{{ None is none }}|{{ False }}', { True: undefined }), 'true|true|false')
     env.configure({ throwOnUndefined: true })
-    assert.equal(await env.renderStringAsync('{{ True }}|{{ False }}|{{ None }}', {}), 'true|false|')
+    // Nunjucks `throwOnUndefined` rejects outputting `None` (null).
+    await assert.rejects(env.renderStringAsync('{{ True }}|{{ False }}|{{ None }}', {}), /attempted to output null or undefined value/)
+    assert.equal(await env.renderStringAsync('{{ True }}|{{ False }}', {}), 'true|false')
   } finally {
     uninstall()
   }

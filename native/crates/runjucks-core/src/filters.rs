@@ -1197,13 +1197,14 @@ fn filter_dump(input: &Value, args: &[Value]) -> Result<Value> {
         .and_then(|a| a.as_u64().or_else(|| value_to_string(a).parse().ok()))
         .unwrap_or(0) as usize;
     if is_undefined_value(input) || tojson_is_undefined(input) {
-        // JSON.stringify(undefined) is undefined, which renders as empty.
-        return Ok(Value::String(String::new()));
+        // JSON.stringify(undefined) is undefined (not a string); keep it undefined so
+        // throwOnUndefined rejects it on output and it renders as empty otherwise.
+        return Ok(crate::value::undefined_value());
     }
     let resolved = resolve_tojson_refs(input, "").map_err(RunjucksError::new)?;
     let input = &resolved;
     if is_undefined_value(input) {
-        return Ok(Value::String(String::new()));
+        return Ok(crate::value::undefined_value());
     }
     let cleaned = dump_normalize(input);
     let mut s = String::new();
