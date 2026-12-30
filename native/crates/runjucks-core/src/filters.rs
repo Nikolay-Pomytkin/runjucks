@@ -1605,18 +1605,26 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let Value::Array(arr) = input else {
         return Err(type_error("selectattr"));
     };
-    let out: Vec<Value> = arr
-        .iter()
-        .filter(|item| {
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let keep = {
             let v = match item {
                 Value::Object(o) => o.get(attr.as_ref()),
                 Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
                 _ => None,
             };
             v.is_some_and(is_truthy_filter)
-        })
-        .cloned()
-        .collect();
+        };
+        if keep {
+            out.push(item.clone());
+            kept.push(i);
+            if let Some(y) = out.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
+        }
+    }
+    crate::renderer::record_kept_indices(kept);
     Ok(Value::Array(out))
 }
 
@@ -1629,18 +1637,26 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
     let Value::Array(arr) = input else {
         return Err(type_error("rejectattr"));
     };
-    let out: Vec<Value> = arr
-        .iter()
-        .filter(|item| {
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    for (i, item) in arr.iter().enumerate() {
+        let keep = {
             let v = match item {
                 Value::Object(o) => o.get(attr.as_ref()),
                 Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
                 _ => None,
             };
             !v.is_some_and(is_truthy_filter)
-        })
-        .cloned()
-        .collect();
+        };
+        if keep {
+            out.push(item.clone());
+            kept.push(i);
+            if let Some(y) = out.last() {
+                crate::renderer::inherit_identity(item, y);
+            }
+        }
+    }
+    crate::renderer::record_kept_indices(kept);
     Ok(Value::Array(out))
 }
 

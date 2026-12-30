@@ -620,6 +620,13 @@ const CASES: &[(&str, Option<&str>)] = &[
     (r#"{% for key,value in {k:arr,k:o} %}{{ value==o }}|{{ value==arr }}{% endfor %}"#, Some(r#"true|false"#)),
     (r#"{% macro m(p={k:arr,k:o}) %}{{ p.k==o }}|{{ p.k==arr }}{% endmacro %}{{ m() }}"#, Some(r#"true|false"#)),
     (r#"{% set a=[] %}{% set b=[a] %}{{ {k: b}.k|last == a }}"#, Some(r#"true"#)),
+    // Codex follow-up: retained identities for attribute filters.
+    (r#"{{ (objs|selectattr("a"))[0] == objs[0] }}"#, Some(r#"true"#)),
+    (r#"{{ (objs|rejectattr("x"))[0] == objs[0] }}"#, Some(r#"true"#)),
+    (r#"{% set data=[{k:0},{k:1},{k:0},{k:2}] %}{{ (data|selectattr('k'))[0]==data[1] }}|{{ (data|selectattr('k'))[1]==data[3] }}|{{ (data|rejectattr('k'))[0]==data[0] }}|{{ (data|rejectattr('k'))[1]==data[2] }}"#, Some(r#"true|true|true|true"#)),
+    (r#"{% set data=[[0],[1],[2]] %}{% set picked=data|selectattr(0) %}{{ picked[0]==data[1] }}|{{ picked[1]==data[2] }}|{{ picked[0]==data[0] }}"#, Some(r#"true|true|false"#)),
+    (r#"{% set picked=[{k:[o]},{k:n}]|selectattr('k') %}{{ picked[0].k[0]==o }}"#, Some(r#"true"#)),
+    (r#"{{ (items|selectattr(0))[2]==items[2] }}|{{ (items|rejectattr('missing'))[1]==items[1] }}"#, Some(r#"true|true"#)),
 ];
 
 #[test]
@@ -713,5 +720,42 @@ async fn include_snapshot_identity_parity_async() {
             .await
             .unwrap();
         assert_eq!(got, *expected, "{}", template);
+    }
+}
+
+const MODULE_IDENTITY_CASES: &[(&str, &str, &str)] = &[
+    (r#"{% set a=[] %}{% set b=a %}{% macro m() %}{{ a==b }}{% endmacro %}"#, r#"{% import 'mod.njk' as mod %}{{ mod.m() }}|{{ mod.m() }}"#, r#"true|true"#),
+    (r#"{% set a=[arr] %}{% set b={x:a} %}{% set c=b %}{% macro m() %}{{ b==c }}|{{ b.x==a }}|{{ c.x[0]==a[0] }}{% endmacro %}"#, r#"{% from 'mod.njk' import m %}{{ m() }}"#, r#"true|true|true"#),
+    (r#"{% set alias=arr %}{% macro m() %}{{ alias==arr }}|{{ alias==arr2 }}{% endmacro %}"#, r#"{% import 'mod.njk' as mod with context %}{{ mod.m() }}"#, r#"true|false"#),
+    (r#"{% set a=[] %}{% set b=a %}{% macro m() %}{{ a==b }}{% endmacro %}"#, r#"{% import 'mod.njk' as mod %}{{ mod.m() }}|{{ mod.a==mod.b }}"#, r#"true|true"#),
+];
+
+fn module_identity_env(module: &str) -> Environment {
+    let mut m = std::collections::HashMap::new();
+    m.insert("mod.njk".to_string(), module.to_string());
+    let mut env = Environment::default();
+    env.loader = Some(runjucks_core::loader::map_loader(m));
+    env
+}
+
+#[test]
+fn module_snapshot_identity_parity_sync() {
+    for (module, template, expected) in MODULE_IDENTITY_CASES {
+        let got = module_identity_env(module)
+            .render_string((*template).to_string(), context())
+            .unwrap();
+        assert_eq!(got, *expected, "{}", module);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn module_snapshot_identity_parity_async() {
+    for (module, template, expected) in MODULE_IDENTITY_CASES {
+        let got = module_identity_env(module)
+            .render_string_async((*template).to_string(), context())
+            .await
+            .unwrap();
+        assert_eq!(got, *expected, "{}", module);
     }
 }

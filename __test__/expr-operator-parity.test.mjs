@@ -282,6 +282,15 @@ groups['duplicate dictionary key identities'] = [
   '{% set a=[] %}{% set b=[a] %}{{ {k: b}.k|last == a }}',
 ]
 
+groups['attribute filter identities'] = [
+  '{{ (objs|selectattr("a"))[0] == objs[0] }}',
+  '{{ (objs|rejectattr("x"))[0] == objs[0] }}',
+  '{% set data=[{k:0},{k:1},{k:0},{k:2}] %}{{ (data|selectattr(\'k\'))[0]==data[1] }}|{{ (data|selectattr(\'k\'))[1]==data[3] }}|{{ (data|rejectattr(\'k\'))[0]==data[0] }}|{{ (data|rejectattr(\'k\'))[1]==data[2] }}',
+  '{% set data=[[0],[1],[2]] %}{% set picked=data|selectattr(0) %}{{ picked[0]==data[1] }}|{{ picked[1]==data[2] }}|{{ picked[0]==data[0] }}',
+  '{% set picked=[{k:[o]},{k:n}]|selectattr(\'k\') %}{{ picked[0].k[0]==o }}',
+  '{{ (items|selectattr(0))[2]==items[2] }}|{{ (items|rejectattr(\'missing\'))[1]==items[1] }}',
+]
+
 for (const [name, templates] of Object.entries(groups)) {
   test(`expression parity: ${name}`, async () => {
     for (const autoescape of [true, false]) {
@@ -320,6 +329,30 @@ test('expression parity: include context snapshots keep alias identities', async
         assert.equal(rj.renderString(template, context()), expected, `sync: ${template}`)
         assert.equal(await rj.renderStringAsync(template, context()), expected, `async: ${template}`)
       }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('expression parity: imported module snapshots keep alias identities', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runjucks-module-identity-'))
+  try {
+    const cases = [{"mod": "{% set a=[] %}{% set b=a %}{% macro m() %}{{ a==b }}{% endmacro %}", "t": "{% import 'mod.njk' as mod %}{{ mod.m() }}|{{ mod.m() }}", "e": "true|true"}, {"mod": "{% set a=[arr] %}{% set b={x:a} %}{% set c=b %}{% macro m() %}{{ b==c }}|{{ b.x==a }}|{{ c.x[0]==a[0] }}{% endmacro %}", "t": "{% from 'mod.njk' import m %}{{ m() }}", "e": "true|true|true"}, {"mod": "{% set alias=arr %}{% macro m() %}{{ alias==arr }}|{{ alias==arr2 }}{% endmacro %}", "t": "{% import 'mod.njk' as mod with context %}{{ mod.m() }}", "e": "true|false"}, {"mod": "{% set a=[] %}{% set b=a %}{% macro m() %}{{ a==b }}{% endmacro %}", "t": "{% import 'mod.njk' as mod %}{{ mod.m() }}|{{ mod.a==mod.b }}", "e": "true|true"}]
+    for (const c of cases) {
+      fs.writeFileSync(path.join(dir, 'mod.njk'), c.mod)
+      const nj = new nunjucks.Environment(new nunjucks.FileSystemLoader(dir, { noCache: true }), { autoescape: false })
+      const expected = nj.renderString(c.t, context())
+      assert.equal(expected, c.e)
+      const rj = new runjucks.Environment(null, { autoescape: false })
+      rj.setLoaderRoot(dir)
+      assert.equal(rj.renderString(c.t, context()), expected, 'sync: ' + c.mod)
+      const asyncRj = new runjucks.Environment(null, { autoescape: false })
+      asyncRj.setLoaderRoot(dir)
+      assert.equal(await asyncRj.renderStringAsync(c.t, context()), expected, 'async: ' + c.mod)
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })

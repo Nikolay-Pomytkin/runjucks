@@ -6263,6 +6263,9 @@ pub(crate) fn object_identity(
                     return Ok(id);
                 }
             }
+            if let Some(id) = namespace_export_identity(env, state, stack, base, attr) {
+                return Ok(id);
+            }
             if let Some(v) = literal_container_member(base, attr) {
                 return literal_member_identity(env, state, v, stack);
             }
@@ -6324,6 +6327,9 @@ pub(crate) fn object_identity(
                 }
             }
             let key = crate::value::js_to_string(&idx_v);
+            if let Some(id) = namespace_export_identity(env, state, stack, base, &key) {
+                return Ok(id);
+            }
             member_identity_or_slot(env, state, stack, base, &key)
         }
         Expr::Filter {
@@ -7083,7 +7089,7 @@ pub(crate) fn propagate_filter_member_identities(
                 }
             }
         }
-        "select" | "reject" => {
+        "select" | "reject" | "selectattr" | "rejectattr" => {
             let Some(kept) = take_kept_indices() else {
                 return;
             };
@@ -7106,11 +7112,6 @@ pub(crate) fn propagate_filter_member_identities(
             propagate_slice_filter(env, state, stack, input, args, result);
         }
         "batch" => propagate_batch_filter(env, state, stack, input, args, result),
-        "selectattr" | "rejectattr" => {
-            // Handled below through positional correspondence where it is unambiguous.
-            let _ = args;
-            propagate_positional_filter(env, state, stack, name, input, result);
-        }
         _ => {
             take_sort_order();
         }
@@ -7304,6 +7305,29 @@ pub(crate) fn transfer_snapshot_identities(source: &CtxStack, snapshot: &CtxStac
 
 /// Copies the identity recorded on `src` (if any) and its members' identities onto
 /// `dst`, a clone of `src` in its final location.
+fn transfer_value_identity(src: &Value, dst: &Value) {
+    if is_ref_object(src) && is_ref_object(dst) {
+        inherit_identity(src, dst);
+        record_logical_members(dst, &ptr_obj_id(dst));
+    }
+}
+
+fn transfer_map_identities(src: &Map<String, Value>, dst: &Map<String, Value>) {
+    for (name, d) in dst.iter() {
+        if let Some(s) = src.get(name) {
+            transfer_value_identity(s, d);
+        }
+    }
+}
+
+fn transfer_context_to_map(src: &CtxStack, dst: &Map<String, Value>) {
+    for (name, d) in dst.iter() {
+        if let Some(s) = src.get_ref(name) {
+            transfer_value_identity(s, d);
+        }
+    }
+}
+
 pub(crate) fn copy_known_identity(src: &Value, dst: &Value) {
     if let Some(id) = mapped_ptr_id(src) {
         if is_ref_object(dst) {
@@ -7634,6 +7658,26 @@ pub(crate) fn begin_module_execution(
         Map::new()
     };
     let mut module_stack = CtxStack::from_root(root);
+    if let Some(true) = with_context {
+        for (name, dst) in module_stack.root.iter() {
+            let mut src = stack.root_lookup(name);
+            if stack.top_level_frame {
+                if let Some(v) = stack.frames.first().and_then(|f| f.get(name)) {
+                    src = Some(v.as_value());
+                }
+            }
+            if let Some(previous) = saved.parent_frame_reads.get(name) {
+                if let (Some(previous), Some(src)) = (previous, src) {
+                    transfer_value_identity(src, previous);
+                }
+                src = stack.frames.iter().skip(usize::from(stack.top_level_frame))
+                    .rev().find_map(|f| f.get(name)).map(Binding::as_value);
+            }
+            if let Some(src) = src {
+                transfer_value_identity(src, dst);
+            }
+        }
+    }
     module_stack.module_owner = Some(state.next_template_context());
     if let Some(capture) = state.module_capture.as_mut() {
         capture.context_owner = module_stack.module_owner;
@@ -7649,6 +7693,7 @@ pub(crate) fn finish_module_execution(
 ) -> (Arc<ModuleScope>, Map<String, Value>) {
     // Top-level assignments may live in the first frame, so snapshot every visible binding.
     let values = module_stack.flatten();
+    transfer_context_to_map(module_stack, &values);
     let capture = state.module_capture.take().unwrap_or_default();
     let exports_set = capture.exports;
     let assigned_set = capture.assigned;
@@ -7682,6 +7727,7 @@ pub(crate) fn finish_module_execution(
             exports.insert(name.clone(), v.clone());
         }
     }
+    transfer_map_identities(&values, &exports);
     // Drop parent-frame reads the module did not assign, restoring any root value they shadowed.
     let mut values = values;
     for (name, previous) in saved.parent_frame_reads {
@@ -7690,7 +7736,10 @@ pub(crate) fn finish_module_execution(
         }
         match previous {
             Some(v) => {
-                values.insert(name, v);
+                values.insert(name.clone(), v.clone());
+                if let Some(dst) = values.get(&name) {
+                    transfer_value_identity(&v, dst);
+                }
             }
             None => {
                 values.remove(&name);
@@ -7746,9 +7795,48 @@ pub(crate) fn attach_module_scope(
     for v in values.values_mut() {
         attach_module_scope_in_value(state, module, v);
     }
+    transfer_module_clone_identities(&module.values.borrow(), &values);
     *module.values.borrow_mut() = values;
     for v in exports.values_mut() {
         attach_module_scope_in_value(state, module, v);
+    }
+}
+
+/// Transfer identities through the rewrite that attaches a module to its macros.
+/// Replaced macro references are new values and do not inherit the old reference.
+fn transfer_module_clone_identities(src: &Map<String, Value>, dst: &Map<String, Value>) {
+    fn walk(src: &Value, dst: &Value) {
+        match (src, dst) {
+            (Value::Array(a), Value::Array(b)) => {
+                transfer_module_self(src, dst);
+                for (x, y) in a.iter().zip(b.iter()) {
+                    walk(x, y);
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                transfer_module_self(src, dst);
+                for (k, x) in a.iter() {
+                    if let Some(y) = b.get(k) {
+                        walk(x, y);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (k, d) in dst.iter() {
+        if let Some(s) = src.get(k) {
+            walk(s, d);
+            if is_ref_object(d) {
+                record_logical_members(d, &ptr_obj_id(d));
+            }
+        }
+    }
+}
+
+fn transfer_module_self(src: &Value, dst: &Value) {
+    if let Some(id) = mapped_ptr_id(src) {
+        remember_obj_id(dst, id);
     }
 }
 
@@ -7907,6 +7995,7 @@ pub(crate) fn enter_module_scope(
     });
     state.active_modules.push(Arc::clone(module));
     let mut stack = CtxStack::from_root(module.values.borrow().clone());
+    transfer_map_identities(&module.values.borrow(), &stack.root);
     stack.module_owner = Some(Arc::as_ptr(module) as usize);
     stack
 }
@@ -8157,6 +8246,19 @@ pub(crate) fn bound_to_non_macro(state: &RenderState<'_>, stack: &CtxStack, name
         Some(v) => state.macro_ref(v).is_none(),
         None => false,
     }
+}
+
+/// Identity of an object or array exported through an imported module namespace.
+fn namespace_export_identity(
+    env: &Environment,
+    state: &RenderState<'_>,
+    stack: &CtxStack,
+    base: &Expr,
+    key: &str,
+) -> Option<ObjId> {
+    let ns = stored_expr_ref(env, stack, base)?;
+    let value = state.module_namespace(ns)?.exports.get(key)?;
+    is_ref_object(value).then(|| ptr_obj_id(value))
 }
 
 /// Looks up a namespace member on a namespace marker.
