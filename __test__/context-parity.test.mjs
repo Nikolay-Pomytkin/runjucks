@@ -1185,3 +1185,19 @@ test('array toJSON wrappers stay arrays outside dump, including callbacks and ne
   assert.equal(actual.renderString('{{ x | nest }}|{{ x | dump }}', { x: obj }), 'nested|{"b":2}')
   assert.equal(await actual.renderStringAsync('{{ x | nest }}|{{ x | dump }}', { x: obj }), 'nested|{"b":2}')
 })
+
+test('dump passes the containing key to nested toJSON and array wrappers support in', async () => {
+  const actual = rjEnv(false)
+  const expected = njEnv(false)
+  const cases = [
+    ['{{ x | dump }}', () => ({ a: { toJSON(key) { return key } } })],
+    ['{{ x | dump }}', () => [{ toJSON(key) { return key } }]],
+    ['{{ x | dump }}', () => ({ a: [{ toJSON(key) { return key } }] })],
+    ['{{ 1 in x }}', () => Object.assign([1, 2], { toJSON() { return this.slice() } })],
+  ]
+  for (const [t, make] of cases) {
+    const want = expected.renderString(t, { x: make() })
+    assert.equal(actual.renderString(t, { x: make() }), want, t)
+    assert.equal(await actual.renderStringAsync(t, { x: make() }), want, t + ' (async)')
+  }
+})

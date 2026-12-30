@@ -923,7 +923,7 @@ pub(crate) fn clear_tojson_refs(env: sys::napi_env) {
     });
 }
 
-pub(crate) fn stringify_tojson_ref(id: u64) -> std::result::Result<Option<Value>, String> {
+pub(crate) fn stringify_tojson_ref(id: u64, key: &str) -> std::result::Result<Option<Value>, String> {
     let env = TOJSON_ENV.with(|e| *e.borrow());
     if env.is_null() {
         return Err("toJSON reference is unavailable".into());
@@ -948,8 +948,28 @@ pub(crate) fn stringify_tojson_ref(id: u64) -> std::result::Result<Option<Value>
     unsafe { sys::napi_create_string_utf8(env, c"stringify".as_ptr(), 9, &mut stringify_key) };
     let mut stringify = ptr::null_mut();
     unsafe { sys::napi_get_property(env, json_obj, stringify_key, &mut stringify) };
+    let mut tojson_key = ptr::null_mut();
+    unsafe { sys::napi_create_string_utf8(env, c"toJSON".as_ptr(), 6, &mut tojson_key) };
+    let mut tojson = ptr::null_mut();
+    if unsafe { sys::napi_get_property(env, obj, tojson_key, &mut tojson) } != sys::Status::napi_ok {
+        return Err(unsafe { take_exception_message(env) });
+    }
+    let mut key_value = ptr::null_mut();
+    if unsafe {
+        sys::napi_create_string_utf8(env, key.as_ptr().cast(), key.len() as isize, &mut key_value)
+    } != sys::Status::napi_ok
+    {
+        return Err("Failed to create toJSON key".into());
+    }
+    let mut replaced = obj;
+    if unsafe { typeof_(env, tojson) }.ok() == Some(7) {
+        let status = unsafe { sys::napi_call_function(env, obj, tojson, 1, &key_value, &mut replaced) };
+        if status != sys::Status::napi_ok {
+            return Err(unsafe { take_exception_message(env) });
+        }
+    }
     let mut ret = ptr::null_mut();
-    let status = unsafe { sys::napi_call_function(env, json_obj, stringify, 1, &obj, &mut ret) };
+    let status = unsafe { sys::napi_call_function(env, json_obj, stringify, 1, &replaced, &mut ret) };
     if status != sys::Status::napi_ok {
         return Err(unsafe { take_exception_message(env) });
     }

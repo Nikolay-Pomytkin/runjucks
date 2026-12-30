@@ -135,6 +135,9 @@ pub fn eval_in(key: &Value, container: &Value) -> Result<bool> {
             "Cannot use \"in\" operator to search in unexpected type",
         ));
     }
+    if let Some(a) = crate::value::json_array_items(container) {
+        return Ok(a.iter().any(|v| js_in_array_eq(v, key)));
+    }
     match container {
         Value::Array(a) => Ok(a.iter().any(|v| js_in_array_eq(v, key))),
         Value::String(s) => {

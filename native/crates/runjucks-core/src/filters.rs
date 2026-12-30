@@ -1210,7 +1210,7 @@ fn filter_dump(input: &Value, args: &[Value]) -> Result<Value> {
         // JSON.stringify(undefined) is undefined, which renders as empty.
         return Ok(Value::String(String::new()));
     }
-    let resolved = resolve_tojson_refs(input).map_err(RunjucksError::new)?;
+    let resolved = resolve_tojson_refs(input, "").map_err(RunjucksError::new)?;
     let input = &resolved;
     if is_undefined_value(input) {
         return Ok(Value::String(String::new()));
@@ -1232,7 +1232,7 @@ fn tojson_ref(v: &Value) -> Option<u64> {
     }
 }
 
-type ToJsonResolver = fn(u64) -> std::result::Result<Option<Value>, String>;
+type ToJsonResolver = fn(u64, &str) -> std::result::Result<Option<Value>, String>;
 
 static TOJSON_RESOLVER: OnceLock<ToJsonResolver> = OnceLock::new();
 
@@ -1240,12 +1240,12 @@ pub fn set_tojson_resolver(resolver: ToJsonResolver) {
     let _ = TOJSON_RESOLVER.set(resolver);
 }
 
-fn resolve_tojson_refs(v: &Value) -> std::result::Result<Value, String> {
+fn resolve_tojson_refs(v: &Value, key: &str) -> std::result::Result<Value, String> {
     if let Some(id) = tojson_ref(v) {
         let Some(resolver) = TOJSON_RESOLVER.get() else {
             return Ok(v.clone());
         };
-        return match resolver(id)? {
+        return match resolver(id, key)? {
             Some(json) => Ok(json),
             None => Ok(crate::value::undefined_value()),
         };
@@ -1253,15 +1253,22 @@ fn resolve_tojson_refs(v: &Value) -> std::result::Result<Value, String> {
     match v {
         Value::Array(a) => {
             let mut out = Vec::with_capacity(a.len());
-            for el in a {
-                out.push(resolve_tojson_refs(el)?);
+            for (i, el) in a.iter().enumerate() {
+                out.push(resolve_tojson_refs(el, &i.to_string())?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(o) => {
+            if let Some(Value::Array(items)) = o.get("__runjucks_json_array") {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, el) in items.iter().enumerate() {
+                    out.push(resolve_tojson_refs(el, &i.to_string())?);
+                }
+                return Ok(Value::Array(out));
+            }
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                m.insert(k.clone(), resolve_tojson_refs(val)?);
+                m.insert(k.clone(), resolve_tojson_refs(val, k)?);
             }
             Ok(Value::Object(m))
         }
