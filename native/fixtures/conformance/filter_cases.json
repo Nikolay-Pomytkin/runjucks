@@ -274,5 +274,110 @@
     "template": "{% macro wrap() %}{{ caller() | safe | forceescape }}{% endmacro %}{% call wrap() %}<u>A</u>{% endcall %}",
     "context": {},
     "expected": "&lt;u&gt;A&lt;/u&gt;"
+  },
+  {
+    "id": "filters_copy_safeness_capitalize",
+    "source": "nunjucks copySafeness: capitalize preserves SafeString",
+    "template": "{{ \"<b>hi</b>\" | safe | capitalize }}",
+    "context": {},
+    "expected": "<b>hi</b>"
+  },
+  {
+    "id": "filters_copy_safeness_center",
+    "source": "nunjucks copySafeness: center preserves SafeString",
+    "template": "{{ \"<b>hi</b>\" | safe | center(15) }}",
+    "context": {},
+    "expected": "   <b>hi</b>   "
+  },
+  {
+    "id": "filters_copy_safeness_indent",
+    "source": "nunjucks copySafeness: indent preserves SafeString",
+    "template": "{{ \"<b>a</b>\\n<b>b</b>\" | safe | indent(2) }}",
+    "context": {},
+    "expected": "<b>a</b>\n  <b>b</b>"
+  },
+  {
+    "id": "filters_copy_safeness_nl2br",
+    "source": "nunjucks copySafeness: nl2br preserves SafeString",
+    "template": "{{ \"<b>a</b>\\n<b>b</b>\" | safe | nl2br }}",
+    "context": {},
+    "expected": "<b>a</b><br />\n<b>b</b>"
+  },
+  {
+    "id": "filters_copy_safeness_striptags",
+    "source": "nunjucks copySafeness: striptags preserves SafeString",
+    "template": "{{ \"  <b>hi</b> &amp; <i>yo</i>  \" | safe | striptags }}",
+    "context": {},
+    "expected": "hi &amp; yo"
+  },
+  {
+    "id": "filters_copy_safeness_title",
+    "source": "nunjucks copySafeness: title preserves SafeString",
+    "template": "{{ \"<b>hello world</b>\" | safe | title }}",
+    "context": {},
+    "expected": "<b>hello World</b>"
+  },
+  {
+    "id": "filters_copy_safeness_trim",
+    "source": "nunjucks copySafeness: trim preserves SafeString",
+    "template": "{{ \"  <b>hi</b>  \" | safe | trim }}",
+    "context": {},
+    "expected": "<b>hi</b>"
+  },
+  {
+    "id": "filters_copy_safeness_truncate",
+    "source": "nunjucks copySafeness: truncate preserves SafeString",
+    "template": "{{ \"<b>hello world</b>\" | safe | truncate(10) }}",
+    "context": {},
+    "expected": "<b>hello..."
+  },
+  {
+    "id": "filters_copy_safeness_replace_regex_unsafe",
+    "source": "nunjucks copySafeness: replace with RegExp returns plain (escaped) string",
+    "template": "{{ \"<b>a</b>\" | safe | replace(r/a/, \"<i>b</i>\") }}",
+    "context": {},
+    "expected": "&lt;b&gt;&lt;i&gt;b&lt;/i&gt;&lt;/b&gt;"
+  },
+  {
+    "id": "filters_copy_safeness_escape_then_trim",
+    "source": "nunjucks copySafeness: escape followed by trim does not double-escape",
+    "template": "{{ \"  <b>hi</b>  \" | escape | trim }}",
+    "context": {},
+    "expected": "&lt;b&gt;hi&lt;/b&gt;"
+  },
+  {
+    "id": "filters_copy_safeness_var_upper_escapes",
+    "source": "nunjucks copySafeness: upper on safe variable drops safeness",
+    "template": "{% set x = \"<b>hi</b>\" | safe %}{{ x | upper }}",
+    "context": {},
+    "expected": "&lt;B&gt;HI&lt;/B&gt;"
+  },
+  {
+    "id": "filters_copy_safeness_var_chain_trim_upper_escapes",
+    "source": "nunjucks copySafeness: fused trim|upper chain drops safeness at upper",
+    "template": "{% set x = \"  <b>hi</b>  \" | safe %}{{ x | trim | upper }}",
+    "context": {},
+    "expected": "&lt;B&gt;HI&lt;/B&gt;"
+  },
+  {
+    "id": "filters_copy_safeness_macro_trim",
+    "source": "nunjucks copySafeness: macro return piped through trim preserves safeness",
+    "template": "{% macro m() %}  <b>hi</b>  {% endmacro %}{{ m() | trim }}",
+    "context": {},
+    "expected": "<b>hi</b>"
+  },
+  {
+    "id": "filters_copy_safeness_caller_trim",
+    "source": "nunjucks copySafeness: caller() piped through trim preserves safeness",
+    "template": "{% macro wrap() %}<div>{{ caller() | trim }}</div>{% endmacro %}{% call wrap() %}  <b>hi</b>  {% endcall %}",
+    "context": {},
+    "expected": "<div><b>hi</b></div>"
+  },
+  {
+    "id": "filters_length_safe_and_undefined",
+    "source": "nunjucks length: SafeString returns char length and undefined returns 0",
+    "template": "{{ (\"<b>hi</b>\" | safe) | length }}|{{ missing | length }}",
+    "context": {},
+    "expected": "9|0"
   }
 ]

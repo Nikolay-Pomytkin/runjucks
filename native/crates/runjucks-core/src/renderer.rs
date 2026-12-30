@@ -300,7 +300,11 @@ pub fn render_entry(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
+    if let Some((parent_expr, blocks, top_sets)) = extract_layout_if_any(root)? {
+        let mut scratch = String::new();
+        for set_node in &top_sets {
+            render_node_into(env, state, set_node, ctx_stack, &mut scratch)?;
+        }
         let parent_name =
             crate::value::value_to_string(&eval_to_value(env, state, &parent_expr, ctx_stack)?);
         render_extends(env, state, &parent_name, blocks, ctx_stack)
@@ -314,9 +318,15 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
         return Ok(None);
     };
     let mut idx = 0usize;
+    let mut top_sets: Vec<Node> = Vec::new();
     while idx < children.len() {
         match &children[idx] {
             Node::Text(s) if s.trim().is_empty() => idx += 1,
+            Node::Set { .. } => {
+                top_sets.push(children[idx].clone());
+                idx += 1;
+            }
+            Node::MacroDef(_) => idx += 1,
             Node::Extends { parent } => {
                 let parent = parent.clone();
                 let mut blocks = HashMap::new();
@@ -324,6 +334,10 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
                     match n {
                         Node::Block { name, body } => {
                             blocks.insert(name.clone(), body.clone());
+                            collect_blocks_into(body, &mut blocks);
+                        }
+                        Node::Set { .. } => {
+                            top_sets.push(n.clone());
                         }
                         Node::Text(s) if s.chars().all(|c| c.is_whitespace()) => {}
                         Node::MacroDef(_) => {}
@@ -334,7 +348,7 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
                         }
                     }
                 }
-                return Ok(Some((parent, blocks)));
+                return Ok(Some((parent, blocks, top_sets)));
             }
             _ => return Ok(None),
         }
@@ -342,16 +356,55 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
     Ok(None)
 }
 
+fn collect_blocks_into(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
+    for n in nodes {
+        match n {
+            Node::Block { name, body } => {
+                out.insert(name.clone(), body.clone());
+                collect_blocks_into(body, out);
+            }
+            Node::If { branches } => {
+                for br in branches {
+                    collect_blocks_into(&br.body, out);
+                }
+            }
+            Node::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for c in cases {
+                    collect_blocks_into(&c.body, out);
+                }
+                if let Some(body) = default_body {
+                    collect_blocks_into(body, out);
+                }
+            }
+            Node::For {
+                body, else_body, ..
+            } => {
+                collect_blocks_into(body, out);
+                if let Some(eb) = else_body {
+                    collect_blocks_into(eb, out);
+                }
+            }
+            Node::FilterBlock { body, .. } => {
+                collect_blocks_into(body, out);
+            }
+            Node::Root(children) => {
+                collect_blocks_into(children, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, Vec<Node>> {
     let Node::Root(children) = root else {
         return HashMap::new();
     };
     let mut m = HashMap::new();
-    for n in children {
-        if let Node::Block { name, body } = n {
-            m.insert(name.clone(), body.clone());
-        }
-    }
+    collect_blocks_into(children, &mut m);
     m
 }
 
@@ -371,14 +424,14 @@ pub(crate) fn extends_parent_expr(root: &Node) -> Option<&Expr> {
 #[allow(clippy::too_many_arguments)]
 fn build_block_chains(
     parent_name: &str,
-    parent_ast: &Node,
+    parent_ast: Arc<Node>,
     immediate_child_overrides: &HashMap<String, Vec<Node>>,
     loader: &(dyn TemplateLoader + Send + Sync),
     visited: &mut HashSet<String>,
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<HashMap<String, Vec<Vec<Node>>>> {
+) -> Result<(HashMap<String, Vec<Vec<Node>>>, Arc<Node>)> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
@@ -386,15 +439,15 @@ fn build_block_chains(
     }
 
     let result = (|| {
-        let local_blocks = collect_blocks_in_root(parent_ast);
-        let inherited: HashMap<String, Vec<Vec<Node>>> =
-            if let Some(gp_expr) = extends_parent_expr(parent_ast) {
+        let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
+        let (inherited, root_ast): (HashMap<String, Vec<Vec<Node>>>, Arc<Node>) =
+            if let Some(gp_expr) = extends_parent_expr(parent_ast.as_ref()) {
                 let gp_name =
                     crate::value::value_to_string(&eval_to_value(env, state, gp_expr, ctx_stack)?);
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains(
                     &gp_name,
-                    gp_ast.as_ref(),
+                    gp_ast,
                     &local_blocks,
                     loader,
                     visited,
@@ -403,7 +456,7 @@ fn build_block_chains(
                     ctx_stack,
                 )?
             } else {
-                HashMap::new()
+                (HashMap::new(), Arc::clone(&parent_ast))
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
@@ -425,7 +478,7 @@ fn build_block_chains(
                 out.insert(name, chain);
             }
         }
-        Ok(out)
+        Ok((out, root_ast))
     })();
 
     visited.remove(parent_name);
@@ -445,9 +498,9 @@ fn render_extends(
     let parent_ast = env.load_and_parse_named(parent_name, loader)?;
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
-    let chains = build_block_chains(
+    let (chains, root_ast) = build_block_chains(
         parent_name,
-        parent_ast.as_ref(),
+        parent_ast,
         &blocks,
         loader,
         &mut visited,
@@ -457,7 +510,7 @@ fn render_extends(
     )?;
     let prev_chains = state.block_chains.take();
     state.block_chains = Some(chains);
-    let out = render_with_state(env, state, parent_ast.as_ref(), ctx_stack)?;
+    let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack)?;
     state.block_chains = prev_chains;
     state.pop_template();
     Ok(out)
@@ -1567,15 +1620,10 @@ fn eval_for_output(
                     if let Some(v) =
                         resolve_plain_value_or_attr_chain_ref(env, stack, leaf, skip_root)?
                     {
-                        let input_safe = crate::value::is_marked_safe(v.as_ref());
                         match apply_builtin_filter_chain_on_cow_value(v, &rev_names) {
                             Ok(val) => {
                                 let s = crate::value::value_to_string(&val);
-                                let escape = env.autoescape
-                                    && match &val {
-                                        Value::String(_) => !input_safe,
-                                        _ => true,
-                                    };
+                                let escape = env.autoescape && !crate::value::is_marked_safe(&val);
                                 if escape {
                                     return Ok(crate::filters::escape_html(&s));
                                 }
@@ -1646,9 +1694,7 @@ fn eval_for_output(
                         "upper" => {
                             let out =
                                 crate::value::value_to_string(input_v.as_ref()).to_uppercase();
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
                                 Ok(out)
@@ -1657,31 +1703,20 @@ fn eval_for_output(
                         "lower" => {
                             let out =
                                 crate::value::value_to_string(input_v.as_ref()).to_lowercase();
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape {
                                 Ok(crate::filters::escape_html(&out))
                             } else {
                                 Ok(out)
                             };
                         }
                         "length" => {
-                            let n = match input_v.as_ref() {
-                                Value::String(s) => s.chars().count(),
-                                Value::Array(a) => a.len(),
-                                Value::Object(o) => o.len(),
-                                v if is_undefined_value(v) => 0,
-                                _ => 0,
-                            };
-                            return Ok(n.to_string());
+                            return Ok(crate::filters::value_length(input_v.as_ref()).to_string());
                         }
                         "capitalize" => {
                             let out =
                                 crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)
@@ -1690,9 +1725,7 @@ fn eval_for_output(
                         "trim" => {
                             let out = crate::filters::chain_trim_like_builtin(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)
@@ -1701,9 +1734,7 @@ fn eval_for_output(
                         "title" => {
                             let out = crate::filters::filter_title(input_v.as_ref());
                             let s = crate::value::value_to_string(&out);
-                            return if env.autoescape
-                                && !crate::value::is_marked_safe(input_v.as_ref())
-                            {
+                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
                                 Ok(crate::filters::escape_html(&s))
                             } else {
                                 Ok(s)

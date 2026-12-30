@@ -28,7 +28,10 @@ pub async fn render_entry_async(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
+    if let Some((parent_expr, blocks, top_sets)) = extract_layout_if_any(root)? {
+        for set_node in &top_sets {
+            let _ = render_node_async(env, state, set_node, ctx_stack).await?;
+        }
         let parent_name = crate::value::value_to_string(
             &super::eval::eval_to_value_async(env, state, &parent_expr, ctx_stack).await?,
         );

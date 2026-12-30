@@ -1,7 +1,7 @@
 [
   {
     "id": "smoke_plain_text",
-    "source": "runjucks __test__/smoke \u2014 baseline",
+    "source": "runjucks __test__/smoke — baseline",
     "template": "hello",
     "context": {},
     "expected": "hello"
@@ -290,7 +290,7 @@
   },
   {
     "id": "globals_shadow_range_context",
-    "source": "nunjucks environment.js Context.lookup \u2014 context over globals",
+    "source": "nunjucks environment.js Context.lookup — context over globals",
     "template": "{{ range }}",
     "context": {
       "range": null
@@ -371,7 +371,7 @@
   },
   {
     "id": "regex_literal_test_substring",
-    "source": "nunjucks templating.html \u2014 Regular expressions",
+    "source": "nunjucks templating.html — Regular expressions",
     "template": "{{ 'yes' if r/foo/.test('barfoobaz') else 'no' }}",
     "context": {},
     "expected": "yes"
@@ -443,7 +443,7 @@
   },
   {
     "id": "tests_js_is_not_escaped_raw",
-    "source": "nunjucks escaped test \u2014 plain string",
+    "source": "nunjucks escaped test — plain string",
     "template": "{{ \"<\" is escaped }}",
     "context": {},
     "expected": "false"
@@ -470,7 +470,7 @@
   },
   {
     "id": "tests_js_is_iterable_string",
-    "source": "nunjucks iterable \u2014 string",
+    "source": "nunjucks iterable — string",
     "template": "{{ s is iterable }}",
     "context": {
       "s": "hi"
@@ -491,7 +491,7 @@
   },
   {
     "id": "tests_js_same_var_sameas_object",
-    "source": "nunjucks `===` same reference \u2014 `o is sameas(o)`",
+    "source": "nunjucks `===` same reference — `o is sameas(o)`",
     "template": "{{ o is sameas(o) }}",
     "context": {
       "o": {
@@ -541,5 +541,26 @@
     "template": "{{ (missing | default('x')) is defined }}",
     "context": {},
     "expected": "true"
+  },
+  {
+    "id": "tests_js_safe_string_eq_plain_and_is_escaped_after_trim",
+    "source": "nunjucks SafeString == plain string, === is false, and safe|trim is escaped",
+    "template": "{{ (\"<b>hi</b>\" | safe) == \"<b>hi</b>\" }}|{{ (\"<b>hi</b>\" | safe) === \"<b>hi</b>\" }}|{{ (\" <b>hi</b> \" | safe | trim) is escaped }}",
+    "context": {},
+    "expected": "true|false|true"
+  },
+  {
+    "id": "tests_js_safe_string_is_iterable",
+    "source": "nunjucks SafeString satisfies is iterable",
+    "template": "{{ (\"<b>hi</b>\" | safe) is iterable }}",
+    "context": {},
+    "expected": "true"
+  },
+  {
+    "id": "tests_js_is_even_odd_float",
+    "source": "nunjucks even/odd is tests on floats and negatives",
+    "template": "{{ 2.5 is even }}|{{ 2.5 is odd }}|{{ -2 is even }}|{{ -3 is odd }}",
+    "context": {},
+    "expected": "false|false|true|false"
   }
 ]
