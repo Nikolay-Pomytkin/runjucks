@@ -1213,3 +1213,63 @@ fn macro_calling_super_in_overridden_block_keeps_parent_set_isolated() {
     assert_eq!(out, "parent|outer");
 }
 
+
+
+#[test]
+fn lazy_loop_shadows_outer_loop_binding_in_filter_snapshot() {
+    let env = Environment::default();
+    let ctx = json!({ "items": [1, 2], "loop": { "index": 99 }, "fallback": "fallback" });
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{{ loop.index | default(fallback) }};{% endfor %}".into(),
+            ctx.clone()
+        )
+        .unwrap(),
+        "1;2;"
+    );
+    let dumped = env
+        .render_string(
+            "{% for x in items %}{{ loop | default(fallback) | dump }};{% endfor %}".into(),
+            ctx.clone(),
+        )
+        .unwrap();
+    assert!(dumped.contains("index&quot;:1"), "{dumped}");
+    assert!(!dumped.contains("99"), "{dumped}");
+    // Outside the loop the outer binding is still used.
+    assert_eq!(
+        env.render_string("{{ loop.index | default(fallback) }}".into(), ctx.clone())
+            .unwrap(),
+        "99"
+    );
+    // An explicit loop set inside the loop body shadows the lazy metadata.
+    assert_eq!(
+        env.render_string(
+            "{% for x in items %}{% set loop = {'index': 42} %}{{ loop.index | default(fallback) }};{% endfor %}".into(),
+            ctx
+        )
+        .unwrap(),
+        "42;42;"
+    );
+}
+
+#[test]
+fn macro_with_block_overridden_by_child_keeps_override_set_isolated() {
+    use runjucks_core::loader::map_loader;
+    use std::collections::HashMap;
+
+    let mut m = HashMap::new();
+    m.insert(
+        "base.html".to_string(),
+        "{% macro m() %}{% block b %}parent{% endblock %}{% endmacro %}{{ m() }}|{{ x }}".to_string(),
+    );
+    m.insert(
+        "child.html".to_string(),
+        r#"{% extends "base.html" %}{% block b %}child{% set x = 'inner' %}{% endblock %}"#.to_string(),
+    );
+    let mut env = Environment::default();
+    env.loader = Some(map_loader(m));
+    assert_eq!(
+        env.render_template("child.html", json!({ "x": "outer" })).unwrap(),
+        "child|outer"
+    );
+}

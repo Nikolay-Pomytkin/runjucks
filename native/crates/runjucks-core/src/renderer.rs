@@ -1628,7 +1628,10 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
                 || nodes_may_mutate_outer(body)
                 || else_body.as_deref().is_some_and(nodes_may_mutate_outer)
         }
-        Node::Block { body, .. } | Node::Root(body) => nodes_may_mutate_outer(body),
+        // A block can be replaced by a child template's override (possibly containing
+        // assignments), so its declared body alone cannot prove the macro is read-only.
+        Node::Block { .. } => true,
+        Node::Root(body) => nodes_may_mutate_outer(body),
         Node::FilterBlock { args, body, .. } => {
             args.iter().any(expr_calls_caller) || nodes_may_mutate_outer(body)
         }
@@ -3261,7 +3264,16 @@ fn eval_to_value(
                         || (!state.macro_namespaces.contains_key(root_name)
                             && !state.macro_namespace_values.contains_key(root_name)) =>
                 {
-                    stack.get_shared(root_name)
+                    // Inside a for loop, a bare or dotted loop reference resolves to the
+                    // lazy loop metadata, which shadows any outer binding named loop.
+                    if root_name == "loop" && !stack.loop_stack.is_empty() {
+                        stack
+                            .materialize_active_loop()
+                            .map(Arc::new)
+                            .or_else(|| stack.get_shared(root_name))
+                    } else {
+                        stack.get_shared(root_name)
+                    }
                 }
                 _ => None,
             };
