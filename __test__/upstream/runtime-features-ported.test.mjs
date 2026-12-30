@@ -738,4 +738,22 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('join decodes encoded captures read from object attributes', async () => {
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const pre = "{% set x %}{{ icon }}{% endset %}{% macro m() %}{{ icon }}{% endmacro %}"
+      for (const expr of [
+        "[{'name':x}]|join(',', 'name')",
+        "[{'name':x},{'name':'plain'},{'name':m()}]|join('|', 'name')",
+        "[{'name':m()}]|join(',', 'name')",
+      ]) {
+        await assertSame(pre + '{{ (' + expr + ') }}', { icon }, { autoescape: false })
+      }
+      await assertSame(
+        "{% for c in '😀' %}{{ [{'name':c}]|join(',', 'name') }}{% endfor %}",
+        {},
+        { autoescape: false },
+      )
+    }
+  })
+
 })

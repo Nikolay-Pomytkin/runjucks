@@ -1820,8 +1820,21 @@ fn apply_builtin_dispatch(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    // join(sep, attribute) reads values stored inside object elements.
+    let joined_attribute_is_encoded = name == "join"
+        && args.len() > 1
+        && !SKIP_SURROGATE.with(|f| f.get())
+        && match input {
+            Value::Array(items) => {
+                let attr = value_to_string(&args[1]);
+                items
+                    .iter()
+                    .any(|item| crate::value::carries_surrogates(&get_attr_value(item, &attr)))
+            }
+            _ => false,
+        };
     if !SKIP_SURROGATE.with(|f| f.get())
-        && crate::value::carries_surrogates(input)
+        && (crate::value::carries_surrogates(input) || joined_attribute_is_encoded)
         && env.custom_filters.get(name).is_none()
     {
         return apply_surrogate_filter(env, rng, name, input, args);
