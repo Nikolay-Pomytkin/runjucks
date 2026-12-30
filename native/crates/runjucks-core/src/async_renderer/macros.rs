@@ -7,6 +7,7 @@ use crate::loader::TemplateLoader;
 use crate::renderer::{
     collect_blocks_in_root, extends_parent_expr, Binding, CallerFrame, CtxStack, RenderState,
 };
+use crate::value::undefined_value;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -271,32 +272,43 @@ async fn populate_macro_frame_async(
             frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
         }
     }
-    if kwargs.is_empty() {
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                v.clone()
-            } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value_async(env, state, d, outer).await?))
-            } else {
-                Binding::Owned(Arc::new(Value::Null))
-            };
-            frame.insert(p.name.clone(), val);
-        }
+    // Default expressions see earlier parameters, as in Nunjucks.
+    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
+    let saved_default_scope = if needs_param_scope {
+        let saved = outer.take_default_scope();
+        outer.restore_default_scope(Some(frame.clone()));
+        Some(saved)
     } else {
-        for (i, p) in m.params.iter().enumerate() {
-            let val = if let Some(v) = positional.get(i) {
-                v.clone()
-            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
-                v.clone()
-            } else if let Some(ref d) = p.default {
-                Binding::Owned(Arc::new(eval_to_value_async(env, state, d, outer).await?))
-            } else {
-                Binding::Owned(Arc::new(Value::Null))
-            };
-            frame.insert(p.name.clone(), val);
+        None
+    };
+    let mut result = Ok(());
+    for (i, p) in m.params.iter().enumerate() {
+        let val = if let Some(v) = positional.get(i) {
+            v.clone()
+        } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
+            v.clone()
+        } else if let Some(ref d) = p.default {
+            match eval_to_value_async(env, state, d, outer).await {
+                Ok(v) => Binding::Owned(Arc::new(v)),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        } else {
+            Binding::Owned(Arc::new(undefined_value()))
+        };
+        if needs_param_scope {
+            if let Some(scope) = outer.default_scope_mut() {
+                scope.insert(p.name.clone(), val.clone());
+            }
         }
+        frame.insert(p.name.clone(), val);
     }
-    Ok(())
+    if let Some(saved) = saved_default_scope {
+        outer.restore_default_scope(saved);
+    }
+    result
 }
 
 /// Renders a macro body with relative references anchored to the template that defined the macro.
@@ -328,6 +340,34 @@ async fn render_macro_body_with_owner_into_async(
 /// variables keep the isolated fork so their assignments stay local.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_macro_body_bindings_into_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Binding],
+    kwargs: &[(&str, Binding)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    out: &mut String,
+) -> Result<()> {
+    // A macro invoked from another macro's default argument does not see that macro's parameters.
+    let hidden_outer = outer.take_default_scope();
+    let res = render_macro_body_bindings_scoped_into_async(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        out,
+    )
+    .await;
+    outer.restore_default_scope(hidden_outer);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_macro_body_bindings_scoped_into_async(
     env: &Environment,
     state: &mut RenderState<'_>,
     m: &MacroDef,
@@ -432,6 +472,23 @@ pub(super) async fn render_macro_body_async(
 }
 
 pub(super) async fn render_caller_invocation_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    frame: &CallerFrame,
+    positional: &[Value],
+    kwargs: &[(String, Value)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
+    // default argument that invokes it are not visible.
+    let hidden_default_scope = stack.take_default_scope();
+    let res =
+        render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+    stack.restore_default_scope(hidden_default_scope);
+    res
+}
+
+async fn render_caller_invocation_scoped_async(
     env: &Environment,
     state: &mut RenderState<'_>,
     frame: &CallerFrame,

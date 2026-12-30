@@ -110,7 +110,14 @@ fn parenthesis_override_precedence() {
                     left,
                     right,
                 } => {
-                    assert!(matches!(&**left, Expr::Binary { op: BinOp::Add, .. }));
+                    // Parenthesized `+`/`-` chains keep a `Group` marker (Nunjucks `~` reassociation).
+                    assert!(matches!(
+                        &**left,
+                        Expr::Unary {
+                            op: runjucks_core::ast::UnaryOp::Group,
+                            expr,
+                        } if matches!(&**expr, Expr::Binary { op: BinOp::Add, .. })
+                    ));
                     assert!(matches!(&**right, Expr::Literal(_)));
                 }
                 _ => panic!("unexpected {:?}", exprs[0]),
