@@ -5,7 +5,6 @@ use napi::{check_pending_exception, check_status, sys, Env, Error, Result, Statu
 use napi_derive::napi;
 mod callback_value;
 mod context;
-use context::JsContext;
 use runjucks_core::ast::Node;
 use runjucks_core::value::value_to_string;
 use runjucks_core::{
@@ -640,9 +639,132 @@ fn wrap_result_as_promise(
     }
 }
 
+
+#[inline]
+fn check_napi(status: napi::sys::napi_status, msg: &str) -> napi::Result<()> {
+    if status == napi::sys::Status::napi_ok {
+        Ok(())
+    } else {
+        Err(Error::from_reason(msg.to_string()))
+    }
+}
+
+/// Calls `f` with a borrowed UTF-8 `&str` read from a JS string `napi_value`, using a
+/// 512-byte stack buffer for short strings to avoid heap allocation.
+#[inline]
+fn with_js_str<T>(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+    f: impl FnOnce(&str) -> napi::Result<T>,
+) -> napi::Result<T> {
+    let mut ty = 0;
+    check_napi(
+        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut ty) },
+        "failed to inspect JS string argument",
+    )?;
+    if ty != napi::sys::ValueType::napi_string {
+        return Err(Error::from_reason("expected a string"));
+    }
+    let mut stack_buf = [0u8; 512];
+    let mut written: usize = 0;
+    check_napi(
+        unsafe {
+            napi::sys::napi_get_value_string_utf8(
+                raw_env,
+                raw_val,
+                stack_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                stack_buf.len(),
+                &mut written,
+            )
+        },
+        "failed to read JS string",
+    )?;
+    // Max UTF-8 sequence is 4 bytes + 1 NUL terminator; if written <= len - 5, the whole string fit.
+    if written <= stack_buf.len() - 5 {
+        let s = std::str::from_utf8(&stack_buf[..written])
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        return f(s);
+    }
+    let mut full_len: usize = 0;
+    check_napi(
+        unsafe {
+            napi::sys::napi_get_value_string_utf8(
+                raw_env,
+                raw_val,
+                std::ptr::null_mut(),
+                0,
+                &mut full_len,
+            )
+        },
+        "failed to measure JS string",
+    )?;
+    let mut heap_buf = vec![0u8; full_len + 1];
+    let mut copied: usize = 0;
+    check_napi(
+        unsafe {
+            napi::sys::napi_get_value_string_utf8(
+                raw_env,
+                raw_val,
+                heap_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                heap_buf.len(),
+                &mut copied,
+            )
+        },
+        "failed to read JS string",
+    )?;
+    heap_buf.truncate(copied);
+    let s = String::from_utf8(heap_buf).map_err(|e| Error::from_reason(e.to_string()))?;
+    f(&s)
+}
+
+/// Validates the type of a top-level context (used on static-template
+/// fast paths where full context conversion is skipped).
+#[inline]
+fn validate_context_for_static_fast_path(
+    raw_env: napi::sys::napi_env,
+    raw_val: napi::sys::napi_value,
+) -> napi::Result<()> {
+    let mut ty = 0;
+    check_napi(
+        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut ty) },
+        "failed to inspect JS context",
+    )?;
+    match ty {
+        napi::sys::ValueType::napi_undefined
+        | napi::sys::ValueType::napi_null
+        | napi::sys::ValueType::napi_boolean
+        | napi::sys::ValueType::napi_number
+        | napi::sys::ValueType::napi_string
+        | napi::sys::ValueType::napi_object
+        | napi::sys::ValueType::napi_symbol
+        | napi::sys::ValueType::napi_function
+        | 9 => Ok(()),
+        _ => Err(Error::from_reason(
+            "Unknown JS variables cannot be represented as a serde_json::Value",
+        )),
+    }
+}
+
 #[napi]
-pub fn render_string(template: String, #[napi(ts_arg_type = "any")] context: JsContext) -> napi::Result<String> {
-    render_with_env(&Environment::default(), template, context.0)
+pub fn render_string(
+    env: Env,
+    #[napi(ts_arg_type = "string")] template: Unknown,
+    #[napi(ts_arg_type = "any")] context: Unknown,
+) -> napi::Result<String> {
+    let default_env = Environment::default();
+    with_js_str(env.raw(), template.raw(), |tpl| {
+        let ast = default_env
+            .parse_or_cached_inline(tpl)
+            .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
+        if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+            validate_context_for_static_fast_path(env.raw(), context.raw())?;
+            return Ok(static_text.to_owned());
+        }
+        let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+        default_env
+            .render_parsed(ast.as_ref(), ctx)
+            .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+    })
 }
 
 fn render_with_env(
@@ -873,11 +995,11 @@ impl JsTemplate {
     }
 
     #[napi]
-    pub fn render(&self, env: Env, #[napi(ts_arg_type = "any")] context: JsContext) -> Result<String> {
-        let inner = self
-            .env
-            .lock()
-            .map_err(|e| Error::from_reason(e.to_string()))?;
+    pub fn render(
+        &self,
+        env: Env,
+        #[napi(ts_arg_type = "any")] context: Unknown,
+    ) -> Result<String> {
         if let Some(src) = &self.src {
             let ast = {
                 let mut g = self
@@ -887,6 +1009,10 @@ impl JsTemplate {
                 if let Some(ref a) = *g {
                     Arc::clone(a)
                 } else {
+                    let inner = self
+                        .env
+                        .lock()
+                        .map_err(|e| Error::from_reason(e.to_string()))?;
                     let a = inner
                         .parse_or_cached_inline(src)
                         .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?;
@@ -894,16 +1020,45 @@ impl JsTemplate {
                     a
                 }
             };
+            if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+                validate_context_for_static_fast_path(env.raw(), context.raw())?;
+                return Ok(static_text.to_owned());
+            }
+            // Convert JS context before locking `self.env` so getters calling back into this
+            // Environment cannot deadlock on the mutex.
+            let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+            let inner = self
+                .env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
             return with_render_napi_env(env.raw(), || {
                 inner
-                    .render_parsed(ast.as_ref(), context.0)
+                    .render_parsed(ast.as_ref(), ctx)
                     .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
             });
         }
         if let Some(name) = &self.name {
+            let ast = {
+                let inner = self
+                    .env
+                    .lock()
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+                inner
+                    .load_named_ast(name)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+            };
+            if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+                validate_context_for_static_fast_path(env.raw(), context.raw())?;
+                return Ok(static_text.to_owned());
+            }
+            let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+            let inner = self
+                .env
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
             return with_render_napi_env(env.raw(), || {
                 inner
-                    .render_template(name, context.0)
+                    .render_loaded_template(name, ast.as_ref(), ctx)
                     .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
             });
         }
@@ -937,14 +1092,35 @@ impl JsEnvironment {
     pub fn render_string(
         &self,
         env: Env,
-        template: String,
-        #[napi(ts_arg_type = "any")] context: JsContext,
+        #[napi(ts_arg_type = "string")] template: Unknown,
+        #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        with_render_napi_env(env.raw(), || render_with_env(&inner, template, context.0))
+        with_js_str(env.raw(), template.raw(), |tpl| {
+            let ast = {
+                let inner = self
+                    .inner
+                    .lock()
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+                inner
+                    .parse_or_cached_inline(tpl)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+            };
+            if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+                validate_context_for_static_fast_path(env.raw(), context.raw())?;
+                return Ok(static_text.to_owned());
+            }
+            // Convert JS context outside the Environment lock so re-entrant getters cannot deadlock.
+            let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            with_render_napi_env(env.raw(), || {
+                inner
+                    .render_parsed(ast.as_ref(), ctx)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+            })
+        })
     }
 
     /// Same as [`render_string`], but context is a JSON string (see [`render_string_from_json`]).
@@ -1232,17 +1408,34 @@ impl JsEnvironment {
     pub fn render_template(
         &self,
         env: Env,
-        name: String,
-        #[napi(ts_arg_type = "any")] context: JsContext,
+        #[napi(ts_arg_type = "string")] name: Unknown,
+        #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<String> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|e| Error::from_reason(e.to_string()))?;
-        with_render_napi_env(env.raw(), || {
-            inner
-                .render_template(&name, context.0)
-                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+        with_js_str(env.raw(), name.raw(), |tpl_name| {
+            let ast = {
+                let inner = self
+                    .inner
+                    .lock()
+                    .map_err(|e| Error::from_reason(e.to_string()))?;
+                inner
+                    .load_named_ast(tpl_name)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+            };
+            if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+                validate_context_for_static_fast_path(env.raw(), context.raw())?;
+                return Ok(static_text.to_owned());
+            }
+            // Convert JS context outside the Environment lock so re-entrant getters cannot deadlock.
+            let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            with_render_napi_env(env.raw(), || {
+                inner
+                    .render_loaded_template(tpl_name, ast.as_ref(), ctx)
+                    .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+            })
         })
     }
 
@@ -1290,14 +1483,15 @@ impl JsEnvironment {
         &self,
         env: Env,
         template: String,
-        #[napi(ts_arg_type = "any")] context: JsContext,
+        #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<Unknown<'static>> {
+        let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         let result = with_render_napi_env(env.raw(), || {
-            block_on_render(inner.render_string_async(template, context.0))
+            block_on_render(inner.render_string_async(template, ctx))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
         wrap_result_as_promise(env.raw(), result)
@@ -1310,14 +1504,15 @@ impl JsEnvironment {
         &self,
         env: Env,
         name: String,
-        #[napi(ts_arg_type = "any")] context: JsContext,
+        #[napi(ts_arg_type = "any")] context: Unknown,
     ) -> Result<Unknown<'static>> {
+        let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         let result = with_render_napi_env(env.raw(), || {
-            block_on_render(inner.render_template_async(&name, context.0))
+            block_on_render(inner.render_template_async(&name, ctx))
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         });
         wrap_result_as_promise(env.raw(), result)
@@ -1350,15 +1545,35 @@ pub fn compile(
 
 /// Top-level `render(name, ctx)` using the environment from [`configure_default`].
 #[napi(js_name = "render")]
-pub fn render_named_template(name: String, #[napi(ts_arg_type = "any")] context: JsContext, env: Env) -> Result<String> {
+pub fn render_named_template(
+    #[napi(ts_arg_type = "string")] name: Unknown,
+    #[napi(ts_arg_type = "any")] context: Unknown,
+    env: Env,
+) -> Result<String> {
     let env_arc = global_env();
-    let inner = env_arc
-        .lock()
-        .map_err(|e| Error::from_reason(e.to_string()))?;
-    with_render_napi_env(env.raw(), || {
-        inner
-            .render_template(&name, context.0)
-            .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+    with_js_str(env.raw(), name.raw(), |tpl_name| {
+        let ast = {
+            let inner = env_arc
+                .lock()
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            inner
+                .load_named_ast(tpl_name)
+                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))?
+        };
+        if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
+            validate_context_for_static_fast_path(env.raw(), context.raw())?;
+            return Ok(static_text.to_owned());
+        }
+        // Convert JS context outside the Environment lock so re-entrant getters cannot deadlock.
+        let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
+        let inner = env_arc
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        with_render_napi_env(env.raw(), || {
+            inner
+                .render_loaded_template(tpl_name, ast.as_ref(), ctx)
+                .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
+        })
     })
 }
 

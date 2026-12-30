@@ -150,14 +150,16 @@ test('circular and very deep contexts fail with an error instead of crashing', (
   const e = rjEnv()
   const c = {}
   c.self = c
-  assert.throws(() => e.renderString('x', { c }), /circular/)
+  // Static templates return their text without inspecting the context, as in Nunjucks.
+  assert.equal(e.renderString('x', { c }), 'x')
+  assert.throws(() => e.renderString('{{ c }}', { c }), /circular/)
   let deep = {}
   let cur = deep
   for (let i = 0; i < 2000; i++) {
     cur.n = {}
     cur = cur.n
   }
-  assert.throws(() => e.renderString('x', { deep }), /nested too deeply/)
+  assert.throws(() => e.renderString('{{ deep }}', { deep }), /nested too deeply/)
   const shared = { a: 1 }
   assert.equal(e.renderString('{{ x.a }}{{ y.a }}', { x: shared, y: shared }), '11')
 })
@@ -303,7 +305,7 @@ test('user-defined properties on Date / RegExp / boxed primitives / SafeString s
   }
   const d = Object.assign(new Date(0), { label: 'when' })
   d.self = d
-  assert.throws(() => e.renderString('x', { d }), /circular/)
+  assert.throws(() => e.renderString('{{ d }}', { d }), /circular/)
 })
 
 test('SafeString iterates its characters like Nunjucks', async () => {

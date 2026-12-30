@@ -263,3 +263,56 @@ fn stable_loader_recomputes_cache_key_after_load() {
     assert_eq!(out2, "2");
     assert_eq!(loads.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn filesystem_loader_reloads_when_file_changes_on_disk() {
+    let dir = std::env::temp_dir().join(format!(
+        "runjucks_cache_fs_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tpl_path = dir.join("page.njk");
+    std::fs::write(&tpl_path, "v1:{{ x }}").unwrap();
+
+    let mut env = Environment::default();
+    env.loader = Some(runjucks_core::loader::file_system_loader(&dir).unwrap());
+    assert_eq!(env.render_template("page.njk", json!({ "x": 1 })).unwrap(), "v1:1");
+
+    std::fs::write(&tpl_path, "v2:{{ x }}").unwrap();
+    assert_eq!(env.render_template("page.njk", json!({ "x": 2 })).unwrap(), "v2:2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fn_loader_reloads_dynamic_sources_without_stale_cache() {
+    let version = Arc::new(AtomicUsize::new(1));
+    let v_clone = Arc::clone(&version);
+    let mut env = Environment::default();
+    env.loader = Some(Arc::new(runjucks_core::loader::FnLoader(move |_name: &str| {
+        let v = v_clone.load(Ordering::SeqCst);
+        Ok(format!("rev{v}:{{{{ x }}}}"))
+    })));
+    assert_eq!(env.render_template("dyn.njk", json!({ "x": "a" })).unwrap(), "rev1:a");
+    version.store(2, Ordering::SeqCst);
+    assert_eq!(env.render_template("dyn.njk", json!({ "x": "b" })).unwrap(), "rev2:b");
+}
+
+#[test]
+fn replacing_map_loader_and_clearing_cache_invalidates_static_and_dynamic_templates() {
+    let mut m1 = HashMap::new();
+    m1.insert("static.njk".to_string(), "old static".to_string());
+    m1.insert("dyn.njk".to_string(), "old:{{ x }}".to_string());
+    let mut env = env_with_map(m1);
+    assert_eq!(env.render_template("static.njk", json!({})).unwrap(), "old static");
+    assert_eq!(env.render_template("dyn.njk", json!({ "x": 1 })).unwrap(), "old:1");
+
+    let mut m2 = HashMap::new();
+    m2.insert("static.njk".to_string(), "new static".to_string());
+    m2.insert("dyn.njk".to_string(), "new:{{ x }}".to_string());
+    env.loader = Some(map_loader(m2));
+    env.clear_named_parse_cache();
+    assert_eq!(env.render_template("static.njk", json!({})).unwrap(), "new static");
+    assert_eq!(env.render_template("dyn.njk", json!({ "x": 2 })).unwrap(), "new:2");
+}

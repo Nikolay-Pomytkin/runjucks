@@ -51,6 +51,10 @@ struct Converter {
 }
 
 /// Convert a JS callback result, preserving the same special values as render contexts.
+pub(crate) unsafe fn render_context(env: sys::napi_env, v: sys::napi_value) -> Result<Value> {
+    Ok(unsafe { JsContext::from_napi_value(env, v) }?.0)
+}
+
 pub(crate) unsafe fn callback_return(env: sys::napi_env, v: sys::napi_value) -> Result<Value> {
     let mut c = Converter {
         env,
