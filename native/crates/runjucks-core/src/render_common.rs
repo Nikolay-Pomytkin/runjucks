@@ -1040,6 +1040,14 @@ fn prim_to_number(p: &Prim<'_>) -> f64 {
 
 /// JavaScript abstract relational comparison: ordering, or None when undefined (NaN).
 fn js_relational(left: &Value, right: &Value) -> Option<Ordering> {
+    if crate::value::is_utf16_string(left) || crate::value::is_utf16_string(right) {
+        if let (Some(a), Some(b)) = (
+            crate::value::value_utf16_units(left),
+            crate::value::value_utf16_units(right),
+        ) {
+            return Some(a.cmp(&b));
+        }
+    }
     let a = to_primitive(left);
     let b = to_primitive(right);
     if let (Prim::Str(x), Prim::Str(y)) = (&a, &b) {

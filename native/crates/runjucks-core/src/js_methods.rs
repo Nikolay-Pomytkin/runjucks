@@ -278,7 +278,7 @@ pub(crate) fn array_js_utf16(v: &Value) -> Option<Vec<u16>> {
     crate::value::array_like(v).map(|_| js_utf16(v))
 }
 
-fn js_utf16(v: &Value) -> Vec<u16> {
+pub(crate) fn js_utf16(v: &Value) -> Vec<u16> {
     let mut out = Vec::new();
     push_js_utf16(&mut out, v);
     out
@@ -520,6 +520,9 @@ fn to_string_method(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
     if let Some(u) = crate::value::utf16_units_value(recv) {
         return Ok(from_units(&u));
     }
+    if kind == Kind::Arr {
+        return Ok(from_units(&js_utf16(recv)));
+    }
     Ok(Value::String(js_str(recv)))
 }
 
@@ -531,19 +534,17 @@ fn to_locale_string(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
         }
         Kind::Arr => {
             let a = crate::value::array_like(recv).unwrap();
-            let mut parts = Vec::with_capacity(a.len());
-            for el in a {
-                if el.is_null() || is_undefined_value(el) {
-                    parts.push(String::new());
-                } else {
+            let mut out = Vec::new();
+            for (i, el) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',' as u16);
+                }
+                if !el.is_null() && !is_undefined_value(el) {
                     let k = kind_of(el);
-                    parts.push(match to_locale_string(el, k, args)? {
-                        Value::String(s) => s,
-                        other => js_str(&other),
-                    });
+                    push_js_utf16(&mut out, &to_locale_string(el, k, args)?);
                 }
             }
-            Ok(Value::String(parts.join(",")))
+            Ok(from_units(&out))
         }
         _ => Ok(crate::value::utf16_units_value(recv)
             .map(|u| from_units(&u))
@@ -1877,6 +1878,34 @@ fn locale_enum_option(
     })
 }
 
+fn currency_uses_accounting(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase().replace('_', "-");
+    let mut parts = lower.split('-');
+    let lang = parts.next().unwrap_or("");
+    let region = parts.next().unwrap_or("");
+    let regional = format!("{lang}-{region}");
+    if matches!(
+        regional.as_str(),
+        "en-ch" | "en-at" | "en-fr" | "en-de" | "en-nl" | "en-be" | "en-no"
+            | "en-se" | "en-ua" | "en-es" | "en-pt"
+    ) {
+        return false;
+    }
+    if matches!(regional.as_str(), "es-ar" | "pt-ch" | "pt-lu" | "pt-pt") {
+        return true;
+    }
+    matches!(
+        lang,
+        "af" | "ak" | "am" | "ar" | "as" | "bg" | "bm" | "bn" | "br" | "ca"
+            | "cy" | "ee" | "en" | "eo" | "et" | "eu" | "fa" | "fo" | "fr" | "fy"
+            | "ga" | "gd" | "gl" | "gu" | "ia" | "ig" | "ja" | "km" | "kn" | "ko"
+            | "ku" | "ml" | "mr" | "ms" | "nd" | "nl" | "nn" | "no" | "nb" | "or"
+            | "pl" | "ps" | "rm" | "ro" | "si" | "sk" | "sl" | "sn" | "so" | "sq"
+            | "sr" | "ss" | "ta" | "te" | "th" | "tr" | "ug" | "ur" | "uz" | "vai"
+            | "yo" | "yue" | "zh" | "zu"
+    )
+}
+
 fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let tag = requested_locale(args)?;
     let spec = locale_spec(&tag);
@@ -2154,6 +2183,20 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         }
         _ => negative_sign,
     };
+    let currency_sign =
+        locale_enum_option(opts, "currencySign", &["standard", "accounting"], "standard")?;
+    let currency_display = opts
+        .and_then(|o| o.get("currencyDisplay"))
+        .and_then(Value::as_str);
+    let accounting = currency
+        && currency_sign == "accounting"
+        && neg
+        && !sign.is_empty()
+        && compact_pattern.is_none()
+        && currency_display != Some("name")
+        && currency_uses_accounting(&tag);
+    let sign = if accounting { "" } else { sign };
+
     let mut out = String::new();
     if currency
         && !currency_code.is_empty()
@@ -2223,6 +2266,17 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
                 }
                 out.push_str(&number);
             }
+            CurrencyLayout::Suffix
+                if accounting
+                    && matches!(
+                        tag.to_ascii_lowercase().split('-').next().unwrap_or(""),
+                        "nb" | "no" | "nn"
+                    ) =>
+            {
+                out.push_str(&symbol);
+                out.push('\u{00a0}');
+                out.push_str(&number);
+            }
             CurrencyLayout::Suffix => {
                 out.push_str(sign);
                 out.push_str(&number);
@@ -2233,6 +2287,9 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     } else {
         out.push_str(sign);
         out.push_str(&number);
+    }
+    if accounting {
+        out = format!("({out})");
     }
     if percent {
         let lower = tag.to_ascii_lowercase();
