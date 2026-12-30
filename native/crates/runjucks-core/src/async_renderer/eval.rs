@@ -215,6 +215,12 @@ async fn eval_to_shared_value_async(
 ) -> Result<std::sync::Arc<Value>> {
     match e {
         Expr::Variable(name) => {
+            // The lazy loop object lives on the loop stack, not in explicit bindings.
+            if name == "loop" && !stack.loop_stack.is_empty() {
+                if let Some(v) = stack.materialize_active_loop() {
+                    return Ok(std::sync::Arc::new(v));
+                }
+            }
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
             } else if let Some(v) = env.globals.get(name) {

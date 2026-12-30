@@ -405,6 +405,16 @@ where
                 return Ok(None);
             }
 
+            if !stack.loop_stack.is_empty() && root_name == "loop" && stack.active_loop().is_some() {
+                if inline_len == 1 && overflow_attrs.is_empty() {
+                    if let Some(v) = stack.resolve_loop_attr(inline_attrs[0]) {
+                        return Ok(Some(Cow::Owned(v)));
+                    }
+                }
+                // Deeper chain like `loop.index.foo` always yields undefined.
+                return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+            }
+
             let mut cur = if let Some(v) = stack.get_ref(root_name) {
                 v
             } else if let Some(v) = env.globals.get(root_name) {

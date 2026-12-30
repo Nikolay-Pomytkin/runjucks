@@ -665,6 +665,11 @@ impl Environment {
         stack: &'a renderer::CtxStack,
         name: &str,
     ) -> Result<Cow<'a, Value>> {
+        if !stack.loop_stack.is_empty() && name == "loop" {
+            if let Some(v) = stack.materialize_active_loop() {
+                return Ok(Cow::Owned(v));
+            }
+        }
         if let Some(v) = stack.get_ref(name) {
             Ok(Cow::Borrowed(v))
         } else if let Some(v) = self.globals.get(name) {

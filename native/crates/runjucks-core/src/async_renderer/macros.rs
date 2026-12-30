@@ -5,7 +5,7 @@ use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::loader::TemplateLoader;
 use crate::renderer::{
-    collect_blocks_in_root, extends_parent_expr, CallerFrame, CtxStack, RenderState,
+    collect_blocks_in_root, extends_parent_expr, Binding, CallerFrame, CtxStack, RenderState,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -51,7 +51,7 @@ pub(super) async fn render_macro_body_shared_async(
         );
         if let Some(mc) = module_closure {
             for (k, v) in mc {
-                inner.insert(k.clone(), Arc::new(v.clone()));
+                inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
             }
         }
         for (i, p) in m.params.iter().enumerate() {
@@ -62,7 +62,7 @@ pub(super) async fn render_macro_body_shared_async(
             } else {
                 Arc::new(Value::Null)
             };
-            inner.insert(p.name.clone(), val);
+            inner.insert(p.name.clone(), Binding::Owned(val));
         }
     } else {
         let kw_lookup: HashMap<&str, &Arc<Value>> =
@@ -75,7 +75,7 @@ pub(super) async fn render_macro_body_shared_async(
         );
         if let Some(mc) = module_closure {
             for (k, v) in mc {
-                inner.insert(k.clone(), Arc::new(v.clone()));
+                inner.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
             }
         }
         for (i, p) in m.params.iter().enumerate() {
@@ -88,7 +88,7 @@ pub(super) async fn render_macro_body_shared_async(
             } else {
                 Arc::new(Value::Null)
             };
-            inner.insert(p.name.clone(), val);
+            inner.insert(p.name.clone(), Binding::Owned(val));
         }
     }
     render_children_async(env, state, &m.body, &mut stack).await

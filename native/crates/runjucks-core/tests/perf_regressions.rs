@@ -1050,3 +1050,166 @@ fn safe_string_length_and_case_filter_autoescape_match_parity() {
         "&lt;B&gt;"
     );
 }
+
+#[test]
+fn lazy_loop_all_fields_output_and_conditions() {
+    let env = Environment::default();
+    let tpl = "{% for x in items %}[{{ x }}:{{ loop.index }}/{{ loop.index0 }}/{{ loop.revindex }}/{{ loop.revindex0 }}/{{ loop.first }}/{{ loop.last }}/{{ loop.length }}]{% if not loop.last %},{% endif %}{% endfor %}";
+    let out = env
+        .render_string(tpl.into(), json!({ "items": ["a", "b", "c"] }))
+        .unwrap();
+    assert_eq!(
+        out,
+        "[a:1/0/3/2/true/false/3],[b:2/1/2/1/false/false/3],[c:3/2/1/0/false/true/3]"
+    );
+}
+
+#[test]
+fn lazy_loop_nested_for_preserves_outer_loop() {
+    let env = Environment::default();
+    let tpl = "{% for g in groups %}O{{ loop.index }}({% for x in g %}{{ loop.index }}{{ x }}{% endfor %})E{{ loop.last }};{% endfor %}";
+    let out = env
+        .render_string(tpl.into(), json!({ "groups": [["a", "b"], ["c"]] }))
+        .unwrap();
+    assert_eq!(out, "O1(1a2b)Efalse;O2(1c)Etrue;");
+}
+
+#[test]
+fn lazy_loop_shadowed_by_set_does_not_clobber_outer_loop_context() {
+    let env = Environment::default();
+    let tpl = "{{ loop.tag }}|{% for x in items %}{% if loop.first %}{% set loop = {'index': 99} %}{% endif %}{{ loop.index }}{% endfor %}|{{ loop.tag }}";
+    let out = env
+        .render_string(
+            tpl.into(),
+            json!({ "loop": { "tag": "outer" }, "items": ["a", "b"] }),
+        )
+        .unwrap();
+    // On iter 0: loop.first is true, sets loop in loop frame -> loop.index == 99.
+    // On iter 1: loop is still shadowed in loop frame -> loop.index == 99.
+    // After loop: outer context loop.tag is untouched!
+    assert_eq!(out, "outer|9999|outer");
+}
+
+#[test]
+fn lazy_loop_shadowed_by_loop_var_and_macro_param() {
+    let env = Environment::default();
+    let tpl = "{% for loop in items %}{{ loop }}{% endfor %}";
+    assert_eq!(
+        env.render_string(tpl.into(), json!({ "items": ["x", "y"] }))
+            .unwrap(),
+        "xy"
+    );
+
+    let tpl_macro = "{% macro show(loop) %}{{ loop.v }}{% endmacro %}{% for x in items %}{{ show({'v': x}) }}:{{ loop.index }};{% endfor %}";
+    assert_eq!(
+        env.render_string(tpl_macro.into(), json!({ "items": ["p", "q"] }))
+            .unwrap(),
+        "p:1;q:2;"
+    );
+}
+
+#[test]
+fn lazy_loop_materialized_as_whole_object_and_subscript() {
+    let env = Environment::default();
+    let tpl = "{% for x in items %}{{ loop['index'] }}-{{ loop is defined }}-{{ loop.missing }};{% endfor %}";
+    assert_eq!(
+        env.render_string(tpl.into(), json!({ "items": [10, 20] }))
+            .unwrap(),
+        "1-true-;2-true-;"
+    );
+    let dump_tpl = "{% for x in items %}{{ loop | dump | safe }}{% endfor %}";
+    let dumped = env
+        .render_string(dump_tpl.into(), json!({ "items": ["only"] }))
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&dumped).unwrap();
+    assert_eq!(parsed["index"], json!(1));
+    assert_eq!(parsed["index0"], json!(0));
+    assert_eq!(parsed["revindex"], json!(1));
+    assert_eq!(parsed["revindex0"], json!(0));
+    assert_eq!(parsed["first"], json!(true));
+    assert_eq!(parsed["last"], json!(true));
+    assert_eq!(parsed["length"], json!(1));
+}
+
+#[test]
+fn root_array_cow_safe_when_mutated_during_for_loop() {
+    let env = Environment::default();
+    let tpl = "{% for row in rows %}{{ row.name }}{% if loop.first %}{% set rows = [{'name': 'replaced'}] %}{% endif %},{% endfor %}|{{ rows[0].name }}";
+    let out = env
+        .render_string(
+            tpl.into(),
+            json!({ "rows": [{"name": "a"}, {"name": "b"}] }),
+        )
+        .unwrap();
+    assert_eq!(out, "a,b,|replaced");
+}
+
+#[test]
+fn macro_without_and_with_set_preserve_scope_isolation() {
+    let env = Environment::default();
+    let tpl = "{% set x = 'outer' %}{% macro pure(v) %}{{ v.k }}:{{ x }}{% endmacro %}{% macro mutating(v) %}{% set x = 'inner' %}{{ v.k }}:{{ x }}{% endmacro %}{% for row in rows %}{{ pure(row) }}/{{ mutating(row) }}/{{ x }};{% endfor %}";
+    let out = env
+        .render_string(tpl.into(), json!({ "rows": [{"k": "1"}, {"k": "2"}] }))
+            .unwrap();
+    assert_eq!(out, "1:outer/1:inner/outer;2:outer/2:inner/outer;");
+}
+
+#[test]
+fn call_block_with_args_in_loop_reuses_arc_caller_frame() {
+    let env = Environment::default();
+    let tpl = "{% macro wrap(prefix) %}[{{ prefix }}:{{ caller('ok') }}]{% endmacro %}{% for r in rows %}{% call(tag) wrap(r.id) %}{{ r.name }}-{{ tag }}{% endcall %}{% endfor %}";
+    let out = env
+        .render_string(
+            tpl.into(),
+            json!({ "rows": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}] }),
+        )
+        .unwrap();
+    assert_eq!(out, "[1:a-ok][2:b-ok]");
+}
+
+#[test]
+fn nl2br_fast_path_handles_crlf_lf_plain_and_safe() {
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string("{{ s | nl2br }}".into(), json!({ "s": "plain" }))
+            .unwrap(),
+        "plain"
+    );
+    assert_eq!(
+        env.render_string("{{ s | nl2br }}".into(), json!({ "s": "a\nb\r\nc" }))
+            .unwrap(),
+        "a&lt;br /&gt;
+b&lt;br /&gt;
+c"
+    );
+    assert_eq!(
+        env.render_string("{{ (s | safe) | nl2br }}".into(), json!({ "s": "<b>a</b>\r\nc" }))
+            .unwrap(),
+        "<b>a</b><br />
+c"
+    );
+}
+
+#[test]
+fn macro_calling_super_in_overridden_block_keeps_parent_set_isolated() {
+    use runjucks_core::loader::map_loader;
+    use std::collections::HashMap;
+
+    let mut m = HashMap::new();
+    m.insert(
+        "base.html".to_string(),
+        "{% block b %}parent{% set x = 'inner' %}{% endblock %}".to_string(),
+    );
+    m.insert(
+        "child.html".to_string(),
+        r#"{% extends "base.html" %}{% macro mac() %}{{ super() }}{% endmacro %}{% block b %}{{ mac() }}|{{ x }}{% endblock %}"#.to_string(),
+    );
+    let mut env = Environment::default();
+    env.loader = Some(map_loader(m));
+    let out = env
+        .render_template("child.html", json!({ "x": "outer" }))
+        .unwrap();
+    // The parent block's assignment runs inside the macro's isolated scope.
+    assert_eq!(out, "parent|outer");
+}
+

@@ -13,10 +13,7 @@ use std::borrow::Cow;
 use super::eval::eval_to_value_async;
 use super::nodes::render_children_into_async;
 
-fn inject_loop(stack: &mut CtxStack, i: usize, len: usize) {
-    crate::render_common::inject_loop(&mut stack.frames, i, len);
-    stack.bump_revision();
-}
+
 
 pub(super) async fn render_for_async(
     env: &Environment,
@@ -61,17 +58,20 @@ pub(super) async fn render_for_async_into(
         (ForVars::Single(x), Iterable::Rows(items)) => {
             let len = items.len();
             out.reserve(len.saturating_mul(16));
+            stack.push_loop_frame(len);
             for (i, item) in items.into_iter().enumerate() {
-                inject_loop(stack, i, len);
+                stack.set_loop_index(i);
                 stack.set_local(x, item);
                 render_children_into_async(env, state, body, stack, out).await?;
             }
+            stack.pop_loop_frame();
         }
         (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
             let len = rows.len();
             out.reserve(len.saturating_mul(16));
+            stack.push_loop_frame(len);
             for (i, row) in rows.into_iter().enumerate() {
-                inject_loop(stack, i, len);
+                stack.set_loop_index(i);
                 if let Value::Array(cols) = row {
                     for (u, name) in names.iter().enumerate() {
                         let cell = cols.get(u).cloned().unwrap_or(Value::Null);
@@ -84,16 +84,19 @@ pub(super) async fn render_for_async_into(
                 }
                 render_children_into_async(env, state, body, stack, out).await?;
             }
+            stack.pop_loop_frame();
         }
         (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
             let len = pairs.len();
             out.reserve(len.saturating_mul(16));
+            stack.push_loop_frame(len);
             for (i, (k, v)) in pairs.into_iter().enumerate() {
-                inject_loop(stack, i, len);
+                stack.set_loop_index(i);
                 stack.set_local(&names[0], Value::String(k));
                 stack.set_local(&names[1], v);
                 render_children_into_async(env, state, body, stack, out).await?;
             }
+            stack.pop_loop_frame();
         }
         (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
             stack.pop_frame();

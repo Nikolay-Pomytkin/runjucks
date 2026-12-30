@@ -267,4 +267,53 @@ mod tests {
             .unwrap();
         assert_eq!(out, "314");
     }
+
+    /// Passing the lazy loop object directly to a macro must materialize it (sync and async).
+    #[tokio::test]
+    async fn async_macro_argument_materializes_lazy_loop() {
+        let env = Environment::default();
+        let tpl = "{% macro show(l) %}[{{ l.index }}:{{ l.first }}]{% endmacro %}{% for x in items %}{{ show(loop) }}{% endfor %}".to_string();
+        let ctx = json!({ "items": ["a", "b"] });
+        let sync_out = env.render_string(tpl.clone(), ctx.clone()).unwrap();
+        assert_eq!(sync_out, "[1:true][2:false]");
+        let async_out = env.render_string_async(tpl, ctx).await.unwrap();
+        assert_eq!(async_out, "[1:true][2:false]");
+
+        // Three positional args go through the same shared-argument path.
+        let tpl2 = "{% macro show(a, l, b) %}{{ a }}{{ l.index }}{{ b }};{% endmacro %}{% for x in items %}{{ show('(', loop, ')') }}{% endfor %}".to_string();
+        let async_out = env
+            .render_string_async(tpl2, json!({ "items": ["a", "b"] }))
+            .await
+            .unwrap();
+        assert_eq!(async_out, "(1);(2);");
+
+        // An explicit loop binding shadows the lazy loop and is passed through unchanged.
+        let tpl3 = "{% macro show(l) %}[{{ l.tag }}]{% endmacro %}{% for x in items %}{% set loop = {'tag': 'shadow'} %}{{ show(loop) }}{% endfor %}".to_string();
+        let async_out = env
+            .render_string_async(tpl3, json!({ "items": ["a"] }))
+            .await
+            .unwrap();
+        assert_eq!(async_out, "[shadow]");
+    }
+
+    /// A macro whose body is only super() must still isolate parent-block assignments (async).
+    #[tokio::test]
+    async fn async_macro_calling_super_keeps_parent_set_isolated() {
+        let mut m = HashMap::new();
+        m.insert(
+            "base.html".into(),
+            "{% block b %}parent{% set x = 'inner' %}{% endblock %}".into(),
+        );
+        m.insert(
+            "child.html".into(),
+            r#"{% extends "base.html" %}{% macro mac() %}{{ super() }}{% endmacro %}{% block b %}{{ mac() }}|{{ x }}{% endblock %}"#.into(),
+        );
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(m));
+        let out = env
+            .render_template_async("child.html", json!({ "x": "outer" }))
+            .await
+            .unwrap();
+        assert_eq!(out, "parent|outer");
+    }
 }
