@@ -599,3 +599,69 @@ test('module JSON context rendering uses the configured default environment', ()
   assert.equal(runjucks.renderStringFromJson('{{ x }}', json), '&lt;b&gt;')
   assert.equal(runjucks.renderStringFromJsonBuffer('{{ x }}', Buffer.from(json)), '&lt;b&gt;')
 })
+
+
+test('asynchronous inheritance resolves overridden blocks from the inline template path', async () => {
+  const { r, n } = pair({ autoescape: false })
+  for (const parent of ['../../sub/base.njk', '../base.njk']) {
+    const src = '{% extends "' + parent + '" %}{% block body %}{% include "./part.njk" %}{% endblock %}'
+    const expected = nunjucks.compile(src, n, path.join(root, 'sub/nested/inline.njk')).render({})
+    assert.equal(expected, 'base(nested-part)')
+    const t = runjucks.compile(src, r, 'sub/nested/inline.njk')
+    assert.equal(t.render({}), expected)
+    assert.equal(await t.renderAsync({}), expected)
+    const callbackResult = await new Promise((resolve, reject) =>
+      t.render((err, html) => (err ? reject(err) : resolve(html))),
+    )
+    assert.equal(callbackResult, expected)
+  }
+
+  const named = 'sub/nested/child.njk'
+  const files = {
+    'sub/base.njk': 'base({% block body %}{% endblock %})',
+    'sub/nested/child.njk': '{% extends "../base.njk" %}{% block body %}{% include "./part.njk" %}{% endblock %}',
+    'sub/nested/part.njk': 'nested-part',
+  }
+  r.setTemplateMap(files)
+  assert.equal(r.renderTemplate(named, {}), 'base(nested-part)')
+  assert.equal(await r.renderTemplateAsync(named, {}), 'base(nested-part)')
+})
+
+test('callbacks can render nested templates through the same default environment', () => {
+  const script = [
+    "const assert = require('node:assert/strict');",
+    "const r = require(process.argv[1]);",
+    "const e = r.configure({ autoescape: false });",
+    "e.setTemplateMap({ page: 'loaded {{ x }}' });",
+    "e.addFilter('after', x => x + '!');",
+    "e.addFilter('nested', x => {",
+    "  const values = [",
+    "    r.renderString('<{{ x }}>', { x }),",
+    "    r.renderStringFromJson('{{ x }}', JSON.stringify({ x })),",
+    "    r.renderStringFromJsonBuffer('{{ x }}', Buffer.from(JSON.stringify({ x }))),",
+    "    r.render('page', { x }),",
+    "    e.renderString('{{ x }}', { x }),",
+    "    r.compile('{{ x }}', e).render({ x }),",
+    "    e.getTemplate('page').render({ x }),",
+    "  ];",
+    "  assert.throws(() => e.setAutoescape(true), /cannot change the environment/);",
+    "  return values.join(',');",
+    "});",
+    "(async () => {",
+    "  const source = '{{ \"ok\" | nested | after }}';",
+    "  const expected = '<ok>,ok,ok,loaded ok,ok,ok,loaded ok!';",
+    "  assert.equal(e.renderString(source, {}), expected);",
+    "  assert.equal(r.renderString(source, {}), expected);",
+    "  assert.equal(r.renderStringFromJson(source, '{}'), expected);",
+    "  assert.equal(await r.compile(source, e).renderAsync({}), expected);",
+    "  e.setAutoescape(true);",
+    "  assert.equal(r.renderString('{{ x }}', { x: '<' }), '&lt;');",
+    "})().catch(err => { console.error(err); process.exit(1); });",
+  ].join('\n')
+  const { spawnSync } = require('node:child_process')
+  const result = spawnSync(process.execPath, ['-e', script, require.resolve('../api.js')], {
+    encoding: 'utf8',
+    timeout: 10000,
+  })
+  assert.equal(result.status, 0, String(result.error || '') + result.stdout + result.stderr)
+})

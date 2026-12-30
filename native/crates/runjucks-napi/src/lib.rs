@@ -18,20 +18,22 @@ use std::pin::Pin;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod env_mutex;
+
 thread_local! {
     static RENDER_NAPI_ENV: Cell<Option<sys::napi_env>> = const { Cell::new(None) };
 }
 
-struct RenderEnvGuard;
+struct RenderEnvGuard(Option<sys::napi_env>);
 impl Drop for RenderEnvGuard {
     fn drop(&mut self) {
-        RENDER_NAPI_ENV.with(|c| c.set(None));
+        RENDER_NAPI_ENV.with(|c| c.set(self.0));
     }
 }
 
 fn with_render_napi_env<T>(napi_env: sys::napi_env, f: impl FnOnce() -> T) -> T {
-    RENDER_NAPI_ENV.with(|c| c.set(Some(napi_env)));
-    let _g = RenderEnvGuard;
+    let previous = RENDER_NAPI_ENV.with(|c| c.replace(Some(napi_env)));
+    let _g = RenderEnvGuard(previous);
     f()
 }
 
@@ -1656,28 +1658,28 @@ fn apply_configure_opts(env: &mut Environment, opts: &ConfigureOptions) -> Resul
 }
 
 /// Module-level default environment for Nunjucks-style [`configure`] / [`render`].
-static GLOBAL_ENV: OnceLock<Mutex<Option<Arc<Mutex<Environment>>>>> = OnceLock::new();
+static GLOBAL_ENV: OnceLock<Mutex<Option<Arc<env_mutex::EnvMutex>>>> = OnceLock::new();
 
-fn global_env_mutex() -> &'static Mutex<Option<Arc<Mutex<Environment>>>> {
+fn global_env_mutex() -> &'static Mutex<Option<Arc<env_mutex::EnvMutex>>> {
     GLOBAL_ENV.get_or_init(|| Mutex::new(None))
 }
 
-fn global_env() -> Arc<Mutex<Environment>> {
+fn global_env() -> Arc<env_mutex::EnvMutex> {
     let mut g = global_env_mutex().lock().unwrap();
     if g.is_none() {
-        *g = Some(Arc::new(Mutex::new(Environment::default())));
+        *g = Some(Arc::new(env_mutex::EnvMutex::new(Environment::default())));
     }
     g.as_ref().unwrap().clone()
 }
 
-fn set_global_env(env: Arc<Mutex<Environment>>) {
+fn set_global_env(env: Arc<env_mutex::EnvMutex>) {
     *global_env_mutex().lock().unwrap() = Some(env);
 }
 
 /// Nunjucks-compatible compiled template: inline source or a named template from the environment loader.
 #[napi(js_name = "Template")]
 pub struct JsTemplate {
-    env: Arc<Mutex<Environment>>,
+    env: Arc<env_mutex::EnvMutex>,
     src: Option<String>,
     name: Option<String>,
     path: Option<String>,
@@ -1755,7 +1757,7 @@ impl JsTemplate {
             let mut fallback = Environment::default();
             fallback.loader =
                 runjucks_core::loader::deferred_file_system_loader(Path::new("views"));
-            Arc::new(Mutex::new(fallback))
+            Arc::new(env_mutex::EnvMutex::new(fallback))
         };
         let cached_ast = Mutex::new(if eager_compile.unwrap_or(false) {
             let lock = env_arc
@@ -1870,7 +1872,7 @@ impl JsTemplate {
 
 #[napi(js_name = "Environment")]
 pub struct JsEnvironment {
-    inner: Arc<Mutex<Environment>>,
+    inner: Arc<env_mutex::EnvMutex>,
 }
 
 #[napi]
@@ -1879,7 +1881,7 @@ impl JsEnvironment {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Environment::default())),
+            inner: Arc::new(env_mutex::EnvMutex::new(Environment::default())),
         }
     }
 
@@ -1955,7 +1957,7 @@ impl JsEnvironment {
     pub fn set_autoescape(&self, enabled: bool) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.autoescape = enabled;
         Ok(())
@@ -1965,7 +1967,7 @@ impl JsEnvironment {
     pub fn set_dev(&self, enabled: bool) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.dev = enabled;
         Ok(())
@@ -1976,7 +1978,7 @@ impl JsEnvironment {
     pub fn set_random_seed(&self, seed: Option<u32>) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.random_seed = seed.map(u64::from);
         Ok(())
@@ -1988,7 +1990,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_filter(name, napi_custom_filter(js));
         Ok(())
@@ -2000,7 +2002,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_test(name, napi_custom_test(js));
         Ok(())
@@ -2035,7 +2037,7 @@ impl JsEnvironment {
         }
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner
             .register_extension_with_autoescape(
@@ -2079,7 +2081,7 @@ impl JsEnvironment {
     pub fn remove_extension(&self, name: String) -> Result<bool> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(env.remove_extension(&name))
     }
@@ -2089,7 +2091,7 @@ impl JsEnvironment {
     pub fn add_global(&self, env: Env, name: String, value: Unknown) -> Result<()> {
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         if value.get_type()? == ValueType::Function {
             let js = Arc::new(JsFnRef::new(&env, &value)?);
@@ -2106,7 +2108,7 @@ impl JsEnvironment {
     pub fn configure(&self, opts: ConfigureOptions) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         apply_configure_opts(&mut env, &opts)?;
         Ok(())
@@ -2125,7 +2127,7 @@ impl JsEnvironment {
             });
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.loader = Some(loader);
         inner.clear_named_parse_cache();
@@ -2210,7 +2212,7 @@ impl JsEnvironment {
     pub fn set_template_map(&self, map: HashMap<String, String>) -> Result<()> {
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.loader = Some(map_loader(map));
         env.clear_named_parse_cache();
@@ -2225,7 +2227,7 @@ impl JsEnvironment {
             file_system_loader(Path::new(&path)).map_err(|e| Error::from_reason(e.to_string()))?;
         let mut env = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         env.loader = Some(loader);
         env.clear_named_parse_cache();
@@ -2276,7 +2278,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_async_filter(name, napi_async_custom_filter_from_sync(js));
         Ok(())
@@ -2288,7 +2290,7 @@ impl JsEnvironment {
         let js = Arc::new(JsFnRef::new(&env, &func)?);
         let mut inner = self
             .inner
-            .lock()
+            .lock_mut()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         inner.add_async_global_callable(name, napi_async_custom_global_from_sync(js));
         Ok(())
@@ -2351,9 +2353,9 @@ impl JsEnvironment {
 /// Nunjucks-style module `configure(opts?)` — sets the default environment used by [`render`].
 #[napi(js_name = "configure")]
 pub fn configure_default(opts: Option<ConfigureOptions>) -> Result<JsEnvironment> {
-    let env = Arc::new(Mutex::new(Environment::default()));
+    let env = Arc::new(env_mutex::EnvMutex::new(Environment::default()));
     if let Some(o) = opts {
-        let mut inner = env.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut inner = env.lock_mut().map_err(|e| Error::from_reason(e.to_string()))?;
         apply_configure_opts(&mut inner, &o)?;
     }
     set_global_env(env.clone());
