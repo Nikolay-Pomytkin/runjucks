@@ -374,6 +374,10 @@ async fn render_node_into_inner(
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
                 let input = crate::value::decode_custom_filter_value(captured);
+                let arg_vals: Vec<Value> = arg_vals
+                    .into_iter()
+                    .map(crate::value::decode_custom_filter_value)
+                    .collect();
                 let v = af(&input, &arg_vals).await?;
                 crate::value::push_value_for_output(out, &v, env.autoescape);
                 return Ok(());

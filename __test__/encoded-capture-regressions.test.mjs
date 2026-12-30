@@ -177,3 +177,38 @@ test('urlencode rejects lone surrogate units from string iteration', async () =>
     }
   }
 })
+
+test('async filter blocks decode positional and keyword capture arguments', async () => {
+  const rj = new Environment()
+  rj.setAutoescape(false)
+  const nj = new nunjucks.Environment(null, { autoescape: false })
+  const inspect = (v, ...args) => JSON.stringify({ v, args })
+  rj.addAsyncFilter('inspectBlock', inspect)
+  rj.addFilter('inspectSync', inspect)
+  nj.addFilter('inspectBlock', inspect)
+  nj.addFilter('inspectSync', inspect)
+  for (const icon of [String.fromCharCode(0xE000), String.fromCharCode(1), 'plain']) {
+    for (const args of ['x', '[x, {a: x}]', 'x, extra=[x]']) {
+      const t = '{% set x %}{{ icon }}{% endset %}{% filter inspectBlock(' + args + ') %}{{ x }}{% endfilter %}'
+      const st = t.replace('inspectBlock', 'inspectSync')
+      const expected = nj.renderString(t, { icon })
+      assert.equal(await rj.renderStringAsync(t, { icon }), expected, JSON.stringify({ t, icon }))
+      await both(rj, st, { icon }, nj.renderString(st, { icon }))
+    }
+  }
+})
+
+test('replace uses the same count rules for surrogate arguments', async () => {
+  const rj = new Environment()
+  const nj = new nunjucks.Environment(null)
+  for (const text of ['😀', 'ab', String.fromCharCode(0xE000)]) {
+    for (const count of ['-2', '-1', '0', '0.2', '1', '1.5', '2', '"2"', 'false', 'none', 'missing']) {
+      for (const t of [
+        '{% for c in text %}{{ c|replace(c, "X", ' + count + ') }}{% endfor %}',
+        '{{ text|replace(text, "X", ' + count + ') }}',
+      ]) {
+        await both(rj, t, { text }, nj.renderString(t, { text }))
+      }
+    }
+  }
+})

@@ -1862,6 +1862,27 @@ fn filter_urlize(input: &Value, args: &[Value]) -> Result<Value> {
     Ok(Value::String(out))
 }
 
+fn replacement_limit(args: &[Value]) -> usize {
+    let max_rep: usize = match args.get(2) {
+        None => usize::MAX,
+        Some(v) if is_undefined_value(v) => usize::MAX,
+        Some(v) => {
+            let mc = crate::render_common::js_to_number(v);
+            if mc == -1.0 {
+                usize::MAX
+            } else if mc.is_nan() || mc <= 0.0 {
+                0
+            } else if mc >= usize::MAX as f64 {
+                usize::MAX
+            } else {
+                mc.ceil() as usize
+            }
+        }
+    };
+
+    max_rep
+}
+
 /// Nunjucks `replace` (literal substring, optional max count, empty-needle split behavior).
 fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
     let Some(from_v) = args.first() else {
@@ -1882,22 +1903,7 @@ fn filter_replace_nunjucks(input: &Value, args: &[Value]) -> Result<Value> {
         Some(v) => Cow::Owned(crate::value::js_to_string(v)),
         None => Cow::Borrowed("undefined"),
     };
-    let max_rep: usize = match args.get(2) {
-        None => usize::MAX,
-        Some(v) if is_undefined_value(v) => usize::MAX,
-        Some(v) => {
-            let mc = crate::render_common::js_to_number(v);
-            if mc == -1.0 {
-                usize::MAX
-            } else if mc.is_nan() || mc <= 0.0 {
-                0
-            } else if mc >= usize::MAX as f64 {
-                usize::MAX
-            } else {
-                mc.ceil() as usize
-            }
-        }
-    };
+    let max_rep: usize = replacement_limit(args);
 
     let hay: Cow<str> = match input {
         Value::String(s) => Cow::Borrowed(s.as_str()),
@@ -2251,16 +2257,11 @@ fn replace_with_surrogate_args(input: &Value, args: &[Value]) -> Result<Value> {
         return filter_replace_nunjucks(input, &decoded);
     }
     let to = args.get(1).map(crate::value::filter_utf16).unwrap_or_default();
-    let max_count = args
-        .get(2)
-        .and_then(|v| {
-            let v = decode_filter_string_arg(v);
-            v.as_i64()
-                .or_else(|| value_to_string(&v).parse().ok())
-                .or_else(|| v.as_f64().map(|x| x as i64))
-        })
-        .unwrap_or(-1);
-    let limit = if max_count < 0 { usize::MAX } else { max_count as usize };
+    let limit = if let Some(v) = args.get(2) {
+        replacement_limit(&[Value::Null, Value::Null, decode_filter_string_arg(v)])
+    } else {
+        usize::MAX
+    };
     let mut out = Vec::with_capacity(hay.len());
     if from.is_empty() {
         // Match the ordinary replacement behavior, which inserts between Unicode scalars.
@@ -2323,8 +2324,15 @@ pub fn apply_builtin(
         if !custom && args.iter().any(crate::value::has_unpaired_surrogates) {
             if name == "join" {
                 if let Value::Array(items) = input {
-                    let sep = args.first().cloned().unwrap_or(Value::String(String::new()));
-                    let attr = args.get(1).map(|v| value_to_string(&decode_filter_string_arg(v)));
+                    let sep = args
+                        .first()
+                        .filter(|v| crate::render_common::is_truthy(v))
+                        .cloned()
+                        .unwrap_or(Value::String(String::new()));
+                    let attr = args
+                        .get(1)
+                        .filter(|v| crate::render_common::is_truthy(v))
+                        .map(|v| value_to_string(&decode_filter_string_arg(v)));
                     let mut acc: Option<Value> = None;
                     for it in items {
                         let piece = match &attr {
