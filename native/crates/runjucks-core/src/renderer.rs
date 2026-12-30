@@ -722,6 +722,12 @@ impl CtxStack {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedTemplatePath {
+    owner: String,
+    path: String,
+}
+
 /// One active `{% call %}`: body to render for `caller()` / `caller(args…)`, plus optional formal parameters.
 #[derive(Clone)]
 pub struct CallerFrame {
@@ -730,6 +736,8 @@ pub struct CallerFrame {
     /// Defining-template override in effect where the `{% call %}` block was written, restored
     /// while `caller()` renders the body.
     pub defining: Option<String>,
+    /// Resolved path of the template where the caller body was written.
+    pub(crate) defining_path: Option<CapturedTemplatePath>,
     /// Scope active where the `{% call %}` block was written. `caller()` renders the body
     /// in this scope, including macro parameters of the macro that contains the call.
     pub scope: Option<SavedCallerScope>,
@@ -814,6 +822,10 @@ pub struct RenderState<'a> {
     /// The stored `Arc` keeps the definition alive for the whole render, so a later allocation
     /// cannot reuse the address and inherit a stale owner.
     pub macro_owners: HashMap<usize, (Arc<MacroDef>, String)>,
+    /// Resolved defining paths, keyed like macro_owners (which keeps the definitions alive).
+    macro_paths: HashMap<usize, CapturedTemplatePath>,
+    /// Captured path for the macro or caller body currently executing.
+    pub(crate) defining_path: Option<CapturedTemplatePath>,
     /// Absolute filesystem path each loaded template name resolved to, when the loader reports
     /// it. Relative references resolve against this path so they stay in the search root that
     /// supplied the referring template.
@@ -888,6 +900,8 @@ impl<'a> RenderState<'a> {
             block_chain_owners: None,
             defining_template: None,
             macro_owners: HashMap::new(),
+            macro_paths: HashMap::new(),
+            defining_path: None,
             resolved_paths: HashMap::new(),
             cycle_ids: Vec::new(),
             root_identity: None,
@@ -1025,15 +1039,88 @@ impl<'a> RenderState<'a> {
             .or_else(|| self.current_template().map(str::to_string))
     }
 
+    /// Captures the resolved path of the currently executing template source.
+    pub(crate) fn capture_template_path(&self) -> Option<CapturedTemplatePath> {
+        if self.resolved_paths.is_empty() {
+            return None;
+        }
+        let owner = self.current_template_name()?;
+        if let Some(path) = self.captured_defining_path(&owner) {
+            let path = path.to_string();
+            return Some(CapturedTemplatePath { owner, path });
+        }
+        let frame = if let Some(defining) = self.defining_template.as_deref() {
+            self.stack
+                .iter()
+                .rposition(|s| s == defining)
+                .and_then(|idx| self.frame_paths.get(idx))
+                .and_then(|p| p.as_ref())
+        } else if !self.stack.is_empty() {
+            self.frame_paths.last().and_then(|p| p.as_ref())
+        } else {
+            self.root_path.as_ref()
+        };
+        let path = frame.or_else(|| self.resolved_paths.get(&owner))?.clone();
+        Some(CapturedTemplatePath { owner, path })
+    }
+
+    fn captured_defining_path(&self, parent: &str) -> Option<&str> {
+        if self.defining_template.as_deref() != Some(parent) {
+            return None;
+        }
+        self.defining_path
+            .as_ref()
+            .filter(|captured| captured.owner == parent)
+            .map(|captured| captured.path.as_str())
+    }
+
+    /// Sets the defining context for a macro invocation, returning the previous state.
+    pub(crate) fn enter_macro_owner(
+        &mut self,
+        m: &MacroDef,
+    ) -> Option<(Option<String>, Option<CapturedTemplatePath>)> {
+        let owner = self.macro_owner(m)?;
+        let path = self
+            .macro_paths
+            .get(&(m as *const MacroDef as usize))
+            .cloned();
+        Some((
+            std::mem::replace(&mut self.defining_template, Some(owner)),
+            std::mem::replace(&mut self.defining_path, path),
+        ))
+    }
+
+    pub(crate) fn restore_defining_context(
+        &mut self,
+        previous: Option<(Option<String>, Option<CapturedTemplatePath>)>,
+    ) {
+        if let Some((owner, path)) = previous {
+            self.defining_template = owner;
+            self.defining_path = path;
+        }
+    }
+
     /// Records the defining template for each macro in a freshly collected scope.
     pub fn remember_macro_owners(&mut self, defs: &MacroScopeMap) {
         let Some(owner) = self.current_template_name() else {
             return;
         };
+        let captured = if defs
+            .values()
+            .any(|def| !self.macro_owners.contains_key(&(Arc::as_ptr(def) as usize)))
+        {
+            self.capture_template_path()
+        } else {
+            None
+        };
         for def in defs.values() {
-            self.macro_owners
-                .entry(Arc::as_ptr(def) as usize)
-                .or_insert_with(|| (Arc::clone(def), owner.clone()));
+            let key = Arc::as_ptr(def) as usize;
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.macro_owners.entry(key) {
+                entry.insert((Arc::clone(def), owner.clone()));
+                if let Some(path) = &captured {
+                    self.macro_paths.insert(key, path.clone());
+                }
+            }
         }
     }
 
@@ -1078,6 +1165,9 @@ impl<'a> RenderState<'a> {
                 .as_deref()
                 .or_else(|| self.current_template());
             let parent_path = parent.and_then(|parent| {
+                if let Some(p) = self.captured_defining_path(parent) {
+                    return Some(p.to_string());
+                }
                 if let Some(defining) = self.defining_template.as_deref() {
                     if let Some(idx) = self.stack.iter().rposition(|s| s == defining) {
                         if let Some(Some(p)) = self.frame_paths.get(idx) {
@@ -1111,32 +1201,10 @@ impl<'a> RenderState<'a> {
                 .as_deref()
                 .or_else(|| self.current_template());
             if let Some(parent) = parent {
-                let parent_has_path = self.resolved_paths.contains_key(parent);
-                let parent = self
-                    .resolved_paths
-                    .get(parent)
-                    .map(String::as_str)
+                let captured = self.captured_defining_path(parent);
+                let parent = captured
+                    .or_else(|| self.resolved_paths.get(parent).map(String::as_str))
                     .unwrap_or(parent);
-                if self
-                    .loader
-                    .is_some_and(|loader| loader.handles_relative_resolution())
-                {
-                    // Nunjucks resolves relative to the parent template's path; a loaded
-                    // parent without path metadata leaves the reference unchanged. An inline
-                    // root uses its explicit path.
-                    let parent_path = if parent_has_path {
-                        Some(parent.to_string())
-                    } else if self.inline_root
-                        && self.defining_template.is_none()
-                        && self.stack.is_empty()
-                    {
-                        Some(parent.to_string())
-                    } else {
-                        None
-                    };
-                    crate::loader::set_relative_lookup_parent(name, parent_path);
-                    return name.to_string();
-                }
                 return crate::loader::resolve_relative_template_name(parent, name);
             }
         }
@@ -1518,8 +1586,10 @@ fn render_extends(
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
+    let prev_defining_path = state.defining_path.take();
     let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack);
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.macro_scopes.truncate(macro_base);
     let out = out?;
     state.block_chains = prev_chains;
@@ -1815,6 +1885,7 @@ fn render_node_into(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
             if let Some(capture) = state.module_capture.as_mut() {
                 capture.include_depth += 1;
@@ -1838,6 +1909,7 @@ fn render_node_into(
             }
             let rendered = rendered?;
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             out.push_str(&rendered);
             Ok(())
@@ -1858,10 +1930,12 @@ fn render_node_into(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let import_publications_mark = state.context_publications.len();
             let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             if state.context_publications.len() > import_publications_mark {
                 replay_context_publications(state, stack, import_publications_mark);
@@ -1888,10 +1962,12 @@ fn render_node_into(
             // The included/imported template executes its own source: drop any inherited-block
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
+            let saved_defining_path = state.defining_path.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
             let import_publications_mark = state.context_publications.len();
             let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
+            state.defining_path = saved_defining_path;
             state.pop_template();
             if state.context_publications.len() > import_publications_mark {
                 replay_context_publications(state, stack, import_publications_mark);
@@ -1931,6 +2007,12 @@ fn render_node_into(
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+            let block_path = if state.block_chains.is_some() {
+                None
+            } else {
+                state.defining_path.clone()
+            };
+            let prev_defining_path = std::mem::replace(&mut state.defining_path, block_path);
             // Nunjucks renders block bodies in a frame with `isolateWrites`, so `{% set %}` inside a
             // block stays local to the block.
             stack.push_isolated_frame();
@@ -1939,6 +2021,7 @@ fn render_node_into(
             state.block_depth -= 1;
             stack.pop_isolated_frame();
             state.defining_template = prev_defining;
+            state.defining_path = prev_defining_path;
             state.super_context = prev_super;
             res
         }
@@ -2032,6 +2115,7 @@ fn render_node_into(
                     let mdef = Arc::clone(&mref.def);
                     let frame = CallerFrame {
                         defining: state.current_template_name(),
+                        defining_path: state.capture_template_path(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
                         scope_applied: false,
@@ -3075,8 +3159,10 @@ fn eval_for_output_into(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let prev_defining_path = state.defining_path.take();
                     let res = render_children_into(env, state, &body_to_render, stack, out);
                     state.defining_template = prev_defining;
+                    state.defining_path = prev_defining_path;
                     state.super_context = prev;
                     return res;
                 }
@@ -3360,16 +3446,9 @@ fn render_macro_body_with_owner(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
+    let prev_defining = state.enter_macro_owner(m);
     let res = render_children_into(env, state, &m.body, stack, out);
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
+    state.restore_defining_context(prev_defining);
     res
 }
 
@@ -3595,8 +3674,10 @@ fn render_caller_invocation_scoped_into(
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
         let res = render_children_into(env, state, &frame.body, stack, out);
         state.defining_template = prev_defining;
+        state.defining_path = prev_defining_path;
         stack.leave_caller_import_scope();
         return res;
     }
@@ -3614,8 +3695,10 @@ fn render_caller_invocation_scoped_into(
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
     let res = render_children_into(env, state, &frame.body, stack, out);
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     stack.pop_frame();
     stack.leave_caller_import_scope();
     res
@@ -4355,8 +4438,10 @@ fn eval_to_value(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let prev_defining_path = state.defining_path.take();
                     let s = render_children(env, state, &body_to_render, stack);
                     state.defining_template = prev_defining;
+                    state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
                     return Ok(mark_safe(s));

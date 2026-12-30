@@ -1339,8 +1339,10 @@ async fn eval_to_value_inner(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    let prev_defining_path = state.defining_path.take();
                     let s = render_children_async(env, state, &body_to_render, stack).await;
                     state.defining_template = prev_defining;
+                    state.defining_path = prev_defining_path;
                     let s = s?;
                     state.super_context = prev;
                     return Ok(mark_safe(s));

@@ -319,16 +319,9 @@ async fn render_macro_body_with_owner_into_async(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
+    let prev_defining = state.enter_macro_owner(m);
     let res = render_children_into_async(env, state, &m.body, stack, out).await;
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
+    state.restore_defining_context(prev_defining);
     res
 }
 
@@ -543,8 +536,10 @@ async fn render_caller_invocation_scoped_async(
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
         let res = render_children_async(env, state, &frame.body, stack).await;
         state.defining_template = prev_defining;
+        state.defining_path = prev_defining_path;
         stack.leave_caller_import_scope();
         return res;
     }
@@ -571,8 +566,10 @@ async fn render_caller_invocation_scoped_async(
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
     let out = render_children_async(env, state, &frame.body, stack).await;
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     let out = out?;
     stack.pop_frame();
     stack.leave_caller_import_scope();
@@ -646,8 +643,10 @@ pub(super) async fn render_extends_async(
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
+    let prev_defining_path = state.defining_path.take();
     let out = super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await;
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.macro_scopes.truncate(macro_base);
     let out = out?;
     state.block_chains = prev_chains;

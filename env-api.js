@@ -185,12 +185,16 @@ function install(P, helpers) {
       r.builtinFilters[name] = function (...args) {
         const call = args.length > 1 || (args.length === 1 && name !== 'abs')
         const argSrc = args.slice(1).map((_, i) => literal(i + 1)).join(', ')
-        const src = '{{ __rj_args[0] | ' + name + (call ? '(' + argSrc + ')' : '') + ' | dump | safe }}'
+        // Evaluate once and carry the actual safe-value discriminator beside the JSON.
+        // Ordinary objects may have the same serialized shape as a SafeString.
+        const src = '{% set __rj_result = __rj_args[0] | ' + name + (call ? '(' + argSrc + ')' : '') + ' %}' +
+          '{{ __rj_result is escaped }}:{{ __rj_result | dump | safe }}'
         if (!builtinEvalEnv) builtinEvalEnv = new (require('./index.js').Environment)()
         const dumped = builtinEvalEnv.renderString(src, { __rj_args: args.map(encodeGetterArg) })
-        if (dumped === '') return undefined
-        const parsed = JSON.parse(dumped)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.val === 'string' && Object.keys(parsed).length === 2 && 'length' in parsed) {
+        const sep = dumped.indexOf(':')
+        if (sep < 0 || sep === dumped.length - 1) return undefined
+        const parsed = JSON.parse(dumped.slice(sep + 1))
+        if (dumped.slice(0, sep) === 'true') {
           return makeSafeString(parsed.val)
         }
         return parsed
