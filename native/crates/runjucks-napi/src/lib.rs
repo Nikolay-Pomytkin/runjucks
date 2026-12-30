@@ -32,6 +32,10 @@ impl Drop for RenderEnvGuard {
     }
 }
 
+pub(crate) fn render_scope_active() -> bool {
+    RENDER_NAPI_ENV.with(|c| c.get().is_some())
+}
+
 fn with_render_napi_env<T>(napi_env: sys::napi_env, f: impl FnOnce() -> T) -> T {
     let previous = RENDER_NAPI_ENV.with(|c| c.replace(Some(napi_env)));
     let _g = RenderEnvGuard(previous);

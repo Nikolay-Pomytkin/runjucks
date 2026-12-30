@@ -768,6 +768,11 @@ pub fn apply_builtin_filter_chain_on_cow_value(
     mut current: Cow<'_, Value>,
     rev_names: &[&str],
 ) -> Result<Value> {
+    let unwrapped;
+    if crate::value::json_array_items(current.as_ref()).is_some() && !rev_names.contains(&"dump") {
+        unwrapped = crate::value::unwrap_json_array(current.as_ref()).clone();
+        current = Cow::Owned(unwrapped);
+    }
     for n in rev_names {
         crate::filters::check_chain_filter_input(n, current.as_ref())?;
         match *n {

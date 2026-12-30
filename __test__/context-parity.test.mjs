@@ -1168,3 +1168,20 @@ test('dump preserves custom JSON serialization', async () => {
   assert.equal(actual.renderString('{% for i in x %}{{ i }},{% endfor %}', { x }), '1,2,')
   assert.equal(await actual.renderStringAsync('{% for i in x %}{{ i }},{% endfor %}', { x }), '1,2,')
 })
+
+test('array toJSON wrappers stay arrays outside dump, including callbacks and nested renders', async () => {
+  const actual = rjEnv(false)
+  actual.addGlobal('isArray', (v) => Array.isArray(v))
+  const x = Object.assign([1, 2, 3], { toJSON() { return 'arr' } })
+  assert.equal(actual.renderString('{{ x | length }}', { x }), '3')
+  assert.equal(await actual.renderStringAsync('{{ x | length }}', { x }), '3')
+  const y = Object.assign([1, 2], { toJSON() { return [1, 2] } })
+  assert.equal(actual.renderString('{{ isArray(x) }}', { x: y }), 'true')
+  assert.equal(await actual.renderStringAsync('{{ isArray(x) }}', { x: y }), 'true')
+
+  const inner = rjEnv(false)
+  actual.addFilter('nest', () => inner.renderString('nested', {}))
+  const obj = { a: 1, toJSON() { return { b: 2 } } }
+  assert.equal(actual.renderString('{{ x | nest }}|{{ x | dump }}', { x: obj }), 'nested|{"b":2}')
+  assert.equal(await actual.renderStringAsync('{{ x | nest }}|{{ x | dump }}', { x: obj }), 'nested|{"b":2}')
+})

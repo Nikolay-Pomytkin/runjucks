@@ -102,6 +102,9 @@ pub(crate) fn case_filter_input(input: &Value) -> String {
 
 /// Nunjucks `length`: `undefined`/`null`/`false` → 0; values without `length` → `undefined` (renders empty).
 pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
+    if let Some(items) = crate::value::json_array_items(input) {
+        return Some(items.len());
+    }
     if crate::value::date_display(input).is_some()
         || crate::value::is_regexp_value(input)
         || crate::value::nonfinite_kind(input).is_some()
@@ -142,6 +145,9 @@ fn copy_safeness(input: &Value, s: String) -> Value {
 
 /// Nunjucks-compatible `length` for strings, safe strings, arrays, objects, and undefined.
 pub(crate) fn value_length(input: &Value) -> usize {
+    if let Some(items) = crate::value::json_array_items(input) {
+        return items.len();
+    }
     if is_undefined_value(input) {
         return 0;
     }

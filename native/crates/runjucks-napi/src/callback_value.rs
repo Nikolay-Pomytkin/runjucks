@@ -77,7 +77,7 @@ const FACTORY: &str = r#"
       return copy(re, v, ['__runjucks_regexp', 'pattern', 'flags']);
     }
     for (const k of Object.keys(v)) {
-      if (k === '__runjucks_tojson' || k === '__runjucks_tojson_undefined' || k === '__runjucks_tojson_error') {
+      if (k === '__runjucks_tojson_ref' || k === '__runjucks_tojson' || k === '__runjucks_tojson_undefined' || k === '__runjucks_tojson_error') {
         delete v[k];
         continue;
       }
@@ -188,7 +188,7 @@ pub(crate) fn contains_markers(v: &Value) -> bool {
         Value::Object(o) => o.iter().any(|(k, child)| {
             matches!(
                 k.as_str(),
-                RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE
+                RJ_SAFE | RJ_UNDEFINED | RJ_REGEXP | RJ_NONFINITE | RJ_BOXED | RJ_DATE | "__runjucks_json_array" | "__runjucks_tojson_ref"
             ) || contains_markers(child)
         }),
         _ => false,

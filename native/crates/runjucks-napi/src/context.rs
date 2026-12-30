@@ -28,7 +28,11 @@ pub struct JsContext(pub Value);
 impl FromNapiValue for JsContext {
     unsafe fn from_napi_value(env: sys::napi_env, napi_val: sys::napi_value) -> Result<Self> {
         install_tojson_hook();
-        clear_tojson_refs(env);
+        let nested = CONVERT_DEPTH.with(|d| d.get()) > 0 || render_is_active();
+        if !nested {
+            clear_tojson_refs(env);
+        }
+        CONVERT_DEPTH.with(|d| d.set(d.get() + 1));
         let mut c = Converter {
             env,
             stack: Vec::new(),
@@ -41,8 +45,9 @@ impl FromNapiValue for JsContext {
             callback_return: false,
             object_to_string: ptr::null_mut(),
         };
-        let v = unsafe { c.convert(napi_val, true) }?;
-        Ok(JsContext(v))
+        let v = unsafe { c.convert(napi_val, true) };
+        CONVERT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        Ok(JsContext(v?))
     }
 }
 
@@ -866,6 +871,7 @@ unsafe fn take_exception_message(env: sys::napi_env) -> String {
 }
 
 thread_local! {
+    static CONVERT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static TOJSON_REFS: RefCell<Vec<(u64, sys::napi_ref)>> = const { RefCell::new(Vec::new()) };
     static TOJSON_NEXT: RefCell<u64> = const { RefCell::new(1) };
     static TOJSON_ENV: RefCell<sys::napi_env> = const { RefCell::new(ptr::null_mut()) };
@@ -959,4 +965,8 @@ pub(crate) fn stringify_tojson_ref(id: u64) -> std::result::Result<Option<Value>
 
 pub(crate) fn install_tojson_hook() {
     runjucks_core::filters::set_tojson_resolver(stringify_tojson_ref);
+}
+
+fn render_is_active() -> bool {
+    crate::render_scope_active()
 }
