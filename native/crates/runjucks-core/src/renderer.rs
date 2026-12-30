@@ -406,6 +406,8 @@ impl CtxStack {
     }
 
     pub(crate) fn assign_root_var(&mut self, name: &str, value: Value) {
+        // Imports and macro declarations create template-owned root variables.
+        self.template_root_vars.insert(name.to_string());
         self.set_root(name, value);
         self.bump_revision();
     }
@@ -4193,6 +4195,8 @@ fn eval_to_value(
                     return r;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
                 #[cfg(feature = "async")]

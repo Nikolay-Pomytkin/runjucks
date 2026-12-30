@@ -326,6 +326,20 @@ pub fn encoded_units(v: &Value) -> Option<Vec<Value>> {
     Some(units.into_iter().map(utf16_unit_value).collect())
 }
 
+/// Decode positional and keyword arguments for a registered global callback.
+pub fn decode_custom_global_args(
+    args: Vec<Value>,
+    kwargs: Vec<(String, Value)>,
+) -> (Vec<Value>, Vec<(String, Value)>) {
+    (
+        args.into_iter().map(decode_custom_filter_value).collect(),
+        kwargs
+            .into_iter()
+            .map(|(k, v)| (k, decode_custom_filter_value(v)))
+            .collect(),
+    )
+}
+
 /// UTF-16 representation of a string-like filter operand, retaining lone surrogates.
 pub fn filter_utf16(v: &Value) -> Vec<u16> {
     if let Some(u) = surrogate_unit_of(v) {

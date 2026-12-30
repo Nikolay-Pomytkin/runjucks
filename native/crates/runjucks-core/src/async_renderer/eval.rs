@@ -815,9 +815,13 @@ async fn eval_to_value_inner(
                 // Check async globals first, then sync
                 #[cfg(feature = "async")]
                 if let Some(f) = env.async_custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals).await;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
+                    let (arg_vals, kw_vals) =
+                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
             }
@@ -1164,7 +1168,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                crate::value::push_genuine_output(out, &s);
+                                crate::value::push_genuine_output(out, &r);
                             }
                             return Ok(());
                         }
@@ -1173,7 +1177,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                crate::value::push_genuine_output(out, &s);
+                                crate::value::push_genuine_output(out, &r);
                             }
                             return Ok(());
                         }
@@ -1187,7 +1191,7 @@ pub(super) async fn eval_for_output_into_async(
                             if env.autoescape {
                                 crate::filters::push_escaped_html(out, &r);
                             } else {
-                                crate::value::push_genuine_output(out, &s);
+                                crate::value::push_genuine_output(out, &r);
                             }
                             return Ok(());
                         }

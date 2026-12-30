@@ -374,4 +374,55 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
       assert.equal(await env.renderStringAsync(t, {}), expected, 'async ' + t)
     }
   })
+
+  test('imported root bindings behave as template variables in loops', async () => {
+    const map = {
+      'lib.njk': "{% set x='MODULE' %}",
+      'import.njk': "{% from 'lib.njk' import x %}{% for i in [1] %}{% set x='X' %}{% endfor %}{{ x }}",
+      'alias.njk': "{% from 'lib.njk' import x as y %}{% for i in [1] %}{% set y='Y' %}{% endfor %}{{ y }}",
+      'namespace.njk': "{% import 'lib.njk' as l %}{% for i in [1] %}{% set l='L' %}{% endfor %}{{ l }}",
+      'context.njk': "{% for i in [1] %}{% set x='X' %}{% endfor %}{{ x }}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: false }
+      },
+    })
+    const ne = new nunjucks.Environment(new L())
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    const ctx = { x: 'CONTEXT' }
+    for (const name of ['import.njk', 'alias.njk', 'namespace.njk', 'context.njk']) {
+      const expected = ne.getTemplate(name).render(ctx)
+      assert.equal(env.renderTemplate(name, ctx), expected, name)
+      assert.equal(await env.renderTemplateAsync(name, ctx), expected, 'async ' + name)
+    }
+  })
+
+  test('registered globals receive decoded capture arguments', async () => {
+    const env = new runjucks.Environment()
+    env.configure({ autoescape: false })
+    const describe = (v) => typeof v === 'string' ? 'string:' + v : JSON.stringify(v)
+    const cb = (a, b, kw) => [describe(a), describe(b), describe(kw)].join('|')
+    env.addGlobal('typ', cb)
+    env.addAsyncGlobal('atyp', cb)
+    for (const icon of ['\uE000', '\u0001', 'x']) {
+      const pre = '{% set x %}{{ icon }}{% endset %}'
+      const expected = ['string:' + icon, JSON.stringify([icon, { nested: icon }]),
+        JSON.stringify({ k: icon })].join('|')
+      const call = '(x, [x, {"nested": x}], k=x) }}'
+      assert.equal(env.renderString(pre + '{{ typ' + call, { icon }), expected)
+      assert.equal(await env.renderStringAsync(pre + '{{ typ' + call, { icon }), expected)
+      assert.equal(await env.renderStringAsync(pre + '{{ atyp' + call, { icon }), expected)
+    }
+  })
+
+  test('async literal case filters output transformed text with extra keyword arguments', async () => {
+    for (const autoescape of [false, true]) {
+      for (const filter of ['upper', 'lower', 'capitalize']) {
+        await assertSame('{{ \'aBc\'|' + filter + '(foo=1) }}', {}, { autoescape })
+      }
+    }
+  })
 })
