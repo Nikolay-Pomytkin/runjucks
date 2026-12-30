@@ -1139,8 +1139,84 @@ pub(crate) fn parse_inline_if(input: &str) -> IResult<&str, Expr> {
 }
 
 /// Parses a full `{{ … }}` body (must consume all non-whitespace).
+/// Words that the precedence-climbing parser treats specially when they appear as a whole
+/// identifier (literals, unary/binary keyword operators, inline-if keywords).
+#[inline]
+fn is_reserved_expr_word(w: &str) -> bool {
+    matches!(
+        w,
+        "true" | "false" | "none" | "null" | "not" | "and" | "or" | "in" | "is" | "if" | "else"
+    )
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// Fast path for the most common expression shapes: a bare identifier ({{ v }}) or a dotted
+/// attribute chain ({{ a.b.c }}), with optional ASCII whitespace around the dots.
+///
+/// Returns None (fall back to the full parser) for anything else, including reserved words in
+/// head position, non-ASCII whitespace, trailing dots, and non-ASCII identifier bytes.
+fn try_parse_simple_path(s: &str) -> Option<Expr> {
+    let b = s.as_bytes();
+    let n = b.len();
+    // Leading identifier.
+    let first = *b.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    let head = &s[..i];
+    if is_reserved_expr_word(head) {
+        return None;
+    }
+    let mut node: Option<Expr> = None;
+    loop {
+        // Skip ASCII whitespace.
+        let mut j = i;
+        while j < n && is_ascii_ws(b[j]) {
+            j += 1;
+        }
+        if j == n {
+            return Some(node.unwrap_or_else(|| Expr::Variable(head.to_string())));
+        }
+        if b[j] != b'.' {
+            return None;
+        }
+        j += 1;
+        while j < n && is_ascii_ws(b[j]) {
+            j += 1;
+        }
+        if j == n {
+            return None;
+        }
+        let start = j;
+        if !(b[j].is_ascii_alphabetic() || b[j] == b'_') {
+            return None;
+        }
+        j += 1;
+        while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+            j += 1;
+        }
+        let base = node.take().unwrap_or_else(|| Expr::Variable(head.to_string()));
+        node = Some(Expr::GetAttr {
+            base: Box::new(base),
+            attr: s[start..j].to_string(),
+        });
+        i = j;
+    }
+}
+
 pub fn parse_expression(source: &str) -> Result<Expr> {
     let s = source.trim();
+    if let Some(e) = try_parse_simple_path(s) {
+        return Ok(e);
+    }
     if s.is_empty() {
         return Err(RunjucksError::new(
             "empty expression inside `{{ }}` is not allowed",
