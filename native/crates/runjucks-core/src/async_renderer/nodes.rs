@@ -444,6 +444,7 @@ async fn render_node_into_inner(
                 defining: state.current_template_name(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
+                super_visible: state.super_visible.last().copied(),
             };
             state.caller_stack.push(frame);
             state.next_macro_has_caller = true;

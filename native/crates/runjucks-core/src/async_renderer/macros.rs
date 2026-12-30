@@ -171,8 +171,10 @@ async fn render_caller_invocation_scoped_async(
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
     state.push_lex_macros(true);
+    state.super_visible.push(frame.super_visible.unwrap_or(1));
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
+            state.super_visible.pop();
             state.pop_lex_macros();
             stack.pop_frame();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
@@ -182,6 +184,7 @@ async fn render_caller_invocation_scoped_async(
         state.pop_lex_macros();
         state.defining_template = prev_defining;
         stack.pop_frame();
+        state.super_visible.pop();
         return res;
     }
     let kw_lookup = (!kwargs.is_empty()).then(|| {
@@ -211,6 +214,7 @@ async fn render_caller_invocation_scoped_async(
     state.defining_template = prev_defining;
     let out = out?;
     stack.pop_frame();
+    state.super_visible.pop();
     Ok(out)
 }
 

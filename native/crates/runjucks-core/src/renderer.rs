@@ -209,7 +209,12 @@ impl CtxStack {
     /// the caller's `caller`). Returns the removed bindings for [`Self::restore_caller_bindings`].
     pub(crate) fn hide_caller_binding(&mut self) -> Vec<(usize, Binding)> {
         let mut removed = Vec::new();
+        // Keep an explicitly declared `caller` parameter on the invoked macro's own frame.
+        let last = self.frames.len().saturating_sub(1);
         for idx in 0..self.frames.len() {
+            if idx == last {
+                continue;
+            }
             if let Some(b) = self.frames[idx].get("caller") {
                 removed.push((idx, b.clone()));
             }
@@ -701,6 +706,8 @@ pub struct CallerFrame {
     /// Defining-template override in effect where the `{% call %}` block was written, restored
     /// while `caller()` renders the body.
     pub defining: Option<String>,
+    /// `super()` visibility at the `{% call %}` site, restored while the body renders.
+    pub super_visible: Option<i8>,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -1383,6 +1390,11 @@ pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &Macr
     // Macros declared by a template in an inheritance chain belong to that template,
     // even when a parent later calls them.
     state.remember_macro_owners(&scope);
+    // Later templates in the inheritance chain replace earlier context macro bindings.
+    state.context_macros.insert(def.name.clone(), Arc::new(def.clone()));
+    if let Some(frame) = state.lex_macros.last_mut() {
+        frame.names.insert(def.name.clone(), Arc::new(def.clone()));
+    }
     state.push_macros(Arc::new(scope));
 }
 
@@ -2279,6 +2291,7 @@ fn render_node_into(
                         defining: state.current_template_name(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
+                        super_visible: state.super_visible.last().copied(),
                     };
                     let module_closure_owned =
                         if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -3760,8 +3773,11 @@ fn render_caller_invocation_scoped_into(
     // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
     stack.push_isolated_frame();
     state.push_lex_macros(true);
+    // The call body closes over the `{% call %}` site, not the wrapper macro.
+    state.super_visible.push(frame.super_visible.unwrap_or(1));
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
+            state.super_visible.pop();
             state.pop_lex_macros();
             stack.pop_frame();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
@@ -3771,6 +3787,7 @@ fn render_caller_invocation_scoped_into(
         state.pop_lex_macros();
         state.defining_template = prev_defining;
         stack.pop_frame();
+        state.super_visible.pop();
         return res;
     }
     for (i, p) in frame.params.iter().enumerate() {
@@ -3790,6 +3807,7 @@ fn render_caller_invocation_scoped_into(
     state.pop_lex_macros();
     state.defining_template = prev_defining;
     stack.pop_frame();
+    state.super_visible.pop();
     res
 }
 
