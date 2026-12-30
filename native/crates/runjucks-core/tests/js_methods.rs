@@ -1945,6 +1945,15 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% set s='😀a'[0].concat('bc') %}{{ s.hasOwnProperty(0) }}|{{ s.hasOwnProperty(1) }}|{{ s.hasOwnProperty(2) }}|{{ s.hasOwnProperty(3) }}", "{}", false, Some("true|true|true|false")),
     ("{{ 'a😀b'.substring(0,2).hasOwnProperty('1') }}|{{ '😀a'.split('a')[0][0].hasOwnProperty([0]) }}", "{}", false, Some("true|true")),
     ("{{ 'abc'.hasOwnProperty('2') }}|{{ 'abc'.hasOwnProperty('3') }}|{{ ''.hasOwnProperty('0') }}", "{}", false, Some("true|false|false")),
+    ("{% set x='a' | safe %}{{ [x].includes(x) }}|{{ [x].indexOf(x) }}|{{ [x].lastIndexOf(x) }}", "{}", false, Some("true|0|0")),
+    ("{% set x='<b>' | safe %}{% set y=x %}{{ y }}|{{ [x].includes(y) }}|{{ x | dump }}", "{}", true, Some("<b>|true|{&quot;val&quot;:&quot;&lt;b&gt;&quot;,&quot;length&quot;:3}")),
+    ("{% set x='a' | safe %}{% set y='a' | safe %}{{ [x].includes(y) }}|{{ [x] | first }}|{{ x | escape }}", "{}", true, Some("false|a|a")),
+    ("{% set x='<a>' | escape %}{{ x }}|{{ [x].includes(x) }}|{{ x.hasOwnProperty('val') }}", "{}", true, Some("&lt;a&gt;|true|true")),
+    ("{% for k,v in '😀'[0] %}{{k}}:{{v.charCodeAt(0)}};{% else %}empty{% endfor %}", "{}", false, Some("0:55357;")),
+    ("{% set s='😀'[1].concat('xz') %}{% for k in s %}{{k.charCodeAt(0)}},{% endfor %}|{% for k,v,z in s %}{{k}}={{v.charCodeAt(0)}}={{z is undefined}};{% endfor %}", "{}", true, Some("56832,120,122,|0=56832=true;1=120=true;2=122=true;")),
+    ("{% for k in s %}{{k.charCodeAt(0)}},{% else %}empty{% endfor %}", "{\"s\": \"a\\ud83d\\ude00<\"}", true, Some("97,55357,56832,60,")),
+    ("{% for k,v in s %}{{k}}={{v}};{{loop.length}}/{{loop.index}} {% endfor %}", "{\"s\": \"\\u00e9<\"}", true, Some("0=é;2/1 1=&lt;;2/2 ")),
+    ("{% for k in s %}{{k}}{% else %}empty{% endfor %}|{% for k,v in '' %}{{k}}{% else %}empty2{% endfor %}", "{\"s\": \"\"}", false, Some("empty|empty2")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

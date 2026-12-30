@@ -355,6 +355,39 @@ pub fn js_ordered_object_keys<'a>(obj: &'a serde_json::Map<String, Value>) -> Ve
     out
 }
 
+/// Normalize regex matches and strings into the values a template loop iterates.
+pub(crate) fn normalize_loop_value(
+    shared: Arc<Value>,
+    vars: &crate::ast::ForVars,
+) -> Arc<Value> {
+    if let Some(items) = crate::value::match_items(shared.as_ref()) {
+        return Arc::new(Value::Array(items.to_vec()));
+    }
+    let units = match shared.as_ref() {
+        Value::String(s) => s.encode_utf16().collect::<Vec<_>>(),
+        v => match crate::value::utf16_units_value(v) {
+            Some(u) => u,
+            None => return shared,
+        },
+    };
+    let rows = units
+        .into_iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let ch = crate::value::string_from_utf16(&[u]);
+            match vars {
+                crate::ast::ForVars::Single(_) => ch,
+                crate::ast::ForVars::Multi(names) => {
+                    let mut row = vec![Value::String(i.to_string()), ch];
+                    row.resize(names.len().max(2), crate::value::undefined_value());
+                    Value::Array(row)
+                }
+            }
+        })
+        .collect();
+    Arc::new(Value::Array(rows))
+}
+
 /// Converts a `Value` to an `Iterable`.
 pub fn iterable_from_value(v: Value) -> Iterable {
     match v {

@@ -65,10 +65,7 @@ pub(super) async fn render_for_async_into(
     let shared = super::eval::eval_to_shared_value_async(env, state, iter_expr, stack).await?;
     // A stored non-global `String.prototype.match` result is an array carrying
     // `index`/`input`/`groups`; iterate its items, not the wrapper's properties.
-    let shared = match crate::value::match_items(shared.as_ref()) {
-        Some(items) => std::sync::Arc::new(Value::Array(items.to_vec())),
-        None => shared,
-    };
+    let shared = crate::render_common::normalize_loop_value(shared, vars);
     match Arc::try_unwrap(shared) {
         Ok(v) => {
             let it = iterable_from_value(v);

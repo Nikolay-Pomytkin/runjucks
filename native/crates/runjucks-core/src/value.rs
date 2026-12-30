@@ -134,7 +134,6 @@ fn is_primitive_marker(o: &Map<String, Value>) -> bool {
     o.contains_key(RJ_UNDEFINED)
         || o.contains_key(RJ_NONFINITE)
         || o.contains_key(RJ_UTF16)
-        || o.contains_key(RJ_SAFE)
         || (o.len() == 1
             && (o.contains_key(RJ_MACRO_REF) || o.contains_key(RJ_MODULE_NS)))
 }
@@ -400,6 +399,7 @@ fn safe_payload(v: &Value) -> Option<&str> {
 pub fn mark_safe(s: String) -> Value {
     let mut m = Map::new();
     m.insert(RJ_SAFE.to_string(), Value::String(s));
+    m.insert(RJ_RID.to_string(), Value::Number(fresh_rid().into()));
     Value::Object(m)
 }
 

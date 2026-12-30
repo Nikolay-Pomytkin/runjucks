@@ -1941,6 +1941,15 @@ const cases = [
   ["{% set s='\ud83d\ude00a'[0].concat('bc') %}{{ s.hasOwnProperty(0) }}|{{ s.hasOwnProperty(1) }}|{{ s.hasOwnProperty(2) }}|{{ s.hasOwnProperty(3) }}", {}, false],
   ["{{ 'a\ud83d\ude00b'.substring(0,2).hasOwnProperty('1') }}|{{ '\ud83d\ude00a'.split('a')[0][0].hasOwnProperty([0]) }}", {}, false],
   ["{{ 'abc'.hasOwnProperty('2') }}|{{ 'abc'.hasOwnProperty('3') }}|{{ ''.hasOwnProperty('0') }}", {}, false],
+  ["{% set x='a' | safe %}{{ [x].includes(x) }}|{{ [x].indexOf(x) }}|{{ [x].lastIndexOf(x) }}", {}, false],
+  ["{% set x='<b>' | safe %}{% set y=x %}{{ y }}|{{ [x].includes(y) }}|{{ x | dump }}", {}, true],
+  ["{% set x='a' | safe %}{% set y='a' | safe %}{{ [x].includes(y) }}|{{ [x] | first }}|{{ x | escape }}", {}, true],
+  ["{% set x='<a>' | escape %}{{ x }}|{{ [x].includes(x) }}|{{ x.hasOwnProperty('val') }}", {}, true],
+  ["{% for k,v in '\ud83d\ude00'[0] %}{{k}}:{{v.charCodeAt(0)}};{% else %}empty{% endfor %}", {}, false],
+  ["{% set s='\ud83d\ude00'[1].concat('xz') %}{% for k in s %}{{k.charCodeAt(0)}},{% endfor %}|{% for k,v,z in s %}{{k}}={{v.charCodeAt(0)}}={{z is undefined}};{% endfor %}", {}, true],
+  ["{% for k in s %}{{k.charCodeAt(0)}},{% else %}empty{% endfor %}", {"s": "a\ud83d\ude00<"}, true],
+  ["{% for k,v in s %}{{k}}={{v}};{{loop.length}}/{{loop.index}} {% endfor %}", {"s": "\u00e9<"}, true],
+  ["{% for k in s %}{{k}}{% else %}empty{% endfor %}|{% for k,v in '' %}{{k}}{% else %}empty2{% endfor %}", {"s": ""}, false],
 ]
 
 function attempt(fn) {
