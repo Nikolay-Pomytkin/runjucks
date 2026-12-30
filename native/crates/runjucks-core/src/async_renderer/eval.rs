@@ -1580,6 +1580,12 @@ async fn eval_to_value_inner(
                             if let Some(result) = crate::globals::joiner_member_call(state, &recv, &name) {
                                 return Ok(result);
                             }
+                            // Namespace exports can also refer to joiner instances.
+                            if let Some(v) = pre_evaluated_callee.as_ref() {
+                                if let Some(result) = crate::globals::call_joiner(state, v) {
+                                    return Ok(result);
+                                }
+                            }
                             method_base = Some(recv);
                             prepared_member = Some(name);
                         }

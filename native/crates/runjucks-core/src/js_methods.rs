@@ -1704,6 +1704,93 @@ fn fraction_digits_option(opts: Option<&Value>, key: &str) -> Result<Option<usiz
     Ok(Some(t as usize))
 }
 
+/// Read significant-digit options. Intl in the reference runtime accepts 1..=21.
+fn significant_digits(opts: Option<&Value>) -> Result<Option<(usize, usize)>> {
+    let get = |key: &str| -> Result<Option<usize>> {
+        let Some(v) = opts.and_then(|o| o.get(key)) else {
+            return Ok(None);
+        };
+        if is_undefined_value(v) {
+            return Ok(None);
+        }
+        let n = crate::render_common::js_to_number(v);
+        let t = n.trunc();
+        if !n.is_finite() || t < 1.0 || t > 21.0 {
+            return Err(RunjucksError::new(format!(
+                "RangeError: {key} value is out of range."
+            )));
+        }
+        Ok(Some(t as usize))
+    };
+    let min = get("minimumSignificantDigits")?;
+    let max = get("maximumSignificantDigits")?;
+    if min.is_none() && max.is_none() {
+        return Ok(None);
+    }
+    let min = min.unwrap_or(1);
+    let max = max.unwrap_or(21);
+    if min > max {
+        return Err(RunjucksError::new(
+            "RangeError: maximumSignificantDigits value is out of range.",
+        ));
+    }
+    Ok(Some((min, max)))
+}
+
+fn round_significant_digits(int: &str, frac: &str, min: usize, max: usize) -> (String, String) {
+    let mut all = Vec::with_capacity(int.len() + frac.len());
+    all.extend_from_slice(int.as_bytes());
+    all.extend_from_slice(frac.as_bytes());
+    let Some(first) = all.iter().position(|&b| b != b'0') else {
+        return ("0".to_string(), "0".repeat(min - 1));
+    };
+    // Position of the decimal point relative to the first significant digit.
+    let mut point = int.len() as isize - first as isize;
+    let mut digits = all[first..].to_vec();
+    if digits.len() > max {
+        let round_up = digits[max] >= b'5';
+        digits.truncate(max);
+        if round_up {
+            let mut carry = true;
+            for d in digits.iter_mut().rev() {
+                if *d == b'9' {
+                    *d = b'0';
+                } else {
+                    *d += 1;
+                    carry = false;
+                    break;
+                }
+            }
+            if carry {
+                digits.insert(0, b'1');
+                point += 1;
+            }
+        }
+    }
+    while digits.len() > min && digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    if digits.len() < min {
+        digits.resize(min, b'0');
+    }
+    let (out_int, out_frac) = if point <= 0 {
+        let mut f = vec![b'0'; (-point) as usize];
+        f.extend(digits);
+        (b"0".to_vec(), f)
+    } else {
+        let p = point as usize;
+        if digits.len() < p {
+            digits.resize(p, b'0');
+        }
+        let f = digits.split_off(p);
+        (digits, f)
+    };
+    (
+        String::from_utf8(out_int).unwrap(),
+        String::from_utf8(out_frac).unwrap(),
+    )
+}
+
 fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let tag = requested_locale(args)?;
     let spec = locale_spec(&tag);
@@ -1728,8 +1815,12 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         3
     };
     let default_min = if currency { currency_digits } else { 0 };
-    let explicit_max = fraction_digits_option(opts, "maximumFractionDigits")?;
-    let explicit_min = fraction_digits_option(opts, "minimumFractionDigits")?;
+    // Significant-digit precision, when requested, takes precedence over
+    // fractional-digit precision.
+    let significant = significant_digits(opts)?;
+    let fraction_opts = if significant.is_some() { None } else { opts };
+    let explicit_max = fraction_digits_option(fraction_opts, "maximumFractionDigits")?;
+    let explicit_min = fraction_digits_option(fraction_opts, "minimumFractionDigits")?;
     let mut max_frac = explicit_max.unwrap_or(default_max);
     let mut min_frac = explicit_min.unwrap_or(default_min);
     if let (Some(lo), Some(hi)) = (explicit_min, explicit_max) {
@@ -1782,10 +1873,19 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         int_part = shifted.0;
         frac_part = shifted.1;
     }
-    let (mut int, mut frac) = round_decimal_to(&int_part, &frac_part, max_frac);
-    while frac.len() < min_frac {
-        frac.push('0');
-    }
+    let (mut int, mut frac) = if let Some((min, max)) = significant {
+        if non_finite {
+            ("0".to_string(), String::new())
+        } else {
+            round_significant_digits(&int_part, &frac_part, min, max)
+        }
+    } else {
+        let (i, mut f) = round_decimal_to(&int_part, &frac_part, max_frac);
+        while f.len() < min_frac {
+            f.push('0');
+        }
+        (i, f)
+    };
     while int.len() < min_int {
         int.insert(0, '0');
     }
