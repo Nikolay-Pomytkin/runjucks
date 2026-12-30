@@ -11,9 +11,7 @@ use crate::globals::{default_globals_map, value_is_callable, RJ_CALLABLE};
 use crate::lexer::{LexerOptions, Tags};
 use crate::loader::TemplateLoader;
 use crate::parser::is_reserved_tag_keyword;
-use crate::value::{
-    is_marked_safe, is_undefined_value, undefined_value,
-};
+use crate::value::{is_marked_safe, is_undefined_value, undefined_value};
 use crate::{lexer, parser, renderer};
 use ahash::{AHashMap, AHasher};
 use serde_json::{Map, Value};
@@ -42,9 +40,9 @@ impl ParseSignature {
             && self.tags == env.tags
             && self.extension_bindings.len() == env.extension_tags.len()
             && self.extension_bindings.iter().all(|(tag, owner, end)| {
-                env.extension_tags.get(tag).is_some_and(|m| {
-                    m.extension_name == *owner && m.end_tag == *end
-                })
+                env.extension_tags
+                    .get(tag)
+                    .is_some_and(|m| m.extension_name == *owner && m.end_tag == *end)
             })
     }
 }
@@ -275,7 +273,6 @@ fn is_test_le(value: &Value, arg_vals: &[Value]) -> bool {
         .unwrap_or(false)
 }
 
-
 /// Strings and SafeStrings expose `toLowerCase` / `toUpperCase`; other values throw in Nunjucks.
 fn string_for_case_test(v: &Value) -> Option<String> {
     match v {
@@ -294,6 +291,11 @@ fn is_test_iterable(v: &Value) -> bool {
 
 fn is_test_mapping(v: &Value) -> bool {
     if is_undefined_value(v) || crate::value::nonfinite_kind(v).is_some() {
+        return false;
+    }
+    // Built-in global functions ('range', 'cycler', 'joiner'), registered callable globals and
+    // joiner instances are JavaScript functions, and 'typeof fn === "object"' is false.
+    if crate::globals::value_is_callable(v) {
         return false;
     }
     matches!(v, Value::Object(_))
@@ -351,7 +353,13 @@ impl Environment {
         let mut bindings: Vec<_> = self
             .extension_tags
             .iter()
-            .map(|(tag, meta)| (tag.clone(), meta.extension_name.clone(), meta.end_tag.clone()))
+            .map(|(tag, meta)| {
+                (
+                    tag.clone(),
+                    meta.extension_name.clone(),
+                    meta.end_tag.clone(),
+                )
+            })
             .collect();
         bindings.sort();
         ParseSignature {
@@ -875,7 +883,8 @@ impl Environment {
         match test_name {
             "equalto" | "eq" | "sameas" => Ok(match arg_vals.first() {
                 Some(a) => equalto_sameas_pair(value, a, false),
-                None => false,
+                // Missing argument is 'undefined' in JavaScript.
+                None => crate::value::is_undefined_value(value),
             }),
             "null" | "none" => Ok(value.is_null()),
             "undefined" => Ok(is_undefined_value(value)),
@@ -929,6 +938,13 @@ impl Environment {
                 None => !is_undefined_value(value),
             }),
             "iterable" => {
+                // Nunjucks: 'Symbol.iterator in Object(value)'. Only null / undefined throw;
+                // numbers (including NaN / Infinity), booleans and functions are not iterable.
+                if crate::value::nonfinite_kind(value).is_some()
+                    || crate::globals::value_is_callable(value)
+                {
+                    return Ok(false);
+                }
                 if value.is_null() || crate::value::is_undefined_value(value) {
                     // Nunjucks: `Symbol.iterator in null` throws.
                     return Err(crate::errors::RunjucksError::new(
@@ -1160,11 +1176,7 @@ fn locate_in_source(
 
 /// Prefixes a runtime render error with the template it occurred in (the innermost template on
 /// the include/extends stack), unless the message already names a template.
-fn with_render_template_name(
-    stack: &[String],
-    entry: &str,
-    err: RunjucksError,
-) -> RunjucksError {
+fn with_render_template_name(stack: &[String], entry: &str, err: RunjucksError) -> RunjucksError {
     let name = stack.last().map(String::as_str).unwrap_or(entry);
     with_template_name(name, err)
 }

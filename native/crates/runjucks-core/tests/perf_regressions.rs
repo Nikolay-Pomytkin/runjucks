@@ -820,8 +820,11 @@ fn borrow_paths_for_in_is_compare_and_boolean_truthiness() {
         "YES"
     );
     assert_eq!(
-        env.render_string("{{ row.kind is string }}|{{ row.missing is defined }}".into(), ctx)
-            .unwrap(),
+        env.render_string(
+            "{{ row.kind is string }}|{{ row.missing is defined }}".into(),
+            ctx
+        )
+        .unwrap(),
         "true|false"
     );
 }
@@ -834,7 +837,10 @@ fn custom_filter_override_bypasses_small_filter_chain_fast_path() {
         Arc::new(|input, _args| Ok(Value::String(format!("CUSTOM({})", value_to_string(input))))),
     );
     let out = env
-        .render_string("{{ row.msg | trim | upper }}".into(), json!({ "row": { "msg": "  hi  " } }))
+        .render_string(
+            "{{ row.msg | trim | upper }}".into(),
+            json!({ "row": { "msg": "  hi  " } }),
+        )
         .unwrap();
     assert_eq!(out, "CUSTOM(hi)");
 }
@@ -906,8 +912,11 @@ fn inline_conditional_literals_respect_autoescape() {
         "&lt;b&gt;"
     );
     assert_eq!(
-        env.render_string("{{ ('<b>' if true else '') if true else '' }}".into(), json!({}))
-            .unwrap(),
+        env.render_string(
+            "{{ ('<b>' if true else '') if true else '' }}".into(),
+            json!({})
+        )
+        .unwrap(),
         "&lt;b&gt;"
     );
     assert_eq!(
@@ -916,8 +925,9 @@ fn inline_conditional_literals_respect_autoescape() {
         "<b>"
     );
     assert_eq!(
+        // Nunjucks autoescapes directly rendered string literals too.
         env.render_string("{{ '<b>' }}".into(), json!({})).unwrap(),
-        "<b>"
+        "&lt;b&gt;"
     );
     env.autoescape = false;
     assert_eq!(
@@ -1045,8 +1055,11 @@ fn safe_string_length_and_case_filter_autoescape_match_parity() {
         "<b>"
     );
     assert_eq!(
-        env.render_string("{{ (s | safe) | upper | trim }}".into(), json!({ "s": " <b> " }))
-            .unwrap(),
+        env.render_string(
+            "{{ (s | safe) | upper | trim }}".into(),
+            json!({ "s": " <b> " })
+        )
+        .unwrap(),
         "&lt;B&gt;"
     );
 }
@@ -1151,7 +1164,7 @@ fn macro_without_and_with_set_preserve_scope_isolation() {
     let tpl = "{% set x = 'outer' %}{% macro pure(v) %}{{ v.k }}:{{ x }}{% endmacro %}{% macro mutating(v) %}{% set x = 'inner' %}{{ v.k }}:{{ x }}{% endmacro %}{% for row in rows %}{{ pure(row) }}/{{ mutating(row) }}/{{ x }};{% endfor %}";
     let out = env
         .render_string(tpl.into(), json!({ "rows": [{"k": "1"}, {"k": "2"}] }))
-            .unwrap();
+        .unwrap();
     assert_eq!(out, "1:outer/1:inner/outer;2:outer/2:inner/outer;");
 }
 
@@ -1184,8 +1197,11 @@ b&lt;br /&gt;
 c"
     );
     assert_eq!(
-        env.render_string("{{ (s | safe) | nl2br }}".into(), json!({ "s": "<b>a</b>\r\nc" }))
-            .unwrap(),
+        env.render_string(
+            "{{ (s | safe) | nl2br }}".into(),
+            json!({ "s": "<b>a</b>\r\nc" })
+        )
+        .unwrap(),
         "<b>a</b><br />
 c"
     );
@@ -1213,8 +1229,6 @@ fn macro_calling_super_in_overridden_block_keeps_parent_set_isolated() {
     // The parent block's assignment runs inside the macro's isolated scope.
     assert_eq!(out, "parent|outer");
 }
-
-
 
 #[test]
 fn lazy_loop_shadows_outer_loop_binding_in_filter_snapshot() {
@@ -1261,16 +1275,19 @@ fn macro_with_block_overridden_by_child_keeps_override_set_isolated() {
     let mut m = HashMap::new();
     m.insert(
         "base.html".to_string(),
-        "{% macro m() %}{% block b %}parent{% endblock %}{% endmacro %}{{ m() }}|{{ x }}".to_string(),
+        "{% macro m() %}{% block b %}parent{% endblock %}{% endmacro %}{{ m() }}|{{ x }}"
+            .to_string(),
     );
     m.insert(
         "child.html".to_string(),
-        r#"{% extends "base.html" %}{% block b %}child{% set x = 'inner' %}{% endblock %}"#.to_string(),
+        r#"{% extends "base.html" %}{% block b %}child{% set x = 'inner' %}{% endblock %}"#
+            .to_string(),
     );
     let mut env = Environment::default();
     env.loader = Some(map_loader(m));
     assert_eq!(
-        env.render_template("child.html", json!({ "x": "outer" })).unwrap(),
+        env.render_template("child.html", json!({ "x": "outer" }))
+            .unwrap(),
         "child|outer"
     );
 }
@@ -1280,7 +1297,8 @@ fn loop_assignment_is_refreshed_at_start_of_next_iteration() {
     let env = Environment::default();
     assert_eq!(
         env.render_string(
-            "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}".into(),
+            "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}"
+                .into(),
             json!({})
         )
         .unwrap(),
@@ -1297,8 +1315,11 @@ fn loop_assignment_is_refreshed_at_start_of_next_iteration() {
     );
     // A loop variable named loop still yields the items.
     assert_eq!(
-        env.render_string("{% for loop in [1,2] %}{{ loop }}{% endfor %}".into(), json!({}))
-            .unwrap(),
+        env.render_string(
+            "{% for loop in [1,2] %}{{ loop }}{% endfor %}".into(),
+            json!({})
+        )
+        .unwrap(),
         "12"
     );
 }
@@ -1308,7 +1329,8 @@ fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
     let env = Environment::default();
     assert_eq!(
         env.render_string(
-            "{% for x in items %}{% for y in loop %}{{ y }}{% else %}empty{% endfor %}{% endfor %}".into(),
+            "{% for x in items %}{% for y in loop %}{{ y }}{% else %}empty{% endfor %}{% endfor %}"
+                .into(),
             json!({ "items": [1], "loop": ["wrong"] })
         )
         .unwrap(),
@@ -1316,8 +1338,11 @@ fn nested_for_over_loop_uses_active_loop_metadata_not_root_array() {
     );
     // Outside any loop, a root array named loop is iterated normally.
     assert_eq!(
-        env.render_string("{% for loop in loop %}{{ loop }}{% endfor %}".into(), json!({ "loop": ["a", "b"] }))
-            .unwrap(),
+        env.render_string(
+            "{% for loop in loop %}{{ loop }}{% endfor %}".into(),
+            json!({ "loop": ["a", "b"] })
+        )
+        .unwrap(),
         "ab"
     );
     // An explicit array assigned to loop inside the loop is iterated.
@@ -1353,8 +1378,11 @@ fn macro_assigning_root_variable_in_loop_stays_isolated() {
     assert!(out.ends_with("r49:true;|false"), "{out}");
     // Root assignment outside macros is visible afterwards, including via filters and flatten paths.
     assert_eq!(
-        env.render_string("{% set flag = true %}{{ flag }}|{{ flag | dump | safe }}".into(), json!({ "flag": false }))
-            .unwrap(),
+        env.render_string(
+            "{% set flag = true %}{{ flag }}|{{ flag | dump | safe }}".into(),
+            json!({ "flag": false })
+        )
+        .unwrap(),
         "true|true"
     );
 }
@@ -1374,8 +1402,11 @@ fn filter_snapshot_of_root_sees_reassignment_between_uses() {
     let env = Environment::default();
     let t = "{{ data.title | default(fallback) }}|{% set data = {'title': 'B'} %}{{ data.title | default(fallback) }}|{% set data = {'title': 'C'} %}{{ data | default(fallback) | dump | safe }}";
     assert_eq!(
-        env.render_string(t.into(), json!({ "data": { "title": "A", "rows": [1, 2] }, "fallback": "F" }))
-            .unwrap(),
+        env.render_string(
+            t.into(),
+            json!({ "data": { "title": "A", "rows": [1, 2] }, "fallback": "F" })
+        )
+        .unwrap(),
         "A|B|{\"title\":\"C\"}"
     );
 }
@@ -1389,9 +1420,15 @@ fn static_template_fast_path_works_for_inline_and_named() {
     env.loader = Some(runjucks_core::loader::map_loader(map));
 
     assert_eq!(env.render_string(String::new(), json!({})).unwrap(), "");
-    assert_eq!(env.render_string("plain text".into(), json!({})).unwrap(), "plain text");
+    assert_eq!(
+        env.render_string("plain text".into(), json!({})).unwrap(),
+        "plain text"
+    );
     assert_eq!(env.render_template("empty.njk", json!({})).unwrap(), "");
-    assert_eq!(env.render_template("plain.njk", json!({})).unwrap(), "static ok");
+    assert_eq!(
+        env.render_template("plain.njk", json!({})).unwrap(),
+        "static ok"
+    );
 }
 
 #[test]
@@ -1399,10 +1436,16 @@ fn lazy_rng_respects_random_seed_when_random_filter_is_used() {
     let mut env = Environment::default();
     env.random_seed = Some(42);
     let a = env
-        .render_string("{{ items | random }}".into(), json!({ "items": ["a", "b", "c", "d"] }))
+        .render_string(
+            "{{ items | random }}".into(),
+            json!({ "items": ["a", "b", "c", "d"] }),
+        )
         .unwrap();
     let b = env
-        .render_string("{{ items | random }}".into(), json!({ "items": ["a", "b", "c", "d"] }))
+        .render_string(
+            "{{ items | random }}".into(),
+            json!({ "items": ["a", "b", "c", "d"] }),
+        )
         .unwrap();
     assert_eq!(a, b);
     assert!(["a", "b", "c", "d"].contains(&a.as_str()));

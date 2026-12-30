@@ -1553,5 +1553,76 @@
       ]
     },
     "expected": "true|false|true|true|false|true,true,|true"
+  },
+  {
+    "id": "fix_macro_is_tests",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{% macro m() %}x{% endmacro %}{{ m is defined }},{{ m is truthy }},{{ m is iterable }},{{ m is mapping }},{{ m is callable }}",
+    "context": {},
+    "expected": "true,true,false,false,true"
+  },
+  {
+    "id": "fix_equalto_without_argument",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{{ 1 is equalto }},{{ u is equalto }},{{ n is equalto }}",
+    "context": {
+      "n": null
+    },
+    "expected": "false,true,false"
+  },
+  {
+    "id": "fix_not_precedence_over_is_in_filters",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{{ not one is defined }}|{{ not one in [2] }}|{{ not arr | length }}|{{ not es | length }}|{{ not 1 == 2 }}|{{ not 2 * 3 }}",
+    "context": {
+      "one": 1,
+      "arr": [
+        1
+      ],
+      "es": ""
+    },
+    "expected": "false|true|false|true|false|0"
+  },
+  {
+    "id": "fix_string_literal_output_autoescaped",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{{ '<b>' }}|{{ ('<b>') }}|{{ '<b>' | safe }}",
+    "context": {},
+    "expected": "&lt;b&gt;|&lt;b&gt;|<b>"
+  },
+  {
+    "id": "fix_raw_opening_right_trim_applies_after_endraw",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "a  {% raw -%}  b  {% endraw %}  c",
+    "context": {},
+    "expected": "a    b  c"
+  },
+  {
+    "id": "fix_unclosed_raw_renders_remainder",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "x\ny {% raw %}abc",
+    "context": {},
+    "expected": "x\ny abc"
+  },
+  {
+    "id": "fix_unclosed_nested_raw_keeps_consumed_tags_literal",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{% raw %}a{% raw %}b{% endraw %}c",
+    "context": {},
+    "expected": "a{% raw %}b{% endraw %}c"
+  },
+  {
+    "id": "fix_filter_block_autoescapes_captured_body",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{% filter upper %}{{ '<b>' }}{% endfilter %}|{% filter safe %}<b>{{ '<i>' }}{% endfilter %}",
+    "context": {},
+    "expected": "&amp;LT;B&amp;GT;|<b>&lt;i&gt;"
+  },
+  {
+    "id": "fix_block_set_multi_target_same_value",
+    "source": "nunjucks 3.2.4 built-in tests and tags parity vector",
+    "template": "{% set a, b, c %}xy{% endset %}{{ a }}-{{ b }}-{{ c }}|{% set a, b = 5 %}{{ a }},{{ b }}",
+    "context": {},
+    "expected": "xy-xy-xy|5,5"
   }
 ]

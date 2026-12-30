@@ -327,6 +327,15 @@
     "fix_set_block_trim_tags",
     "fix_set_block_trim_multiline",
     "fix_object_integer_index_key_order",
-    "fix_in_operator_shared_reference_identity"
+    "fix_in_operator_shared_reference_identity",
+    "fix_macro_is_tests",
+    "fix_equalto_without_argument",
+    "fix_not_precedence_over_is_in_filters",
+    "fix_string_literal_output_autoescaped",
+    "fix_raw_opening_right_trim_applies_after_endraw",
+    "fix_unclosed_raw_renders_remainder",
+    "fix_unclosed_nested_raw_keeps_consumed_tags_literal",
+    "fix_filter_block_autoescapes_captured_body",
+    "fix_block_set_multi_target_same_value"
   ]
 }

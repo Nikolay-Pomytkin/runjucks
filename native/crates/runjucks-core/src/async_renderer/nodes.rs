@@ -128,7 +128,9 @@ async fn render_node_into_inner(
                 let shared_binding = if let Expr::Variable(src) = expr {
                     if !state.macro_namespaces.contains_key(src)
                         && !state.macro_namespace_values.contains_key(src)
-                        && !(src == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some())
+                        && !(src == "loop"
+                            && !stack.loop_stack.is_empty()
+                            && stack.active_loop().is_some())
                     {
                         stack.get_binding(src)
                     } else {
@@ -153,8 +155,11 @@ async fn render_node_into_inner(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
-                if let Some(t) = targets.first() {
-                    stack.set(t, crate::value::captured_output_value(captured));
+                let binding = crate::renderer::Binding::Owned(std::sync::Arc::new(
+                    crate::value::captured_output_value(captured),
+                ));
+                for t in targets {
+                    stack.set_binding(t, binding.clone());
                     if top_level {
                         state.note_export(t);
                     }
@@ -170,13 +175,33 @@ async fn render_node_into_inner(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
-            let name = crate::value::template_name_from_value(
-                &eval_to_value_async(env, state, template, stack).await?,
-            );
-            let name = state.resolve_template_ref(&name);
+            let name_val = eval_to_value_async(env, state, template, stack).await?;
+            // Nunjucks 'getTemplate': only strings are template names (checked before loading,
+            // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
+            // Captured strings carrying output encoding are still strings in Nunjucks.
+            let decoded_name;
+            let name: &String = if let Value::String(name) = &name_val {
+                name
+            } else if !crate::value::is_marked_safe(&name_val)
+                && (crate::value::encoded_output_of(&name_val).is_some()
+                    || crate::value::surrogate_unit_of(&name_val).is_some())
+            {
+                decoded_name = crate::value::decoded_surrogate_string(&name_val).unwrap_or_default();
+                &decoded_name
+            } else {
+                return Err(RunjucksError::new(format!(
+                    "template names must be a string: {}",
+                    crate::value::value_to_string(&name_val)
+                )));
+            };
+            let name = state.resolve_template_ref(name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
-                Err(_) if *ignore_missing => return Ok(()),
+                // 'ignore missing' only ignores templates that were not found; loader errors
+                // (e.g. reading a directory) still propagate, like Nunjucks.
+                Err(e) if *ignore_missing && e.raw_message().starts_with("template not found") => {
+                    return Ok(())
+                }
                 Err(e) => return Err(e),
             };
             state.note_loaded_template(&name);
