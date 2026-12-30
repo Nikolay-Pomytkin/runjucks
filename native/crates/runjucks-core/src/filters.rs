@@ -1412,7 +1412,9 @@ fn filter_groupby(input: &Value, args: &[Value]) -> Result<Value> {
     let mut map: Map<String, Value> = Map::new();
     for item in arr {
         let key_v = get_attr_value(item, &attr);
-        let key = value_to_string(&key_v);
+        // Decode only the grouping key; retain the original item and its encoded attributes.
+        let key = crate::value::decoded_surrogate_string(&key_v)
+            .unwrap_or_else(|| value_to_string(&key_v));
         map.entry(key)
             .and_modify(|e| {
                 if let Value::Array(a) = e {
@@ -1591,6 +1593,7 @@ fn apply_surrogate_filter(
             // Structural filters return elements unchanged; keep tagged surrogate units.
             "first" | "last" | "reverse" | "sort" | "list" | "slice" | "batch" | "select"
             | "reject" | "random" => return apply_builtin_plain(env, rng, name, input, args),
+            "default" | "d" => return Ok(filter_default(input, args)),
             "dump" => return Ok(filter_dump(input, args)),
             "join" => {
                 let sep = args.first().map(value_to_string).unwrap_or_default();

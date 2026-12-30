@@ -1001,4 +1001,45 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('groupby uses decoded attribute values as keys and preserves grouped objects', async () => {
+    for (const icon of ['\uE000', '\u0001', '<']) {
+      const pre = '{% set a %}{{ icon }}a{% endset %}{% set b %}{{ icon }}b{% endset %}'
+      await assertSame(
+        pre +
+          "{% for k,v in [{'x':a},{'x':b},{'x':icon+'a'}]|groupby('x') %}{{ k }}:{{ v|length }};{% endfor %}",
+        { icon },
+      )
+      await assertSame(
+        pre +
+          "{% for k,v in [{'x':[a,1]},{'x':[a,2]},{'x':[icon+'a',1]}]|groupby('x') %}{{ k }}:{{ v|length }};{% endfor %}",
+        { icon },
+      )
+      await assertSame(
+        "{% macro m() %}<b>{{ icon }}</b>{% endmacro %}{% set groups = [{'x':m()}]|groupby('x') %}{% for k,v in groups %}{{ k }}:{{ v[0].x }}{% endfor %}",
+        { icon },
+        { autoescape: true },
+      )
+    }
+  })
+
+  test('default filters preserve encoded and safe array elements', async () => {
+    for (const autoescape of [false, true]) {
+      for (const filter of ['default', 'd']) {
+        await assertSame(
+          '{% macro m() %}<b>{{ icon }}</b>{% endmacro %}' +
+            '{{ [m()]|' + filter + '([])|first }}|' +
+            '{{ [m()]|' + filter + '([], true)|first }}|' +
+            '{{ missing|' + filter + '([m()])|first }}',
+          { icon: '\uE000' },
+          { autoescape },
+        )
+        await assertSame(
+          "{% set units = [] %}{% for c in '😀' %}{{ [c]|" + filter + "([])|first }}{% endfor %}",
+          {},
+          { autoescape },
+        )
+      }
+    }
+  })
+
 })
