@@ -1339,7 +1339,12 @@ fn render_node_into(
             state.super_context = prev_super;
             res
         }
-        Node::FilterBlock { name, args, body } => {
+        Node::FilterBlock {
+            name,
+            args,
+            kwargs,
+            body,
+        } => {
             #[cfg(feature = "async")]
             if env.async_custom_filters.contains_key(name) {
                 return Err(RunjucksError::new(format!(
@@ -1349,10 +1354,17 @@ fn render_node_into(
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into(env, state, body, stack, &mut captured)?;
-            let arg_vals: Vec<Value> = args
+            let mut arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
                 .collect::<Result<_>>()?;
+            if !kwargs.is_empty() {
+                let kw_vals: Vec<(String, Value)> = kwargs
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), eval_to_value(env, state, v, stack)?)))
+                    .collect::<Result<_>>()?;
+                crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
+            }
             let v = crate::filters::apply_builtin(
                 env,
                 &mut state.rng,
@@ -1672,8 +1684,15 @@ fn expr_calls_caller(expr: &Expr) -> bool {
                 || stop.as_deref().is_some_and(expr_calls_caller)
                 || step.as_deref().is_some_and(expr_calls_caller)
         }
-        Expr::Filter { input, args, .. } => {
-            expr_calls_caller(input) || args.iter().any(expr_calls_caller)
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            expr_calls_caller(input)
+                || args.iter().any(expr_calls_caller)
+                || kwargs.iter().any(|(_, e)| expr_calls_caller(e))
         }
         Expr::List(items) => items.iter().any(expr_calls_caller),
         Expr::Dict(pairs) => pairs
@@ -1736,8 +1755,12 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
         // assignments), so its declared body alone cannot prove the macro is read-only.
         Node::Block { .. } => true,
         Node::Root(body) => nodes_may_mutate_outer(body),
-        Node::FilterBlock { args, body, .. } => {
-            args.iter().any(expr_calls_caller) || nodes_may_mutate_outer(body)
+        Node::FilterBlock {
+            args, kwargs, body, ..
+        } => {
+            args.iter().any(expr_calls_caller)
+                || kwargs.iter().any(|(_, e)| expr_calls_caller(e))
+                || nodes_may_mutate_outer(body)
         }
     })
 }
@@ -1815,8 +1838,12 @@ fn nodes_contain_call(nodes: &[Node]) -> bool {
                 || else_body.as_deref().is_some_and(nodes_contain_call)
         }
         Node::Block { body, .. } | Node::Root(body) => nodes_contain_call(body),
-        Node::FilterBlock { args, body, .. } => {
-            args.iter().any(expr_contains_call) || nodes_contain_call(body)
+        Node::FilterBlock {
+            args, kwargs, body, ..
+        } => {
+            args.iter().any(expr_contains_call)
+                || kwargs.iter().any(|(_, e)| expr_contains_call(e))
+                || nodes_contain_call(body)
         }
         Node::Include { .. }
         | Node::Import { .. }
@@ -2380,14 +2407,16 @@ fn eval_for_output_into(
             push_value_for_output(out, &v, env.autoescape);
             Ok(())
         }
-        Expr::Filter { name, args, .. } => {
+        Expr::Filter {
+            name, args, kwargs, ..
+        } => {
             #[cfg(feature = "async")]
             if env.async_custom_filters.contains_key(name) {
                 return Err(RunjucksError::new(format!(
                     "`{name}` is an async filter and can only be used with `renderStringAsync()` or `renderTemplateAsync()`"
                 )));
             }
-            if args.is_empty() {
+            if args.is_empty() && kwargs.is_empty() {
                 #[cfg(feature = "async")]
                 let has_async = filter_chain_has_async_override(env, e);
                 #[cfg(not(feature = "async"))]
@@ -2589,8 +2618,15 @@ fn expr_contains_call(expr: &Expr) -> bool {
                 || stop.as_deref().is_some_and(expr_contains_call)
                 || step.as_deref().is_some_and(expr_contains_call)
         }
-        Expr::Filter { input, args, .. } => {
-            expr_contains_call(input) || args.iter().any(expr_contains_call)
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            expr_contains_call(input)
+                || args.iter().any(expr_contains_call)
+                || kwargs.iter().any(|(_, e)| expr_contains_call(e))
         }
         Expr::List(items) => items.iter().any(expr_contains_call),
         Expr::Dict(pairs) => pairs
@@ -3340,8 +3376,13 @@ fn eval_to_value(
                 "only template macros, built-in globals (`range`, `cycler`, `joiner`), registered global callables, or `super`/`caller` are supported for `()` expressions",
             ))
         }
-        Expr::Filter { name, input, args } => {
-            if args.is_empty() {
+        Expr::Filter {
+            name,
+            input,
+            args,
+            kwargs,
+        } => {
+            if args.is_empty() && kwargs.is_empty() {
                 if let Some(r) = try_apply_peeled_builtin_filter_chain_value(env, state, stack, e) {
                     return r;
                 }
@@ -3350,7 +3391,11 @@ fn eval_to_value(
             let async_override = env.async_custom_filters.contains_key(name);
             #[cfg(not(feature = "async"))]
             let async_override = false;
-            if args.is_empty() && !env.custom_filters.contains_key(name) && !async_override {
+            if args.is_empty()
+                && kwargs.is_empty()
+                && !env.custom_filters.contains_key(name)
+                && !async_override
+            {
                 if let Expr::Variable(var_name) = input.as_ref() {
                     let input_v = env.resolve_variable_ref(stack, var_name)?;
                     match name.as_str() {
@@ -3420,7 +3465,7 @@ fn eval_to_value(
                     "`{name}` is an async filter and can only be used with `renderStringAsync()` or `renderTemplateAsync()`"
                 )));
             }
-            if args.is_empty() {
+            if args.is_empty() && kwargs.is_empty() {
                 let input_v = match input.as_ref() {
                     Expr::Literal(v) => Cow::Borrowed(v),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
@@ -3449,21 +3494,36 @@ fn eval_to_value(
                 );
             }
             if let Expr::Literal(lit) = input.as_ref() {
-                let arg_vals: Vec<Value> = args
+                let mut arg_vals: Vec<Value> = args
                     .iter()
                     .map(|a| eval_to_value(env, state, a, stack))
                     .collect::<Result<_>>()?;
+                if !kwargs.is_empty() {
+                    let kw_vals: Vec<(String, Value)> = kwargs
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone(), eval_to_value(env, state, v, stack)?)))
+                        .collect::<Result<_>>()?;
+                    crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
+                }
                 return crate::filters::apply_builtin(env, &mut state.rng, name, lit, &arg_vals);
             }
             // Literal arguments cannot mutate the input, so it can remain borrowed.
             if !env.throw_on_undefined
                 && matches!(input.as_ref(), Expr::Variable(_) | Expr::GetAttr { .. })
                 && args.iter().all(|a| matches!(a, Expr::Literal(_)))
+                && kwargs.iter().all(|(_, a)| matches!(a, Expr::Literal(_)))
             {
-                let arg_vals: Vec<Value> = args
+                let mut arg_vals: Vec<Value> = args
                     .iter()
                     .map(|a| eval_to_value(env, state, a, stack))
                     .collect::<Result<_>>()?;
+                if !kwargs.is_empty() {
+                    let kw_vals: Vec<(String, Value)> = kwargs
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone(), eval_to_value(env, state, v, stack)?)))
+                        .collect::<Result<_>>()?;
+                    crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
+                }
                 if let Some(input_v) = resolve_plain_value_or_attr_chain_ref(
                     env,
                     stack,
@@ -3511,10 +3571,17 @@ fn eval_to_value(
                 Some(shared) => (Some(shared), Value::Null),
                 None => (None, eval_to_value(env, state, input, stack)?),
             };
-            let arg_vals: Vec<Value> = args
+            let mut arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
                 .collect::<Result<_>>()?;
+            if !kwargs.is_empty() {
+                let kw_vals: Vec<(String, Value)> = kwargs
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), eval_to_value(env, state, v, stack)?)))
+                    .collect::<Result<_>>()?;
+                crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
+            }
             let missing;
             let input_v = if let Some(shared) = shared_input.as_ref() {
                 fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<&'v Value> {

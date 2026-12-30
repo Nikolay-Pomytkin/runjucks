@@ -823,7 +823,34 @@ fn js_parse_int(s: &str, base: u32) -> Option<f64> {
     }
 }
 
+/// Unpacks Nunjucks `r.makeMacro` keyword arguments from a trailing `{ ..., "__keywords": true }`
+/// object into positional slots matching `param_names`.
+fn unpack_macro_filter_args<'a>(
+    args: &'a [Value],
+    param_names: &[&str],
+) -> Cow<'a, [Value]> {
+    let Some(Value::Object(kw)) = args.last() else {
+        return Cow::Borrowed(args);
+    };
+    if kw.get("__keywords") != Some(&Value::Bool(true)) {
+        return Cow::Borrowed(args);
+    }
+    let pos = &args[..args.len() - 1];
+    let mut out = Vec::with_capacity(param_names.len());
+    for (i, name) in param_names.iter().enumerate() {
+        if i < pos.len() {
+            out.push(pos[i].clone());
+        } else if let Some(v) = kw.get(*name) {
+            out.push(v.clone());
+        } else {
+            out.push(crate::value::undefined_value());
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn filter_int(input: &Value, args: &[Value]) -> Value {
+    let args = unpack_macro_filter_args(args, &["default", "base"]);
     let default_val = args.first().cloned().unwrap_or(Value::Null);
     let base = args
         .get(1)
@@ -854,13 +881,14 @@ fn filter_sort(input: &Value, args: &[Value]) -> Result<Value> {
     let Some(arr) = string_units_or_array(input) else {
         return Ok(Value::Array(vec![]));
     };
+    let args = unpack_macro_filter_args(args, &["reverse", "case_sensitive", "attribute"]);
     let reversed = args
         .first()
-        .map(|v| v.as_bool().unwrap_or(false))
+        .map(crate::render_common::is_truthy)
         .unwrap_or(false);
     let case_sensitive = args
         .get(1)
-        .map(|v| v.as_bool().unwrap_or(false))
+        .map(crate::render_common::is_truthy)
         .unwrap_or(false);
     let attr = args.get(2).map(value_to_string).unwrap_or_default();
 

@@ -349,3 +349,50 @@ mod tests {
         assert_eq!(async_out, "old|changed");
     }
 }
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_renderer_filter_kwargs_builtin_block_and_custom() {
+    let mut env = runjucks_core::environment::Environment::default();
+    env.add_async_filter(
+        "async_kw".to_string(),
+        std::sync::Arc::new(|input, args| {
+            let input = input.clone();
+            let args = args.to_vec();
+            Box::pin(async move {
+                Ok(serde_json::json!({ "input": input, "args": args }))
+            })
+        }),
+    );
+
+    let out = env
+        .render_string_async(
+            r#"{{ "abc" | int(default=7) }}|{{ [1, 3, 2] | sort(reverse=true) }}|{% filter int(base=16) %}ff{% endfilter %}"#.into(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, "7|3,2,1|255");
+
+    let custom = env
+        .render_string_async(
+            r#"{{ "hi" | async_kw(1, sep="-") | dump | safe }}"#.into(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&custom).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({ "input": "hi", "args": [1, { "sep": "-", "__keywords": true }] })
+    );
+
+    let block_custom = env
+        .render_string_async(
+            r#"{% filter async_kw(tag="b") %}body{% endfilter %}"#.into(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block_custom, "[object Object]");
+}

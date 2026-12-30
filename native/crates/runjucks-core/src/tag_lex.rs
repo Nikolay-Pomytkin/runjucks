@@ -122,9 +122,13 @@ fn take_ident(s: &str) -> Option<(&str, &str)> {
 
 fn take_string(s: &str) -> Result<(&str, &str)> {
     let s = skip_ws(s);
-    let rest = s
-        .strip_prefix('"')
-        .ok_or_else(|| RunjucksError::new("expected string literal"))?;
+    let (quote, rest) = if let Some(r) = s.strip_prefix('"') {
+        ('"', r)
+    } else if let Some(r) = s.strip_prefix('\'') {
+        ('\'', r)
+    } else {
+        return Err(RunjucksError::new("expected string literal"));
+    };
     let mut escaped = false;
     for (i, c) in rest.char_indices() {
         if escaped {
@@ -135,8 +139,8 @@ fn take_string(s: &str) -> Result<(&str, &str)> {
             escaped = true;
             continue;
         }
-        if c == '"' {
-            return Ok((&rest[..i], &rest[i + 1..]));
+        if c == quote {
+            return Ok((&rest[..i], &rest[i + quote.len_utf8()..]));
         }
     }
     Err(RunjucksError::new("unclosed string in tag"))
@@ -165,7 +169,7 @@ pub fn tokenize_tag_body(input: &str) -> Result<Vec<TagToken>> {
         if s.is_empty() {
             break;
         }
-        if s.starts_with('"') {
+        if s.starts_with('"') || s.starts_with('\'') {
             let (inner, rest) = take_string(s)?;
             out.push(TagToken::String(inner.to_string()));
             s = rest;

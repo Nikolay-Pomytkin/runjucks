@@ -768,14 +768,20 @@ async fn eval_to_value_inner(
                 "only template macros, built-in globals (`range`, `cycler`, `joiner`), registered global callables, or `super`/`caller` are supported for `()` expressions",
             ))
         }
-        Expr::Filter { name, input, args } => {
+        Expr::Filter {
+            name,
+            input,
+            args,
+            kwargs,
+        } => {
             // Fast-path: builtin filter chain on variable/literal (no async needed)
-            if args.is_empty() {
+            if args.is_empty() && kwargs.is_empty() {
                 if let Some(r) = try_apply_peeled_builtin_filter_chain_value(env, state, stack, e) {
                     return r;
                 }
             }
             if args.is_empty()
+                && kwargs.is_empty()
                 && !env.custom_filters.contains_key(name)
                 && !env.async_custom_filters.contains_key(name)
             {
@@ -846,16 +852,30 @@ async fn eval_to_value_inner(
             #[cfg(feature = "async")]
             if let Some(af) = env.async_custom_filters.get(name) {
                 let input_v = eval_to_value_async(env, state, input, stack).await?;
-                let mut arg_vals = Vec::with_capacity(args.len());
+                let mut arg_vals = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
                 for a in args {
                     arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
+                }
+                if !kwargs.is_empty() {
+                    let mut kw_vals = Vec::with_capacity(kwargs.len());
+                    for (k, v) in kwargs {
+                        kw_vals.push((k.clone(), eval_to_value_async(env, state, v, stack).await?));
+                    }
+                    crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
                 return af(&input_v, &arg_vals).await;
             }
             let input_v = eval_to_value_async(env, state, input, stack).await?;
-            let mut arg_vals = Vec::with_capacity(args.len());
+            let mut arg_vals = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
             for a in args {
                 arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
+            }
+            if !kwargs.is_empty() {
+                let mut kw_vals = Vec::with_capacity(kwargs.len());
+                for (k, v) in kwargs {
+                    kw_vals.push((k.clone(), eval_to_value_async(env, state, v, stack).await?));
+                }
+                crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
             }
             crate::filters::apply_builtin(env, &mut state.rng, name, &input_v, &arg_vals)
         }
@@ -907,8 +927,13 @@ pub(super) async fn eval_for_output_async(
                 Ok(s)
             }
         }
-        Expr::Filter { name, input, args } => {
-            if args.is_empty() && !filter_chain_has_async_override(env, e) {
+        Expr::Filter {
+            name,
+            input,
+            args,
+            kwargs,
+        } => {
+            if args.is_empty() && kwargs.is_empty() && !filter_chain_has_async_override(env, e) {
                 if let Some((rev_names, leaf)) =
                     peel_builtin_upper_lower_length_chain(e, &env.custom_filters)
                 {

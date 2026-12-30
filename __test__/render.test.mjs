@@ -177,3 +177,13 @@ test('eagerCompile rejects invalid template source', () => {
     /unclosed|parse|expected/i,
   )
 })
+
+test('addFilter: keyword args become trailing __keywords object (Nunjucks-style)', () => {
+  const env = new Environment()
+  env.addFilter('fmt', (val, prefix, kw) => {
+    const k = kw && kw.__keywords ? kw : {}
+    return `${prefix ?? ''}${val}${k.suffix ?? ''}`
+  })
+  assert.equal(env.renderString('{{ "hi" | fmt(">", suffix="!") }}', {}), '&gt;hi!')
+  assert.equal(env.renderString('{% filter fmt("[", suffix="]") %}ok{% endfilter %}', {}), '[ok]')
+})

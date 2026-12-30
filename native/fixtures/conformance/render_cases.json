@@ -677,5 +677,51 @@
     "template": "{{ \"x\" | safe is mapping }}|{{ r/a/ is mapping }}|{{ [] is mapping }}|{{ {} is mapping }}",
     "context": {},
     "expected": "true|true|false|true"
+  },
+  {
+    "id": "render_trailing_dot_float_literals",
+    "source": "nunjucks lexer trailing-dot float literals (`1.`)",
+    "template": "{{ 1. }}|{{ 1. + 2 }}|{{ -1. }}",
+    "context": {},
+    "expected": "1|3|-1"
+  },
+  {
+    "id": "render_scientific_notation_literals",
+    "source": "runjucks scientific notation literals",
+    "template": "{{ 1e3 }}|{{ 1E3 }}|{{ 1.5e-2 }}|{{ 2e+4 }}|{{ 0.5e2 }}|{{ -1.5e-2 }}|{{ 1e3 + 2 }}|{{ 1e3 | dump }}",
+    "context": {},
+    "expected": "1000|1000|0.015|20000|50|-0.015|1002|1000",
+    "compareWithNunjucks": false,
+    "divergenceNote": "Nunjucks 3.2.4 does not lex scientific notation literals (`1e3` is a symbol, `1.5e-2` is a parse error); Runjucks supports JS-style exponent number literals."
+  },
+  {
+    "id": "render_single_quoted_delimiter_strings",
+    "source": "nunjucks lexer single-quoted strings containing closing delimiters",
+    "template": "{{ 'a }} b' }}|{{ 'x \\' }} y' }}",
+    "context": {},
+    "expected": "a }} b|x ' }} y",
+    "env": {
+      "autoescape": false
+    }
+  },
+  {
+    "id": "render_comment_whitespace_trim",
+    "source": "nunjucks lexer comment whitespace control (`{#- ... -#}`)",
+    "template": "a   {#- comment -#}   b|c   {#- left #}   d|e   {# right -#}   f",
+    "context": {},
+    "expected": "ab|c   d|e   f"
+  },
+  {
+    "id": "render_subscript_quoted_bracket_and_colon",
+    "source": "nunjucks parser bracket subscript containing `]` and `:` inside quoted strings",
+    "template": "{{ obj[\"a]b\"] }}|{{ obj[\"a:b\"] }}|{{ obj['c]d:e'] }}",
+    "context": {
+      "obj": {
+        "a]b": "br",
+        "a:b": "co",
+        "c]d:e": "both"
+      }
+    },
+    "expected": "br|co|both"
   }
 ]

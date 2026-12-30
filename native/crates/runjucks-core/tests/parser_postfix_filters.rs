@@ -212,3 +212,54 @@ fn default_filter_null() {
         .unwrap();
     assert_eq!(out, "z");
 }
+
+#[test]
+fn filter_keyword_arguments_sync_builtin_and_custom() {
+    let mut env = Environment::default();
+    env.add_filter(
+        "inspect",
+        std::sync::Arc::new(|input, args| {
+            Ok(json!({ "input": input, "args": args }))
+        }),
+    );
+    env.add_filter(
+        "ns.tag",
+        std::sync::Arc::new(|input, args| {
+            let suffix = args
+                .last()
+                .and_then(|v| v.get("suffix"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Ok(json!(format!("{}{}", input.as_str().unwrap_or(""), suffix)))
+        }),
+    );
+
+    assert_eq!(
+        env.render_string(r#"{{ "abc" | int(default=7) }}"#.into(), json!({})).unwrap(),
+        "7"
+    );
+    assert_eq!(
+        env.render_string(r#"{{ "ff" | int(base=16) }}"#.into(), json!({})).unwrap(),
+        "255"
+    );
+    assert_eq!(
+        env.render_string("{{ [1, 3, 2] | sort(reverse=true) }}".into(), json!({})).unwrap(),
+        "3,2,1"
+    );
+    assert_eq!(
+        env.render_string("{% filter int(default=9) %}bad{% endfilter %}".into(), json!({})).unwrap(),
+        "9"
+    );
+    assert_eq!(
+        env.render_string(r#"{% filter ns.tag(suffix="!") %}ok{% endfilter %}"#.into(), json!({})).unwrap(),
+        "ok!"
+    );
+    let custom = env
+        .render_string(r#"{{ 1 | inspect(2, k=3, m="x") | dump | safe }}"#.into(), json!({}))
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&custom).unwrap();
+    assert_eq!(
+        parsed,
+        json!({ "input": 1, "args": [2, { "k": 3, "m": "x", "__keywords": true }] })
+    );
+}

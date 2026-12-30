@@ -92,15 +92,33 @@ fn parse_number(input: &str) -> IResult<&str, Value> {
     map_res(
         recognize((
             opt(char('-')),
-            alt((recognize((digit1, char('.'), digit1)), digit1)),
+            alt((recognize((digit1, char('.'), opt(digit1))), digit1)),
+            opt((alt((char('e'), char('E'))), opt(alt((char('+'), char('-')))), digit1)),
         )),
         |s: &str| -> std::result::Result<Value, ()> {
-            if s.contains('.') {
-                s.parse::<f64>().map(|x| json!(x)).map_err(|_| ())
+            let has_exp = s.contains('e') || s.contains('E');
+            if has_exp || s.contains('.') {
+                let x = s.parse::<f64>().map_err(|_| ())?;
+                if !x.is_finite() {
+                    return Err(());
+                }
+                if (has_exp || s.ends_with('.'))
+                    && x.fract() == 0.0
+                    && !(x == 0.0 && x.is_sign_negative())
+                    && x >= (i64::MIN as f64)
+                    && x <= (i64::MAX as f64)
+                {
+                    return Ok(json!(x as i64));
+                }
+                Ok(json!(x))
             } else if let Ok(n) = s.parse::<i64>() {
                 Ok(json!(n))
             } else {
-                s.parse::<f64>().map(|x| json!(x)).map_err(|_| ())
+                let x = s.parse::<f64>().map_err(|_| ())?;
+                if !x.is_finite() {
+                    return Err(());
+                }
+                Ok(json!(x))
             }
         },
     )
@@ -210,14 +228,14 @@ fn split_call_kw_seg(seg: &str) -> Option<(&str, &str)> {
             continue;
         }
         match c {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
             b'=' if depth == 0 => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     i += 2;
                     continue;
                 }
-                if i > 0 && bytes[i - 1] == b'=' {
+                if i > 0 && matches!(bytes[i - 1], b'=' | b'!' | b'<' | b'>') {
                     i += 1;
                     continue;
                 }
@@ -322,8 +340,25 @@ fn parse_call_argument_list(input: &str) -> IResult<&str, CallArgParts> {
 /// Index of the closing `]` for subscript content (caller has already consumed the opening `[`).
 fn bracket_content_end(s: &str) -> Option<usize> {
     let mut depth = 0i32;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in s.char_indices() {
+        if let Some(q) = in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == q {
+                in_string = None;
+            }
+            continue;
+        }
         match c {
+            '"' | '\'' => in_string = Some(c),
             '[' => depth += 1,
             ']' => {
                 if depth == 0 {
@@ -340,13 +375,33 @@ fn bracket_content_end(s: &str) -> Option<usize> {
 fn has_top_level_colon(body: &str) -> bool {
     let mut d_paren = 0i32;
     let mut d_bracket = 0i32;
+    let mut d_brace = 0i32;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
     for c in body.chars() {
+        if let Some(q) = in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == q {
+                in_string = None;
+            }
+            continue;
+        }
         match c {
+            '"' | '\'' => in_string = Some(c),
             '(' => d_paren += 1,
             ')' => d_paren -= 1,
             '[' => d_bracket += 1,
             ']' => d_bracket -= 1,
-            ':' if d_paren == 0 && d_bracket == 0 => return true,
+            '{' => d_brace += 1,
+            '}' => d_brace -= 1,
+            ':' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => return true,
             _ => {}
         }
     }
@@ -358,13 +413,33 @@ fn split_top_level_colon(body: &str) -> Vec<&str> {
     let mut start = 0usize;
     let mut d_paren = 0i32;
     let mut d_bracket = 0i32;
+    let mut d_brace = 0i32;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in body.char_indices() {
+        if let Some(q) = in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == q {
+                in_string = None;
+            }
+            continue;
+        }
         match c {
+            '"' | '\'' => in_string = Some(c),
             '(' => d_paren += 1,
             ')' => d_paren -= 1,
             '[' => d_bracket += 1,
             ']' => d_bracket -= 1,
-            ':' if d_paren == 0 && d_bracket == 0 => {
+            '{' => d_brace += 1,
+            '}' => d_brace -= 1,
+            ':' if d_paren == 0 && d_bracket == 0 && d_brace == 0 => {
                 parts.push(body[start..i].trim());
                 start = i + 1;
             }
@@ -600,16 +675,11 @@ fn parse_filter_chain(input: &str, mut node: Expr) -> IResult<&str, Expr> {
         } else {
             (after_name, (vec![], vec![]))
         };
-        if !filter_kw.is_empty() {
-            return Err(nom::Err::Failure(nom::error::Error::new(
-                after_name,
-                nom::error::ErrorKind::Verify,
-            )));
-        }
         node = Expr::Filter {
             name,
             input: Box::new(node),
             args: extra_args,
+            kwargs: filter_kw,
         };
         rest = r3;
     }
@@ -1060,4 +1130,25 @@ mod tests {
             _ => panic!("unexpected {:?}", e),
         }
     }
+}
+
+/// Parses the header of `{% filter name %}` or `{% filter name(a, k=v) %}` (including dotted filter names).
+pub(crate) fn parse_filter_tag_header(rest: &str) -> Result<(String, Vec<Expr>, CallKwArgs)> {
+    let s = rest.trim();
+    if s.is_empty() {
+        return Err(RunjucksError::new("`filter` requires a filter name"));
+    }
+    let (after_name, name) = parse_filter_name(s)
+        .map_err(|_| RunjucksError::new("invalid filter name"))?;
+    let after_name = trim_start(after_name);
+    let (tail, (args, kwargs)) = if let Some(inner) = after_name.strip_prefix('(') {
+        parse_call_argument_list(inner)
+            .map_err(|_| RunjucksError::new("invalid arguments in `filter` tag"))?
+    } else {
+        (after_name, (vec![], vec![]))
+    };
+    if !tail.trim().is_empty() {
+        return Err(RunjucksError::new("unexpected tokens after `filter` call"));
+    }
+    Ok((name, args, kwargs))
 }

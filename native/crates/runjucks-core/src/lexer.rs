@@ -56,7 +56,7 @@ pub struct LexerOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenKind {
-    Comment,
+    Comment { trim_open: bool },
     Tag { trim_open: bool },
     Var { trim_open: bool },
 }
@@ -66,14 +66,16 @@ fn next_opener(rest: &str, tags: &Tags) -> Option<(usize, OpenKind)> {
     let vs = &tags.variable_start;
     let cs = &tags.comment_start;
     let bs_trim = format!("{bs}-");
-
     let vs_trim = format!("{vs}-");
+    let cs_trim = format!("{cs}-");
 
     let mut best: Option<(usize, OpenKind)> = None;
     for (i, _) in rest.char_indices() {
         let s = &rest[i..];
-        let candidate = if s.starts_with(cs.as_str()) {
-            Some((i, OpenKind::Comment))
+        let candidate = if s.starts_with(cs_trim.as_str()) {
+            Some((i, OpenKind::Comment { trim_open: true }))
+        } else if s.starts_with(cs.as_str()) {
+            Some((i, OpenKind::Comment { trim_open: false }))
         } else if s.starts_with(bs_trim.as_str()) {
             Some((i, OpenKind::Tag { trim_open: true }))
         } else if s.starts_with(bs.as_str()) {
@@ -174,8 +176,8 @@ fn find_matching_block_close(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StringScan {
     Code,
-    String,
-    StringEscape,
+    String(char),
+    StringEscape(char),
 }
 
 fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
@@ -186,17 +188,17 @@ fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
     let mut i = 0usize;
     while i < after_open.len() {
         match state {
-            StringScan::StringEscape => {
+            StringScan::StringEscape(q) => {
                 let c = after_open[i..].chars().next().unwrap();
-                state = StringScan::String;
+                state = StringScan::String(q);
                 i += c.len_utf8();
             }
-            StringScan::String => {
+            StringScan::String(q) => {
                 let rest = &after_open[i..];
                 let c = rest.chars().next().unwrap();
                 if c == '\\' {
-                    state = StringScan::StringEscape;
-                } else if c == '"' {
+                    state = StringScan::StringEscape(q);
+                } else if c == q {
                     state = StringScan::Code;
                 }
                 i += c.len_utf8();
@@ -215,7 +217,12 @@ fn find_var_close(after_open: &str, tags: &Tags) -> Result<(usize, usize)> {
                     )));
                 }
                 if rest.starts_with('"') {
-                    state = StringScan::String;
+                    state = StringScan::String('"');
+                    i += 1;
+                    continue;
+                }
+                if rest.starts_with('\'') {
+                    state = StringScan::String('\'');
                     i += 1;
                     continue;
                 }
@@ -235,17 +242,17 @@ fn find_tag_close(after_open: &str, block_end: &str) -> Result<(usize, usize)> {
     let mut i = 0usize;
     while i < after_open.len() {
         match state {
-            StringScan::StringEscape => {
+            StringScan::StringEscape(q) => {
                 let c = after_open[i..].chars().next().unwrap();
-                state = StringScan::String;
+                state = StringScan::String(q);
                 i += c.len_utf8();
             }
-            StringScan::String => {
+            StringScan::String(q) => {
                 let rest = &after_open[i..];
                 let c = rest.chars().next().unwrap();
                 if c == '\\' {
-                    state = StringScan::StringEscape;
-                } else if c == '"' {
+                    state = StringScan::StringEscape(q);
+                } else if c == q {
                     state = StringScan::Code;
                 }
                 i += c.len_utf8();
@@ -259,7 +266,12 @@ fn find_tag_close(after_open: &str, block_end: &str) -> Result<(usize, usize)> {
                     return Ok((i, block_end.len()));
                 }
                 if rest.starts_with('"') {
-                    state = StringScan::String;
+                    state = StringScan::String('"');
+                    i += 1;
+                    continue;
+                }
+                if rest.starts_with('\'') {
+                    state = StringScan::String('\'');
                     i += 1;
                     continue;
                 }
@@ -352,12 +364,17 @@ impl<'a> Lexer<'a> {
                 "internal lexer error: expected `{cs}`"
             )));
         }
-        let Some(end_rel) = rest.find(ce.as_str()) else {
+        let after_cs = &rest[cs.len()..];
+        let Some(end_rel_after_cs) = after_cs.find(ce.as_str()) else {
             return Err(RunjucksError::new(format!(
                 "unclosed comment: expected `{ce}` after `{cs}`"
             )));
         };
-        self.position += end_rel + ce.len();
+        let inner = &after_cs[..end_rel_after_cs];
+        if inner.ends_with('-') {
+            self.strip_leading_next_text = true;
+        }
+        self.position += cs.len() + end_rel_after_cs + ce.len();
         Ok(())
     }
 
@@ -461,7 +478,7 @@ impl<'a> Lexer<'a> {
         if !self.opts.lstrip_blocks {
             return;
         }
-        let is_block = matches!(kind, OpenKind::Tag { .. } | OpenKind::Comment);
+        let is_block = matches!(kind, OpenKind::Tag { .. } | OpenKind::Comment { .. });
         if !is_block {
             return;
         }
@@ -490,7 +507,7 @@ impl<'a> Lexer<'a> {
                     self.position = self.input.len();
                     return Ok(Some(Token::Text(text)));
                 }
-                Some((0, OpenKind::Comment)) => {
+                Some((0, OpenKind::Comment { .. })) => {
                     self.skip_comment()?;
                     continue;
                 }
@@ -511,7 +528,9 @@ impl<'a> Lexer<'a> {
                     self.apply_leading_strip(&mut text);
                     let trim_open = matches!(
                         kind,
-                        OpenKind::Tag { trim_open: true } | OpenKind::Var { trim_open: true }
+                        OpenKind::Tag { trim_open: true }
+                            | OpenKind::Var { trim_open: true }
+                            | OpenKind::Comment { trim_open: true }
                     );
                     if trim_open {
                         text = text.trim_end().to_string();
