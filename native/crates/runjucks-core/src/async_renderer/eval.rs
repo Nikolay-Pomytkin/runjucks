@@ -1442,12 +1442,12 @@ async fn eval_to_value_inner(
                 #[cfg(feature = "async")]
                 if let Some(f) = env.async_custom_globals.get(name) {
                     let (arg_vals, kw_vals) =
-                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
+                        env.callback_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals).await;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
                     let (arg_vals, kw_vals) =
-                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
+                        env.callback_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
             }
@@ -1607,10 +1607,10 @@ async fn eval_to_value_inner(
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
                 // Custom callbacks receive decoded strings, never the internal output encoding.
-                let input_v = crate::value::decode_custom_filter_value(input_v);
+                let input_v = env.callback_value(input_v);
                 let arg_vals: Vec<_> = arg_vals
                     .into_iter()
-                    .map(crate::value::decode_custom_filter_value)
+                    .map(|v| env.callback_value(v))
                     .collect();
                 return af(&input_v, &arg_vals).await;
             }

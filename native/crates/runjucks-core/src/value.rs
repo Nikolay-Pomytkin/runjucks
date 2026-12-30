@@ -324,6 +324,27 @@ pub fn decode_custom_filter_value(v: Value) -> Value {
     }
 }
 
+/// Decode callback values for hosts that can represent unpaired UTF-16 units.
+pub fn preserve_custom_filter_value(v: Value) -> Value {
+    if has_unpaired_surrogates(&v) {
+        return v;
+    }
+    if encoded_output_of(&v).is_some() || surrogate_unit_of(&v).is_some() {
+        return decode_custom_filter_value(v);
+    }
+    match v {
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(preserve_custom_filter_value).collect())
+        }
+        Value::Object(obj) => Value::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, preserve_custom_filter_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// UTF-16 units represented by an encoded capture, preserving lone surrogate units.
 pub fn encoded_units(v: &Value) -> Option<Vec<Value>> {
     let enc = encoded_output_of(v)?;

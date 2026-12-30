@@ -173,6 +173,7 @@ pub struct Environment {
     /// Custom delimiter strings (Nunjucks `tags` key in `configure`). `None` uses default delimiters.
     pub tags: Option<Tags>,
     pub(crate) custom_filters: HashMap<String, CustomFilter>,
+    pub(crate) preserve_callback_utf16: bool,
     pub(crate) custom_tests: HashMap<String, CustomTest>,
     /// Nunjucks `addGlobal` with a callable (Node: JS function; tests: [`Environment::add_global_callable`]).
     pub(crate) custom_globals: HashMap<String, CustomGlobalFn>,
@@ -332,6 +333,7 @@ impl Default for Environment {
             lstrip_blocks: false,
             tags: None,
             custom_filters: HashMap::new(),
+            preserve_callback_utf16: false,
             custom_tests: HashMap::new(),
             custom_globals: HashMap::new(),
             extension_tags: HashMap::new(),
@@ -349,6 +351,69 @@ impl Default for Environment {
 }
 
 impl Environment {
+    /// Retain unpaired UTF-16 units for host bindings that support JavaScript strings.
+    #[doc(hidden)]
+    pub fn enable_utf16_callbacks(&mut self) {
+        self.preserve_callback_utf16 = true;
+    }
+
+    pub(crate) fn callback_value(&self, v: Value) -> Value {
+        if self.preserve_callback_utf16 {
+            crate::value::preserve_custom_filter_value(v)
+        } else {
+            crate::value::decode_custom_filter_value(v)
+        }
+    }
+
+    pub(crate) fn callback_extension_context(&self, ctx: Map<String, Value>) -> Value {
+        if !self.preserve_callback_utf16 {
+            return crate::value::decode_extension_context(ctx);
+        }
+        fn retain(original: &Value, decoded: &mut Value) {
+            if crate::value::has_unpaired_surrogates(original) {
+                *decoded = original.clone();
+                return;
+            }
+            match (original, decoded) {
+                (Value::Array(a), Value::Array(b)) => {
+                    for (x, y) in a.iter().zip(b.iter_mut()) {
+                        retain(x, y);
+                    }
+                }
+                (Value::Object(a), Value::Object(b)) => {
+                    for (k, x) in a {
+                        if let Some(y) = b.get_mut(k) {
+                            retain(x, y);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let affected = ctx.values().any(crate::value::contains_internal_encoding);
+        if !affected {
+            return crate::value::decode_extension_context(ctx);
+        }
+        let original = Value::Object(ctx.clone());
+        let mut decoded = crate::value::decode_extension_context(ctx);
+        retain(&original, &mut decoded);
+        decoded
+    }
+
+    pub(crate) fn callback_global_args(
+        &self,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+    ) -> (Vec<Value>, Vec<(String, Value)>) {
+        (
+            args.into_iter().map(|v| self.callback_value(v)).collect(),
+            kwargs
+                .into_iter()
+                .map(|(k, v)| (k, self.callback_value(v)))
+                .collect(),
+        )
+    }
+
     fn current_parse_signature(&self) -> ParseSignature {
         let mut bindings: Vec<_> = self
             .extension_tags
@@ -813,11 +878,11 @@ impl Environment {
                     .iter()
                     .any(crate::value::contains_internal_encoding))
         {
-            let decoded = crate::value::decode_custom_filter_value(value.clone());
+            let decoded = self.callback_value(value.clone());
             let args: Vec<Value> = arg_vals
                 .iter()
                 .cloned()
-                .map(crate::value::decode_custom_filter_value)
+                .map(|v| self.callback_value(v))
                 .collect();
             return self.eval_user_is_test(test_name, &decoded, &args);
         }
@@ -862,11 +927,11 @@ impl Environment {
                     | "iterable" | "mapping"
             )
         {
-            let decoded = crate::value::decode_custom_filter_value(value.clone());
+            let decoded = self.callback_value(value.clone());
             let args: Vec<Value> = arg_vals
                 .iter()
                 .cloned()
-                .map(crate::value::decode_custom_filter_value)
+                .map(|v| self.callback_value(v))
                 .collect();
             return self.eval_user_is_test(test_name, &decoded, &args);
         }

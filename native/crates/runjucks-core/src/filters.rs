@@ -2564,6 +2564,17 @@ pub fn apply_builtin(
     input: &Value,
     args: &[Value],
 ) -> Result<Value> {
+    if env.preserve_callback_utf16 {
+        if let Some(f) = env.custom_filters.get(name) {
+            if crate::value::contains_internal_encoding(input)
+                || args.iter().any(crate::value::contains_internal_encoding)
+            {
+                let input = env.callback_value(input.clone());
+                let args: Vec<Value> = args.iter().cloned().map(|v| env.callback_value(v)).collect();
+                return f(&input, &args);
+            }
+        }
+    }
     if !args.is_empty()
         && !matches!(name, "default" | "d")
         && args.iter().any(|a| {

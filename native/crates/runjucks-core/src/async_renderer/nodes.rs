@@ -468,10 +468,10 @@ async fn render_node_into_inner(
             }
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
-                let input = crate::value::decode_custom_filter_value(captured);
+                let input = env.callback_value(captured);
                 let arg_vals: Vec<Value> = arg_vals
                     .into_iter()
-                    .map(crate::value::decode_custom_filter_value)
+                    .map(|v| env.callback_value(v))
                     .collect();
                 let v = af(&input, &arg_vals).await?;
                 crate::value::push_value_for_output(out, &v, env.autoescape);
@@ -624,7 +624,7 @@ async fn render_node_into_inner(
             let handler = env.custom_extensions.get(extension_name).ok_or_else(|| {
                 RunjucksError::new(format!("unknown extension `{extension_name}`"))
             })?;
-            let ctx_for_handler = crate::value::decode_extension_context(stack.flatten());
+            let ctx_for_handler = env.callback_extension_context(stack.flatten());
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));

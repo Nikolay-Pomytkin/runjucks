@@ -3230,7 +3230,7 @@ fn render_node_into(
             let rev = stack.revision();
             let ctx_for_handler = match state.extension_context_cache.take() {
                 Some((cached_sid, r, v)) if cached_sid == sid && r == rev => v,
-                _ => crate::value::decode_extension_context(stack.flatten()),
+                _ => env.callback_extension_context(stack.flatten()),
             };
             let body_s = if let Some(nodes) = body {
                 let mut captured = String::new();
@@ -5756,7 +5756,7 @@ fn eval_to_value(
                 }
                 if let Some(f) = env.custom_globals.get(name) {
                     let (arg_vals, kw_vals) =
-                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
+                        env.callback_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
                 #[cfg(feature = "async")]
