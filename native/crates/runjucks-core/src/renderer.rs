@@ -786,6 +786,9 @@ pub struct RenderState<'a> {
     pub(crate) lifted_super: Vec<Option<String>>,
     /// Track `{% extends %}` executed while rendering a template root.
     pub(crate) track_extends: bool,
+    /// Innermost block overrides from all descendants of the parent currently being
+    /// processed by chain building, with the template and nesting flag of each override.
+    pub(crate) descendant_overrides: HashMap<String, (Vec<Node>, String, bool)>,
     /// Parent chosen by the last executed `{% extends %}` outside blocks.
     pub(crate) dynamic_parent: Option<String>,
     /// Macro definitions declared while a `{% block %}` function was executing.
@@ -839,6 +842,7 @@ impl<'a> RenderState<'a> {
             super_visible: Vec::new(),
             lifted_super: Vec::new(),
             track_extends: false,
+            descendant_overrides: HashMap::new(),
             dynamic_parent: None,
             block_defined_macros: std::collections::HashSet::new(),
         }
@@ -1385,15 +1389,18 @@ pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
 }
 
 pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
+    // One allocation shared by every binding: macro_owner identifies definitions by
+    // pointer, so the context and lexical bindings must reuse the registered Arc.
+    let arc = Arc::new(def.clone());
     let mut scope = MacroScopeMap::new();
-    scope.insert(def.name.clone(), Arc::new(def.clone()));
+    scope.insert(def.name.clone(), Arc::clone(&arc));
     // Macros declared by a template in an inheritance chain belong to that template,
     // even when a parent later calls them.
     state.remember_macro_owners(&scope);
     // Later templates in the inheritance chain replace earlier context macro bindings.
-    state.context_macros.insert(def.name.clone(), Arc::new(def.clone()));
+    state.context_macros.insert(def.name.clone(), Arc::clone(&arc));
     if let Some(frame) = state.lex_macros.last_mut() {
-        frame.names.insert(def.name.clone(), Arc::new(def.clone()));
+        frame.names.insert(def.name.clone(), arc);
     }
     state.push_macros(Arc::new(scope));
 }
@@ -1427,6 +1434,55 @@ pub(crate) type BlockChains = (
     Arc<Node>,
 );
 
+/// BlockChains plus the root ancestor output when chain building already rendered it.
+pub(crate) type BuiltChains = (
+    HashMap<String, Vec<Vec<Node>>>,
+    HashMap<String, Vec<String>>,
+    Arc<Node>,
+    Option<String>,
+);
+
+/// Block chains visible while rendering a parent that may itself extend another template:
+/// the descendants' overrides followed by this parent's own blocks. Grandparent blocks are
+/// only appended once this parent's extends runs, so they never precede these layers.
+pub(crate) fn partial_block_chains(
+    parent_name: &str,
+    child_name: &str,
+    local_blocks: &HashMap<String, Vec<Node>>,
+    local_nested: &HashMap<String, bool>,
+    descendants: &HashMap<String, (Vec<Node>, String, bool)>,
+) -> (
+    HashMap<String, Vec<Vec<Node>>>,
+    HashMap<String, Vec<String>>,
+    HashMap<String, Vec<bool>>,
+) {
+    let _ = child_name;
+    let mut names: HashSet<String> = descendants.keys().cloned().collect();
+    names.extend(local_blocks.keys().cloned());
+    let mut chains = HashMap::new();
+    let mut owners = HashMap::new();
+    let mut nested = HashMap::new();
+    for name in names {
+        let mut chain = Vec::new();
+        let mut owner = Vec::new();
+        let mut flags = Vec::new();
+        if let Some((c, o, n)) = descendants.get(&name) {
+            chain.push(c.clone());
+            owner.push(o.clone());
+            flags.push(*n);
+        }
+        if let Some(l) = local_blocks.get(&name) {
+            chain.push(l.clone());
+            owner.push(parent_name.to_string());
+            flags.push(local_nested.get(&name).copied().unwrap_or(false));
+        }
+        chains.insert(name.clone(), chain);
+        owners.insert(name.clone(), owner);
+        nested.insert(name, flags);
+    }
+    (chains, owners, nested)
+}
+
 /// Key under which [`BlockChains`] owners record the root ancestor template name.
 pub(crate) const BLOCK_ROOT_OWNER_KEY: &str = "\0root";
 
@@ -1440,7 +1496,7 @@ fn build_block_chains(
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<BlockChains> {
+) -> Result<BuiltChains> {
     if !visited.insert(parent_name.to_string()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
@@ -1452,31 +1508,72 @@ fn build_block_chains(
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
         let local_nested = collect_block_nesting_in_root(parent_ast.as_ref());
         let child_nested = std::mem::take(&mut state.pending_child_nested);
+        for (name, body) in immediate_child_overrides {
+            state
+                .descendant_overrides
+                .entry(name.clone())
+                .or_insert_with(|| {
+                    (
+                        body.clone(),
+                        child_name.to_string(),
+                        child_nested.get(name).copied().unwrap_or(false),
+                    )
+                });
+        }
+        let mut rendered_here: Option<String> = None;
         let gp_parent = if matches!(parent_ast.as_ref(), Node::Root(children) if nodes_contain_extends(children))
         {
+            // Render this parent fully, exactly once, the way Nunjucks runs a template root:
+            // top-level blocks execute until an extends selects a parent and are skipped
+            // afterwards. If no parent is selected, this parent is the root ancestor and the
+            // captured output is reused instead of rendering it again.
+            let partial = partial_block_chains(
+                parent_name,
+                child_name,
+                &local_blocks,
+                &local_nested,
+                &state.descendant_overrides,
+            );
+            let prev_chains = state.block_chains.replace(partial.0);
+            let prev_owners = state.block_chain_owners.replace(partial.1);
+            let prev_nested = state.block_chain_nested.replace(partial.2);
+            let prev_defining =
+                std::mem::replace(&mut state.defining_template, Some(parent_name.to_string()));
             let prev_track = std::mem::replace(&mut state.track_extends, true);
             let prev_dynamic = state.dynamic_parent.take();
-            if let Node::Root(children) = parent_ast.as_ref() {
-                for child in children {
-                    if matches!(child, Node::Extends { .. }) {
-                        render_node_into(env, state, child, ctx_stack, &mut String::new())?;
-                    } else {
-                        render_inheritance_setup_node(env, state, child, ctx_stack)?;
-                    }
-                }
-            }
+            let rendered = render_node(env, state, parent_ast.as_ref(), ctx_stack);
             let gp_name = state.dynamic_parent.take();
             state.track_extends = prev_track;
             state.dynamic_parent = prev_dynamic;
+            state.defining_template = prev_defining;
+            state.block_chains = prev_chains;
+            state.block_chain_owners = prev_owners;
+            state.block_chain_nested = prev_nested;
+            let rendered = rendered?;
+            if gp_name.is_none() {
+                rendered_here = Some(rendered);
+            }
             gp_name
         } else {
             None
         };
-        let (inherited, inherited_owners, root_ast): BlockChains = if let Some(gp_name) = gp_parent
+        let (inherited, inherited_owners, root_ast, inherited_rendered): BuiltChains = if let Some(gp_name) = gp_parent
         {
             let gp_name = state.resolve_template_ref(&gp_name);
             let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
             state.note_loaded_template(&gp_name);
+            for (name, body) in &local_blocks {
+                state
+                    .descendant_overrides
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        (
+                            body.clone(),
+                            parent_name.to_string(),
+                            local_nested.get(name).copied().unwrap_or(false),
+                        )
+                    });
+            }
             state.pending_child_nested = local_nested.clone();
             build_block_chains(
                 &gp_name,
@@ -1490,7 +1587,12 @@ fn build_block_chains(
                 ctx_stack,
             )?
         } else {
-            (HashMap::new(), HashMap::new(), Arc::clone(&parent_ast))
+            (
+                HashMap::new(),
+                HashMap::new(),
+                Arc::clone(&parent_ast),
+                rendered_here,
+            )
         };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
@@ -1541,7 +1643,7 @@ fn build_block_chains(
             .cloned()
             .unwrap_or_else(|| parent_name.to_string());
         owners_out.insert(BLOCK_ROOT_OWNER_KEY.to_string(), vec![root_owner]);
-        Ok((out, owners_out, root_ast))
+        Ok((out, owners_out, root_ast, inherited_rendered))
     })();
 
     if pushed {
@@ -1649,6 +1751,7 @@ fn render_extends(
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
+    let saved_descendants = std::mem::take(&mut state.descendant_overrides);
     // The root named template is stored separately; when the first stack entry is its
     // parent, the child overriding these blocks is that root template.
     let child_name = match state.stack.len() {
@@ -1657,7 +1760,7 @@ fn render_extends(
         _ => None,
     }
     .unwrap_or_default();
-    let (chains, owners, root_ast) = match build_block_chains(
+    let (chains, owners, root_ast, pre_rendered) = match build_block_chains(
         parent_name,
         &child_name,
         parent_ast,
@@ -1671,6 +1774,7 @@ fn render_extends(
         Ok(v) => v,
         Err(e) => {
             state.macro_scopes.truncate(macro_base);
+            state.descendant_overrides = saved_descendants;
             return Err(e);
         }
     };
@@ -1683,9 +1787,13 @@ fn render_extends(
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
-    let out = render_with_state(env, state, root_ast.as_ref(), ctx_stack);
+    let out = match pre_rendered {
+        Some(out) => Ok(out),
+        None => render_with_state(env, state, root_ast.as_ref(), ctx_stack),
+    };
     state.defining_template = prev_defining;
     state.macro_scopes.truncate(macro_base);
+    state.descendant_overrides = saved_descendants;
     let out = out?;
     state.block_chains = prev_chains;
     state.block_chain_owners = prev_owners;
@@ -2053,6 +2161,11 @@ fn render_node_into(
             let saved_dynamic_parent = state.dynamic_parent.clone();
             state.block_function_depth = 0;
             state.dynamic_parent = None;
+            // An included template is rendered on its own: it does not see the includer's
+            // block inheritance chains (blocks execute where they stand).
+            let saved_chains = state.block_chains.take();
+            let saved_chain_owners = state.block_chain_owners.take();
+            let saved_chain_nested = state.block_chain_nested.take();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry(env, state, included.as_ref(), &mut isolated)
@@ -2064,6 +2177,9 @@ fn render_node_into(
             state.macro_scopes = saved_macro_scopes;
             state.block_function_depth = saved_block_depth;
             state.dynamic_parent = saved_dynamic_parent;
+            state.block_chains = saved_chains;
+            state.block_chain_owners = saved_chain_owners;
+            state.block_chain_nested = saved_chain_nested;
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
             state.defining_template = saved_defining;
@@ -3497,6 +3613,9 @@ fn render_macro_body_shared_scoped_into(
     module_closure: Option<&HashMap<String, Value>>,
     out: &mut String,
 ) -> Result<()> {
+    // Claim the pending caller before evaluating default arguments: a macro invoked from a
+    // default must not inherit the wrapper's caller, and the wrapper must keep its own.
+    let has_caller = std::mem::take(&mut state.next_macro_has_caller);
     let cap = module_closure.map_or(0, HashMap::len) + m.params.len();
 
     // Defaults are evaluated against the caller's context and may run caller() (or another
@@ -3520,7 +3639,7 @@ fn render_macro_body_shared_scoped_into(
             &mut frame,
         )?;
         outer.push_macro_frame(frame);
-        let hidden = prepare_macro_caller_binding(state, outer);
+        let hidden = prepare_macro_caller_binding(state, outer, has_caller);
         let res = render_macro_body_with_owner(env, state, m, outer, out);
         outer.restore_caller_bindings(hidden);
         outer.pop_frame();
@@ -3540,7 +3659,7 @@ fn render_macro_body_shared_scoped_into(
         &mut frame,
     )?;
     stack.push_macro_frame(frame);
-    prepare_macro_caller_binding(state, &mut stack);
+    prepare_macro_caller_binding(state, &mut stack, has_caller);
     render_macro_body_with_owner(env, state, m, &mut stack, out)
 }
 
@@ -3548,8 +3667,10 @@ fn render_macro_body_shared_scoped_into(
 fn prepare_macro_caller_binding(
     state: &mut RenderState<'_>,
     stack: &mut CtxStack,
+    has_caller: bool,
 ) -> Vec<(usize, Binding)> {
-    if std::mem::take(&mut state.next_macro_has_caller) {
+    let _ = state;
+    if has_caller {
         stack.bind_caller();
         Vec::new()
     } else {

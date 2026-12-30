@@ -318,6 +318,20 @@
     "edge_extends_super_in_nested_blocks_multilevel",
     "edge_extends_child_block_set_and_macro",
     "edge_macro_defined_in_block",
-    "edge_super_lifted_before_set"
+    "edge_super_lifted_before_set",
+    "codex_extends_child_from_import",
+    "codex_include_extends_inside_block",
+    "codex_include_extends_inside_child_block",
+    "codex_capture_included_block_after_extends",
+    "codex_macro_then_from_import_same_name",
+    "codex_super_in_call_body_via_wrapper",
+    "codex_three_level_inheritance_macro",
+    "codex_macro_explicit_caller_param",
+    "codex_macro_default_caller_param",
+    "codex_wrapper_helper_keeps_caller",
+    "codex_call_default_invokes_macro",
+    "codex_conditional_root_ancestor_runs_once",
+    "codex_conditional_root_ancestor_four_levels",
+    "codex_block_before_false_conditional_extends"
   ]
 }

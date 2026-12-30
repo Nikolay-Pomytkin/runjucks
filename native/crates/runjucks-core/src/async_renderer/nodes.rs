@@ -193,6 +193,11 @@ async fn render_node_into_inner(
             let saved_dynamic_parent = state.dynamic_parent.clone();
             state.block_function_depth = 0;
             state.dynamic_parent = None;
+            // An included template is rendered on its own: it does not see the includer's
+            // block inheritance chains (blocks execute where they stand).
+            let saved_chains = state.block_chains.take();
+            let saved_chain_owners = state.block_chain_owners.take();
+            let saved_chain_nested = state.block_chain_nested.take();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
@@ -204,6 +209,9 @@ async fn render_node_into_inner(
             state.macro_scopes = saved_macro_scopes;
             state.block_function_depth = saved_block_depth;
             state.dynamic_parent = saved_dynamic_parent;
+            state.block_chains = saved_chains;
+            state.block_chain_owners = saved_chain_owners;
+            state.block_chain_nested = saved_chain_nested;
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
             state.defining_template = saved_defining;

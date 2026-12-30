@@ -643,3 +643,184 @@ mod block_extends_parity {
         );
     }
 }
+
+#[cfg(feature = "async")]
+mod codex_review_regressions {
+    use runjucks_core::loader::map_loader;
+    use runjucks_core::Environment;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// Codex review findings on block scoping, caller, imports, includes, and conditional
+    /// extends; expected values come from Nunjucks 3.2.4.
+    #[tokio::test]
+    async fn sync_and_async_match_nunjucks_324() {
+        let mut templates: HashMap<String, String> = HashMap::new();
+        templates.clear();
+        templates.insert(r#"lib.njk"#.into(), r#"{% macro m() %}IMP{% endmacro %}"#.into());
+        templates.insert(r#"base.njk"#.into(), r#"{% block b %}base{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'base.njk' %}{% from 'lib.njk' import m %}{% block b %}{{ m() }}{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'base.njk' %}{% from 'lib.njk' import m %}{% block b %}{{ m() }}{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"IMP"#, r#"codex_extends_child_from_import sync"#);
+        assert_eq!(async_out, r#"IMP"#, r#"codex_extends_child_from_import async"#);
+
+        templates.clear();
+        templates.insert(r#"B.njk"#.into(), r#"B[{% block c %}X{% endblock %}]"#.into());
+        templates.insert(r#"inc.njk"#.into(), r#"{% extends 'B.njk' %}{% block c %}C{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% block b %}{% include 'inc.njk' %}{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% block b %}{% include 'inc.njk' %}{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"B[C]"#, r#"codex_include_extends_inside_block sync"#);
+        assert_eq!(async_out, r#"B[C]"#, r#"codex_include_extends_inside_block async"#);
+
+        templates.clear();
+        templates.insert(r#"B.njk"#.into(), r#"B[{% block c %}X{% endblock %}]"#.into());
+        templates.insert(r#"inc.njk"#.into(), r#"{% extends 'B.njk' %}{% block c %}C{% endblock %}"#.into());
+        templates.insert(r#"base.njk"#.into(), r#"{% block b %}base{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'base.njk' %}{% block b %}{% include 'inc.njk' %}{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'base.njk' %}{% block b %}{% include 'inc.njk' %}{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"B[C]"#, r#"codex_include_extends_inside_child_block sync"#);
+        assert_eq!(async_out, r#"B[C]"#, r#"codex_include_extends_inside_child_block async"#);
+
+        templates.clear();
+        templates.insert(r#"inc.njk"#.into(), r#"{% block z %}Z{% endblock %}"#.into());
+        templates.insert(r#"base.njk"#.into(), r#"{% block b %}base{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'base.njk' %}{% block b %}{% set cap %}{% include 'inc.njk' %}{% endset %}[{{ cap }}]{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'base.njk' %}{% block b %}{% set cap %}{% include 'inc.njk' %}{% endset %}[{{ cap }}]{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"[Z]"#, r#"codex_capture_included_block_after_extends sync"#);
+        assert_eq!(async_out, r#"[Z]"#, r#"codex_capture_included_block_after_extends async"#);
+
+        templates.clear();
+        templates.insert(r#"lib.njk"#.into(), r#"{% macro m() %}new{% endmacro %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro m() %}old{% endmacro %}{% from 'lib.njk' import m %}{{ m() }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro m() %}old{% endmacro %}{% from 'lib.njk' import m %}{{ m() }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"new"#, r#"codex_macro_then_from_import_same_name sync"#);
+        assert_eq!(async_out, r#"new"#, r#"codex_macro_then_from_import_same_name async"#);
+
+        templates.clear();
+        templates.insert(r#"base.njk"#.into(), r#"{% block b %}P{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'base.njk' %}{% macro wrap() %}[{{ caller() }}]{% endmacro %}{% block b %}{% call wrap() %}{{ super() }}{% endcall %}{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'base.njk' %}{% macro wrap() %}[{{ caller() }}]{% endmacro %}{% block b %}{% call wrap() %}{{ super() }}{% endcall %}{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"[P]"#, r#"codex_super_in_call_body_via_wrapper sync"#);
+        assert_eq!(async_out, r#"[P]"#, r#"codex_super_in_call_body_via_wrapper async"#);
+
+        templates.clear();
+        templates.insert(r#"mid.njk"#.into(), r#"{% extends 'top.njk' %}{% macro m() %}mid{% endmacro %}"#.into());
+        templates.insert(r#"top.njk"#.into(), r#"{% block b %}{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% extends 'mid.njk' %}{% macro m() %}child{% endmacro %}{% block b %}{{ m() }}{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% extends 'mid.njk' %}{% macro m() %}child{% endmacro %}{% block b %}{{ m() }}{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"mid"#, r#"codex_three_level_inheritance_macro sync"#);
+        assert_eq!(async_out, r#"mid"#, r#"codex_three_level_inheritance_macro async"#);
+
+        templates.clear();
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro m(caller) %}{{ caller }}{% endmacro %}{{ m('x') }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro m(caller) %}{{ caller }}{% endmacro %}{{ m('x') }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"x"#, r#"codex_macro_explicit_caller_param sync"#);
+        assert_eq!(async_out, r#"x"#, r#"codex_macro_explicit_caller_param async"#);
+
+        templates.clear();
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro m(caller='d') %}{{ caller }}{% endmacro %}{{ m() }}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro m(caller='d') %}{{ caller }}{% endmacro %}{{ m() }}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"d"#, r#"codex_macro_default_caller_param sync"#);
+        assert_eq!(async_out, r#"d"#, r#"codex_macro_default_caller_param async"#);
+
+        templates.clear();
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro plain() %}x{% endmacro %}{% macro wrap() %}{{ caller is defined }}{{ plain() }}{{ caller is defined }}{% endmacro %}{% call wrap() %}B{% endcall %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro plain() %}x{% endmacro %}{% macro wrap() %}{{ caller is defined }}{{ plain() }}{{ caller is defined }}{% endmacro %}{% call wrap() %}B{% endcall %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"truextrue"#, r#"codex_wrapper_helper_keeps_caller sync"#);
+        assert_eq!(async_out, r#"truextrue"#, r#"codex_wrapper_helper_keeps_caller async"#);
+
+        templates.clear();
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% macro plain() %}{{ caller() if caller else 'N' }}{% endmacro %}{% macro wrap(a=plain()) %}{{ a }}|{{ caller() }}{% endmacro %}{% call wrap() %}BODY{% endcall %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% macro plain() %}{{ caller() if caller else 'N' }}{% endmacro %}{% macro wrap(a=plain()) %}{{ a }}|{{ caller() }}{% endmacro %}{% call wrap() %}BODY{% endcall %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"N|BODY"#, r#"codex_call_default_invokes_macro sync"#);
+        assert_eq!(async_out, r#"N|BODY"#, r#"codex_call_default_invokes_macro async"#);
+
+        templates.clear();
+        templates.insert(r#"mid.njk"#.into(), r#"{% if false %}{% extends 'base.njk' %}{% endif %}{{ c.next() }}{% block b %}{% endblock %}"#.into());
+        templates.insert(r#"base.njk"#.into(), r#"BASE{% block b %}{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% set c = cycler('A','B','C') %}{% extends 'mid.njk' %}{% block b %}b{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% set c = cycler('A','B','C') %}{% extends 'mid.njk' %}{% block b %}b{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"Ab"#, r#"codex_conditional_root_ancestor_runs_once sync"#);
+        assert_eq!(async_out, r#"Ab"#, r#"codex_conditional_root_ancestor_runs_once async"#);
+
+        templates.clear();
+        templates.insert(r#"mid2.njk"#.into(), r#"{% extends 'mid.njk' %}{% block b %}M2{{ super() }}{% endblock %}"#.into());
+        templates.insert(r#"mid.njk"#.into(), r#"{% if false %}{% extends 'base.njk' %}{% endif %}{{ c.next() }}{% block b %}MID{% endblock %}"#.into());
+        templates.insert(r#"base.njk"#.into(), r#"BASE{% block b %}{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% set c = cycler('A','B','C') %}{% extends 'mid2.njk' %}{% block b %}L{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% set c = cycler('A','B','C') %}{% extends 'mid2.njk' %}{% block b %}L{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"AL"#, r#"codex_conditional_root_ancestor_four_levels sync"#);
+        assert_eq!(async_out, r#"AL"#, r#"codex_conditional_root_ancestor_four_levels async"#);
+
+        templates.clear();
+        templates.insert(r#"mid.njk"#.into(), r#"{% block b %}MIDBLOCK{% endblock %}|{% if false %}{% extends 'base.njk' %}{% endif %}|{{ c.next() }}"#.into());
+        templates.insert(r#"base.njk"#.into(), r#"BASE{% block b %}{% endblock %}"#.into());
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates.clone()));
+        let sync_out = env.render_string(r#"{% set c = cycler('A','B','C') %}{% extends 'mid.njk' %}{% block b %}L{% endblock %}"#.into(), json!({})).unwrap();
+        let async_out = env.render_string_async(r#"{% set c = cycler('A','B','C') %}{% extends 'mid.njk' %}{% block b %}L{% endblock %}"#.into(), json!({})).await.unwrap();
+        assert_eq!(sync_out, r#"L||A"#, r#"codex_block_before_false_conditional_extends sync"#);
+        assert_eq!(async_out, r#"L||A"#, r#"codex_block_before_false_conditional_extends async"#);
+
+    }
+}
+
+#[cfg(feature = "async")]
+mod inheritance_macro_relative_include {
+    use runjucks_core::loader::file_system_loader;
+    use runjucks_core::Environment;
+    use serde_json::json;
+    use std::fs;
+
+    #[tokio::test]
+    async fn async_relative_include_resolves_from_defining_template() {
+        let dir = std::env::temp_dir().join(format!(
+            "runjucks-async-inherit-macro-relative-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("mid")).unwrap();
+        fs::create_dir_all(dir.join("root")).unwrap();
+        fs::write(
+            dir.join("mid/page.njk"),
+            "{% extends 'root/base.njk' %}{% macro m() %}{% include './part.njk' %}{% endmacro %}",
+        )
+        .unwrap();
+        fs::write(dir.join("root/base.njk"), "{% block b %}{{ m() }}{% endblock %}").unwrap();
+        fs::write(dir.join("mid/part.njk"), "mid/part").unwrap();
+        fs::write(dir.join("root/part.njk"), "root/part").unwrap();
+        let mut env = Environment::default();
+        env.loader = Some(file_system_loader(&dir).unwrap());
+        let leaf = "{% extends 'mid/page.njk' %}{% block b %}{{ super() }}{% endblock %}";
+        assert_eq!(
+            env.render_string_async(leaf.into(), json!({})).await.unwrap(),
+            "mid/part"
+        );
+    }
+}
