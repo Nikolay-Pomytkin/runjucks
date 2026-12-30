@@ -379,9 +379,7 @@ fn eval_pure_sync(
                 }
                 let a = eval_pure_sync(env, state, left, stack)?;
                 let b = eval_pure_sync(env, state, right, stack)?;
-                let mut s = crate::value::js_to_string(&a);
-                s.push_str(&crate::value::js_to_string(&b));
-                Ok(Value::String(s))
+                Ok(crate::render_common::concat_strings(&a, &b))
             }
             BinOp::Sub => sync_binary_pair(env, state, stack, left, right, |a, b| {
                 Ok(json_num(js_to_number(a) - js_to_number(b)))

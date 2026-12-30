@@ -273,9 +273,38 @@ fn is_js_whitespace(c: char) -> bool {
     )
 }
 
-/// String argument coercion; `None` means the argument was omitted.
-fn arg_string(args: &[Value], i: usize) -> Option<String> {
-    args.get(i).map(js_str)
+/// JavaScript string coercion preserving unpaired UTF-16 units, including in arrays.
+pub(crate) fn array_js_utf16(v: &Value) -> Option<Vec<u16>> {
+    crate::value::array_like(v).map(|_| js_utf16(v))
+}
+
+fn js_utf16(v: &Value) -> Vec<u16> {
+    let mut out = Vec::new();
+    push_js_utf16(&mut out, v);
+    out
+}
+
+fn push_js_utf16(out: &mut Vec<u16>, v: &Value) {
+    if let Some(u) = crate::value::utf16_units_value(v) {
+        out.extend(u);
+    } else if let Some(a) = crate::value::array_like(v) {
+        for (i, el) in a.iter().enumerate() {
+            if i > 0 {
+                out.push(b',' as u16);
+            }
+            if !el.is_null() && !is_undefined_value(el) {
+                push_js_utf16(out, el);
+            }
+        }
+    } else {
+        out.extend(js_str(v).encode_utf16());
+    }
+}
+
+fn arg_utf16(args: &[Value], i: usize) -> Vec<u16> {
+    args.get(i)
+        .map(js_utf16)
+        .unwrap_or_else(|| units("undefined"))
 }
 
 fn is_regexp_arg(args: &[Value], i: usize) -> bool {
@@ -356,9 +385,9 @@ fn dispatch(
             };
             if name == "join" {
                 let sep = match args.first() {
-                    None => ",".to_string(),
-                    Some(v) if is_undefined_value(v) => ",".to_string(),
-                    Some(v) => js_str(v),
+                    None => units(","),
+                    Some(v) if is_undefined_value(v) => units(","),
+                    Some(v) => js_utf16(v),
                 };
                 Ok(array_join(a, &sep))
             } else {
@@ -517,21 +546,16 @@ fn group_en_us(s: &str) -> String {
     }
 }
 
-fn array_join(a: &[Value], sep: &str) -> Value {
+fn array_join(a: &[Value], sep_units: &[u16]) -> Value {
     let mut out: Vec<u16> = Vec::new();
-    let sep_units = units(sep);
     for (i, el) in a.iter().enumerate() {
         if i > 0 {
-            out.extend_from_slice(&sep_units);
+            out.extend_from_slice(sep_units);
         }
         if el.is_null() || is_undefined_value(el) {
             continue;
         }
-        if let Some(u) = crate::value::value_utf16_units(el) {
-            out.extend(u);
-        } else {
-            out.extend(units(&js_str(el)));
-        }
+        push_js_utf16(&mut out, el);
     }
     from_units(&out)
 }
@@ -757,7 +781,7 @@ fn pad(s: &[u16], args: &[Value], at_start: bool) -> Vec<u16> {
     let filler = match args.get(1) {
         None => vec![b' ' as u16],
         Some(v) if is_undefined_value(v) => vec![b' ' as u16],
-        Some(v) => units(&js_str(v)),
+        Some(v) => js_utf16(v),
     };
     if filler.is_empty() {
         return s.to_vec();
@@ -885,7 +909,7 @@ fn string_method_units(
                     "First argument to String.prototype.{name} must not be a regular expression"
                 )));
             }
-            let needle = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            let needle = arg_utf16(args, 0);
             let pos = clamp_pos(to_integer(args.get(1), 0.0), len);
             match name {
                 "indexOf" => {
@@ -905,7 +929,7 @@ fn string_method_units(
                     "First argument to String.prototype.endsWith must not be a regular expression",
                 ));
             }
-            let needle = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            let needle = arg_utf16(args, 0);
             let end = match args.get(1) {
                 None => len,
                 Some(v) if is_undefined_value(v) => len,
@@ -915,7 +939,7 @@ fn string_method_units(
             Ok(Value::Bool(ok))
         }
         "lastIndexOf" => {
-            let needle = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            let needle = arg_utf16(args, 0);
             let pos = match args.get(1) {
                 None => f64::INFINITY,
                 Some(v) => {
@@ -953,14 +977,14 @@ fn string_method_units(
                 if let Some(part) = crate::value::value_utf16_units(a) {
                     out.extend(part);
                 } else {
-                    out.extend(units(&js_str(a)));
+                    out.extend(js_utf16(a));
                 }
             }
             Ok(from_units(&out))
         }
         "replace" | "replaceAll" => {
             let all = name == "replaceAll";
-            let repl = arg_string(args, 1).unwrap_or_else(|| "undefined".to_string());
+            let repl = arg_utf16(args, 1);
             if is_regexp_arg(args, 0) {
                 let re = args.first().unwrap();
                 if all && !crate::js_regex::regexp_is_global(re) {
@@ -968,16 +992,16 @@ fn string_method_units(
                         "String.prototype.replaceAll called with a non-global RegExp argument",
                     ));
                 }
-                let replace_args = vec![re.clone(), Value::String(repl)];
+                let replace_args = vec![re.clone(), from_units(&repl)];
                 return crate::js_regex::replace_value(
                     Some(state),
-                    &Value::String(s.to_string()),
+                    &from_units(u),
                     &replace_args,
                 )
                 .unwrap_or_else(|| Ok(Value::String(s.to_string())));
             }
-            let search = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
-            str_val(string_replace(&u, &search, &units(&repl), all))
+            let search = arg_utf16(args, 0);
+            str_val(string_replace(&u, &search, &repl, all))
         }
         "split" => {
             let limit = match args.get(1) {
@@ -998,7 +1022,7 @@ fn string_method_units(
             if limit == 0 {
                 return Ok(Value::Array(vec![]));
             }
-            let sep = units(&js_str(sep.unwrap()));
+            let sep = js_utf16(sep.unwrap());
             let mut parts: Vec<Value> = Vec::new();
             if sep.is_empty() {
                 for unit in u.iter().take(limit as usize) {

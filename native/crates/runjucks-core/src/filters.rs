@@ -1497,6 +1497,20 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
         }
     };
     match v {
+        Value::Object(_) if crate::value::is_utf16_string(v) => {
+            out.push('"');
+            let units = crate::value::utf16_units_value(v).unwrap_or_default();
+            for c in char::decode_utf16(units) {
+                match c {
+                    Ok(c) => {
+                        let encoded = serde_json::to_string(&c).unwrap_or_default();
+                        out.push_str(&encoded[1..encoded.len() - 1]);
+                    }
+                    Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
+                }
+            }
+            out.push('"');
+        }
         Value::Array(a) if !crate::value::array_elems(a).is_empty() => {
             out.push('[');
             for (i, el) in crate::value::array_elems(a).iter().enumerate() {
@@ -1563,8 +1577,8 @@ fn dump_normalize(v: &Value) -> Value {
                 // Non-global match results serialize as plain arrays, even when nested.
                 return dump_normalize(&Value::Array(items.to_vec()));
             }
-            if let Some(units) = crate::value::utf16_units_value(v) {
-                return Value::String(String::from_utf16_lossy(&units));
+            if crate::value::is_utf16_string(v) {
+                return v.clone();
             }
             if is_marked_safe(v) {
                 let inner = value_to_string_raw(v);
@@ -1705,8 +1719,8 @@ fn filter_selectattr(input: &Value, args: &[Value]) -> Result<Value> {
         .iter()
         .filter(|item| {
             let v = match item {
-                Value::Object(o) => o.get(attr.as_ref()),
-                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
+                Value::Object(o) if !crate::value::is_rid_key(attr.as_ref()) => o.get(attr.as_ref()),
+                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| crate::value::array_elems(a).get(i)),
                 _ => None,
             };
             v.is_some_and(is_truthy_filter)
@@ -1729,8 +1743,8 @@ fn filter_rejectattr(input: &Value, args: &[Value]) -> Result<Value> {
         .iter()
         .filter(|item| {
             let v = match item {
-                Value::Object(o) => o.get(attr.as_ref()),
-                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| a.get(i)),
+                Value::Object(o) if !crate::value::is_rid_key(attr.as_ref()) => o.get(attr.as_ref()),
+                Value::Array(a) => attr.parse::<usize>().ok().and_then(|i| crate::value::array_elems(a).get(i)),
                 _ => None,
             };
             !v.is_some_and(is_truthy_filter)
