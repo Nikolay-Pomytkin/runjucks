@@ -134,3 +134,15 @@ fn caller_body_updates_macro_parameter_named_loop() {
         "new"
     );
 }
+
+#[test]
+fn macro_called_from_block_keeps_parameter_in_caller_body() {
+    let env = Environment::default();
+    assert_eq!(
+        render(
+            &env,
+            "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% block b %}{{ m('old') }}{% endblock %}"
+        ),
+        "old"
+    );
+}

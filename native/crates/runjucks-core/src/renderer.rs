@@ -465,12 +465,15 @@ impl CtxStack {
 
     /// Prepares the stack for a caller body defined in compiled function owner.
     /// Returns frames detached above the frame that function's frame variable points to.
-    pub(crate) fn enter_caller_body(&mut self, owner: u32) -> DetachedFrames {
-        let keep = self
+    pub(crate) fn enter_caller_body(&mut self, owner: u32, depth: usize) -> DetachedFrames {
+        let owner_keep = self
             .frame_owners
             .iter()
             .rposition(|&o| o == owner)
             .map_or(0, |i| i + 1);
+        // Only wrapper frames pushed after the {% call %} site may be detached, and only
+        // when they sit above the call site's compiled-function frame.
+        let keep = owner_keep.max(depth).min(self.frames.len());
         self.detach_frames_above(keep)
     }
 
@@ -1041,6 +1044,8 @@ pub struct CallerFrame {
     /// Runtime frame depth at the `{% call %}` site, before the wrapper macro frame.
     /// Compiled-function owner of the {% call %} site.
     pub frame_owner: u32,
+    /// Runtime frame depth at the {% call %} site, before the wrapper macro runs.
+    pub frame_depth: usize,
     /// Compile-time locals visible at the {% call %} site: (name, frame index).
     pub defining_locals: Vec<(String, usize)>,
 }
@@ -2850,6 +2855,7 @@ fn render_node_into(
                         super_visible: state.super_visible.last().copied(),
                         lex_macros: state.lex_macros.clone(),
                         frame_owner: stack.current_owner(),
+                        frame_depth: stack.frames.len(),
                         defining_locals: stack.defining_locals(),
                     };
                     let module_closure_owned =
@@ -4347,7 +4353,7 @@ fn render_caller_invocation_shared_into(
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
     let scope_base = state.macro_scopes.len();
-    let detached = stack.enter_caller_body(frame.frame_owner);
+    let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
     let res = render_caller_invocation_scoped_into(
         env, state, frame, positional, kwargs, stack, out,
     );

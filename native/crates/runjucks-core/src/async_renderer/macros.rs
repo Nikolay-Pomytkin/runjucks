@@ -636,7 +636,7 @@ pub(super) async fn render_caller_invocation_async(
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
     let scope_base = state.macro_scopes.len();
-    let detached = stack.enter_caller_body(frame.frame_owner);
+    let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
     let res =
         render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
     stack.reattach_frames(detached);

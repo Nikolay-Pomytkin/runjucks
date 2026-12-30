@@ -500,6 +500,7 @@ async fn render_node_into_inner(
                 super_visible: state.super_visible.last().copied(),
                 lex_macros: state.lex_macros.clone(),
                 frame_owner: stack.current_owner(),
+                        frame_depth: stack.frames.len(),
                         defining_locals: stack.defining_locals(),
             };
             state.caller_stack.push(frame);

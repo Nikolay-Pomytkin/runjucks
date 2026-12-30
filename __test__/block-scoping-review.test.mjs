@@ -51,6 +51,10 @@ const cases = [
     name: 'caller body updates macro parameter named loop',
     t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(loop) %}{% call w() %}{% for i in [1] %}{% set loop='new' %}{% endfor %}{{ loop }}{% endcall %}{% endmacro %}{{ m('old') }}",
   },
+  {
+    name: 'macro called from block keeps parameter in caller body',
+    t: "{% macro w() %}{{ caller() }}{% endmacro %}{% macro m(x) %}{% call w() %}{{ x }}{% endcall %}{% endmacro %}{% block b %}{{ m('old') }}{% endblock %}",
+  },
 ];
 
 describe('block scoping review regressions', () => {
