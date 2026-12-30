@@ -578,6 +578,13 @@ fn eval_pure_sync(
             }
         }
         Expr::GetAttr { base, attr } => {
+            if let Expr::Variable(name) = base.as_ref() {
+                if let Some(base_val) = stack.get_ref(name) {
+                    if let Some(member) = crate::renderer::namespace_member(state, base_val, attr) {
+                        return Ok(member);
+                    }
+                }
+            }
             if let Expr::Variable(ns) = base.as_ref() {
                 if state.macro_namespaces.contains_key(ns)
                     || state.macro_namespace_values.contains_key(ns)
@@ -602,6 +609,10 @@ fn eval_pure_sync(
                         if is_undefined_value(cur.as_ref()) || cur.as_ref().is_null() {
                             return Ok(undefined_value());
                         }
+                        if let Some(member) = crate::renderer::namespace_member(state, cur.as_ref(), a) {
+                            cur = Cow::Owned(member);
+                            continue;
+                        }
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
@@ -616,6 +627,9 @@ fn eval_pure_sync(
                 }
             }
             let b = eval_pure_sync(env, state, base, stack)?;
+            if let Some(member) = crate::renderer::namespace_member(state, &b, attr) {
+                return Ok(member);
+            }
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
@@ -1060,6 +1074,13 @@ async fn eval_to_value_inner(
             }
         }
         Expr::GetAttr { base, attr } => {
+            if let Expr::Variable(name) = base.as_ref() {
+                if let Some(base_val) = stack.get_ref(name) {
+                    if let Some(member) = crate::renderer::namespace_member(state, base_val, attr) {
+                        return Ok(member);
+                    }
+                }
+            }
             let mut preevaluated_base: Option<Value> = None;
             if attr == "current" {
                 let b = eval_to_value_async(env, state, base, stack).await?;
@@ -1096,6 +1117,12 @@ async fn eval_to_value_inner(
                         if is_undefined_value(cur.as_ref()) || cur.as_ref().is_null() {
                             return Ok(undefined_value());
                         }
+                        if let Some(member) =
+                            crate::renderer::namespace_member(state, cur.as_ref(), a)
+                        {
+                            cur = Cow::Owned(member);
+                            continue;
+                        }
                         match cur.as_ref() {
                             Value::Object(o) => {
                                 let next = crate::globals::dynamic_property(state, cur.as_ref(), a)
@@ -1113,6 +1140,9 @@ async fn eval_to_value_inner(
                 Some(b) => b,
                 None => eval_to_value_async(env, state, base, stack).await?,
             };
+            if let Some(member) = crate::renderer::namespace_member(state, &b, attr) {
+                return Ok(member);
+            }
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
@@ -1187,31 +1217,21 @@ async fn eval_to_value_inner(
             args,
             kwargs,
         } => {
+            if let Expr::Variable(name) = callee.as_ref() {
+                if let Some(v) = stack.get_ref(name) {
+                    if let Some(mref) = state.macro_ref(v) {
+                        let s = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
+                        return Ok(crate::value::mark_safe_rendered(s));
+                    }
+                }
+            }
             if kwargs.is_empty() {
                 if let Expr::Variable(name) = callee.as_ref() {
-                    if let Some(id) = stack.get_ref(name).and_then(crate::renderer::parse_macro_id) {
-                        if let Some(inst) = state.macro_instance(id) {
-                            let s = if let Some(module_id) = inst.module {
-                                let mut arg_vals = Vec::with_capacity(args.len());
-                                for a in args {
-                                    arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
-                                }
-                                let module = state.macro_modules[module_id].clone();
-                                let mut iso = CtxStack::from_root((*module).clone());
-                                std::mem::swap(stack, &mut iso);
-                                state.saved_caller_stacks.push(iso);
-                                let rendered = render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &[], stack, None).await;
-                                if let Some(caller) = state.saved_caller_stacks.pop() {
-                                    *stack = caller;
-                                }
-                                rendered?
-                            } else {
-                                render_macro_call_no_kwargs_async(env, state, inst.def.as_ref(), args, stack, None).await?
-                            };
-                            return Ok(crate::value::mark_safe_rendered(s));
-                        }
-                    }
-                    if let Some(mdef) = state.lookup_macro(name).cloned() {
+                    if let Some(mdef) = state
+                        .lookup_macro(name)
+                        .cloned()
+                        .filter(|_| stack.get_ref(name).is_none())
+                    {
                         let s = render_macro_call_no_kwargs_async(
                             env,
                             state,
@@ -1242,21 +1262,16 @@ async fn eval_to_value_inner(
                     }
                 }
             }
-            // JavaScript evaluates the callee before its arguments. Save the receiver
-            // for method calls and the callee itself for other dynamic calls.
-            let mut dynamic_callee: Option<Value> = None;
-            let mut dynamic_base: Option<Value> = None;
-            match callee.as_ref() {
-                Expr::Variable(_) => {}
-                Expr::GetAttr { base, attr }
-                    if attr == "test" || attr == "next" || attr == "reset" =>
-                {
-                    dynamic_base = Some(eval_to_value_async(env, state, base, stack).await?);
-                }
-                _ => {
-                    dynamic_callee = Some(eval_to_value_async(env, state, callee, stack).await?);
-                }
-            }
+            // JavaScript (and Nunjucks) evaluate the callee before the arguments.
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
+                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
+            {
+                None
+            } else {
+                Some(eval_to_value_async(env, state, callee, stack).await?)
+            };
             let mut arg_vals = Vec::with_capacity(args.len());
             for a in args {
                 arg_vals.push(eval_to_value_async(env, state, a, stack).await?);
@@ -1267,7 +1282,7 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = dynamic_base.clone().expect("evaluated method receiver");
+                    let base_v = eval_to_value_async(env, state, base, stack).await?;
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -1284,7 +1299,7 @@ async fn eval_to_value_inner(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = dynamic_base.clone().expect("evaluated method receiver");
+                    let b = eval_to_value_async(env, state, base, stack).await?;
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -1293,25 +1308,17 @@ async fn eval_to_value_inner(
                     }
                 }
             }
-            if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(id) = stack.get_ref(name).and_then(crate::renderer::parse_macro_id) {
-                    if let Some(inst) = state.macro_instance(id) {
-                        let s = if let Some(module_id) = inst.module {
-                            let module = state.macro_modules[module_id].clone();
-                            let mut iso = CtxStack::from_root((*module).clone());
-                            std::mem::swap(stack, &mut iso);
-                            state.saved_caller_stacks.push(iso);
-                            let rendered = render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await;
-                            if let Some(caller) = state.saved_caller_stacks.pop() {
-                                *stack = caller;
-                            }
-                            rendered?
-                        } else {
-                            render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
-                        };
-                        return Ok(crate::value::mark_safe_rendered(s));
-                    }
+            if crate::globals::is_direct_joiner_call(callee) {
+                let v = match pre_evaluated_callee.clone() {
+                    Some(v) => v,
+                    None => eval_to_value_async(env, state, callee, stack).await?,
+                };
+                if let Some(result) = crate::globals::call_joiner(state, &v) {
+                    return Ok(result);
                 }
+                return Err(RunjucksError::new("called expression is not callable"));
+            }
+            if let Expr::Variable(name) = callee.as_ref() {
                 if name == "super" {
                     if !args.is_empty() || !kw_vals.is_empty() {
                         return Err(RunjucksError::new("`super()` takes no arguments"));
@@ -1342,10 +1349,10 @@ async fn eval_to_value_inner(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
-                    state.block_scope_depth += 1;
+                    state.block_depth += 1;
                     let s = render_children_async(env, state, &body_to_render, stack).await;
-                    state.block_scope_depth -= 1;
-                    stack.pop_frame();
+                    state.block_depth -= 1;
+                    stack.pop_isolated_frame();
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
@@ -1390,13 +1397,9 @@ async fn eval_to_value_inner(
                 // Check async globals first, then sync
                 #[cfg(feature = "async")]
                 if let Some(f) = env.async_custom_globals.get(name) {
-                    let (arg_vals, kw_vals) =
-                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals).await;
                 }
                 if let Some(f) = env.custom_globals.get(name) {
-                    let (arg_vals, kw_vals) =
-                        crate::value::decode_custom_global_args(arg_vals, kw_vals);
                     return f(&arg_vals, &kw_vals);
                 }
             }
@@ -1418,37 +1421,33 @@ async fn eval_to_value_inner(
                     }
                 }
             }
-            let callee_v = if let Some(v) = dynamic_callee {
-                v
-            } else if let (Some(base_v), Expr::GetAttr { attr, .. }) = (dynamic_base, callee.as_ref()) {
-                let resolved = Expr::GetAttr {
-                    base: Box::new(Expr::Literal(base_v)),
-                    attr: attr.clone(),
-                };
-                eval_to_value_async(env, state, &resolved, stack).await?
-            } else {
-                eval_to_value_async(env, state, callee, stack).await?
-            };
+            let mut joiner_checked_callee: Option<Value> = None;
             if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
-                if let Some(result) = crate::globals::call_joiner(state, &callee_v) {
-                    return Ok(result);
+                // Method calls above may already have evaluated their base. Only evaluate
+                // indirect callees that have not been evaluated by those branches.
+                let repeated = matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
+                if !repeated {
+                    let v = match pre_evaluated_callee.clone() {
+                        Some(v) => v,
+                        None => eval_to_value_async(env, state, callee, stack).await?,
+                    };
+                    if let Some(result) = crate::globals::call_joiner(state, &v) {
+                        return Ok(result);
+                    }
+                    // Reuse this value below so a stateful callee is not evaluated twice.
+                    joiner_checked_callee = Some(v);
                 }
             }
-            if let Some(id) = crate::renderer::parse_macro_id(&callee_v) {
-                if let Some(inst) = state.macro_instance(id) {
-                    let s = if let Some(module_id) = inst.module {
-                        let module = state.macro_modules[module_id].clone();
-                        let mut iso = CtxStack::from_root((*module).clone());
-                        std::mem::swap(stack, &mut iso);
-                        state.saved_caller_stacks.push(iso);
-                        let rendered = render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await;
-                        if let Some(caller) = state.saved_caller_stacks.pop() {
-                            *stack = caller;
-                        }
-                        rendered?
-                    } else {
-                        render_macro_body_async(env, state, inst.def.as_ref(), &arg_vals, &kw_vals, stack, None).await?
-                    };
+            if !matches!(callee.as_ref(), Expr::Variable(_)) {
+                let callee_val = match joiner_checked_callee.or(pre_evaluated_callee) {
+                    Some(v) => v,
+                    None => eval_to_value_async(env, state, callee, stack).await?,
+                };
+                if let Some(mref) = state.macro_ref(&callee_val) {
+                    // Arguments were already evaluated above; do not evaluate them again.
+                    let s = call_macro_ref_values_async(env, state, mref, &arg_vals, &kw_vals, stack).await?;
                     return Ok(crate::value::mark_safe_rendered(s));
                 }
             }
@@ -1980,7 +1979,14 @@ async fn eval_for_output_into_inner(
             // Macro output is marked safe, so render it straight into the output
             // instead of building an intermediate String and SafeString wrapper.
             if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(mdef) = state.lookup_macro(name).cloned() {
+                if let Some(v) = stack.get_ref(name) {
+                    if let Some(mref) = state.macro_ref(v) {
+                        let rendered = call_macro_ref_async(env, state, mref, args, kwargs, stack).await?;
+                        crate::value::push_value_for_output(out, &crate::value::mark_safe(rendered), env.autoescape);
+                        return Ok(());
+                    }
+                }
+                if let Some(mdef) = state.lookup_macro(name).cloned().filter(|_| stack.get_ref(name).is_none()) {
                     return render_macro_call_bindings_into_async(
                         env,
                         state,
@@ -2136,4 +2142,161 @@ async fn render_macro_call_bindings_into_async(
         out,
     )
     .await
+}
+
+/// Calls a macro reference value (async). Arguments are evaluated in the caller's scope.
+pub(super) async fn call_macro_ref_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_async_inner(env, state, mref, args, kwargs, stack).await;
+    if state.context_publications.len() > mark {
+        crate::renderer::replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+async fn call_macro_ref_async_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    let mut arg_vals = Vec::with_capacity(args.len());
+    for a in args {
+        arg_vals.push(eval_to_shared_value_async(env, state, a, stack).await?);
+    }
+    let mut kw_vals = Vec::with_capacity(kwargs.len());
+    for (k, e) in kwargs {
+        kw_vals.push((
+            k.clone(),
+            crate::renderer::Binding::Owned(eval_to_shared_value_async(env, state, e, stack).await?),
+        ));
+    }
+    let arg_vals: Vec<crate::renderer::Binding> = arg_vals
+        .into_iter()
+        .map(crate::renderer::Binding::Owned)
+        .collect();
+    let kw_vals: Vec<(&str, crate::renderer::Binding)> = kw_vals
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    if let Some(module) = mref.module.clone() {
+        let mut module_stack = crate::renderer::enter_module_scope(state, stack, &module);
+        let res = super::macros::render_macro_body_bindings_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            &arg_vals,
+            &kw_vals,
+            &mut module_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_module_scope(state);
+        res
+    } else if let Some(defining) = crate::renderer::local_macro_defining_scope(state, &mref) {
+        // A local macro passed into an imported module runs in its defining scope.
+        let previous = crate::renderer::enter_defining_scope(state, &defining);
+        let mut body_stack = defining.stack.clone();
+        let res = super::macros::render_macro_body_bindings_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            &arg_vals,
+            &kw_vals,
+            &mut body_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_defining_scope(state, previous);
+        res
+    } else {
+        super::macros::render_macro_body_bindings_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            &arg_vals,
+            &kw_vals,
+            stack,
+            None,
+        )
+        .await
+    }
+}
+
+/// Calls a macro reference value (async) with arguments already evaluated in the caller's scope.
+pub(super) async fn call_macro_ref_values_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_values_async_inner(env, state, mref, arg_vals, kw_vals, stack).await;
+    if state.context_publications.len() > mark {
+        crate::renderer::replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+async fn call_macro_ref_values_async_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: crate::renderer::MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+) -> Result<String> {
+    if let Some(module) = mref.module.clone() {
+        let mut module_stack = crate::renderer::enter_module_scope(state, stack, &module);
+        let res = super::macros::render_macro_body_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            arg_vals,
+            kw_vals,
+            &mut module_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_module_scope(state);
+        res
+    } else if let Some(defining) = crate::renderer::local_macro_defining_scope(state, &mref) {
+        // A local macro passed into an imported module runs in its defining scope.
+        let previous = crate::renderer::enter_defining_scope(state, &defining);
+        let mut body_stack = defining.stack.clone();
+        let res = super::macros::render_macro_body_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            arg_vals,
+            kw_vals,
+            &mut body_stack,
+            None,
+        )
+        .await;
+        crate::renderer::leave_defining_scope(state, previous);
+        res
+    } else {
+        super::macros::render_macro_body_async(
+            env,
+            state,
+            mref.def.as_ref(),
+            arg_vals,
+            kw_vals,
+            stack,
+            None,
+        )
+        .await
+    }
 }

@@ -24,23 +24,6 @@ pub(super) async fn render_for_async_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    state.push_macro_scope(true);
-    let res =
-        render_for_async_into_inner(env, state, vars, iter_expr, body, else_body, stack, out).await;
-    state.pop_macro_scope();
-    res
-}
-
-async fn render_for_async_into_inner(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    vars: &ForVars,
-    iter_expr: &Expr,
-    body: &[Node],
-    else_body: Option<&[Node]>,
-    stack: &mut CtxStack,
-    out: &mut String,
-) -> Result<()> {
     // Zero-copy fast path: iterating a root context array binds each element by
     // (root, key, index) instead of deep-cloning the array and every element.
     if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {

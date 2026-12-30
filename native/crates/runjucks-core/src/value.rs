@@ -523,6 +523,52 @@ pub const RJ_UNDEFINED: &str = "__runjucks_undefined";
 /// Object marker for `r/…/…` regex literals (`.test(string)` in [`crate::renderer`]).
 pub const RJ_REGEXP: &str = "__runjucks_regexp";
 
+/// Marker for a template macro referenced as a value (`{% set s = m %}`, imported namespaces).
+/// Shape: `{ "__runjucks_macro_ref": <index into RenderState::macro_refs> }`.
+pub const RJ_MACRO_REF: &str = "__runjucks_macro_ref";
+
+/// Marker for an imported module namespace (`{% import "x" as ns %}`).
+/// Shape: `{ "__runjucks_module_ns": <index into RenderState::module_namespaces> }`.
+pub const RJ_MODULE_NS: &str = "__runjucks_module_ns";
+
+fn marker_index(v: &Value, key: &str) -> Option<usize> {
+    match v {
+        Value::Object(o) if o.len() == 1 => o.get(key).and_then(|x| x.as_u64()).map(|x| x as usize),
+        _ => None,
+    }
+}
+
+/// Index of the macro reference stored in `v`, if `v` is a macro marker.
+pub fn macro_ref_index(v: &Value) -> Option<usize> {
+    marker_index(v, RJ_MACRO_REF)
+}
+
+/// Index of the module namespace stored in `v`, if `v` is a namespace marker.
+pub fn module_ns_index(v: &Value) -> Option<usize> {
+    marker_index(v, RJ_MODULE_NS)
+}
+
+fn marker_value(key: &str, idx: usize) -> Value {
+    let mut m = Map::new();
+    m.insert(key.to_string(), Value::from(idx as u64));
+    Value::Object(m)
+}
+
+/// Builds a macro reference marker.
+pub fn macro_ref_value(idx: usize) -> Value {
+    marker_value(RJ_MACRO_REF, idx)
+}
+
+/// Builds a module namespace marker.
+pub fn module_ns_value(idx: usize) -> Value {
+    marker_value(RJ_MODULE_NS, idx)
+}
+
+/// `true` if `v` is a macro reference or module namespace marker.
+pub fn is_macro_marker(v: &Value) -> bool {
+    macro_ref_index(v).is_some() || module_ns_index(v).is_some()
+}
+
 /// Marker for JavaScript `NaN` / `±Infinity`, which JSON cannot represent.
 /// Shape: `{ "__runjucks_nonfinite": "nan" | "inf" | "-inf" }`.
 pub const RJ_NONFINITE: &str = "__runjucks_nonfinite";
@@ -621,7 +667,7 @@ pub fn push_value_for_output(out: &mut String, v: &Value, autoescape: bool) {
             }
         }
         Value::Array(_) | Value::Object(_) => {
-            if is_undefined_value(v) {
+            if is_undefined_value(v) || is_macro_marker(v) {
                 return;
             }
             if let Some(enc) = decoded_or_encoded_output(v) {
@@ -761,6 +807,9 @@ pub fn push_js_to_string(out: &mut String, v: &Value) {
                 out.push_str("undefined");
                 return;
             }
+            if is_macro_marker(v) {
+                return;
+            }
             if let Some(k) = nonfinite_kind(v) {
                 out.push_str(nonfinite_str(k));
                 return;
@@ -800,7 +849,7 @@ fn push_js_array_join(out: &mut String, a: &[Value]) {
 /// String form used when a value is written to template output: like [`js_to_string`],
 /// except `undefined` and `null` render as empty (Nunjucks `suppressValue`).
 pub fn js_output_string(v: &Value) -> String {
-    if v.is_null() || is_undefined_value(v) {
+    if v.is_null() || is_undefined_value(v) || is_macro_marker(v) {
         return String::new();
     }
     js_to_string(v)

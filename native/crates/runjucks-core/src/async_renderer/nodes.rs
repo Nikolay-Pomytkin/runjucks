@@ -55,11 +55,22 @@ async fn render_node_into_inner(
 ) -> Result<()> {
     match n {
         Node::Root(nodes) => {
+            let defs = nodes
+                .iter()
+                .any(|child| matches!(child, Node::MacroDef(_)))
+                .then(|| collect_top_level_macros_cached(state, n));
+            let scope_base = state.macro_scopes.len();
+            if let Some(defs) = defs {
+                state.push_macros(defs);
+            }
             for child in nodes.iter() {
                 if matches!(child, Node::Extends { .. }) {
                     continue;
                 }
                 render_node_into_async(env, state, child, stack, out).await?;
+            }
+            while state.macro_scopes.len() > scope_base {
+                state.pop_macros();
             }
             Ok(())
         }
@@ -123,7 +134,7 @@ async fn render_node_into_inner(
             value,
             body,
         } => {
-            let top_level = stack.frames_are_empty();
+            state.note_set_export(stack, targets);
             if let Some(expr) = value {
                 let shared_binding = if let Expr::Variable(src) = expr {
                     if !state.macro_namespaces.contains_key(src)
@@ -147,22 +158,15 @@ async fn render_node_into_inner(
                 };
                 for t in targets {
                     stack.set_binding(t, binding.clone());
-                    if top_level {
-                        state.note_export(t);
-                    }
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into_async(env, state, nodes, stack, &mut captured).await?;
-                let binding = crate::renderer::Binding::Owned(std::sync::Arc::new(
-                    crate::value::captured_output_value(captured),
-                ));
+                let binding =
+                    crate::renderer::Binding::Owned(std::sync::Arc::new(crate::value::captured_output_value(captured)));
                 for t in targets {
                     stack.set_binding(t, binding.clone());
-                    if top_level {
-                        state.note_export(t);
-                    }
                 }
             }
             Ok(())
@@ -210,17 +214,26 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
-            // Included templates have a separate context and cannot add exports to their caller.
-            let saved_exports = std::mem::take(&mut state.export_stack);
+            if let Some(capture) = state.module_capture.as_mut() {
+                capture.include_depth += 1;
+            }
+            let include_publications_mark = state.context_publications.len();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
+                isolated.module_owner = Some(state.next_template_context());
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                scoped.module_owner = Some(state.next_template_context());
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
+            if state.context_publications.len() > include_publications_mark {
+                crate::renderer::replay_context_publications(state, stack, include_publications_mark);
+            }
             state.inheritance_setup = prev_setup;
-            state.export_stack = saved_exports;
+            if let Some(capture) = state.module_capture.as_mut() {
+                capture.include_depth = capture.include_depth.saturating_sub(1);
+            }
             let rendered = rendered?;
             state.defining_template = saved_defining;
             state.pop_template();
@@ -245,14 +258,19 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
-            let exported = execute_import_module_async(env, state, imported.as_ref(), stack, *with_context).await?;
+            let import_publications_mark = state.context_publications.len();
+            let executed =
+                execute_imported_module_async(env, state, imported.as_ref(), stack, *with_context)
+                    .await;
             state.defining_template = saved_defining;
             state.pop_template();
-            let mut ns = serde_json::Map::new();
-            for (k, v) in exported {
-                ns.insert(k, v);
+            if state.context_publications.len() > import_publications_mark {
+                crate::renderer::replay_context_publications(state, stack, import_publications_mark);
             }
-            crate::renderer::assign_macro_binding(state, stack, alias, Value::Object(ns), false);
+            let (module, mut exports) = executed?;
+            crate::renderer::attach_module_scope(state, &module, &mut exports);
+            let ns = crate::renderer::namespace_value(state, exports);
+            crate::renderer::bind_import_alias(state, stack, alias, ns);
             Ok(())
         }
         Node::FromImport {
@@ -274,15 +292,28 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
-            let exported = execute_import_module_async(env, state, imported.as_ref(), stack, *with_context).await?;
+            let import_publications_mark = state.context_publications.len();
+            let executed =
+                execute_imported_module_async(env, state, imported.as_ref(), stack, *with_context)
+                    .await;
             state.defining_template = saved_defining;
             state.pop_template();
+            if state.context_publications.len() > import_publications_mark {
+                crate::renderer::replay_context_publications(state, stack, import_publications_mark);
+            }
+            let (module, mut exports) = executed?;
+            crate::renderer::attach_module_scope(state, &module, &mut exports);
             for (export_name, alias_opt) in names {
                 let local = alias_opt.as_ref().unwrap_or(export_name);
-                if let Some(v) = exported.get(export_name) {
-                    crate::renderer::assign_macro_binding(state, stack, local, v.clone(), false);
-                } else {
+                let Some(v) = exports.get(export_name).cloned() else {
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
+                };
+                crate::renderer::bind_import_alias(state, stack, local, v.clone());
+                // Loop-local imports must not leave a name-based registration behind.
+                if let Some(r) = state.macro_ref(&v).filter(|_| stack.loop_stack.is_empty()) {
+                    let mut scope = HashMap::new();
+                    scope.insert(local.clone(), r.def);
+                    state.push_macros(std::sync::Arc::new(scope));
                 }
             }
             Ok(())
@@ -305,13 +336,13 @@ async fn render_node_into_inner(
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+            // Nunjucks renders block bodies in a frame with `isolateWrites`, so `{% set %}` inside a
+            // block stays local to the block.
             stack.push_isolated_frame();
-            state.block_scope_depth += 1;
-            state.push_macro_scope(false);
+            state.block_depth += 1;
             let res = render_children_into_async(env, state, &to_render, stack, out).await;
-            state.pop_macro_scope();
-            state.block_scope_depth -= 1;
-            stack.pop_frame();
+            state.block_depth -= 1;
+            stack.pop_isolated_frame();
             state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
@@ -372,6 +403,8 @@ async fn render_node_into_inner(
                     "`{% call %}` expects a macro call expression",
                 ));
             };
+            // JavaScript evaluates the call target before its arguments.
+            let target_val = eval_to_value_async(env, state, macro_target, stack).await?;
             let arg_vals = {
                 let mut v = Vec::with_capacity(args.len());
                 for a in args {
@@ -386,19 +419,34 @@ async fn render_node_into_inner(
                 }
                 v
             };
-            let target_v = eval_to_value_async(env, state, macro_target, stack).await?;
-            let handle = crate::renderer::parse_macro_id(&target_v).and_then(|id| state.macro_instance(id));
-            let (mdef, module_id) = if let Some(inst) = handle {
-                (inst.def.clone(), inst.module)
+            let mref = if let Some(mref) = state.macro_ref(&target_val) {
+                mref
             } else {
-                (resolve_macro_target(state, macro_target)?, None)
+                crate::renderer::MacroRef {
+                    def: resolve_macro_target(state, macro_target)?,
+                    module: None,
+                    scope_depth: state.caller_saved.len(),
+                    defined_in_module: state.module_capture.is_some(),
+                }
             };
+            let mdef = std::sync::Arc::clone(&mref.def);
             let frame = crate::renderer::CallerFrame {
-                saved_caller_index: module_id.map(|_| state.saved_caller_stacks.len()),
                 defining: state.current_template_name(),
                 body: std::sync::Arc::clone(body),
                 params: std::sync::Arc::clone(caller_params),
+                scope_applied: false,
+                scope: if state.caller_saved.is_empty() {
+                    None
+                } else {
+                    Some(crate::renderer::SavedCallerScope {
+                        stack: stack.clone(),
+                        macro_scopes: state.macro_scopes.clone(),
+                        macro_namespaces: state.macro_namespaces.clone(),
+                        macro_namespace_values: state.macro_namespace_values.clone(),
+                    })
+                },
             };
+            let call_publications_mark = state.context_publications.len();
             state.caller_stack.push(frame);
             let module_closure_owned =
                 if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -410,16 +458,35 @@ async fn render_node_into_inner(
                 } else {
                     None
                 };
-            let res = if let Some(mid) = module_id {
-                let module = state.macro_modules[mid].clone();
-                let mut iso = CtxStack::from_root((*module).clone());
-                std::mem::swap(stack, &mut iso);
-                state.saved_caller_stacks.push(iso);
-                let rendered = render_macro_body_async(env, state, mdef.as_ref(), &arg_vals, &kw_vals, stack, None).await;
-                if let Some(caller) = state.saved_caller_stacks.pop() {
-                    *stack = caller;
-                }
-                rendered
+            let res = if let Some(module) = mref.module.clone() {
+                let mut module_stack = crate::renderer::enter_module_scope(state, stack, &module);
+                let res = render_macro_body_async(
+                    env,
+                    state,
+                    mdef.as_ref(),
+                    &arg_vals,
+                    &kw_vals,
+                    &mut module_stack,
+                    None,
+                )
+                .await;
+                crate::renderer::leave_module_scope(state);
+                res
+            } else if let Some(defining) = crate::renderer::local_macro_defining_scope(state, &mref) {
+                let previous = crate::renderer::enter_defining_scope(state, &defining);
+                let mut body_stack = defining.stack.clone();
+                let res = render_macro_body_async(
+                    env,
+                    state,
+                    mdef.as_ref(),
+                    &arg_vals,
+                    &kw_vals,
+                    &mut body_stack,
+                    None,
+                )
+                .await;
+                crate::renderer::leave_defining_scope(state, previous);
+                res
             } else {
                 render_macro_body_async(
                     env,
@@ -433,7 +500,9 @@ async fn render_node_into_inner(
                 .await
             };
             state.caller_stack.pop();
-            out.push_str(&res?);
+            let res = res?;
+            crate::renderer::replay_context_publications(state, stack, call_publications_mark);
+            out.push_str(&res);
             Ok(())
         }
         Node::ExtensionTag {
@@ -526,8 +595,7 @@ async fn render_node_into_inner(
             Ok(())
         }
         Node::MacroDef(def) => {
-            let handle = state.store_macro(std::sync::Arc::new(def.clone()), None);
-            crate::renderer::assign_macro_binding(state, stack, &def.name, handle, true);
+            crate::renderer::bind_macro_definition(state, stack, def);
             Ok(())
         }
     }
@@ -621,79 +689,21 @@ fn resolve_macro_target(
     }
 }
 
-/// Async version of eval_exported_top_level_sets.
-async fn eval_exported_top_level_sets_async(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    root: &Node,
-    ctx_stack: &mut CtxStack,
-    with_context: Option<bool>,
-) -> Result<HashMap<String, Value>> {
-    use crate::renderer::{collect_top_level_set_exports, TopLevelSetExport};
-    let mut out = HashMap::new();
-    let exports = collect_top_level_set_exports(root);
-    let mut import_stack = if matches!(with_context, Some(true)) {
-        CtxStack::from_root(ctx_stack.flatten())
-    } else {
-        CtxStack::from_root(Map::new())
-    };
-    for ex in exports {
-        match ex {
-            TopLevelSetExport::FromExpr { targets, expr } => {
-                let v = eval_to_value_async(env, state, &expr, &mut import_stack).await?;
-                for t in &targets {
-                    import_stack.set(t, v.clone());
-                }
-                for t in &targets {
-                    out.insert(t.clone(), v.clone());
-                }
-            }
-            TopLevelSetExport::FromBlock { target, body } => {
-                let mut captured = String::new();
-                captured.reserve(body.len().saturating_mul(32));
-                render_children_into_async(env, state, &body, &mut import_stack, &mut captured)
-                    .await?;
-                let val = crate::value::captured_output_value(captured);
-                import_stack.set(&target, val.clone());
-                out.insert(target, val);
-            }
-        }
-    }
-    Ok(out)
-}
-
-
-async fn execute_import_module_async(
+/// Executes an imported template as a module (async).
+async fn execute_imported_module_async(
     env: &Environment,
     state: &mut RenderState<'_>,
     imported: &Node,
-    stack: &mut CtxStack,
+    stack: &CtxStack,
     with_context: Option<bool>,
-) -> Result<HashMap<String, Value>> {
-    let mut module_stack = if matches!(with_context, Some(true)) {
-        CtxStack::from_root(stack.flatten())
-    } else {
-        CtxStack::from_root(serde_json::Map::new())
-    };
-    let saved_scope = std::mem::take(&mut state.macro_scope_stack);
-    state.export_stack.push(std::collections::HashSet::new());
-    let first_module_macro = state.macro_instances.len();
-    let saved_inheritance = state.take_import_inheritance();
+) -> Result<(
+    std::sync::Arc<crate::renderer::ModuleScope>,
+    Map<String, Value>,
+)> {
+    let (saved, mut module_stack) =
+        crate::renderer::begin_module_execution(state, stack, with_context);
     let rendered = super::entry::render_entry_async(env, state, imported, &mut module_stack).await;
-    let exports = state.export_stack.pop().unwrap_or_default();
-    state.restore_import_inheritance(saved_inheritance);
-    state.macro_scope_stack = saved_scope;
+    let result = crate::renderer::finish_module_execution(state, saved, &module_stack);
     rendered?;
-    let mut root = module_stack.flatten();
-    let module_id = state.macro_modules.len();
-    state.macro_modules.push(std::sync::Arc::new(serde_json::Map::new()));
-    crate::renderer::bind_module_macros(state, &mut root, module_id, first_module_macro);
-    state.macro_modules[module_id] = std::sync::Arc::new(root.clone());
-    let mut out = HashMap::new();
-    for name in exports {
-        if let Some(v) = root.get(&name) {
-            out.insert(name, v.clone());
-        }
-    }
-    Ok(out)
+    Ok(result)
 }

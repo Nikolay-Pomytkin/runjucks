@@ -24,106 +24,6 @@ use std::sync::OnceLock;
 
 type MacroScopeMap = HashMap<String, Arc<MacroDef>>;
 
-pub const RJ_MACRO: &str = "__runjucks_macro";
-
-#[derive(Clone)]
-pub struct MacroInstance {
-    pub def: Arc<MacroDef>,
-    /// Module context snapshot for imported macros. None for macros defined in the current template.
-    pub module: Option<usize>,
-}
-
-pub fn macro_handle_value(id: usize) -> Value {
-    json!({ RJ_MACRO: id })
-}
-
-pub fn parse_macro_id(v: &Value) -> Option<usize> {
-    match v {
-        Value::Object(o) => o.get(RJ_MACRO).and_then(|x| x.as_u64()).map(|x| x as usize),
-        _ => None,
-    }
-}
-
-impl<'a> RenderState<'a> {
-    pub fn macro_assigns_locally(&self) -> bool {
-        self.macro_scope_stack.last().copied().unwrap_or(false)
-    }
-
-    pub fn push_macro_scope(&mut self, has_parent: bool) {
-        self.macro_scope_stack.push(has_parent);
-    }
-
-    pub fn pop_macro_scope(&mut self) {
-        self.macro_scope_stack.pop();
-    }
-
-    pub fn note_export(&mut self, name: &str) {
-        if name.starts_with('_') {
-            return;
-        }
-        if let Some(set) = self.export_stack.last_mut() {
-            set.insert(name.to_string());
-        }
-    }
-
-    pub fn store_macro(
-        &mut self,
-        def: Arc<MacroDef>,
-        module: Option<usize>,
-    ) -> Value {
-        let id = self.macro_instances.len();
-        // Remember the template that defined this macro so relative includes inside its body
-        // resolve against that template (first registration wins; re-binding to a module keeps it).
-        if let Some(owner) = self.current_template_name() {
-            self.macro_owners
-                .entry(Arc::as_ptr(&def) as usize)
-                .or_insert_with(|| (Arc::clone(&def), owner));
-        }
-        self.macro_instances.push(MacroInstance { def, module });
-        macro_handle_value(id)
-    }
-
-    pub fn macro_instance(&self, id: usize) -> Option<MacroInstance> {
-        self.macro_instances.get(id).cloned()
-    }
-}
-
-pub(crate) fn assign_macro_binding(
-    state: &mut RenderState<'_>,
-    stack: &mut CtxStack,
-    name: &str,
-    value: Value,
-    export: bool,
-) {
-    if state.macro_assigns_locally() && !stack.frames_are_empty() {
-        stack.set_local(name, value);
-    } else if state.block_scope_depth > 0 && !stack.frames_are_empty() {
-        // Block bodies have an isolated frame. A macro/import binding stays local to the block
-        // when the name already exists outside it, but a new name is also visible afterwards.
-        // Names that only come from the input context do not make the binding block-local:
-        // the import/macro becomes visible after the block (Nunjucks).
-        let existed = stack.defined_in_frames(name) || stack.is_template_root_var(name);
-        stack.set_local(name, value.clone());
-        if !existed {
-            stack.assign_root_var(name, value);
-            if export {
-                state.note_export(name);
-            }
-        }
-    } else if let Some(frame) = stack.frames.iter_mut().rev().find(|f| f.contains_key(name)) {
-        // Replace the visible macro parameter or local binding; writing only the root would
-        // leave this frame shadowing the new import or macro.
-        Arc::make_mut(frame).insert(name.to_string(), Binding::Owned(Arc::new(value)));
-        stack.bump_revision();
-    } else {
-        stack.assign_root_var(name, value);
-        if export {
-            state.note_export(name);
-        }
-    }
-}
-
-
 /// Nunjucks-style frame stack: inner frames shadow outer; `set` updates the innermost existing binding.
 ///
 /// Values are stored as [`Arc`] so repeated reads and shallow copies of bindings can share the same
@@ -204,13 +104,20 @@ pub struct CtxStack {
     /// not see them (Nunjucks macro frames do not inherit the caller's scope).
     default_scope: Option<AHashMap<String, Binding>>,
     pub(crate) loop_stack: Vec<LoopFrame>,
-    /// Frame depths (index into frames) whose writes are isolated, like Nunjucks block frames
-    /// pushed with isolateWrites=true.
-    isolate_frames: Vec<usize>,
-    /// Root names assigned by a top-level template statement. Unlike plain context values,
-    /// these are visible to writes from inner non-isolated frames (for loops).
-    template_root_vars: HashSet<String>,
     stack_id: u64,
+    /// Frame indices whose writes never propagate to outer frames or the root (`{% block %}` bodies).
+    isolated_write_frames: Vec<usize>,
+    /// `true` when `frames[0]` is the implicit top-level frame created by a top-level `{% set %}`
+    /// (rather than a loop, macro, or block frame).
+    top_level_frame: bool,
+    /// Depth of enclosing `{% for %}` / `{% call %}` compile frames that have a parent frame.
+    /// Nunjucks binds `{% import %}` aliases with `frame.set` only when the compile-time frame
+    /// has a parent; macro and block bodies are compiled with a fresh parentless frame.
+    import_local_depth: usize,
+    /// Saved `import_local_depth` values for enclosing macro and block bodies.
+    import_scope_saves: Vec<usize>,
+    /// Context represented by this stack; None is the root template.
+    pub(crate) module_owner: Option<usize>,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
     /// Used to reuse merged extension context snapshots when the stack is unchanged.
     revision: u64,
@@ -230,10 +137,13 @@ impl CtxStack {
             frames: Vec::new(),
             default_scope: None,
             loop_stack: Vec::new(),
-            isolate_frames: Vec::new(),
-            template_root_vars: HashSet::new(),
             stack_id: Self::next_stack_id(),
+            isolated_write_frames: Vec::new(),
+            top_level_frame: false,
             revision: 0,
+            import_local_depth: 0,
+            import_scope_saves: Vec::new(),
+            module_owner: None,
         }
     }
 
@@ -246,10 +156,13 @@ impl CtxStack {
             frames: self.frames.clone(),
             default_scope: self.default_scope.clone(),
             loop_stack: self.loop_stack.clone(),
-            isolate_frames: self.isolate_frames.clone(),
-            template_root_vars: self.template_root_vars.clone(),
             stack_id: Self::next_stack_id(),
+            isolated_write_frames: self.isolated_write_frames.clone(),
+            top_level_frame: self.top_level_frame,
             revision: self.revision,
+            import_local_depth: self.import_local_depth,
+            import_scope_saves: self.import_scope_saves.clone(),
+            module_owner: self.module_owner,
         }
     }
 
@@ -264,30 +177,86 @@ impl CtxStack {
         self.revision
     }
 
+    /// Root-level bindings only (Nunjucks `context.getVariables()`), excluding frame locals.
+    pub(crate) fn root_bindings(&self) -> Map<String, Value> {
+        let mut m = (*self.root).clone();
+        if let Some(overlay) = &self.root_overlay {
+            for (k, v) in overlay.iter() {
+                m.insert(k.clone(), v.as_ref().clone());
+            }
+        }
+        m
+    }
+
+    /// Assigns a root-level name even when frames are active.
+    pub(crate) fn set_root_binding(&mut self, name: &str, value: Value) {
+        self.set_root(name, value);
+        self.bump_revision();
+    }
+
+    /// Pushes a frame whose writes stay inside it (Nunjucks block frames use `isolateWrites`).
+    pub(crate) fn push_isolated_frame(&mut self) {
+        self.push_frame();
+        self.isolated_write_frames.push(self.frames.len() - 1);
+        // Block bodies are compiled with a fresh frame that has no parent.
+        self.enter_parentless_import_scope();
+    }
+
+    pub(crate) fn pop_isolated_frame(&mut self) {
+        self.leave_parentless_import_scope();
+        self.isolated_write_frames.pop();
+        self.pop_frame();
+    }
+
+    /// Enters a macro or block body, whose compile-time frame has no parent.
+    pub(crate) fn enter_parentless_import_scope(&mut self) {
+        self.import_scope_saves.push(self.import_local_depth);
+        self.import_local_depth = 0;
+    }
+
+    pub(crate) fn leave_parentless_import_scope(&mut self) {
+        if let Some(saved) = self.import_scope_saves.pop() {
+            self.import_local_depth = saved;
+        }
+    }
+
+    /// Enters a `{% call %}` body, whose compile-time frame has a parent.
+    pub(crate) fn enter_caller_import_scope(&mut self) {
+        self.import_local_depth += 1;
+    }
+
+    pub(crate) fn leave_caller_import_scope(&mut self) {
+        self.import_local_depth = self.import_local_depth.saturating_sub(1);
+    }
+
+    /// `true` when an `{% import %}` here binds its alias in the current frame rather than
+    /// publishing it to the template context.
+    pub(crate) fn import_binds_in_frame(&self) -> bool {
+        self.import_local_depth > 0
+    }
+
     pub fn push_frame(&mut self) {
         self.push_frame_with_capacity(0);
     }
 
     pub(crate) fn push_frame_with_capacity(&mut self, capacity: usize) {
+        if self.frames.is_empty() {
+            self.top_level_frame = false;
+        }
         self.frames
             .push(Arc::new(AHashMap::with_capacity(capacity)));
         self.bump_revision();
-    }
-
-    /// Push a frame that isolates writes (Nunjucks block scope).
-    pub(crate) fn push_isolated_frame(&mut self) {
-        self.push_frame();
-        self.isolate_frames.push(self.frames.len() - 1);
     }
 
     pub fn pop_frame(&mut self) {
         if !self.frames.is_empty() {
             self.frames.pop();
             let new_len = self.frames.len();
-            while self.isolate_frames.last().is_some_and(|&d| d >= new_len) {
-                self.isolate_frames.pop();
-            }
-            while self.loop_stack.last().is_some_and(|lf| lf.frame_depth >= new_len) {
+            while self
+                .loop_stack
+                .last()
+                .is_some_and(|lf| lf.frame_depth >= new_len)
+            {
                 self.loop_stack.pop();
             }
             self.bump_revision();
@@ -309,6 +278,7 @@ impl CtxStack {
 
     #[inline]
     pub(crate) fn push_loop_frame(&mut self, len: usize) {
+        self.import_local_depth += 1;
         let frame_depth = self.frames.len().saturating_sub(1);
         self.loop_stack.push(LoopFrame {
             frame_depth,
@@ -361,6 +331,7 @@ impl CtxStack {
 
     #[inline]
     pub(crate) fn pop_loop_frame(&mut self) {
+        self.import_local_depth = self.import_local_depth.saturating_sub(1);
         self.loop_stack.pop();
         self.bump_revision();
     }
@@ -437,17 +408,6 @@ impl CtxStack {
     }
 
     /// Assigns a root-level name without deep-cloning a shared root context.
-    pub(crate) fn frames_are_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    pub(crate) fn assign_root_var(&mut self, name: &str, value: Value) {
-        // Imports and macro declarations create template-owned root variables.
-        self.template_root_vars.insert(name.to_string());
-        self.set_root(name, value);
-        self.bump_revision();
-    }
-
     fn set_root(&mut self, name: &str, value: Value) {
         if self.root_overlay.is_none() {
             if let Some(root) = Arc::get_mut(&mut self.root) {
@@ -466,18 +426,6 @@ impl CtxStack {
             .root_overlay
             .get_or_insert_with(|| Arc::new(AHashMap::new()));
         Arc::make_mut(overlay).insert(name.to_string(), Arc::new(value));
-    }
-
-    /// Keep root assignments' binding identity so aliases refer to the same object or array.
-    fn set_root_binding(&mut self, name: &str, binding: Binding) {
-        if matches!(binding.as_value(), Value::Array(_) | Value::Object(_)) {
-            let overlay = self
-                .root_overlay
-                .get_or_insert_with(|| Arc::new(AHashMap::new()));
-            Arc::make_mut(overlay).insert(name.to_string(), binding.to_arc());
-        } else {
-            self.set_root(name, binding.as_value().clone());
-        }
     }
 
     /// Clones the lightweight [`Binding`] for the innermost binding of `name`.
@@ -547,16 +495,6 @@ impl CtxStack {
         self.get_ref(name).cloned().unwrap_or(Value::Null)
     }
 
-    /// `true` if `name` is bound in any frame (not just the root context).
-    pub(crate) fn defined_in_frames(&self, name: &str) -> bool {
-        self.frames.iter().rev().any(|f| f.contains_key(name))
-    }
-
-    /// `true` if `name` was assigned by the template (set, import, or macro declaration).
-    pub(crate) fn is_template_root_var(&self, name: &str) -> bool {
-        self.template_root_vars.contains(name)
-    }
-
     pub fn defined(&self, name: &str) -> bool {
         if !self.loop_stack.is_empty() && name == "loop" {
             return true;
@@ -568,11 +506,50 @@ impl CtxStack {
             || self.root_contains(name)
     }
 
+    fn active_loop_frame(&self) -> bool {
+        self.loop_stack.last().is_some_and(|lf| {
+            self.isolated_write_frames
+                .last()
+                .is_none_or(|&iso| lf.frame_depth > iso)
+        })
+    }
+
     pub fn set(&mut self, name: &str, value: Value) {
         self.set_binding(name, Binding::Owned(Arc::new(value)));
     }
 
     pub(crate) fn set_binding(&mut self, name: &str, binding: Binding) {
+        if let Some(&iso) = self.isolated_write_frames.last() {
+            if self.loop_stack.is_empty() || name != "loop" {
+                if let Some(idx) = (iso..self.frames.len())
+                    .rev()
+                    .find(|&idx| self.frames[idx].contains_key(name))
+                {
+                    Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
+                } else if iso < self.frames.len() {
+                    let current = self.frames.len() - 1;
+                    if current == iso {
+                        // A `{% set %}` written directly in the block stays in the block frame.
+                        Arc::make_mut(&mut self.frames[iso]).insert(name.to_string(), binding);
+                    } else if let Some(idx) = (0..iso)
+                        .rev()
+                        .find(|&idx| self.frames[idx].contains_key(name))
+                    {
+                        // A nested frame (such as a loop) can still update a binding that
+                        // already exists outside the block, matching Nunjucks resolve-up.
+                        Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
+                    } else if self.root_contains(name) && !self.active_loop_frame() {
+                        self.set_root(name, binding.as_value().clone());
+                    } else {
+                        // New names belong to the innermost active frame, so a loop-local
+                        // assignment does not survive the loop.
+                        Arc::make_mut(&mut self.frames[current]).insert(name.to_string(), binding);
+                    }
+                }
+                self.bump_revision();
+                return;
+            }
+        }
         if !self.loop_stack.is_empty() && name == "loop" {
             if let Some(&lf) = self.loop_stack.last() {
                 if let Some(idx) = (lf.frame_depth..self.frames.len())
@@ -588,78 +565,32 @@ impl CtxStack {
                 return;
             }
         }
-        // Search existing frame bindings from the inside out, stopping at an isolated frame
-        // (block scope) that does not itself contain the name.
-        let mut found: Option<usize> = None;
-        for idx in (0..self.frames.len()).rev() {
-            if self.frames[idx].contains_key(name) {
-                found = Some(idx);
-                break;
-            }
-            if self.isolate_frames.contains(&idx) {
-                break;
-            }
-        }
-        if let Some(idx) = found {
-            Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding.clone());
+        if let Some(idx) = (0..self.frames.len())
+            .rev()
+            .find(|&idx| self.frames[idx].contains_key(name))
+        {
+            Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
             self.bump_revision();
             return;
         }
-        let inside_isolated = self
-            .isolate_frames
-            .last()
-            .is_some_and(|&d| d < self.frames.len());
-        if inside_isolated {
-            // Nunjucks only isolates writes made directly in the block frame. A loop nested
-            // in that block resolves existing template variables through its outer scopes.
-            let loop_inside_block = match (self.isolate_frames.last(), self.loop_stack.last()) {
-                (Some(&isolated), Some(lf)) => {
-                    self.frames.len() > isolated + 1 && lf.frame_depth > isolated
-                }
-                _ => false,
-            };
-            if loop_inside_block {
-                if let Some(idx) = (0..self.frames.len())
-                    .rev()
-                    .find(|&idx| self.frames[idx].contains_key(name))
-                {
-                    Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding.clone());
-                    self.bump_revision();
-                    return;
-                } else if self.template_root_vars.contains(name) {
-                    self.set_root_binding(name, binding.clone());
+        if self.frames.is_empty() {
+            self.top_level_frame = true;
+            self.frames.push(Arc::new(AHashMap::with_capacity(4)));
+            Arc::make_mut(&mut self.frames[0]).insert(name.to_string(), binding);
+            self.bump_revision();
+            return;
+        }
+        if self.root_contains(name) {
+            // Loop assignments to plain context variables are local to the loop.
+            // Template-owned assignments are stored in frames and were resolved above.
+            if self.active_loop_frame() {
+                if let Some(inner) = self.frames.last_mut() {
+                    Arc::make_mut(inner).insert(name.to_string(), binding);
                     self.bump_revision();
                     return;
                 }
             }
-            if let Some(inner) = self.frames.last_mut() {
-                Arc::make_mut(inner).insert(name.to_string(), binding.clone());
-                self.bump_revision();
-                return;
-            }
-        }
-        if !self.loop_stack.is_empty() && !self.frames.is_empty() {
-            // Inside a for loop, a plain context variable is not a template variable:
-            // the assignment stays in the loop frame and disappears after the loop.
-            if self.template_root_vars.contains(name) || !self.root_contains(name) {
-                if self.template_root_vars.contains(name) {
-                    self.set_root_binding(name, binding.clone());
-                } else {
-                    if let Some(inner) = self.frames.last_mut() {
-                        Arc::make_mut(inner).insert(name.to_string(), binding.clone());
-                    }
-                }
-            } else if let Some(inner) = self.frames.last_mut() {
-                Arc::make_mut(inner).insert(name.to_string(), binding.clone());
-            }
-            self.bump_revision();
-            return;
-        }
-        if self.frames.is_empty() || self.root_contains(name) {
-            if self.frames.is_empty() {
-                self.template_root_vars.insert(name.to_string());
-            }
-            self.set_root_binding(name, binding.clone());
+            self.set_root(name, binding.as_value().clone());
             self.bump_revision();
             return;
         }
@@ -816,9 +747,60 @@ pub struct CallerFrame {
     /// Defining-template override in effect where the `{% call %}` block was written, restored
     /// while `caller()` renders the body.
     pub defining: Option<String>,
-    /// Saved caller context associated with an imported macro's call block.
-    /// Local call blocks already render in the context where they were written.
-    pub saved_caller_index: Option<usize>,
+    /// Scope active where the `{% call %}` block was written. `caller()` renders the body
+    /// in this scope, including macro parameters of the macro that contains the call.
+    pub scope: Option<SavedCallerScope>,
+    /// Set while rendering the caller body after its scope has already been installed.
+    pub scope_applied: bool,
+}
+
+/// A template macro referenced as a runtime value.
+#[derive(Clone)]
+pub(crate) struct MacroRef {
+    pub def: Arc<MacroDef>,
+    /// Module scope captured when the macro's template was imported, if any.
+    pub module: Option<Arc<ModuleScope>>,
+    /// Number of module scopes entered when a module-less macro reference was created.
+    /// A local macro passed into an imported module runs in the scope where it was defined.
+    pub scope_depth: usize,
+    /// `true` if the reference was created while an imported module was executing.
+    pub defined_in_module: bool,
+}
+
+/// Runtime scope of an imported template (Nunjucks `getExported` context).
+#[derive(Default)]
+pub(crate) struct ModuleScope {
+    /// Context variables of the module after it executed: top-level sets, macro references,
+    /// nested import namespaces, plus the importer's root context when imported `with context`.
+    pub values: std::cell::RefCell<Map<String, Value>>,
+}
+
+/// Exported members of an imported module namespace.
+#[derive(Default)]
+pub(crate) struct ModuleNamespace {
+    pub exports: Map<String, Value>,
+}
+
+/// Tracks exports while an imported template executes.
+#[derive(Default)]
+pub(crate) struct ModuleCapture {
+    pub exports: HashSet<String>,
+    /// Every top-level name the module assigned, including private (`_`-prefixed) ones that
+    /// are not exported. Used to keep module state when parent-frame reads are removed.
+    pub assigned: HashSet<String>,
+    /// Depth of `{% include %}` rendering, whose top-level assignments belong to another context.
+    pub include_depth: usize,
+    /// Publication owner of the module context being initialized.
+    pub context_owner: Option<usize>,
+}
+
+/// Caller scope saved while an imported macro body runs in its module scope.
+#[derive(Clone)]
+pub(crate) struct SavedCallerScope {
+    pub stack: CtxStack,
+    pub macro_scopes: Vec<Arc<MacroScopeMap>>,
+    pub macro_namespaces: HashMap<String, Arc<MacroScopeMap>>,
+    pub macro_namespace_values: HashMap<String, HashMap<String, Value>>,
 }
 
 /// Per-render state: optional loader, include cycle stack, macro scopes, and block inheritance for `extends`.
@@ -866,22 +848,33 @@ pub struct RenderState<'a> {
     /// PRNG for `| random` (lazily initialized using `rng_seed` or entropy on first use).
     rng: Option<SmallRng>,
     rng_seed: Option<u64>,
-    /// Runtime macro instances referenced by `__runjucks_macro` handles.
-    pub macro_instances: Vec<MacroInstance>,
-    pub macro_modules: Vec<Arc<Map<String, Value>>>,
-    /// Caller stacks saved while an imported macro body runs on its module snapshot.
-    pub saved_caller_stacks: Vec<CtxStack>,
-    /// Compile-time frame parent tracking for macro/import assignment scope.
-    pub macro_scope_stack: Vec<bool>,
-    /// Depth of block bodies (including super() bodies) currently rendering.
-    pub block_scope_depth: usize,
-    /// Export-name stacks while evaluating imported modules.
-    pub export_stack: Vec<HashSet<String>>,
     /// Cached `stack.flatten()` for [`Node::ExtensionTag`] when both stack identity and
     /// [`CtxStack::revision`] match.
     extension_context_cache: Option<(usize, u64, Value)>,
     /// Cache whether a macro body may mutate outer scope bindings (keyed by body slice address + len).
     macro_mutates_outer_cache: HashMap<(usize, usize), bool>,
+    /// Macro references handed out as values.
+    pub(crate) macro_refs: Vec<MacroRef>,
+    /// Imported module namespaces handed out as values.
+    pub(crate) module_namespaces: Vec<ModuleNamespace>,
+    /// Active export capture while an imported template executes.
+    pub(crate) module_capture: Option<ModuleCapture>,
+    /// Number of `{% block %}` bodies currently executing.
+    pub(crate) block_depth: usize,
+    /// Caller scopes saved while imported macro bodies execute.
+    pub(crate) caller_saved: Vec<SavedCallerScope>,
+    /// Import aliases published to the template context, in order. Macro bodies that may
+    /// mutate outer scope run on an isolated stack copy, so context writes made there are
+    /// replayed onto the caller's stack when the macro returns.
+    /// `(name, value, owning module pointer or None for the template context)`.
+    pub(crate) context_publications: Vec<(String, Value, Option<usize>)>,
+    /// Modules whose macros are currently executing, innermost last. Context publications
+    /// made by an imported macro belong to that module's stored context.
+    pub(crate) active_modules: Vec<Arc<ModuleScope>>,
+    /// Saved `active_modules` while a separate module initializes.
+    pub(crate) suspended_modules: Vec<Vec<Arc<ModuleScope>>>,
+    /// Counter for distinct context ids of included templates and initializing modules.
+    pub(crate) template_context_counter: usize,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
 }
@@ -912,14 +905,17 @@ impl<'a> RenderState<'a> {
             regex_last_indices: Vec::new(),
             rng: None,
             rng_seed,
-            macro_instances: Vec::new(),
-            macro_modules: Vec::new(),
-            saved_caller_stacks: Vec::new(),
-            macro_scope_stack: Vec::new(),
-            block_scope_depth: 0,
-            export_stack: Vec::new(),
             extension_context_cache: None,
             macro_mutates_outer_cache: HashMap::new(),
+            macro_refs: Vec::new(),
+            module_namespaces: Vec::new(),
+            module_capture: None,
+            block_depth: 0,
+            caller_saved: Vec::new(),
+            context_publications: Vec::new(),
+            active_modules: Vec::new(),
+            suspended_modules: Vec::new(),
+            template_context_counter: 0,
             top_level_macro_cache: HashMap::new(),
         }
     }
@@ -1225,7 +1221,12 @@ pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
     )
 }
 
-pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
+pub(crate) fn register_inheritance_macro(
+    state: &mut RenderState<'_>,
+    def: &MacroDef,
+    stack: &mut CtxStack,
+) {
+    bind_macro_definition(state, stack, def);
     let mut scope = MacroScopeMap::new();
     scope.insert(def.name.clone(), Arc::new(def.clone()));
     // Macros declared by a template in an inheritance chain belong to that template,
@@ -1244,8 +1245,7 @@ fn render_inheritance_setup_node(
         return Ok(());
     }
     if let Node::MacroDef(def) = node {
-        let handle = state.store_macro(Arc::new(def.clone()), None);
-        assign_macro_binding(state, ctx_stack, &def.name, handle, true);
+        register_inheritance_macro(state, def, ctx_stack);
         return Ok(());
     }
     let prev = std::mem::replace(&mut state.inheritance_setup, true);
@@ -1515,86 +1515,6 @@ fn collect_top_level_macros_cached_inner(
     defs
 }
 
-/// Top-level `{% set … %}` forms that participate in `{% import %}` / `{% from %}` exports (same
-/// order as source; mirrors [`Node::Set`] rendering for multi-target and block capture).
-pub(crate) enum TopLevelSetExport {
-    /// `{% set a = expr %}`, `{% set a, b = expr %}` (same value cloned to every target).
-    FromExpr { targets: Vec<String>, expr: Expr },
-    /// `{% set name %}…{% endset %}` (parser allows only one target for block form).
-    FromBlock { target: String, body: Vec<Node> },
-}
-
-pub(crate) fn collect_top_level_set_exports(root: &Node) -> Vec<TopLevelSetExport> {
-    let mut out = Vec::new();
-    let Node::Root(children) = root else {
-        return out;
-    };
-    for n in children {
-        match n {
-            Node::Set {
-                targets,
-                value: Some(expr),
-                body: None,
-            } if !targets.is_empty() => {
-                out.push(TopLevelSetExport::FromExpr {
-                    targets: targets.clone(),
-                    expr: expr.clone(),
-                });
-            }
-            Node::Set {
-                targets,
-                value: None,
-                body: Some(body),
-            } if targets.len() == 1 => {
-                out.push(TopLevelSetExport::FromBlock {
-                    target: targets[0].clone(),
-                    body: body.clone(),
-                });
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Evaluates exported top-level assignments (`getExported`) with Nunjucks-style context:
-/// `with context` → parent context; omitted or `without context` → isolated root (globals still resolve via [`Environment`].
-fn eval_exported_top_level_sets(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    root: &Node,
-    ctx_stack: &mut CtxStack,
-    with_context: Option<bool>,
-) -> Result<HashMap<String, Value>> {
-    let mut out = HashMap::new();
-    let exports = collect_top_level_set_exports(root);
-    let mut import_stack = if matches!(with_context, Some(true)) {
-        CtxStack::from_root(ctx_stack.flatten())
-    } else {
-        CtxStack::from_root(Map::new())
-    };
-    for ex in exports {
-        match ex {
-            TopLevelSetExport::FromExpr { targets, expr } => {
-                let v = eval_to_value(env, state, &expr, &mut import_stack)?;
-                for t in &targets {
-                    import_stack.set(t, v.clone());
-                }
-                for t in &targets {
-                    out.insert(t.clone(), v.clone());
-                }
-            }
-            TopLevelSetExport::FromBlock { target, body } => {
-                let s = render_children(env, state, &body, &mut import_stack)?;
-                let val = crate::value::captured_output_value(s);
-                import_stack.set(&target, val.clone());
-                out.insert(target, val);
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Detects `{% import "x" %}` / `{% from "x" %}` cycles using **string-literal** paths only (matches
 /// typical macro libraries; dynamic names are not traced here).
 /// Detects `{% extends "x" %}` cycles using **string-literal** parents only (same idea as
@@ -1674,11 +1594,20 @@ fn render_node_into(
 ) -> Result<()> {
     match n {
         Node::Root(nodes) => {
+            let defs = root_has_top_level_macros(nodes)
+                .then(|| collect_top_level_macros_cached(state, n));
+            let scope_base = state.macro_scopes.len();
+            if let Some(defs) = defs {
+                state.push_macros(defs);
+            }
             for child in nodes.iter() {
                 if matches!(child, Node::Extends { .. }) {
                     continue;
                 }
                 render_node_into(env, state, child, stack, out)?;
+            }
+            while state.macro_scopes.len() > scope_base {
+                state.pop_macros();
             }
             Ok(())
         }
@@ -1714,7 +1643,7 @@ fn render_node_into(
             value,
             body,
         } => {
-            let top_level = stack.frames_are_empty();
+            state.note_set_export(stack, targets);
             if let Some(expr) = value {
                 let shared_binding = if let Expr::Variable(src) = expr {
                     if !state.macro_namespaces.contains_key(src)
@@ -1734,21 +1663,14 @@ fn render_node_into(
                 };
                 for t in targets {
                     stack.set_binding(t, binding.clone());
-                    if top_level {
-                        state.note_export(t);
-                    }
                 }
             } else if let Some(nodes) = body {
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
-                let binding =
-                    Binding::Owned(Arc::new(crate::value::captured_output_value(captured)));
+                let binding = Binding::Owned(Arc::new(crate::value::captured_output_value(captured)));
                 for t in targets {
                     stack.set_binding(t, binding.clone());
-                    if top_level {
-                        state.note_export(t);
-                    }
                 }
             }
             Ok(())
@@ -1764,17 +1686,7 @@ fn render_node_into(
             let name_val = eval_to_value(env, state, template, stack)?;
             // Nunjucks 'getTemplate': only strings are template names (checked before loading,
             // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
-            // Captured strings carrying output encoding are still strings in Nunjucks.
-            let decoded_name;
-            let name: &String = if let Value::String(name) = &name_val {
-                name
-            } else if !crate::value::is_marked_safe(&name_val)
-                && (crate::value::encoded_output_of(&name_val).is_some()
-                    || crate::value::surrogate_unit_of(&name_val).is_some())
-            {
-                decoded_name = crate::value::decoded_surrogate_string(&name_val).unwrap_or_default();
-                &decoded_name
-            } else {
+            let Value::String(name) = &name_val else {
                 return Err(RunjucksError::new(format!(
                     "template names must be a string: {}",
                     crate::value::value_to_string(&name_val)
@@ -1799,17 +1711,26 @@ fn render_node_into(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
-            // Included templates have a separate context and cannot add exports to their caller.
-            let saved_exports = std::mem::take(&mut state.export_stack);
+            if let Some(capture) = state.module_capture.as_mut() {
+                capture.include_depth += 1;
+            }
+            let include_publications_mark = state.context_publications.len();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
+                isolated.module_owner = Some(state.next_template_context());
                 render_entry(env, state, included.as_ref(), &mut isolated)
             } else {
                 let mut scoped = CtxStack::from_root(stack.flatten());
+                scoped.module_owner = Some(state.next_template_context());
                 render_entry(env, state, included.as_ref(), &mut scoped)
             };
+            if state.context_publications.len() > include_publications_mark {
+                replay_context_publications(state, stack, include_publications_mark);
+            }
             state.inheritance_setup = prev_setup;
-            state.export_stack = saved_exports;
+            if let Some(capture) = state.module_capture.as_mut() {
+                capture.include_depth = capture.include_depth.saturating_sub(1);
+            }
             let rendered = rendered?;
             state.defining_template = saved_defining;
             state.pop_template();
@@ -1824,7 +1745,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
-            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -1833,14 +1754,17 @@ fn render_node_into(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
-            let exported = execute_import_module(env, state, imported.as_ref(), stack, *with_context)?;
+            let import_publications_mark = state.context_publications.len();
+            let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
             state.pop_template();
-            let mut ns = Map::new();
-            for (k, v) in exported {
-                ns.insert(k, v);
+            if state.context_publications.len() > import_publications_mark {
+                replay_context_publications(state, stack, import_publications_mark);
             }
-            assign_macro_binding(state, stack, alias, Value::Object(ns), false);
+            let (module, mut exports) = executed?;
+            attach_module_scope(state, &module, &mut exports);
+            let ns = namespace_value(state, exports);
+            bind_import_alias(state, stack, alias, ns);
             Ok(())
         }
         Node::FromImport {
@@ -1851,7 +1775,7 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
-            let name = crate::value::template_name_from_value(&eval_to_value(env, state, template, stack)?);
+            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
             let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.note_loaded_template(&name);
@@ -1860,15 +1784,26 @@ fn render_node_into(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
-            let exported = execute_import_module(env, state, imported.as_ref(), stack, *with_context)?;
+            let import_publications_mark = state.context_publications.len();
+            let executed = execute_imported_module(env, state, imported.as_ref(), stack, *with_context);
             state.defining_template = saved_defining;
             state.pop_template();
+            if state.context_publications.len() > import_publications_mark {
+                replay_context_publications(state, stack, import_publications_mark);
+            }
+            let (module, mut exports) = executed?;
+            attach_module_scope(state, &module, &mut exports);
             for (export_name, alias_opt) in names {
                 let local = alias_opt.as_ref().unwrap_or(export_name);
-                if let Some(v) = exported.get(export_name) {
-                    assign_macro_binding(state, stack, local, v.clone(), false);
-                } else {
+                let Some(v) = exports.get(export_name).cloned() else {
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
+                };
+                bind_import_alias(state, stack, local, v.clone());
+                // Loop-local imports must not leave a name-based registration behind.
+                if let Some(r) = state.macro_ref(&v).filter(|_| stack.loop_stack.is_empty()) {
+                    let mut scope = MacroScopeMap::new();
+                    scope.insert(local.clone(), r.def);
+                    state.push_macros(Arc::new(scope));
                 }
             }
             Ok(())
@@ -1891,13 +1826,13 @@ fn render_node_into(
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+            // Nunjucks renders block bodies in a frame with `isolateWrites`, so `{% set %}` inside a
+            // block stays local to the block.
             stack.push_isolated_frame();
-            state.block_scope_depth += 1;
-            state.push_macro_scope(false);
+            state.block_depth += 1;
             let res = render_children_into(env, state, &to_render, stack, out);
-            state.pop_macro_scope();
-            state.block_scope_depth -= 1;
-            stack.pop_frame();
+            state.block_depth -= 1;
+            stack.pop_isolated_frame();
             state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
@@ -1954,33 +1889,27 @@ fn render_node_into(
                     "`{% call %}` expects a macro call expression such as `wrap()` or `ns.wrap()`",
                 ));
             };
-            // Evaluate arguments before resolving the macro or installing its caller.
+            // JavaScript evaluates the call target before its arguments.
+            let target_val = eval_to_value(env, state, macro_target, stack)?;
+            let call_publications_mark = state.context_publications.len();
             with_evaluated_macro_args(
                 env, state, args, kwargs, stack,
                 |state, stack, arg_vals, kw_vals| {
-                    let handle_inst = {
-                        let v = eval_to_value(env, state, macro_target, stack)?;
-                        parse_macro_id(&v).and_then(|id| state.macro_instance(id))
-                    };
-                    let (mdef, module_snapshot) = if let Some(inst) = handle_inst {
-                        (inst.def.clone(), inst.module)
+                    let mref = if let Some(mref) = state.macro_ref(&target_val) {
+                        mref
                     } else if let Expr::Variable(name) = macro_target.as_ref() {
-                        (
-                            state
-                                .lookup_macro(name)
-                                .cloned()
-                                .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?,
-                            None,
-                        )
+                        let mdef = state
+                            .lookup_macro(name)
+                            .cloned()
+                            .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?;
+                        MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len(), defined_in_module: state.module_capture.is_some() }
                     } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
                         if let Expr::Variable(ns) = base.as_ref() {
-                            (
-                                state
-                                    .lookup_namespaced_macro(ns, attr)
-                                    .cloned()
-                                    .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?,
-                                None,
-                            )
+                            let mdef = state
+                                .lookup_namespaced_macro(ns, attr)
+                                .cloned()
+                                .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?;
+                            MacroRef { def: mdef, module: None, scope_depth: state.caller_saved.len(), defined_in_module: state.module_capture.is_some() }
                         } else {
                             return Err(RunjucksError::new(
                                 "`{% call %}` only supports simple macro or `namespace.macro()` calls",
@@ -1991,11 +1920,22 @@ fn render_node_into(
                             "`{% call %}` only supports simple macro or `namespace.macro()` calls",
                         ));
                     };
+                    let mdef = Arc::clone(&mref.def);
                     let frame = CallerFrame {
-                        saved_caller_index: module_snapshot.map(|_| state.saved_caller_stacks.len()),
                         defining: state.current_template_name(),
                         body: Arc::clone(body),
                         params: Arc::clone(caller_params),
+                        scope_applied: false,
+                        scope: if state.caller_saved.is_empty() {
+                            None
+                        } else {
+                            Some(SavedCallerScope {
+                                stack: stack.clone(),
+                                macro_scopes: state.macro_scopes.clone(),
+                                macro_namespaces: state.macro_namespaces.clone(),
+                                macro_namespace_values: state.macro_namespace_values.clone(),
+                            })
+                        },
                     };
                     let module_closure_owned =
                         if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
@@ -2008,18 +1948,35 @@ fn render_node_into(
                             None
                         };
                     state.caller_stack.push(frame);
-                    let res = if let Some(module_id) = module_snapshot {
-                        let module = state.macro_modules[module_id].clone();
-                        render_imported_macro_body_into(
+                    let res = if let Some(module) = mref.module.clone() {
+                        let mut module_stack = enter_module_scope(state, stack, &module);
+                        let res = render_macro_body_shared_into(
                             env,
                             state,
                             mdef.as_ref(),
                             arg_vals,
                             kw_vals,
-                            module,
-                            stack,
+                            &mut module_stack,
+                            None,
                             out,
-                        )
+                        );
+                        leave_module_scope(state);
+                        res
+                    } else if let Some(defining) = local_macro_defining_scope(state, &mref) {
+                        let previous = enter_defining_scope(state, &defining);
+                        let mut body_stack = defining.stack.clone();
+                        let res = render_macro_body_shared_into(
+                            env,
+                            state,
+                            mdef.as_ref(),
+                            arg_vals,
+                            kw_vals,
+                            &mut body_stack,
+                            None,
+                            out,
+                        );
+                        leave_defining_scope(state, previous);
+                        res
                     } else {
                         render_macro_body_shared_into(
                             env,
@@ -2033,6 +1990,11 @@ fn render_node_into(
                         )
                     };
                     state.caller_stack.pop();
+                    crate::renderer::replay_context_publications(
+                        state,
+                        stack,
+                        call_publications_mark,
+                    );
                     res
                 },
             )
@@ -2082,8 +2044,7 @@ fn render_node_into(
             "`{% ifAsync %}` requires async render mode; use `renderStringAsync()` or `renderTemplateAsync()`",
         )),
         Node::MacroDef(def) => {
-            let handle = state.store_macro(Arc::new(def.clone()), None);
-            assign_macro_binding(state, stack, &def.name, handle, true);
+            bind_macro_definition(state, stack, def);
             Ok(())
         }
     }
@@ -2386,13 +2347,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
         })
     };
     state.macro_scopes.iter().any(|defs| defaults_call(defs))
-        || state.macro_namespaces.values().any(|defs| defaults_call(defs))
-        || state.macro_instances.iter().any(|inst| {
-            inst.def
-                .params
-                .iter()
-                .any(|p| p.default.as_ref().is_some_and(expr_contains_call))
-        })
+        || state
+            .macro_namespaces
+            .values()
+            .any(|defs| defaults_call(defs))
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
@@ -2454,22 +2412,6 @@ fn nodes_contain_call(nodes: &[Node]) -> bool {
 }
 
 fn render_for_into(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    vars: &ForVars,
-    iter: &Expr,
-    body: &[Node],
-    else_body: Option<&[Node]>,
-    stack: &mut CtxStack,
-    out: &mut String,
-) -> Result<()> {
-    state.push_macro_scope(true);
-    let res = render_for_into_inner(env, state, vars, iter, body, else_body, stack, out);
-    state.pop_macro_scope();
-    res
-}
-
-fn render_for_into_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     vars: &ForVars,
@@ -2910,50 +2852,73 @@ fn eval_for_output_into(
                 preevaluated_base = Some(b);
             }
             if !stack.loop_stack.is_empty() {
-              if let Expr::Variable(root) = base.as_ref() {
-                if root == "loop"
-                    && !state.macro_namespaces.contains_key("loop")
-                    && !state.macro_namespace_values.contains_key("loop")
-                {
-                    if let Some((i, len)) = stack.active_loop() {
-                        use std::fmt::Write as _;
-                        match attr.as_str() {
-                            "index" => { let _ = write!(out, "{}", i + 1); }
-                            "index0" => { let _ = write!(out, "{i}"); }
-                            "first" => out.push_str(if i == 0 { "true" } else { "false" }),
-                            "last" => out.push_str(if len > 0 && i + 1 == len { "true" } else { "false" }),
-                            "length" => { let _ = write!(out, "{len}"); }
-                            "revindex" => { let _ = write!(out, "{}", len.saturating_sub(i)); }
-                            "revindex0" => { let _ = write!(out, "{}", len.saturating_sub(1).saturating_sub(i)); }
-                            // Unknown `loop` attributes are `undefined` in Nunjucks.
-                            _ => {
-                                crate::render_common::check_output_defined(env, &undefined_value())?
+                if let Expr::Variable(root) = base.as_ref() {
+                    if root == "loop"
+                        && !state.macro_namespaces.contains_key("loop")
+                        && !state.macro_namespace_values.contains_key("loop")
+                    {
+                        if let Some((i, len)) = stack.active_loop() {
+                            use std::fmt::Write as _;
+                            match attr.as_str() {
+                                "index" => {
+                                    let _ = write!(out, "{}", i + 1);
+                                }
+                                "index0" => {
+                                    let _ = write!(out, "{i}");
+                                }
+                                "first" => out.push_str(if i == 0 { "true" } else { "false" }),
+                                "last" => out.push_str(if len > 0 && i + 1 == len {
+                                    "true"
+                                } else {
+                                    "false"
+                                }),
+                                "length" => {
+                                    let _ = write!(out, "{len}");
+                                }
+                                "revindex" => {
+                                    let _ = write!(out, "{}", len.saturating_sub(i));
+                                }
+                                "revindex0" => {
+                                    let _ =
+                                        write!(out, "{}", len.saturating_sub(1).saturating_sub(i));
+                                }
+                                // Unknown `loop` attributes are `undefined` in Nunjucks.
+                                _ => {
+                                    crate::render_common::check_output_defined(env, &undefined_value())?
+                                }
                             }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                 }
-              }
             }
             let skip_root = |root_name: &str| {
                 state.macro_namespaces.contains_key(root_name)
                     || state.macro_namespace_values.contains_key(root_name)
             };
-            if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
-                crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
-                return Ok(());
+            let base_is_namespace = if let Expr::Variable(name) = base.as_ref() {
+                stack
+                    .get_ref(name)
+                    .is_some_and(|v| crate::value::module_ns_index(v).is_some())
+            } else {
+                false
+            };
+            if !base_is_namespace {
+                if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
+                    crate::render_common::push_output_value(env, out, v.as_ref(), env.autoescape)?;
+                    return Ok(());
+                }
             }
             let v = match preevaluated_base {
                 Some(b) => {
-                    if is_undefined_value(&b) || b.is_null() {
+                    if let Some(member) = namespace_member(state, &b, attr) {
+                        member
+                    } else if is_undefined_value(&b) || b.is_null() {
                         undefined_value()
                     } else {
-                        match b {
-                            Value::Object(o) => {
-                                o.get(attr).cloned().unwrap_or_else(undefined_value)
-                            }
-                            _ => undefined_value(),
-                        }
+                        crate::globals::dynamic_property(state, &b, attr).unwrap_or_else(|| {
+                            b.get(attr).cloned().unwrap_or_else(undefined_value)
+                        })
                     }
                 }
                 None => eval_to_value(env, state, e, stack)?,
@@ -3030,12 +2995,14 @@ fn eval_for_output_into(
             kwargs,
         } => {
             if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(id) = stack.get_ref(name).and_then(parse_macro_id) {
-                    if let Some(inst) = state.macro_instance(id) {
-                        return render_macro_instance_into(env, state, &inst, args, kwargs, stack, out);
-                    }
+                if let Some(mref) = bound_macro_ref(env, state, stack, name) {
+                    return call_macro_ref_into(env, state, mref, args, kwargs, stack, out);
                 }
-                if let Some(mdef) = state.lookup_macro(name).cloned() {
+                if let Some(mdef) = state
+                    .lookup_macro(name)
+                    .cloned()
+                    .filter(|_| !bound_to_non_macro(state, stack, name))
+                {
                     return render_macro_call_shared_into(
                         env,
                         state,
@@ -3087,10 +3054,10 @@ fn eval_for_output_into(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
-                    state.block_scope_depth += 1;
+                    state.block_depth += 1;
                     let res = render_children_into(env, state, &body_to_render, stack, out);
-                    state.block_scope_depth -= 1;
-                    stack.pop_frame();
+                    state.block_depth -= 1;
+                    stack.pop_isolated_frame();
                     state.defining_template = prev_defining;
                     state.super_context = prev;
                     return res;
@@ -3321,6 +3288,7 @@ fn render_macro_body_shared_scoped_into(
         .params
         .iter()
         .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
+    let publications_mark = state.context_publications.len();
 
     if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
         let mut frame = AHashMap::with_capacity(cap);
@@ -3336,8 +3304,11 @@ fn render_macro_body_shared_scoped_into(
         )?;
         outer.frames.push(Arc::new(frame));
         outer.bump_revision();
+        outer.enter_parentless_import_scope();
         let res = render_macro_body_with_owner(env, state, m, outer, out);
+        outer.leave_parentless_import_scope();
         outer.pop_frame();
+        replay_context_publications(state, outer, publications_mark);
         return res;
     }
 
@@ -3355,7 +3326,12 @@ fn render_macro_body_shared_scoped_into(
     )?;
     stack.frames.push(Arc::new(frame));
     stack.bump_revision();
-    render_macro_body_with_owner(env, state, m, &mut stack, out)
+    stack.enter_parentless_import_scope();
+    let res = render_macro_body_with_owner(env, state, m, &mut stack, out);
+    // The isolated copy drops root writes; context publications (imports in macro bodies)
+    // still belong to the caller's template context.
+    replay_context_publications(state, outer, publications_mark);
+    res
 }
 
 /// Renders a macro body with relative references anchored to the template that defined the macro.
@@ -3372,9 +3348,7 @@ fn render_macro_body_with_owner(
     } else {
         None
     };
-    state.push_macro_scope(false);
     let res = render_children_into(env, state, &m.body, stack, out);
-    state.pop_macro_scope();
     if let Some(prev) = prev_defining {
         state.defining_template = prev;
     }
@@ -3421,227 +3395,6 @@ fn expr_contains_call(expr: &Expr) -> bool {
             .iter()
             .any(|(k, v)| expr_contains_call(k) || expr_contains_call(v)),
         Expr::Variable(_) | Expr::Literal(_) | Expr::RegexLiteral { .. } => false,
-    }
-}
-
-
-/// Inheritance state of the caller, saved while an imported module renders independently.
-pub(crate) struct SavedImportInheritance {
-    block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
-    block_chain_owners: Option<HashMap<String, Vec<String>>>,
-    defining_template: Option<String>,
-    super_context: Option<(String, usize)>,
-    inheritance_setup: bool,
-    block_scope_depth: usize,
-}
-
-impl<'a> RenderState<'a> {
-    pub(crate) fn take_import_inheritance(&mut self) -> SavedImportInheritance {
-        SavedImportInheritance {
-            block_chains: self.block_chains.take(),
-            block_chain_owners: self.block_chain_owners.take(),
-            defining_template: self.defining_template.take(),
-            super_context: self.super_context.take(),
-            inheritance_setup: std::mem::take(&mut self.inheritance_setup),
-            block_scope_depth: std::mem::take(&mut self.block_scope_depth),
-        }
-    }
-
-    pub(crate) fn restore_import_inheritance(&mut self, saved: SavedImportInheritance) {
-        self.block_chains = saved.block_chains;
-        self.block_chain_owners = saved.block_chain_owners;
-        self.defining_template = saved.defining_template;
-        self.super_context = saved.super_context;
-        self.inheritance_setup = saved.inheritance_setup;
-        self.block_scope_depth = saved.block_scope_depth;
-    }
-}
-
-pub(crate) fn execute_import_module(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    imported: &Node,
-    stack: &mut CtxStack,
-    with_context: Option<bool>,
-) -> Result<HashMap<String, Value>> {
-    let mut module_stack = if matches!(with_context, Some(true)) {
-        CtxStack::from_root(stack.flatten())
-    } else {
-        CtxStack::from_root(Map::new())
-    };
-    let saved_scope = std::mem::take(&mut state.macro_scope_stack);
-    state.export_stack.push(HashSet::new());
-    let first_module_macro = state.macro_instances.len();
-    let saved_inheritance = state.take_import_inheritance();
-    let rendered = render_entry(env, state, imported, &mut module_stack);
-    let exports = state.export_stack.pop().unwrap_or_default();
-    state.restore_import_inheritance(saved_inheritance);
-    state.macro_scope_stack = saved_scope;
-    rendered?;
-    let mut root = module_stack.flatten();
-    let module_id = state.macro_modules.len();
-    state.macro_modules.push(Arc::new(Map::new()));
-    bind_module_macros(state, &mut root, module_id, first_module_macro);
-    state.macro_modules[module_id] = Arc::new(root.clone());
-    let mut out = HashMap::new();
-    for name in exports {
-        if let Some(v) = root.get(&name) {
-            out.insert(name, v.clone());
-        }
-    }
-    Ok(out)
-}
-
-
-/// Bind macros stored in a module's root, including those inside arrays and objects,
-/// to the module that defines them. Macros already bound to another module keep that binding.
-pub(crate) fn bind_module_macros(
-    state: &mut RenderState<'_>,
-    root: &mut Map<String, Value>,
-    module_id: usize,
-    first_module_macro: usize,
-) {
-    fn bind(
-        state: &mut RenderState<'_>,
-        v: &mut Value,
-        module_id: usize,
-        first_module_macro: usize,
-        rebound: &mut HashMap<usize, Value>,
-    ) {
-        if let Some(id) = parse_macro_id(v) {
-            if let Some(handle) = rebound.get(&id) {
-                *v = handle.clone();
-            } else if let Some(inst) = state.macro_instances.get(id) {
-                // Pre-existing handles came from the caller's context and retain their ownership.
-                if id >= first_module_macro && inst.module.is_none() {
-                    let def = Arc::clone(&inst.def);
-                    let handle = state.store_macro(def, Some(module_id));
-                    rebound.insert(id, handle.clone());
-                    *v = handle;
-                }
-            }
-            return;
-        }
-        match v {
-            Value::Array(items) => {
-                for item in items {
-                    bind(state, item, module_id, first_module_macro, rebound);
-                }
-            }
-            Value::Object(obj) => {
-                for item in obj.values_mut() {
-                    bind(state, item, module_id, first_module_macro, rebound);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut rebound = HashMap::new();
-    for v in root.values_mut() {
-        bind(state, v, module_id, first_module_macro, &mut rebound);
-    }
-}
-
-fn render_macro_instance_evaluated_into(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    inst: &MacroInstance,
-    arg_vals: &[Value],
-    kw_vals: &[(String, Value)],
-    stack: &mut CtxStack,
-    out: &mut String,
-) -> Result<()> {
-    let positional: Vec<Binding> = arg_vals
-        .iter()
-        .cloned()
-        .map(|v| Binding::Owned(Arc::new(v)))
-        .collect();
-    let kw: Vec<(&str, Binding)> = kw_vals
-        .iter()
-        .map(|(k, v)| (k.as_str(), Binding::Owned(Arc::new(v.clone()))))
-        .collect();
-    if let Some(module_id) = inst.module {
-        let module = state.macro_modules[module_id].clone();
-        render_imported_macro_body_into(
-            env,
-            state,
-            inst.def.as_ref(),
-            &positional,
-            &kw,
-            module,
-            stack,
-            out,
-        )
-    } else {
-        render_macro_body_shared_into(
-            env,
-            state,
-            inst.def.as_ref(),
-            &positional,
-            &kw,
-            stack,
-            None,
-            out,
-        )
-    }
-}
-
-
-fn render_imported_macro_body_into(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    def: &MacroDef,
-    arg_vals: &[Binding],
-    kw_vals: &[(&str, Binding)],
-    module: Arc<Map<String, Value>>,
-    stack: &mut CtxStack,
-    out: &mut String,
-) -> Result<()> {
-    let mut iso = CtxStack::from_root((*module).clone());
-    std::mem::swap(stack, &mut iso);
-    state.saved_caller_stacks.push(iso);
-    let res = render_macro_body_shared_into(env, state, def, arg_vals, kw_vals, stack, None, out);
-    if let Some(caller) = state.saved_caller_stacks.pop() {
-        *stack = caller;
-    }
-    res
-}
-
-fn render_macro_instance_into(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    inst: &MacroInstance,
-    args: &[Expr],
-    kwargs: &[(String, Expr)],
-    stack: &mut CtxStack,
-    out: &mut String,
-) -> Result<()> {
-    if let Some(module_id) = inst.module {
-        let module = state.macro_modules[module_id].clone();
-        with_evaluated_macro_args(env, state, args, kwargs, stack, |state, stack, arg_vals, kw_vals| {
-            render_imported_macro_body_into(
-                env,
-                state,
-                inst.def.as_ref(),
-                arg_vals,
-                kw_vals,
-                module.clone(),
-                stack,
-                out,
-            )
-        })
-    } else {
-        render_macro_call_shared_into(
-            env,
-            state,
-            inst.def.as_ref(),
-            args,
-            kwargs,
-            stack,
-            None,
-            out,
-        )
     }
 }
 
@@ -3770,8 +3523,12 @@ fn render_caller_invocation_shared_into(
     // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
+    let publications_mark = state.context_publications.len();
     let res =
-        render_caller_invocation_scoped_into(env, state, frame, positional, kwargs, stack, out);
+            render_caller_invocation_scoped_into(env, state, frame, positional, kwargs, stack, out);
+    // `{% call %}` bodies may run on a copy of the defining stack; context publications
+    // (imports in macro bodies declared there) still reach the template context.
+    replay_context_publications(state, stack, publications_mark);
     stack.restore_default_scope(hidden_default_scope);
     res
 }
@@ -3785,26 +3542,44 @@ fn render_caller_invocation_scoped_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    if !frame.scope_applied {
+        if let Some(saved) = frame.scope.as_ref().or_else(|| state.caller_saved.last()) {
+            // `caller()` bodies run in the scope where the `{% call %}` block was written.
+            let mut caller_stack = saved.stack.clone();
+            let module_scopes = std::mem::replace(&mut state.macro_scopes, saved.macro_scopes.clone());
+            let module_ns =
+                std::mem::replace(&mut state.macro_namespaces, saved.macro_namespaces.clone());
+            let module_nsv = std::mem::replace(
+                &mut state.macro_namespace_values,
+                saved.macro_namespace_values.clone(),
+            );
+            let mut body_frame = frame.clone();
+            body_frame.scope = None;
+            body_frame.scope_applied = true;
+            let res = render_caller_invocation_shared_into(
+                env,
+                state,
+                &body_frame,
+                positional,
+                kwargs,
+                &mut caller_stack,
+                out,
+            );
+            state.macro_scopes = module_scopes;
+            state.macro_namespaces = module_ns;
+            state.macro_namespace_values = module_nsv;
+            return res;
+        }
+    }
+    stack.enter_caller_import_scope();
     if frame.params.is_empty() {
-        // Nunjucks ignores arguments passed to caller() when the call block declares no caller parameters.
-        let _ = (&positional, &kwargs);
+        // Nunjucks ignores extra arguments to caller() without parameters.
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
-        state.push_macro_scope(true);
-        let swapped = swap_to_caller_stack(state, stack, frame);
-        // Caller bodies of imported macros write into an isolated copy of the caller context.
-        let restored_caller = swapped.then(|| std::mem::replace(stack, stack.fork_isolated()));
         let res = render_children_into(env, state, &frame.body, stack, out);
-        if let Some(original) = restored_caller {
-            *stack = original;
-        }
-        if swapped {
-            swap_to_caller_stack(state, stack, frame);
-        }
-        state.pop_macro_scope();
         state.defining_template = prev_defining;
+        stack.leave_caller_import_scope();
         return res;
     }
-    let swapped = swap_to_caller_stack(state, stack, frame);
     stack.push_frame_with_capacity(frame.params.len());
     for (i, p) in frame.params.iter().enumerate() {
         let val = if let Some(v) = positional.get(i) {
@@ -3819,37 +3594,11 @@ fn render_caller_invocation_scoped_into(
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
-    state.push_macro_scope(true);
-    let restored_caller = swapped.then(|| std::mem::replace(stack, stack.fork_isolated()));
     let res = render_children_into(env, state, &frame.body, stack, out);
-    state.pop_macro_scope();
     state.defining_template = prev_defining;
-    // The saved caller stack still holds the parameter frame; restore it before popping
-    // so caller parameters do not leak into the surrounding template.
-    if let Some(original) = restored_caller {
-        *stack = original;
-    }
     stack.pop_frame();
-    if swapped {
-        swap_to_caller_stack(state, stack, frame);
-    }
+    stack.leave_caller_import_scope();
     res
-}
-
-pub(crate) fn swap_to_caller_stack(
-    state: &mut RenderState<'_>,
-    stack: &mut CtxStack,
-    frame: &CallerFrame,
-) -> bool {
-    if let Some(saved) = frame
-        .saved_caller_index
-        .and_then(|i| state.saved_caller_stacks.get_mut(i))
-    {
-        std::mem::swap(stack, saved);
-        true
-    } else {
-        false
-    }
 }
 
 fn render_caller_call_shared_into(
@@ -4215,48 +3964,38 @@ fn eval_to_value(
                     let v = match left.as_ref() {
                         Expr::Literal(lit) => Cow::Borrowed(lit),
                         Expr::Variable(_) | Expr::GetAttr { .. } => {
-                            if let Expr::Variable(n) = &**left {
+                            if matches!(left.as_ref(), Expr::GetAttr { .. }) {
+                                Cow::Owned(eval_to_value(env, state, left, stack)?)
+                            } else if let Expr::Variable(n) = &**left {
                                 if stack.get_ref(n.as_str()).is_none()
                                     && state.lookup_macro(n.as_str()).is_some()
                                 {
                                     Cow::Owned(macro_function_marker())
+                                } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    },
+                                )? {
+                                    b
                                 } else {
-                                    {
-                                        if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                                            env,
-                                            stack,
-                                            left,
-                                            |root_name| {
-                                                state.macro_namespaces.contains_key(root_name)
-                                                    || state
-                                                        .macro_namespace_values
-                                                        .contains_key(root_name)
-                                            },
-                                        )? {
-                                            b
-                                        } else {
-                                            Cow::Owned(eval_to_value(env, state, left, stack)?)
-                                        }
-                                    }
+                                    Cow::Owned(eval_to_value(env, state, left, stack)?)
                                 }
+                            } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                env,
+                                stack,
+                                left,
+                                |root_name| {
+                                    state.macro_namespaces.contains_key(root_name)
+                                        || state.macro_namespace_values.contains_key(root_name)
+                                },
+                            )? {
+                                b
                             } else {
-                                {
-                                    if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                                        env,
-                                        stack,
-                                        left,
-                                        |root_name| {
-                                            state.macro_namespaces.contains_key(root_name)
-                                                || state
-                                                    .macro_namespace_values
-                                                    .contains_key(root_name)
-                                        },
-                                    )? {
-                                        b
-                                    } else {
-                                        Cow::Owned(eval_to_value(env, state, left, stack)?)
-                                    }
-                                }
+                                Cow::Owned(eval_to_value(env, state, left, stack)?)
                             }
                         }
                         _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
@@ -4274,46 +4013,38 @@ fn eval_to_value(
                 let v = match left.as_ref() {
                     Expr::Literal(lit) => Cow::Borrowed(lit),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Expr::Variable(n) = &**left {
+                        if matches!(left.as_ref(), Expr::GetAttr { .. }) {
+                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                        } else if let Expr::Variable(n) = &**left {
                             if stack.get_ref(n.as_str()).is_none()
                                 && state.lookup_macro(n.as_str()).is_some()
                             {
                                 Cow::Owned(macro_function_marker())
+                            } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                env,
+                                stack,
+                                left,
+                                |root_name| {
+                                    state.macro_namespaces.contains_key(root_name)
+                                        || state.macro_namespace_values.contains_key(root_name)
+                                },
+                            )? {
+                                b
                             } else {
-                                {
-                                    if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                                        env,
-                                        stack,
-                                        left,
-                                        |root_name| {
-                                            state.macro_namespaces.contains_key(root_name)
-                                                || state
-                                                    .macro_namespace_values
-                                                    .contains_key(root_name)
-                                        },
-                                    )? {
-                                        b
-                                    } else {
-                                        Cow::Owned(eval_to_value(env, state, left, stack)?)
-                                    }
-                                }
+                                Cow::Owned(eval_to_value(env, state, left, stack)?)
                             }
+                        } else if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                            env,
+                            stack,
+                            left,
+                            |root_name| {
+                                state.macro_namespaces.contains_key(root_name)
+                                    || state.macro_namespace_values.contains_key(root_name)
+                            },
+                        )? {
+                            b
                         } else {
-                            {
-                                if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                                    env,
-                                    stack,
-                                    left,
-                                    |root_name| {
-                                        state.macro_namespaces.contains_key(root_name)
-                                            || state.macro_namespace_values.contains_key(root_name)
-                                    },
-                                )? {
-                                    b
-                                } else {
-                                    Cow::Owned(eval_to_value(env, state, left, stack)?)
-                                }
-                            }
+                            Cow::Owned(eval_to_value(env, state, left, stack)?)
                         }
                     }
                     _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
@@ -4363,6 +4094,13 @@ fn eval_to_value(
             }
         }
         Expr::GetAttr { base, attr } => {
+            if let Expr::Variable(name) = base.as_ref() {
+                if let Some(base_val) = stack.get_ref(name) {
+                    if let Some(member) = namespace_member(state, base_val, attr) {
+                        return Ok(member);
+                    }
+                }
+            }
             let mut preevaluated_base: Option<Value> = None;
             if attr == "current" {
                 let b = eval_to_value(env, state, base, stack)?;
@@ -4390,17 +4128,13 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
             }
-            let skip_root = |root_name: &str| {
-                state.macro_namespaces.contains_key(root_name)
-                    || state.macro_namespace_values.contains_key(root_name)
-            };
-            if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
-                return Ok(v.into_owned());
-            }
             let b = match preevaluated_base {
                 Some(b) => b,
                 None => eval_to_value(env, state, base, stack)?,
             };
+            if let Some(member) = namespace_member(state, &b, attr) {
+                return Ok(member);
+            }
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
@@ -4476,14 +4210,16 @@ fn eval_to_value(
             kwargs,
         } => {
             if let Expr::Variable(name) = callee.as_ref() {
-                if let Some(id) = stack.get_ref(name).and_then(parse_macro_id) {
-                    if let Some(inst) = state.macro_instance(id) {
-                        let mut rendered = String::new();
-                        render_macro_instance_into(env, state, &inst, args, kwargs, stack, &mut rendered)?;
-                        return Ok(crate::value::mark_safe_rendered(rendered));
-                    }
+                if let Some(mref) = bound_macro_ref(env, state, stack, name) {
+                    let mut rendered = String::new();
+                    call_macro_ref_into(env, state, mref, args, kwargs, stack, &mut rendered)?;
+                    return Ok(crate::value::mark_safe_rendered(rendered));
                 }
-                if let Some(mdef) = state.lookup_macro(name).cloned() {
+                if let Some(mdef) = state
+                    .lookup_macro(name)
+                    .cloned()
+                    .filter(|_| !bound_to_non_macro(state, stack, name))
+                {
                     let s = render_macro_call_shared(
                         env,
                         state,
@@ -4525,21 +4261,16 @@ fn eval_to_value(
                     }
                 }
             }
-            // JavaScript evaluates the callee before its arguments. Save the receiver
-            // for method calls and the callee itself for other dynamic calls.
-            let mut dynamic_callee: Option<Value> = None;
-            let mut dynamic_base: Option<Value> = None;
-            match callee.as_ref() {
-                Expr::Variable(_) => {}
-                Expr::GetAttr { base, attr }
-                    if attr == "test" || attr == "next" || attr == "reset" =>
-                {
-                    dynamic_base = Some(eval_to_value(env, state, base, stack)?);
-                }
-                _ => {
-                    dynamic_callee = Some(eval_to_value(env, state, callee, stack)?);
-                }
-            }
+            // JavaScript (and Nunjucks) evaluate the callee before the arguments.
+            let pre_evaluated_callee: Option<Value> = if matches!(callee.as_ref(), Expr::Variable(_))
+                || matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kwargs.is_empty()))
+            {
+                None
+            } else {
+                Some(eval_to_value(env, state, callee, stack)?)
+            };
             let arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -4550,7 +4281,7 @@ fn eval_to_value(
                 .collect::<Result<_>>()?;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
-                    let base_v = dynamic_base.clone().expect("evaluated method receiver");
+                    let base_v = eval_to_value(env, state, base, stack)?;
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -4567,7 +4298,7 @@ fn eval_to_value(
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
-                    let b = dynamic_base.clone().expect("evaluated method receiver");
+                    let b = eval_to_value(env, state, base, stack)?;
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -4575,6 +4306,16 @@ fn eval_to_value(
                         return Ok(result);
                     }
                 }
+            }
+            if crate::globals::is_direct_joiner_call(callee) {
+                let v = match pre_evaluated_callee.clone() {
+                    Some(v) => v,
+                    None => eval_to_value(env, state, callee, stack)?,
+                };
+                if let Some(result) = crate::globals::call_joiner(state, &v) {
+                    return Ok(result);
+                }
+                return Err(RunjucksError::new("called expression is not callable"));
             }
             if let Expr::Variable(name) = callee.as_ref() {
                 if name == "super" {
@@ -4607,10 +4348,10 @@ fn eval_to_value(
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
                     stack.push_isolated_frame();
-                    state.block_scope_depth += 1;
+                    state.block_depth += 1;
                     let s = render_children(env, state, &body_to_render, stack);
-                    state.block_scope_depth -= 1;
-                    stack.pop_frame();
+                    state.block_depth -= 1;
+                    stack.pop_isolated_frame();
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
@@ -4641,37 +4382,45 @@ fn eval_to_value(
                 }
             }
 
-            let dynamic_value = if let Some(v) = dynamic_callee {
-                v
-            } else if let (Some(base_v), Expr::GetAttr { attr, .. }) = (dynamic_base, callee.as_ref()) {
-                let resolved = Expr::GetAttr {
-                    base: Box::new(Expr::Literal(base_v)),
-                    attr: attr.clone(),
-                };
-                eval_to_value(env, state, &resolved, stack)?
-            } else {
-                eval_to_value(env, state, callee, stack)?
-            };
+            let mut joiner_checked_callee: Option<Value> = None;
             if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
-                if let Some(result) = crate::globals::call_joiner(state, &dynamic_value) {
-                    return Ok(result);
+                // Method calls above may already have evaluated their base. Only evaluate
+                // indirect callees that have not been evaluated by those branches.
+                let repeated = matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
+                if !repeated {
+                    let v = match pre_evaluated_callee.clone() {
+                        Some(v) => v,
+                        None => eval_to_value(env, state, callee, stack)?,
+                    };
+                    if let Some(result) = crate::globals::call_joiner(state, &v) {
+                        return Ok(result);
+                    }
+                    // Reuse this value below so a stateful callee is not evaluated twice.
+                    joiner_checked_callee = Some(v);
                 }
             }
-            let dynamic_inst = parse_macro_id(&dynamic_value).and_then(|id| state.macro_instance(id));
-            if let Some(inst) = dynamic_inst {
-                let mut rendered = String::new();
-                render_macro_instance_evaluated_into(
-                    env,
-                    state,
-                    &inst,
-                    &arg_vals,
-                    &kw_vals,
-                    stack,
-                    &mut rendered,
-                )?;
-                return Ok(crate::value::mark_safe_rendered(rendered));
+            if !matches!(callee.as_ref(), Expr::Variable(_)) {
+                let callee_val = match joiner_checked_callee.or(pre_evaluated_callee) {
+                    Some(v) => v,
+                    None => eval_to_value(env, state, callee, stack)?,
+                };
+                if let Some(mref) = state.macro_ref(&callee_val) {
+                    // Arguments were already evaluated above; do not evaluate them again.
+                    let mut rendered = String::new();
+                    call_macro_ref_values_into(
+                        env,
+                        state,
+                        mref,
+                        &arg_vals,
+                        &kw_vals,
+                        stack,
+                        &mut rendered,
+                    )?;
+                    return Ok(crate::value::mark_safe_rendered(rendered));
+                }
             }
-
             Err(RunjucksError::new(
                 "only template macros, built-in globals (`range`, `cycler`, `joiner`), registered global callables, or `super`/`caller` are supported for `()` expressions",
             ))
@@ -4977,4 +4726,715 @@ fn eval_to_value(
             crate::js_regex::literal_value(state, pattern, flags)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Macro references and imported module scopes (Nunjucks parity).
+// ---------------------------------------------------------------------------
+
+impl<'a> RenderState<'a> {
+    /// Creates a macro reference value.
+    pub(crate) fn new_macro_ref(
+        &mut self,
+        def: Arc<MacroDef>,
+        module: Option<Arc<ModuleScope>>,
+    ) -> Value {
+        let scope_depth = self.caller_saved.len();
+        let defined_in_module = self.module_capture.is_some();
+        self.macro_refs.push(MacroRef {
+            def,
+            module,
+            scope_depth,
+            defined_in_module,
+        });
+        crate::value::macro_ref_value(self.macro_refs.len() - 1)
+    }
+
+    pub(crate) fn macro_ref(&self, v: &Value) -> Option<MacroRef> {
+        let idx = crate::value::macro_ref_index(v)?;
+        self.macro_refs.get(idx).cloned()
+    }
+
+    pub(crate) fn module_namespace(&self, v: &Value) -> Option<&ModuleNamespace> {
+        let idx = crate::value::module_ns_index(v)?;
+        self.module_namespaces.get(idx)
+    }
+
+    /// Export position checks while an imported template executes.
+    /// `{% set %}` exports only at true top level (not in `{% block %}`, loops, or macros).
+    /// `{% macro %}` definitions export unless inside a loop or macro body (block macros are
+    /// context variables in Nunjucks).
+    fn export_position_is_top_level(&self, stack: &CtxStack, for_set: bool) -> bool {
+        let Some(capture) = self.module_capture.as_ref() else {
+            return false;
+        };
+        if capture.include_depth > 0 {
+            return false;
+        }
+        let top_level_frames = stack.frames.is_empty()
+            || (stack.frames.len() == 1
+                && stack.top_level_frame
+                && stack.isolated_write_frames.is_empty()
+                && stack.loop_stack.is_empty());
+        if for_set {
+            top_level_frames && self.block_depth == 0
+        } else {
+            top_level_frames || stack.frames.len() <= stack.isolated_frame_count()
+        }
+    }
+
+    pub(crate) fn note_set_export(&mut self, stack: &CtxStack, targets: &[String]) {
+        if self.module_capture.is_none() || !self.export_position_is_top_level(stack, true) {
+            return;
+        }
+        if let Some(capture) = self.module_capture.as_mut() {
+            for t in targets {
+                capture.assigned.insert(t.clone());
+                if !t.starts_with('_') {
+                    capture.exports.insert(t.clone());
+                }
+            }
+        }
+    }
+}
+
+impl CtxStack {
+    pub(crate) fn isolated_frame_count(&self) -> usize {
+        self.isolated_write_frames.len()
+    }
+
+    /// `true` when a loop or macro frame (not just the implicit top-level frame or a block
+    /// frame) is active.
+    pub(crate) fn has_local_scope_frame(&self) -> bool {
+        let base = usize::from(self.top_level_frame) + self.isolated_write_frames.len();
+        self.frames.len() > base
+    }
+}
+
+/// Binds a macro definition as a value in the current scope, recording it as a module export
+/// when an imported template is executing at top level.
+#[allow(dead_code)]
+pub(crate) fn bind_macro_definition(
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    def: &MacroDef,
+) {
+    let export = state.export_position_is_top_level(stack, false) && !def.name.starts_with('_');
+    let in_block_only = state.block_depth > 0 && stack.frames.len() <= stack.isolated_frame_count();
+    let arc = Arc::new(def.clone());
+    // Owner lookup is keyed by the macro allocation, so record this copy too. Otherwise a
+    // hoisted macro of the same name makes the value-bound copy lose its defining template,
+    // and relative includes inside the macro resolve against the caller.
+    let mut owner_scope = MacroScopeMap::new();
+    owner_scope.insert(def.name.clone(), Arc::clone(&arc));
+    state.remember_macro_owners(&owner_scope);
+    let value = state.new_macro_ref(arc, None);
+    if in_block_only {
+        // Block macros become context variables in Nunjucks (compile-time block frames have no parent).
+        stack.set_root_binding(&def.name, value);
+    } else if !stack.loop_stack.is_empty() || stack.has_local_scope_frame() {
+        // Macros defined inside a loop or another macro body belong to that frame, so a
+        // nested definition shadows rather than replaces an outer binding of the same name.
+        stack.set_local(&def.name, value);
+    } else {
+        stack.set(&def.name, value);
+    }
+    if export {
+        if let Some(capture) = state.module_capture.as_mut() {
+            capture.exports.insert(def.name.clone());
+        }
+    }
+    if state.export_position_is_top_level(stack, false) {
+        if let Some(capture) = state.module_capture.as_mut() {
+            capture.assigned.insert(def.name.clone());
+        }
+    }
+    // Keep name-based lookup working for definitions that are not hoisted (inside `if`, blocks).
+    // Loop-local macros are skipped: the registration would outlive the loop frame.
+    if state.lookup_macro(&def.name).is_none() && stack.loop_stack.is_empty() {
+        let mut scope = MacroScopeMap::new();
+        scope.insert(def.name.clone(), Arc::new(def.clone()));
+        state.remember_macro_owners(&scope);
+        state.push_macros(Arc::new(scope));
+    }
+}
+
+/// State saved while an imported template executes as a module.
+pub(crate) struct SavedModuleExec {
+    scopes: Vec<Arc<MacroScopeMap>>,
+    namespaces: HashMap<String, Arc<MacroScopeMap>>,
+    namespace_values: HashMap<String, HashMap<String, Value>>,
+    capture: Option<ModuleCapture>,
+    block_depth: usize,
+    block_chains: Option<HashMap<String, Vec<Vec<Node>>>>,
+    block_chain_owners: Option<HashMap<String, Vec<String>>>,
+    /// Length of `context_publications` before the module started.
+    publications_len: usize,
+    /// Parent-frame names copied into a `with context` module for initialization reads, with
+    /// the root value each one shadowed (`None` if it had none).
+    parent_frame_reads: HashMap<String, Option<Value>>,
+}
+
+pub(crate) fn begin_module_execution(
+    state: &mut RenderState<'_>,
+    stack: &CtxStack,
+    with_context: Option<bool>,
+) -> (SavedModuleExec, CtxStack) {
+    let saved = SavedModuleExec {
+        scopes: std::mem::take(&mut state.macro_scopes),
+        namespaces: std::mem::take(&mut state.macro_namespaces),
+        namespace_values: std::mem::take(&mut state.macro_namespace_values),
+        capture: state.module_capture.replace(ModuleCapture::default()),
+        block_depth: std::mem::replace(&mut state.block_depth, 0),
+        // An imported module is its own template: it does not inherit the importer's block
+        // overrides, even when the import runs inside an inherited block.
+        block_chains: state.block_chains.take(),
+        block_chain_owners: state.block_chain_owners.take(),
+        publications_len: state.context_publications.len(),
+        parent_frame_reads: HashMap::new(),
+    };
+    let mut saved = saved;
+    // A newly imported template initializes its own context: imports it executes at top level
+    // belong to it, not to a module whose macro triggered the import.
+    state
+        .suspended_modules
+        .push(std::mem::take(&mut state.active_modules));
+    let root = if matches!(with_context, Some(true)) {
+        let mut root = context_snapshot_for_import(stack);
+        // Module initialization can also read the importer's current loop, macro, and block
+        // frames (Nunjucks passes the parent frame to `getExported`). These reads are removed
+        // again before the module scope is captured for its macros.
+        let start = usize::from(stack.top_level_frame);
+        for frame in stack.frames.iter().skip(start) {
+            for (k, v) in frame.as_ref() {
+                if k == "loop" {
+                    continue;
+                }
+                saved
+                    .parent_frame_reads
+                    .entry(k.clone())
+                    .or_insert_with(|| root.get(k).cloned());
+                root.insert(k.clone(), v.as_value().clone());
+            }
+        }
+        root
+    } else {
+        Map::new()
+    };
+    let mut module_stack = CtxStack::from_root(root);
+    module_stack.module_owner = Some(state.next_template_context());
+    if let Some(capture) = state.module_capture.as_mut() {
+        capture.context_owner = module_stack.module_owner;
+    }
+    (saved, module_stack)
+}
+
+/// Finishes module execution and returns `(module scope, exported members)`.
+pub(crate) fn finish_module_execution(
+    state: &mut RenderState<'_>,
+    saved: SavedModuleExec,
+    module_stack: &CtxStack,
+) -> (Arc<ModuleScope>, Map<String, Value>) {
+    // Top-level assignments may live in the first frame, so snapshot every visible binding.
+    let values = module_stack.flatten();
+    let capture = state.module_capture.take().unwrap_or_default();
+    let exports_set = capture.exports;
+    let assigned_set = capture.assigned;
+    state.module_capture = saved.capture;
+    state.macro_scopes = saved.scopes;
+    state.macro_namespaces = saved.namespaces;
+    state.macro_namespace_values = saved.namespace_values;
+    state.block_depth = saved.block_depth;
+    state.block_chains = saved.block_chains;
+    state.block_chain_owners = saved.block_chain_owners;
+    // Publications inside the module belong to the module's own context. Callbacks from
+    // enclosing contexts may still publish to those contexts during initialization.
+    let mut index = 0;
+    state.context_publications.retain(|(_, _, owner)| {
+        let keep = index < saved.publications_len || *owner != module_stack.module_owner;
+        index += 1;
+        keep
+    });
+    if let Some(active) = state.suspended_modules.pop() {
+        state.active_modules = active;
+    }
+    let mut exports = Map::new();
+    for name in exports_set.iter() {
+        if let Some(v) = values.get(name) {
+            exports.insert(name.clone(), v.clone());
+        }
+    }
+    // Drop parent-frame reads the module did not assign, restoring any root value they shadowed.
+    let mut values = values;
+    for (name, previous) in saved.parent_frame_reads {
+        if exports_set.contains(&name) || assigned_set.contains(&name) {
+            continue;
+        }
+        match previous {
+            Some(v) => {
+                values.insert(name, v);
+            }
+            None => {
+                values.remove(&name);
+            }
+        }
+    }
+    (
+        Arc::new(ModuleScope {
+            values: std::cell::RefCell::new(values),
+        }),
+        exports,
+    )
+}
+
+/// Root-level snapshot used for `with context` imports (Nunjucks copies `context.getVariables()`).
+pub(crate) fn context_snapshot_for_import(stack: &CtxStack) -> Map<String, Value> {
+    // Top-level assignments may live in the implicit first frame; loop, macro, and block
+    // frames are not part of the context Nunjucks copies for `with context`.
+    let mut m = stack.root_bindings();
+    if stack.top_level_frame {
+        if let Some(frame) = stack.frames.first() {
+            for (k, v) in frame.as_ref() {
+                m.insert(k.clone(), v.as_value().clone());
+            }
+        }
+    }
+    m
+}
+
+/// Executes an imported template as a module (sync).
+pub(crate) fn execute_imported_module(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    imported: &Node,
+    stack: &CtxStack,
+    with_context: Option<bool>,
+) -> Result<(Arc<ModuleScope>, Map<String, Value>)> {
+    let (saved, mut module_stack) = begin_module_execution(state, stack, with_context);
+    let rendered = render_entry(env, state, imported, &mut module_stack);
+    let result = finish_module_execution(state, saved, &module_stack);
+    rendered?;
+    Ok(result)
+}
+
+/// Attaches a module scope to every macro reference defined in that module, including macro
+/// references stored inside arrays or objects.
+pub(crate) fn attach_module_scope(
+    state: &mut RenderState<'_>,
+    module: &Arc<ModuleScope>,
+    exports: &mut Map<String, Value>,
+) {
+    let mut values = module.values.borrow().clone();
+    for v in values.values_mut() {
+        attach_module_scope_in_value(state, module, v);
+    }
+    *module.values.borrow_mut() = values;
+    for v in exports.values_mut() {
+        attach_module_scope_in_value(state, module, v);
+    }
+}
+
+fn attach_module_scope_in_value(
+    state: &mut RenderState<'_>,
+    module: &Arc<ModuleScope>,
+    v: &mut Value,
+) {
+    if let Some(r) = state.macro_ref(v) {
+        // Macros copied in from the importer (`with context`) keep their own defining scope.
+        if r.module.is_none() && r.defined_in_module {
+            *v = state.new_macro_ref(r.def, Some(Arc::clone(module)));
+        }
+        return;
+    }
+    if crate::value::module_ns_index(v).is_some() {
+        return;
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                attach_module_scope_in_value(state, module, item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                attach_module_scope_in_value(state, module, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds the namespace value stored for `{% import ... as alias %}`.
+pub(crate) fn namespace_value(state: &mut RenderState<'_>, exports: Map<String, Value>) -> Value {
+    state.module_namespaces.push(ModuleNamespace { exports });
+    crate::value::module_ns_value(state.module_namespaces.len() - 1)
+}
+
+/// Binds an imported name.
+pub(crate) fn bind_import_alias(
+    _state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    alias: &str,
+    value: Value,
+) {
+    // Nunjucks compiles `{% import %}` / `{% from %}` as `frame.set(alias, ...)` when the
+    // compile-time frame has a parent (inside `{% for %}` or a `{% call %}` body), and as
+    // `context.setVariable(alias, ...)` otherwise. Macro and block bodies are compiled with a
+    // fresh parentless frame, so imports there publish to the template context and stay
+    // available after the macro or block ends.
+    if stack.import_binds_in_frame() {
+        stack.set_local(alias, value);
+    } else {
+        publish_context_binding(_state, stack, alias, value);
+    }
+}
+
+impl<'a> RenderState<'a> {
+    /// Distinct publication owner for a separate template context (includes and module initialization).
+    pub(crate) fn next_template_context(&mut self) -> usize {
+        self.template_context_counter += 1;
+        usize::MAX - self.template_context_counter
+    }
+}
+
+/// Writes a template-context binding (Nunjucks `context.setVariable`) and records it so it
+/// survives isolated macro execution.
+pub(crate) fn publish_context_binding(
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+    name: &str,
+    value: Value,
+) {
+    if let Some(capture) = state.module_capture.as_mut() {
+        if capture.context_owner == stack.module_owner {
+            capture.assigned.insert(name.to_string());
+        }
+    }
+    stack.set_root_binding(name, value.clone());
+    // An imported macro runs on a temporary copy of its module context, so also store the
+    // publication in the module itself for later calls into the same module.
+    if let Some(owner) = stack.module_owner {
+        let module = state
+            .active_modules
+            .iter()
+            .rev()
+            .chain(
+                state
+                    .suspended_modules
+                    .iter()
+                    .rev()
+                    .flat_map(|m| m.iter().rev()),
+            )
+            .find(|module| Arc::as_ptr(module) as usize == owner);
+        if let Some(module) = module {
+            module
+                .values
+                .borrow_mut()
+                .insert(name.to_string(), value.clone());
+        }
+    }
+    // Nunjucks also binds the alias in the compile-time frame, so later references in the
+    // same scope resolve to the import even when an existing frame binding (a macro
+    // parameter, a previous `{% set %}`) would otherwise shadow the context.
+    if !stack.frames.is_empty() {
+        stack.set_local(name, value.clone());
+    }
+    let owner = stack.module_owner;
+    // Later callbacks and caller bodies restore saved scopes; keep those scopes in sync
+    // with context bindings of the same template.
+    for saved in &mut state.caller_saved {
+        if saved.stack.module_owner == owner {
+            saved.stack.set_root_binding(name, value.clone());
+        }
+    }
+    for caller in &mut state.caller_stack {
+        if let Some(saved) = caller.scope.as_mut() {
+            if saved.stack.module_owner == owner {
+                saved.stack.set_root_binding(name, value.clone());
+            }
+        }
+    }
+    state
+        .context_publications
+        .push((name.to_string(), value, owner));
+}
+
+/// Replays context publications made since `mark` onto `stack`.
+pub(crate) fn replay_context_publications(
+    state: &RenderState<'_>,
+    stack: &mut CtxStack,
+    mark: usize,
+) {
+    for (name, value, owner) in &state.context_publications[mark..] {
+        // Only replay publications that belong to the context this stack represents, so a
+        // module's imports are not copied into an enclosing template macro's context.
+        if *owner == stack.module_owner {
+            stack.set_root_binding(name, value.clone());
+        }
+    }
+}
+
+/// Enters an imported macro's module scope.
+pub(crate) fn enter_module_scope(
+    state: &mut RenderState<'_>,
+    caller: &CtxStack,
+    module: &Arc<ModuleScope>,
+) -> CtxStack {
+    state.caller_saved.push(SavedCallerScope {
+        stack: caller.clone(),
+        macro_scopes: std::mem::take(&mut state.macro_scopes),
+        macro_namespaces: std::mem::take(&mut state.macro_namespaces),
+        macro_namespace_values: std::mem::take(&mut state.macro_namespace_values),
+    });
+    state.active_modules.push(Arc::clone(module));
+    let mut stack = CtxStack::from_root(module.values.borrow().clone());
+    stack.module_owner = Some(Arc::as_ptr(module) as usize);
+    stack
+}
+
+pub(crate) fn leave_module_scope(state: &mut RenderState<'_>) {
+    state.active_modules.pop();
+    if let Some(saved) = state.caller_saved.pop() {
+        state.macro_scopes = saved.macro_scopes;
+        state.macro_namespaces = saved.macro_namespaces;
+        state.macro_namespace_values = saved.macro_namespace_values;
+    }
+}
+
+/// Saved scope a module-less macro reference should run in, when it is invoked from inside
+/// an imported module that it was not defined in.
+pub(crate) fn local_macro_defining_scope(
+    state: &RenderState<'_>,
+    mref: &MacroRef,
+) -> Option<SavedCallerScope> {
+    if mref.module.is_some() || mref.scope_depth >= state.caller_saved.len() {
+        return None;
+    }
+    state.caller_saved.get(mref.scope_depth).cloned()
+}
+
+/// Installs a saved defining scope, returning the module state to restore afterwards.
+pub(crate) fn enter_defining_scope(
+    state: &mut RenderState<'_>,
+    saved: &SavedCallerScope,
+) -> SavedCallerScope {
+    SavedCallerScope {
+        stack: saved.stack.clone(),
+        macro_scopes: std::mem::replace(&mut state.macro_scopes, saved.macro_scopes.clone()),
+        macro_namespaces: std::mem::replace(
+            &mut state.macro_namespaces,
+            saved.macro_namespaces.clone(),
+        ),
+        macro_namespace_values: std::mem::replace(
+            &mut state.macro_namespace_values,
+            saved.macro_namespace_values.clone(),
+        ),
+    }
+}
+
+/// Restores the module state saved by [`enter_defining_scope`].
+pub(crate) fn leave_defining_scope(state: &mut RenderState<'_>, previous: SavedCallerScope) {
+    state.macro_scopes = previous.macro_scopes;
+    state.macro_namespaces = previous.macro_namespaces;
+    state.macro_namespace_values = previous.macro_namespace_values;
+}
+
+/// Calls a macro reference value with arguments that have already been evaluated in the
+/// caller's scope.
+fn call_macro_ref_values_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_values_into_inner(env, state, mref, arg_vals, kw_vals, stack, out);
+    if state.context_publications.len() > mark {
+        replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+fn call_macro_ref_values_into_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    arg_vals: &[Value],
+    kw_vals: &[(String, Value)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let positional: Vec<Binding> = arg_vals
+        .iter()
+        .cloned()
+        .map(|v| Binding::Owned(Arc::new(v)))
+        .collect();
+    let kw_owned: Vec<(&str, Binding)> = kw_vals
+        .iter()
+        .map(|(k, v)| (k.as_str(), Binding::Owned(Arc::new(v.clone()))))
+        .collect();
+    if let Some(module) = mref.module.clone() {
+        let mut module_stack = enter_module_scope(state, stack, &module);
+        let res = render_macro_body_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            &positional,
+            &kw_owned,
+            &mut module_stack,
+            None,
+            out,
+        );
+        leave_module_scope(state);
+        res
+    } else if let Some(defining) = local_macro_defining_scope(state, &mref) {
+        // A local macro passed into an imported module runs in its defining scope.
+        let previous = enter_defining_scope(state, &defining);
+        let mut body_stack = defining.stack.clone();
+        let res = render_macro_body_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            &positional,
+            &kw_owned,
+            &mut body_stack,
+            None,
+            out,
+        );
+        leave_defining_scope(state, previous);
+        res
+    } else {
+        render_macro_body_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            &positional,
+            &kw_owned,
+            stack,
+            None,
+            out,
+        )
+    }
+}
+
+/// Calls a macro reference value.
+fn call_macro_ref_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let mark = state.context_publications.len();
+    let res = call_macro_ref_into_inner(env, state, mref, args, kwargs, stack, out);
+    if state.context_publications.len() > mark {
+        replay_context_publications(state, stack, mark);
+    }
+    res
+}
+
+fn call_macro_ref_into_inner(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mref: MacroRef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    if let Some(module) = mref.module.clone() {
+        // Arguments are evaluated in the caller's scope; the body runs in the module scope.
+        with_evaluated_macro_args(
+            env,
+            state,
+            args,
+            kwargs,
+            stack,
+            |state, stack, arg_vals, kw_vals| {
+                let mut module_stack = enter_module_scope(state, stack, &module);
+                let res = render_macro_body_shared_into(
+                    env,
+                    state,
+                    mref.def.as_ref(),
+                    arg_vals,
+                    kw_vals,
+                    &mut module_stack,
+                    None,
+                    out,
+                );
+                leave_module_scope(state);
+                res
+            },
+        )
+    } else if let Some(defining) = local_macro_defining_scope(state, &mref) {
+        // Arguments are evaluated where the call happens; the body runs in the defining scope.
+        with_evaluated_macro_args(
+            env,
+            state,
+            args,
+            kwargs,
+            stack,
+            |state, _stack, arg_vals, kw_vals| {
+                let previous = enter_defining_scope(state, &defining);
+                let mut body_stack = defining.stack.clone();
+                let res = render_macro_body_shared_into(
+                    env,
+                    state,
+                    mref.def.as_ref(),
+                    arg_vals,
+                    kw_vals,
+                    &mut body_stack,
+                    None,
+                    out,
+                );
+                leave_defining_scope(state, previous);
+                res
+            },
+        )
+    } else {
+        render_macro_call_shared_into(
+            env,
+            state,
+            mref.def.as_ref(),
+            args,
+            kwargs,
+            stack,
+            None,
+            out,
+        )
+    }
+}
+
+/// Resolves `name` to a macro reference if the current binding is one.
+fn bound_macro_ref(
+    _env: &Environment,
+    state: &RenderState<'_>,
+    stack: &CtxStack,
+    name: &str,
+) -> Option<MacroRef> {
+    stack.get_ref(name).and_then(|v| state.macro_ref(v))
+}
+
+/// `true` if `name` is bound to a value that is not a macro reference.
+fn bound_to_non_macro(state: &RenderState<'_>, stack: &CtxStack, name: &str) -> bool {
+    match stack.get_ref(name) {
+        Some(v) => state.macro_ref(v).is_none(),
+        None => false,
+    }
+}
+
+/// Looks up a namespace member on a namespace marker.
+pub(crate) fn namespace_member(state: &RenderState<'_>, base: &Value, attr: &str) -> Option<Value> {
+    let ns = state.module_namespace(base)?;
+    Some(
+        ns.exports
+            .get(attr)
+            .cloned()
+            .unwrap_or_else(undefined_value),
+    )
 }

@@ -736,6 +736,10 @@ where
                 }
             }
 
+            if crate::value::module_ns_index(cur).is_some() {
+                return Ok(None);
+            }
+
             let dynamic = crate::globals::has_dynamic_property;
             if overflow_attrs.is_empty() {
                 for &attr in inline_attrs[..inline_len].iter().rev() {
@@ -1499,6 +1503,11 @@ pub fn js_member_lookup_in_state(
     if crate::value::carries_surrogates(key) {
         let decoded = Value::String(crate::value::decoded_surrogate_string(key).unwrap_or_default());
         return js_member_lookup_in_state(state, base, &decoded);
+    }
+    if crate::value::module_ns_index(base).is_some() {
+        let k = crate::value::js_to_string(key);
+        return crate::renderer::namespace_member(state, base, &k)
+            .unwrap_or_else(crate::value::undefined_value);
     }
     if crate::globals::has_dynamic_property(base) {
         let k = crate::value::js_to_string(key);
