@@ -746,8 +746,8 @@ fn with_js_str<T>(
     f(&s)
 }
 
-/// Validates the type of a top-level context (used on static-template
-/// fast paths where full context conversion is skipped).
+/// Validates a top-level render context on static-template fast paths where full context
+/// conversion is skipped. Omitted, undefined and null contexts represent an empty context.
 #[inline]
 fn validate_context_for_static_fast_path(
     raw_env: napi::sys::napi_env,
@@ -774,11 +774,11 @@ fn validate_context_for_static_fast_path(
     }
 }
 
-#[napi]
+#[napi(ts_args_type = "template: string, context?: any")]
 pub fn render_string(
     env: Env,
-    #[napi(ts_arg_type = "string")] template: Unknown,
-    #[napi(ts_arg_type = "any")] context: Unknown,
+    template: Unknown,
+    context: Unknown,
 ) -> napi::Result<String> {
     let default_env = Environment::default();
     with_js_str(env.raw(), template.raw(), |tpl| {
@@ -1023,11 +1023,11 @@ impl JsTemplate {
         })
     }
 
-    #[napi]
+    #[napi(ts_args_type = "context?: any")]
     pub fn render(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "any")] context: Unknown,
+        context: Unknown,
     ) -> Result<String> {
         if let Some(src) = &self.src {
             let ast = {
@@ -1117,12 +1117,12 @@ impl JsEnvironment {
     }
 
     /// Renders with this environment. `Env` is required so custom filters can call back into JavaScript synchronously.
-    #[napi]
+    #[napi(ts_args_type = "template: string, context?: any")]
     pub fn render_string(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "string")] template: Unknown,
-        #[napi(ts_arg_type = "any")] context: Unknown,
+        template: Unknown,
+        context: Unknown,
     ) -> Result<String> {
         with_js_str(env.raw(), template.raw(), |tpl| {
             let ast = {
@@ -1433,12 +1433,12 @@ impl JsEnvironment {
     }
 
     /// Renders a named template from the map set via [`set_template_map`].
-    #[napi(js_name = "renderTemplate")]
+    #[napi(js_name = "renderTemplate", ts_args_type = "name: string, context?: any")]
     pub fn render_template(
         &self,
         env: Env,
-        #[napi(ts_arg_type = "string")] name: Unknown,
-        #[napi(ts_arg_type = "any")] context: Unknown,
+        name: Unknown,
+        context: Unknown,
     ) -> Result<String> {
         with_js_str(env.raw(), name.raw(), |tpl_name| {
             let ast = {
@@ -1507,12 +1507,12 @@ impl JsEnvironment {
     /// an intentional trade-off: the async renderer's future holds `&mut` borrows that are
     /// `!Send`, preventing off-thread execution. True non-blocking rendering would require
     /// an `Arc<Mutex<...>>`-based state design in a future major version.
-    #[napi(js_name = "renderStringAsync", ts_return_type = "Promise<string>")]
+    #[napi(js_name = "renderStringAsync", ts_return_type = "Promise<string>", ts_args_type = "template: string, context?: any")]
     pub fn render_string_async(
         &self,
         env: Env,
         template: String,
-        #[napi(ts_arg_type = "any")] context: Unknown,
+        context: Unknown,
     ) -> Result<Unknown<'static>> {
         let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
         let inner = self
@@ -1528,12 +1528,12 @@ impl JsEnvironment {
 
     /// Async render of a named template. Returns a `Promise<string>`.
     /// Same blocking-then-Promise-wrap behavior as [`render_string_async`].
-    #[napi(js_name = "renderTemplateAsync", ts_return_type = "Promise<string>")]
+    #[napi(js_name = "renderTemplateAsync", ts_return_type = "Promise<string>", ts_args_type = "name: string, context?: any")]
     pub fn render_template_async(
         &self,
         env: Env,
         name: String,
-        #[napi(ts_arg_type = "any")] context: Unknown,
+        context: Unknown,
     ) -> Result<Unknown<'static>> {
         let ctx = unsafe { context::render_context(env.raw(), context.raw()) }?;
         let inner = self
@@ -1573,10 +1573,10 @@ pub fn compile(
 }
 
 /// Top-level `render(name, ctx)` using the environment from [`configure_default`].
-#[napi(js_name = "render")]
+#[napi(js_name = "render", ts_args_type = "name: string, context?: any")]
 pub fn render_named_template(
-    #[napi(ts_arg_type = "string")] name: Unknown,
-    #[napi(ts_arg_type = "any")] context: Unknown,
+    name: Unknown,
+    context: Unknown,
     env: Env,
 ) -> Result<String> {
     let env_arc = global_env();
