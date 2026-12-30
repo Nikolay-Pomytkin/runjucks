@@ -371,6 +371,9 @@ fn json_value_is_truthy(v: &serde_json::Value) -> bool {
             if o.get("__runjucks_undefined") == Some(&serde_json::Value::Bool(true)) {
                 return false;
             }
+            if runjucks_core::value::nonfinite_kind(v) == Some(runjucks_core::value::NonFinite::Nan) {
+                return false;
+            }
             true
         }
     }

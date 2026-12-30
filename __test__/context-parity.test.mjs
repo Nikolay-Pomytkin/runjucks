@@ -633,3 +633,18 @@ test('boxed strings with a val property are not treated as SafeString', async ()
   class SafeSubclass extends NjSafe {}
   assert.equal(e.renderString('{{ x }}', { x: new SafeSubclass('<b>') }), '<b>')
 })
+
+test('custom JS tests treat NaN results as falsy', async () => {
+  const e = rjEnv(false)
+  for (const [name, value, expected] of [
+    ['returnsNan', NaN, 'no'],
+    ['returnsInf', Infinity, 'yes'],
+    ['returnsNegInf', -Infinity, 'yes'],
+    ['returnsBoxedNan', new Number(NaN), 'yes'],
+  ]) {
+    e.addTest(name, () => value)
+    const tpl = '{% if 1 is ' + name + ' %}yes{% else %}no{% endif %}'
+    assert.equal(e.renderString(tpl, {}), expected, name)
+    assert.equal(await e.renderStringAsync(tpl, {}), expected, 'async ' + name)
+  }
+})
