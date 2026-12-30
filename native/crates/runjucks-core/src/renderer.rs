@@ -3824,10 +3824,12 @@ fn render_caller_invocation_scoped_into(
     let res = render_children_into(env, state, &frame.body, stack, out);
     state.pop_macro_scope();
     state.defining_template = prev_defining;
-    stack.pop_frame();
+    // The saved caller stack still holds the parameter frame; restore it before popping
+    // so caller parameters do not leak into the surrounding template.
     if let Some(original) = restored_caller {
         *stack = original;
     }
+    stack.pop_frame();
     if swapped {
         swap_to_caller_stack(state, stack, frame);
     }

@@ -1412,6 +1412,36 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     assert.equal(await env.renderTemplateAsync('t', {}), expected)
   })
 
+  test('call block parameters do not leak out of imported macro calls', async () => {
+    const map = {
+      lib: "{% macro m() %}{{ caller('ARG') }}{% endmacro %}{% macro n(y) %}{{ caller(y) }}{% endmacro %}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: true }
+      },
+    })
+    const ne = new nunjucks.Environment(new L(), { autoescape: true })
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    for (const body of [
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call(x) l.m() %}{{x}}{% endcall %}|{{x}}",
+      "{% set x='ROOT' %}{% from 'lib' import m %}{% call(x) m() %}{{x}}{% endcall %}|{{x}}",
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call(x) l.n('ARG') %}{{x}}{% endcall %}|{{x}}",
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call(x, y) l.m() %}{{x}}{% endcall %}|{{x}}",
+      "{% import 'lib' as l %}{% call(x) l.m() %}{{x}}{% endcall %}|{{ x is defined }}",
+      "{% set x='ROOT' %}{% import 'lib' as l %}{% call(x) l.m() %}{% set x='INNER' %}{{x}}{% endcall %}|{{x}}",
+      "{% set x='ROOT' %}{% macro m() %}{{ caller('ARG') }}{% endmacro %}{% call(x) m() %}{{x}}{% endcall %}|{{x}}",
+    ]) {
+      map.t = body
+      env.setTemplateMap(map)
+      const expected = ne.render('t', {})
+      assert.equal(env.renderTemplate('t', {}), expected, body)
+      assert.equal(await env.renderTemplateAsync('t', {}), expected, 'async ' + body)
+    }
+  })
+
   test('escaping filters mark direct loop surrogate units safe', async () => {
     for (const expr of [
       'c|safe is escaped',
