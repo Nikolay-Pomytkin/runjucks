@@ -20,19 +20,58 @@ function isOutsideRoot(rel) {
 
 /** Multi-root filesystem loader with the same containment rules as `setLoaderRoot`. */
 function createMultiRootLoader(roots) {
-  const realRoots = roots.map((r) => {
+  const searchRoots = roots.map((r) => {
     const abs = path.resolve(String(r))
     try {
-      return fs.realpathSync(abs)
+      return { abs, canonical: fs.realpathSync(abs), aliases: [] }
     } catch {
-      return abs
+      // Retry missing roots at load time; they may be created after configuration.
+      return { abs, canonical: null, aliases: [] }
     }
   })
+  const unique = []
+  for (const entry of searchRoots) {
+    const existing = unique.find(
+      (r) =>
+        (r.canonical !== null && r.canonical === entry.canonical) ||
+        (r.abs === entry.abs),
+    )
+    if (existing) {
+      if (!existing.aliases.includes(entry.abs)) existing.aliases.push(entry.abs)
+    } else {
+      if (entry.canonical !== null && entry.abs !== entry.canonical) {
+        entry.aliases.push(entry.abs)
+      }
+      unique.push(entry)
+    }
+  }
   return (name) => {
-    const n = String(name).replace(/\\/g, '/')
-    for (const root of realRoots) {
-      const full = path.resolve(root, n)
-      const rel = path.relative(root, full)
+    const raw = String(name)
+    if (raw.includes('\0')) return null
+    const n = raw.replace(/\\/g, '/')
+    for (const entry of unique) {
+      // Existing roots remain pinned to the directory configured by the application.
+      // A root that did not exist at configuration time becomes usable once created.
+      let root = entry.canonical
+      if (root === null) {
+        try {
+          root = fs.realpathSync(entry.abs)
+        } catch {
+          continue
+        }
+      }
+      let full = path.resolve(root, n)
+      let rel = path.relative(root, full)
+      if (isOutsideRoot(rel) && path.isAbsolute(n)) {
+        for (const alias of [entry.abs, ...entry.aliases]) {
+          const aliasRel = path.relative(alias, path.resolve(n))
+          if (!isOutsideRoot(aliasRel)) {
+            full = path.resolve(root, aliasRel)
+            rel = path.relative(root, full)
+            break
+          }
+        }
+      }
       if (isOutsideRoot(rel)) continue
       let real
       try {
@@ -43,8 +82,9 @@ function createMultiRootLoader(roots) {
       }
       const realRel = path.relative(root, real)
       if (isOutsideRoot(realRel)) continue
-      // `path` lets relative ./ and ../ references stay in the root that supplied this template.
-      return { src: fs.readFileSync(real, 'utf8'), path: real }
+      // Preserve the requested location within the supplying root, like Nunjucks:
+      // relative references from an internal symlink resolve beside the symlink.
+      return { src: fs.readFileSync(real, 'utf8'), path: full }
     }
     return null
   }
@@ -53,14 +93,16 @@ function createMultiRootLoader(roots) {
 function applyTemplatesPath(env, templatesPath) {
   if (templatesPath == null) return
   if (Array.isArray(templatesPath)) {
-    if (templatesPath.length === 1) {
+    if (templatesPath.length === 0) {
+      env.setLoaderCallback(() => null)
+    } else if (templatesPath.length === 1) {
       env.setLoaderRoot(String(templatesPath[0]))
     } else if (templatesPath.length > 1) {
       env.setLoaderCallback(createMultiRootLoader(templatesPath))
     }
     return
   }
-  env.setLoaderRoot(String(templatesPath))
+  env.setLoaderRoot(templatesPath === '' ? '.' : String(templatesPath))
 }
 
 /**

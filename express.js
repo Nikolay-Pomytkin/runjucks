@@ -24,12 +24,32 @@ function listViewsRoots(raw) {
  * @param {string} filePath
  * @param {string[]} roots absolute
  */
+function containedRelative(root, file) {
+  const rel = path.relative(root, file)
+  return rel && !isOutsideRoot(rel) ? rel.split(path.sep).join('/') : null
+}
+
 function templateNameRelativeToViewsRoots(filePath, roots) {
   const absFile = path.resolve(filePath)
   for (const root of roots) {
-    const rel = path.relative(root, absFile)
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-      return rel.split(path.sep).join('/')
+    const rel = containedRelative(root, absFile)
+    if (rel) return rel
+  }
+  // Express may pass a canonical filename for a symlinked views directory, or vice versa.
+  let realFile
+  try {
+    realFile = fs.realpathSync(absFile)
+  } catch {
+    realFile = null
+  }
+  if (realFile !== null) {
+    for (const root of roots) {
+      try {
+        const rel = containedRelative(fs.realpathSync(root), realFile)
+        if (rel) return rel
+      } catch {
+        // Ignore missing or inaccessible roots; other roots may still match.
+      }
     }
   }
   return path.relative(roots[0], absFile).split(path.sep).join('/')
@@ -43,20 +63,58 @@ function isOutsideRoot(rel) {
  * @param {string[]} roots absolute
  */
 function createMultiRootLoader(roots) {
-  const realRoots = roots.map((r) => {
+  const searchRoots = roots.map((r) => {
+    const abs = path.resolve(String(r))
     try {
-      return fs.realpathSync(r)
+      return { abs, canonical: fs.realpathSync(abs), aliases: [] }
     } catch {
-      return r
+      // Retry missing roots at load time; they may be created after configuration.
+      return { abs, canonical: null, aliases: [] }
     }
   })
+  const unique = []
+  for (const entry of searchRoots) {
+    const existing = unique.find(
+      (r) =>
+        (r.canonical !== null && r.canonical === entry.canonical) ||
+        (r.abs === entry.abs),
+    )
+    if (existing) {
+      if (!existing.aliases.includes(entry.abs)) existing.aliases.push(entry.abs)
+    } else {
+      if (entry.canonical !== null && entry.abs !== entry.canonical) {
+        entry.aliases.push(entry.abs)
+      }
+      unique.push(entry)
+    }
+  }
   return (name) => {
-    const n = String(name).replace(/\\/g, '/')
-    for (const root of realRoots) {
-      const full = path.resolve(root, n)
-      // Same containment rules as `setLoaderRoot`: `..` may normalize inside the root,
-      // but nothing may escape it (including via symlinks).
-      const rel = path.relative(root, full)
+    const raw = String(name)
+    if (raw.includes('\0')) return null
+    const n = raw.replace(/\\/g, '/')
+    for (const entry of unique) {
+      // Existing roots remain pinned to the directory configured by the application.
+      // A root that did not exist at configuration time becomes usable once created.
+      let root = entry.canonical
+      if (root === null) {
+        try {
+          root = fs.realpathSync(entry.abs)
+        } catch {
+          continue
+        }
+      }
+      let full = path.resolve(root, n)
+      let rel = path.relative(root, full)
+      if (isOutsideRoot(rel) && path.isAbsolute(n)) {
+        for (const alias of [entry.abs, ...entry.aliases]) {
+          const aliasRel = path.relative(alias, path.resolve(n))
+          if (!isOutsideRoot(aliasRel)) {
+            full = path.resolve(root, aliasRel)
+            rel = path.relative(root, full)
+            break
+          }
+        }
+      }
       if (isOutsideRoot(rel)) continue
       let real
       try {
@@ -67,8 +125,9 @@ function createMultiRootLoader(roots) {
       }
       const realRel = path.relative(root, real)
       if (isOutsideRoot(realRel)) continue
-      // `path` lets relative ./ and ../ references stay in the root that supplied this template.
-      return { src: fs.readFileSync(real, 'utf8'), path: real }
+      // Preserve the requested location within the supplying root, like Nunjucks:
+      // relative references from an internal symlink resolve beside the symlink.
+      return { src: fs.readFileSync(real, 'utf8'), path: full }
     }
     return null
   }
@@ -132,7 +191,9 @@ function expressEngine(app, opts = {}) {
           ? app.get('views')
           : rawViews
       const relRoots = listViewsRoots(viewsRaw)
-      const rel = templateNameRelativeToViewsRoots(filePath, relRoots)
+      // Honor explicit engine roots before interpreting the filename through app settings.
+      const mappingRoots = opts.views != null ? [...roots, ...relRoots] : relRoots
+      const rel = templateNameRelativeToViewsRoots(filePath, mappingRoots)
       const ctx = templateContextFromViewOpts(viewOpts)
       const html = env.renderTemplate(rel, ctx)
       cb(null, html)
