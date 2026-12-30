@@ -1367,10 +1367,43 @@ fn else_when_not_length(v: &Value) -> bool {
 }
 
 
+/// Lone UTF-16 surrogate units cannot live in a Rust `String`. They are stored as
+/// private-use characters (`U+E000 + (unit - 0xD800)`) and restored to the original
+/// code units when the rendered output crosses back into JavaScript.
+pub const SURROGATE_MARK_BASE: u32 = 0xE000;
+
+pub fn surrogate_mark(unit: u16) -> Option<char> {
+    if (0xD800..=0xDFFF).contains(&unit) {
+        char::from_u32(SURROGATE_MARK_BASE + u32::from(unit - 0xD800))
+    } else {
+        None
+    }
+}
+
+pub fn surrogate_unit_from_mark(c: char) -> Option<u16> {
+    let v = c as u32;
+    if (SURROGATE_MARK_BASE..SURROGATE_MARK_BASE + 0x800).contains(&v) {
+        Some(0xD800 + (v - SURROGATE_MARK_BASE) as u16)
+    } else {
+        None
+    }
+}
+
+pub fn contains_surrogate_mark(s: &str) -> bool {
+    s.chars().any(|c| surrogate_unit_from_mark(c).is_some())
+}
+
+/// UTF-16 code units of `text` as JavaScript would index them. Supplementary
+/// characters become two surrogate-mark strings.
 fn utf16_units(text: &str) -> Vec<Value> {
-    text
-        .encode_utf16()
-        .map(|u| Value::String(String::from_utf16_lossy(&[u])))
+    text.encode_utf16()
+        .map(|u| {
+            if let Some(mark) = surrogate_mark(u) {
+                Value::String(mark.to_string())
+            } else {
+                Value::String(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}').to_string())
+            }
+        })
         .collect()
 }
 

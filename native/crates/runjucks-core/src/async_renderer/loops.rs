@@ -53,8 +53,10 @@ pub(super) async fn render_loop_async_into(
                     if len == 0 {
                         stack.stale_loop_lens.insert(body.as_ptr() as usize, 0);
                         return if let Some(eb) = else_body {
+                            // The else body keeps the enclosing loop's metadata, but its
+                            // assignments stay local like any other loop body.
                             stack.push_frame();
-                            stack.push_loop_frame(0);
+                            stack.push_loop_else_scope();
                             let res = render_children_into_async(env, state, eb, stack, out).await;
                             stack.pop_loop_frame();
                             stack.pop_frame();
@@ -128,8 +130,10 @@ pub(super) async fn render_loop_async_into(
             }
             if run_else {
                 if let Some(eb) = else_body {
+                    // The else body keeps the enclosing loop's metadata, but its
+                    // assignments stay local like any other loop body.
                     stack.push_frame();
-                    stack.push_loop_frame(0);
+                    stack.push_loop_else_scope();
                     let res = render_children_into_async(env, state, eb, stack, out).await;
                     stack.pop_loop_frame();
                     stack.pop_frame();

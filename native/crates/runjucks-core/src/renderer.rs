@@ -95,6 +95,9 @@ pub(crate) struct LoopFrame {
     pub(crate) len: usize,
     /// Original `length` for array-like objects (may be non-numeric in output).
     pub(crate) raw_len: Option<Value>,
+    /// Scope marker for an empty loop's `{% else %}` body. Assignments stay local to
+    /// that body, but `loop` metadata still comes from the enclosing loop.
+    pub(crate) else_scope: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +147,8 @@ pub struct CtxStack {
     /// Nunjucks reuses a function-scoped `len` variable, so a later falsy iterable
     /// can see the previous iteration's length when deciding `{% else %}`.
     pub(crate) stale_loop_lens: AHashMap<usize, usize>,
+    /// Cached loop lengths saved across macro invocations. Each macro call starts fresh.
+    saved_stale_loop_lens: Vec<AHashMap<usize, usize>>,
     /// Root names assigned by a template statement outside a loop. Unlike plain context
     /// values, writes from inside a `for` loop update these (Nunjucks frame semantics).
     template_root_vars: HashSet<String>,
@@ -194,6 +199,7 @@ impl CtxStack {
             caller_write_isolation: 0,
             array_named_props: AHashMap::new(),
             stale_loop_lens: AHashMap::new(),
+            saved_stale_loop_lens: Vec::new(),
             template_root_vars: HashSet::new(),
             stack_id: Self::next_stack_id(),
             isolated_write_frames: Vec::new(),
@@ -228,6 +234,7 @@ impl CtxStack {
             caller_write_isolation: self.caller_write_isolation,
             array_named_props: self.array_named_props.clone(),
             stale_loop_lens: self.stale_loop_lens.clone(),
+            saved_stale_loop_lens: self.saved_stale_loop_lens.clone(),
             template_root_vars: self.template_root_vars.clone(),
             stack_id: Self::next_stack_id(),
             isolated_write_frames: self.isolated_write_frames.clone(),
@@ -363,8 +370,23 @@ impl CtxStack {
             index0: 0,
             len,
             raw_len: None,
+            else_scope: false,
         });
         self.bump_revision();
+    }
+
+    /// Enter an empty loop's `{% else %}` body without introducing loop metadata.
+    #[inline]
+    pub(crate) fn push_loop_else_scope(&mut self) {
+        self.push_loop_frame(0);
+        if let Some(lf) = self.loop_stack.last_mut() {
+            lf.else_scope = true;
+        }
+    }
+
+    /// Innermost real loop, skipping `{% else %}` scope markers.
+    fn active_loop_frame(&self) -> Option<&LoopFrame> {
+        self.loop_stack.iter().rev().find(|lf| !lf.else_scope)
     }
 
     #[inline]
@@ -387,7 +409,7 @@ impl CtxStack {
     /// which this value model cannot store), falsy primitives are replaced by a fresh loop
     /// object, and truthy primitives throw.
     pub(crate) fn apply_loop_metadata(&mut self) -> Result<()> {
-        let Some(lf) = self.loop_stack.last() else {
+        let Some(lf) = self.active_loop_frame() else {
             return Ok(());
         };
         let (depth, index0, len) = (lf.frame_depth, lf.index0, lf.len);
@@ -528,7 +550,7 @@ impl CtxStack {
         if !matches!(alias.value, Value::Array(_) | Value::Object(_)) {
             return;
         }
-        let Some(lf) = self.loop_stack.last() else {
+        let Some(lf) = self.active_loop_frame() else {
             return;
         };
         let depth = lf.frame_depth;
@@ -660,6 +682,11 @@ impl CtxStack {
             .push(std::mem::take(&mut self.loop_target_names));
         self.saved_loop_target_marks
             .push(std::mem::take(&mut self.loop_target_marks));
+        // Nunjucks compiles each macro body as its own function, so the per-loop
+        // `len` variable that suppresses `{% else %}` for null/undefined iterables
+        // starts unset on every invocation.
+        self.saved_stale_loop_lens
+            .push(std::mem::take(&mut self.stale_loop_lens));
         let hidden = self.loop_alias_hidden;
         self.loop_alias_hidden = 0;
         (loops, frames, hidden)
@@ -677,6 +704,9 @@ impl CtxStack {
         }
         if let Some(marks) = self.saved_loop_target_marks.pop() {
             self.loop_target_marks = marks;
+        }
+        if let Some(lens) = self.saved_stale_loop_lens.pop() {
+            self.stale_loop_lens = lens;
         }
         self.loop_alias_hidden = saved.2;
     }
@@ -806,7 +836,7 @@ impl CtxStack {
 
 
     fn active_loop_raw_len(&self) -> Option<Value> {
-        let lf = self.loop_stack.last()?;
+        let lf = self.active_loop_frame()?;
         self.active_loop()?;
         lf.raw_len.clone()
     }
@@ -815,7 +845,7 @@ impl CtxStack {
     /// shadowed by an explicit `loop` binding in the loop's own frame or any inner frame.
     #[inline]
     pub(crate) fn active_loop(&self) -> Option<(usize, usize)> {
-        let lf = self.loop_stack.last()?;
+        let lf = self.active_loop_frame()?;
         for f in &self.frames[lf.frame_depth..] {
             if f.contains_key("loop") {
                 return None;
@@ -987,7 +1017,7 @@ impl CtxStack {
     }
 
     pub fn defined(&self, name: &str) -> bool {
-        if !self.loop_stack.is_empty() && name == "loop" {
+        if self.active_loop_frame().is_some() && name == "loop" {
             return true;
         }
         self.default_scope
@@ -1055,14 +1085,14 @@ impl CtxStack {
             }
         }
         if !self.loop_stack.is_empty() && name == "loop" {
-            if let Some(lf) = self.loop_stack.last() {
-                if let Some(idx) = (lf.frame_depth..self.frames.len())
+            if let Some(lf) = self.active_loop_frame().map(|lf| lf.frame_depth) {
+                if let Some(idx) = (lf..self.frames.len())
                     .rev()
                     .find(|&idx| self.frames[idx].contains_key(name))
                 {
                     Arc::make_mut(&mut self.frames[idx]).insert(name.to_string(), binding);
                 } else {
-                    Arc::make_mut(&mut self.frames[lf.frame_depth])
+                    Arc::make_mut(&mut self.frames[lf])
                         .insert(name.to_string(), binding);
                 }
                 self.bump_revision();
@@ -3052,8 +3082,10 @@ pub(crate) fn render_loop_into(
                     if len == 0 {
                         stack.stale_loop_lens.insert(body.as_ptr() as usize, 0);
                         return if let Some(eb) = else_body {
+                            // The else body keeps the enclosing loop's metadata, but its
+                            // assignments stay local like any other loop body.
                             stack.push_frame();
-                            stack.push_loop_frame(0);
+                            stack.push_loop_else_scope();
                             let res = render_children_into(env, state, eb, stack, out);
                             stack.pop_loop_frame();
                             stack.pop_frame();
@@ -3126,8 +3158,10 @@ pub(crate) fn render_loop_into(
             if run_else {
                 if let Some(eb) = else_body {
                     // `{% else %}` of a for loop runs inside the loop frame.
+                    // The else body keeps the enclosing loop's metadata, but its
+                    // assignments stay local like any other loop body.
                     stack.push_frame();
-                    stack.push_loop_frame(0);
+                    stack.push_loop_else_scope();
                     let res = render_children_into(env, state, eb, stack, out);
                     stack.pop_loop_frame();
                     stack.pop_frame();

@@ -1391,6 +1391,19 @@ fn dump_write(v: &Value, indent: &str, depth: usize, out: &mut String) {
             out.push('}');
         }
         Value::Number(n) => out.push_str(&crate::value::js_number_to_string(n)),
+        Value::String(text) if crate::render_common::contains_surrogate_mark(text) => {
+            // JSON.stringify escapes lone surrogates as `\uXXXX`.
+            out.push('"');
+            for c in text.chars() {
+                if let Some(unit) = crate::render_common::surrogate_unit_from_mark(c) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                } else {
+                    let encoded = serde_json::to_string(&c.to_string()).unwrap_or_default();
+                    out.push_str(&encoded[1..encoded.len() - 1]);
+                }
+            }
+            out.push('"');
+        }
         _ => out.push_str(&serde_json::to_string(v).unwrap_or_default()),
     }
 }

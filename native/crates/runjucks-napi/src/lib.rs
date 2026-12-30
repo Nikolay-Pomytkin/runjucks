@@ -630,6 +630,70 @@ fn block_on_render<F: std::future::Future<Output = runjucks_core::errors::Result
     }
 }
 
+
+fn rendered_result(result: Result<String>) -> Result<RenderedOutput> {
+    result.map(RenderedOutput::from)
+}
+
+/// Rendered template output. Lone UTF-16 surrogates produced by iterating a
+/// primitive string are carried as private-use marks inside the Rust string and
+/// restored to the original code units here, so JavaScript sees the same string
+/// Nunjucks would return.
+pub struct RenderedOutput(String);
+
+impl napi::bindgen_prelude::TypeName for RenderedOutput {
+    fn type_name() -> &'static str {
+        "string"
+    }
+    fn value_type() -> ValueType {
+        ValueType::String
+    }
+}
+
+impl napi::bindgen_prelude::ValidateNapiValue for RenderedOutput {}
+
+fn rendered_utf16_units(s: &str) -> Vec<u16> {
+    let mut units = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if let Some(unit) = runjucks_core::render_common::surrogate_unit_from_mark(c) {
+            units.push(unit);
+        } else {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(c.encode_utf16(&mut buf));
+        }
+    }
+    units
+}
+
+unsafe fn rendered_to_napi(env: sys::napi_env, s: &str) -> Result<sys::napi_value> {
+    let mut ptr = std::ptr::null_mut();
+    if runjucks_core::render_common::contains_surrogate_mark(s) {
+        let units = rendered_utf16_units(s);
+        check_status!(
+            unsafe { sys::napi_create_string_utf16(env, units.as_ptr(), units.len() as isize, &mut ptr) },
+            "create utf16 string"
+        )?;
+    } else {
+        check_status!(
+            unsafe { sys::napi_create_string_utf8(env, s.as_ptr().cast(), s.len() as isize, &mut ptr) },
+            "create string"
+        )?;
+    }
+    Ok(ptr)
+}
+
+impl ToNapiValue for RenderedOutput {
+    unsafe fn to_napi_value(env: sys::napi_env, val: Self) -> Result<sys::napi_value> {
+        unsafe { rendered_to_napi(env, &val.0) }
+    }
+}
+
+impl From<String> for RenderedOutput {
+    fn from(s: String) -> Self {
+        RenderedOutput(s)
+    }
+}
+
 /// Wraps a `Result<String>` as a resolved/rejected JS `Promise`.
 fn wrap_result_as_promise(
     napi_env: sys::napi_env,
@@ -644,16 +708,7 @@ fn wrap_result_as_promise(
         )?;
         match result {
             Ok(s) => {
-                let mut value = ptr::null_mut();
-                check_status!(
-                    sys::napi_create_string_utf8(
-                        napi_env,
-                        s.as_ptr().cast(),
-                        s.len() as isize,
-                        &mut value,
-                    ),
-                    "create string"
-                )?;
+                let value = rendered_to_napi(napi_env, &s)?;
                 check_status!(
                     sys::napi_resolve_deferred(napi_env, deferred, value),
                     "resolve"
@@ -1291,10 +1346,10 @@ fn js_value_to_serde(
     ))
 }
 
-#[napi(ts_args_type = "template: string, context?: any")]
-pub fn render_string(env: Env, template: Unknown, context: Unknown) -> napi::Result<String> {
+#[napi(ts_args_type = "template: string, context?: any", ts_return_type = "string")]
+pub fn render_string(env: Env, template: Unknown, context: Unknown) -> napi::Result<RenderedOutput> {
     let default_env = global_env();
-    with_js_str(env.raw(), template.raw(), |tpl| {
+    rendered_result(with_js_str(env.raw(), template.raw(), |tpl| {
         let ast = {
             let inner = default_env
                 .lock()
@@ -1316,7 +1371,7 @@ pub fn render_string(env: Env, template: Unknown, context: Unknown) -> napi::Res
                 .render_parsed(ast.as_ref(), ctx)
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         })
-    })
+    }))
 }
 
 /// Internal accessor used by the public JavaScript compatibility layer.
@@ -1554,27 +1609,27 @@ fn parse_json_context_string(ctx: String) -> napi::Result<serde_json::Value> {
 /// Skips N-API object→JSON conversion on the JS side when you already have a string; Rust parses to
 /// `serde_json::Value` before render (**`simd-json`** by default; use `--no-default-features` for
 /// `serde_json`-only parse).
-#[napi(js_name = "renderStringFromJson")]
+#[napi(js_name = "renderStringFromJson", ts_return_type = "string")]
 pub fn render_string_from_json(
     template: String,
     context_json: String,
     env: Env,
-) -> napi::Result<String> {
+) -> napi::Result<RenderedOutput> {
     let ctx = parse_json_context_string(context_json)?;
-    render_with_default_env(&env, template, ctx)
+    rendered_result(render_with_default_env(&env, template, ctx))
 }
 
 /// Same as [`render_string_from_json`], but context is **UTF-8 JSON bytes** (e.g. `Buffer` /
 /// `Uint8Array`). Avoids an extra Rust `String` allocation when the payload is already binary;
 /// still parses to `serde_json::Value` before render.
-#[napi(js_name = "renderStringFromJsonBuffer")]
+#[napi(js_name = "renderStringFromJsonBuffer", ts_return_type = "string")]
 pub fn render_string_from_json_buffer(
     template: String,
     context_json: Uint8Array,
     env: Env,
-) -> napi::Result<String> {
+) -> napi::Result<RenderedOutput> {
     let ctx = parse_json_context_bytes(context_json.as_ref().to_vec())?;
-    render_with_default_env(&env, template, ctx)
+    rendered_result(render_with_default_env(&env, template, ctx))
 }
 
 #[derive(Debug, Clone)]
@@ -1804,8 +1859,9 @@ impl JsTemplate {
         })
     }
 
-    #[napi(ts_args_type = "context?: any")]
-    pub fn render(&self, env: Env, context: Unknown) -> Result<String> {
+    #[napi(ts_args_type = "context?: any", ts_return_type = "string")]
+    pub fn render(&self, env: Env, context: Unknown) -> Result<RenderedOutput> {
+    rendered_result((|| {
         let ast = self.template_ast()?;
         if let Some(static_text) = Environment::static_template_text(ast.as_ref()) {
             validate_context_for_static_fast_path(env.raw(), context.raw())?;
@@ -1834,7 +1890,8 @@ impl JsTemplate {
                 }
             })
         })
-    }
+        })())
+}
 
     /// Renders this template with the asynchronous renderer.
     #[napi(
@@ -1911,13 +1968,14 @@ impl JsEnvironment {
     }
 
     /// Renders with this environment. `Env` is required so custom filters can call back into JavaScript synchronously.
-    #[napi(ts_args_type = "template: string, context?: any")]
+    #[napi(ts_args_type = "template: string, context?: any", ts_return_type = "string")]
     pub fn render_string(
         &self,
         env: Env,
         template: Unknown,
         context: Unknown,
-    ) -> Result<String> {
+    ) -> Result<RenderedOutput> {
+    rendered_result((|| {
         with_js_str(env.raw(), template.raw(), |tpl| {
             let ast = {
                 let inner = self
@@ -1944,39 +2002,44 @@ impl JsEnvironment {
                     .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
             })
         })
-    }
+        })())
+}
 
     /// Same as [`render_string`], but context is a JSON string (see [`render_string_from_json`]).
-    #[napi(js_name = "renderStringFromJson")]
+    #[napi(js_name = "renderStringFromJson", ts_return_type = "string")]
     pub fn render_string_from_json_env(
         &self,
         env: Env,
         template: String,
         context_json: String,
-    ) -> Result<String> {
+    ) -> Result<RenderedOutput> {
+    rendered_result((|| {
         let ctx = parse_json_context_string(context_json)?;
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         with_render_napi_env(env.raw(), || render_with_env(&inner, template, ctx))
-    }
+        })())
+}
 
     /// Same as [`render_string_from_json_buffer`] for this environment.
-    #[napi(js_name = "renderStringFromJsonBuffer")]
+    #[napi(js_name = "renderStringFromJsonBuffer", ts_return_type = "string")]
     pub fn render_string_from_json_buffer_env(
         &self,
         env: Env,
         template: String,
         context_json: Uint8Array,
-    ) -> Result<String> {
+    ) -> Result<RenderedOutput> {
+    rendered_result((|| {
         let ctx = parse_json_context_bytes(context_json.as_ref().to_vec())?;
         let inner = self
             .inner
             .lock()
             .map_err(|e| Error::from_reason(e.to_string()))?;
         with_render_napi_env(env.raw(), || render_with_env(&inner, template, ctx))
-    }
+        })())
+}
 
     #[napi]
     pub fn set_autoescape(&self, enabled: bool) -> Result<()> {
@@ -2260,13 +2323,14 @@ impl JsEnvironment {
     }
 
     /// Renders a named template from the map set via [`set_template_map`].
-    #[napi(js_name = "renderTemplate", ts_args_type = "name: string, context?: any")]
+    #[napi(js_name = "renderTemplate", ts_args_type = "name: string, context?: any", ts_return_type = "string")]
     pub fn render_template(
         &self,
         env: Env,
         name: Unknown,
         context: Unknown,
-    ) -> Result<String> {
+    ) -> Result<RenderedOutput> {
+    rendered_result((|| {
         with_js_str(env.raw(), name.raw(), |tpl_name| {
             let ast = {
                 let inner = self
@@ -2293,7 +2357,8 @@ impl JsEnvironment {
                     .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
             })
         })
-    }
+        })())
+}
 
     /// Registers an async filter `(input, ...args) => any`.
     /// The function is called synchronously on the main thread during render, but registered
@@ -2400,12 +2465,13 @@ pub fn compile(
 }
 
 /// Top-level `render(name, ctx)` using the environment from [`configure_default`].
-#[napi(js_name = "render", ts_args_type = "name: string, context?: any")]
+#[napi(js_name = "render", ts_args_type = "name: string, context?: any", ts_return_type = "string")]
 pub fn render_named_template(
     name: Unknown,
     context: Unknown,
     env: Env,
-) -> Result<String> {
+) -> Result<RenderedOutput> {
+    rendered_result((|| {
     let env_arc = global_env();
     with_js_str(env.raw(), name.raw(), |tpl_name| {
         let ast = {
@@ -2431,6 +2497,7 @@ pub fn render_named_template(
                 .map_err(|e: RunjucksError| Error::from_reason(e.to_string()))
         })
     })
+    })())
 }
 
 /// Clears the module-level default environment (for tests; matches Nunjucks `reset`).
