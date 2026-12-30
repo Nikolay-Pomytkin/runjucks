@@ -804,5 +804,19 @@
       }
     },
     "expected": "[middle:leafhello]|outer|"
+  },
+  {
+    "id": "tag_filter_block_kwargs",
+    "source": "nunjucks `{% filter %}` statement with keyword arguments and empty parens",
+    "template": "{% filter int(default=7) %}abc{% endfilter %}|{% filter int(base=16) %}ff{% endfilter %}|{% filter upper() %}hi{% endfilter %}",
+    "context": {},
+    "expected": "7|255|HI"
+  },
+  {
+    "id": "tag_set_single_quoted_close_delim",
+    "source": "nunjucks single-quoted string containing `%}` inside statement tag",
+    "template": "{% set s = 'hello %}' %}{{ s }}",
+    "context": {},
+    "expected": "hello %}"
   }
 ]

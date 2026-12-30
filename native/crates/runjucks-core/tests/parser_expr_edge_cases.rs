@@ -172,3 +172,42 @@ fn regex_literal_parses_with_flags() {
         _ => panic!("unexpected {:?}", ast),
     }
 }
+
+#[test]
+fn scientific_notation_and_trailing_dot_number_literals() {
+    let env = runjucks_core::environment::Environment::default();
+    assert_eq!(
+        env.render_string(
+            "{{ 1e3 }}|{{ 1E3 }}|{{ 1.5e-2 }}|{{ 2e+4 }}|{{ 0.5e2 }}|{{ -1.5e-2 }}|{{ 1. }}|{{ -1. }}".into(),
+            json!({})
+        )
+        .unwrap(),
+        "1000|1000|0.015|20000|50|-0.015|1|-1"
+    );
+    for bad in ["1e", "1e+", "1e-", "1e3.5", "1.toString"] {
+        assert!(
+            runjucks_core::parser::parse_expr(bad).is_err(),
+            "expected parse error for `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn subscript_string_with_brackets_and_colons() {
+    let env = runjucks_core::environment::Environment::default();
+    let out = env
+        .render_string(
+            r#"{{ obj["a]b"] }}|{{ obj["a:b"] }}|{{ obj['c]d:e'] }}"#.into(),
+            json!({ "obj": { "a]b": "br", "a:b": "co", "c]d:e": "both" } }),
+        )
+        .unwrap();
+    assert_eq!(out, "br|co|both");
+}
+
+#[test]
+fn float_at_2_pow_63_does_not_saturate_to_i64_max() {
+    let e1 = runjucks_core::parser::parse_expr("9223372036854775808.").unwrap();
+    let e2 = runjucks_core::parser::parse_expr("9.223372036854776e18").unwrap();
+    assert!(matches!(e1, Expr::Literal(Value::Number(ref n)) if n.as_i64().is_none() && n.as_f64() == Some(9223372036854775808.0)));
+    assert!(matches!(e2, Expr::Literal(Value::Number(ref n)) if n.as_i64().is_none() && n.as_f64() == Some(9223372036854775808.0)));
+}

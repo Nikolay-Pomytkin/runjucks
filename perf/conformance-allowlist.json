@@ -80,7 +80,12 @@
     "expr_in_object_numeric_key",
     "tests_js_relational_is_mixed",
     "tests_js_even_odd_divisibleby_coercion",
-    "tests_js_safe_is_mapping"
+    "tests_js_safe_is_mapping",
+    "render_trailing_dot_float_literals",
+    "render_scientific_notation_literals",
+    "render_single_quoted_delimiter_strings",
+    "render_comment_whitespace_trim",
+    "render_subscript_quoted_bracket_and_colon"
   ],
   "filter_cases": [
     "filters_join_simple",
@@ -153,7 +158,9 @@
     "filters_int_float_js_parse",
     "filters_fused_chain_trim_after_nullish_conversion",
     "filters_fused_chain_false_normalized",
-    "filters_float_nan_fallback_and_infinity"
+    "filters_float_nan_fallback_and_infinity",
+    "filters_int_kwargs",
+    "filters_sort_kwargs"
   ],
   "tag_parity_cases": [
     "tag_switch_basic",
@@ -224,6 +231,8 @@
     "tag_extends_three_level_intermediate_set",
     "tag_extends_three_level_intermediate_setup_order",
     "tag_extends_three_level_intermediate_macros_imports",
-    "tag_extends_leaf_macros_imports_isolated_include"
+    "tag_extends_leaf_macros_imports_isolated_include",
+    "tag_filter_block_kwargs",
+    "tag_set_single_quoted_close_delim"
   ]
 }

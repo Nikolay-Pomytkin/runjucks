@@ -32,3 +32,46 @@ fn expression_quoted_double_braces_not_nested_error() {
         vec![Token::Expression(r#" "{{ not nested }}" "#.into())]
     );
 }
+
+#[test]
+fn single_quoted_strings_with_closing_delimiters() {
+    let tokens = tokenize("{% set s = 'x %}y' %}{{ 'a }}b' }}{{ 'c\\' }}d' }}").unwrap();
+    assert_eq!(
+        tokens,
+        vec![
+            tag("set s = 'x %}y'"),
+            Token::Expression(" 'a }}b' ".into()),
+            Token::Expression(" 'c\\' }}d' ".into()),
+        ]
+    );
+}
+
+#[test]
+fn comment_whitespace_trim_markers() {
+    let env = runjucks_core::environment::Environment::default();
+    assert_eq!(
+        env.render_string("a   {#- note -#}   b".into(), serde_json::json!({})).unwrap(),
+        "ab"
+    );
+    assert_eq!(
+        env.render_string("a   {#- note #}   b".into(), serde_json::json!({})).unwrap(),
+        "a   b"
+    );
+    assert_eq!(
+        env.render_string("a   {# note -#}   b".into(), serde_json::json!({})).unwrap(),
+        "a   b"
+    );
+}
+
+#[test]
+fn regex_literal_with_apostrophe_does_not_open_string() {
+    let env = runjucks_core::environment::Environment::default();
+    assert_eq!(
+        env.render_string(r#"{{ "a'b" | replace(r/'/g, "-") }}"#.into(), serde_json::json!({})).unwrap(),
+        "a-b"
+    );
+    assert_eq!(
+        env.render_string(r#"{% set s = "a'b" | replace(r/'/g, "-") %}{{ s }}"#.into(), serde_json::json!({})).unwrap(),
+        "a-b"
+    );
+}

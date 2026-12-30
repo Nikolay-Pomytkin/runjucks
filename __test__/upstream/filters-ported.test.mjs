@@ -192,9 +192,11 @@ test.describe('upstream nunjucks/tests/filters.js (cherry-picked)', () => {
     assertRendered(assert, renderUpstream(env, '{{ "3.5" | int }}', {}), '3')
     assertRendered(assert, renderUpstream(env, '{{ "0" | int }}', {}), '0')
     assertRendered(assert, renderUpstream(env, '{{ "foobar" | int("42") }}', {}), '42')
-    // Keyword `base=` is not parsed; positional default + radix matches core (`filter_int`).
     assertRendered(assert, renderUpstream(env, '{{ "4d32" | int(0, 16) }}', {}), '19762')
     assertRendered(assert, renderUpstream(env, '{{ "011" | int(0, 8) }}', {}), '9')
+    assertRendered(assert, renderUpstream(env, '{{ "4d32" | int(base=16) }}', {}), '19762')
+    assertRendered(assert, renderUpstream(env, '{{ "011" | int(base=8) }}', {}), '9')
+    assertRendered(assert, renderUpstream(env, '{{ "foobar" | int(default="42") }}', {}), '42')
   })
 
   test('int (default value)', () => {

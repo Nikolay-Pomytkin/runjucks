@@ -526,5 +526,58 @@
     "template": "{{ (0 / 0) | float(7) }}|[{{ (0 / 0) | float }}]|{{ (missing + 1) | float(7) }}|{{ (1 / 0) | float(7) }}|{{ (-1 / 0) | float(7) }}",
     "context": {},
     "expected": "7|[]|7|Infinity|-Infinity"
+  },
+  {
+    "id": "filters_int_kwargs",
+    "source": "nunjucks int filter keyword arguments (`default`, `base`)",
+    "template": "{{ \"abc\" | int(default=7) }}|{{ \"ff\" | int(base=16) }}|{{ \"zz\" | int(default=9, base=16) }}|{{ \"10\" | int(7, base=16) }}|{{ \"zz\" | int(7, base=16) }}|{{ \"zz\" | int(base=16, default=9) }}|[{{ \"zz\" | int(base=16) }}]|{{ \"zz\" | int(base=16) | default(\"fb\") }}|{{ \"10\" | int(0, 16, base=8) }}",
+    "context": {},
+    "expected": "7|255|9|16|7|9|[]|fb|16"
+  },
+  {
+    "id": "filters_sort_kwargs",
+    "source": "nunjucks sort filter keyword arguments (`reverse`, `case_sensitive`, `attribute`)",
+    "template": "{{ nums | sort(reverse=true) }}|{{ strs | sort(case_sensitive=true) }}|{{ strs | sort(reverse=true, case_sensitive=true) }}|{{ objs | sort(attribute=\"name\") | dump }}|{{ objs | sort(reverse=true, case_sensitive=true, attribute=\"name\") | dump }}|{{ objs | sort(true, attribute=\"name\") | dump }}|{{ nested | sort(reverse=true, attribute=\"nested.v\") | dump }}",
+    "context": {
+      "nums": [
+        1,
+        3,
+        2
+      ],
+      "strs": [
+        "b",
+        "A",
+        "a"
+      ],
+      "objs": [
+        {
+          "name": "b"
+        },
+        {
+          "name": "A"
+        },
+        {
+          "name": "a"
+        }
+      ],
+      "nested": [
+        {
+          "nested": {
+            "v": 1
+          }
+        },
+        {
+          "nested": {
+            "v": 3
+          }
+        },
+        {
+          "nested": {
+            "v": 2
+          }
+        }
+      ]
+    },
+    "expected": "3,2,1|A,a,b|b,a,A|[{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;a&quot;},{&quot;name&quot;:&quot;b&quot;}]|[{&quot;name&quot;:&quot;b&quot;},{&quot;name&quot;:&quot;a&quot;},{&quot;name&quot;:&quot;A&quot;}]|[{&quot;name&quot;:&quot;b&quot;},{&quot;name&quot;:&quot;A&quot;},{&quot;name&quot;:&quot;a&quot;}]|[{&quot;nested&quot;:{&quot;v&quot;:3}},{&quot;nested&quot;:{&quot;v&quot;:2}},{&quot;nested&quot;:{&quot;v&quot;:1}}]"
   }
 ]

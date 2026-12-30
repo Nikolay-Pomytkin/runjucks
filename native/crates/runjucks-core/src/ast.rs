@@ -112,6 +112,8 @@ pub enum Node {
     FilterBlock {
         name: String,
         args: Vec<Expr>,
+        /// `name = value` keyword arguments (passed as trailing `__keywords: true` object, Nunjucks-style).
+        kwargs: Vec<(String, Expr)>,
         body: Vec<Node>,
     },
     /// `{% call macro(args) %}…{% endcall %}` — macro may invoke `caller()` to render this body.
@@ -222,11 +224,13 @@ pub enum Expr {
         /// `name = value` arguments (applied after positionals; unknown names ignored, Nunjucks-style).
         kwargs: Vec<(String, Expr)>,
     },
-    /// Filter pipeline step: `input | name` or `input | name(arg, …)`.
+    /// Filter pipeline step: `input | name` or `input | name(arg, …, k=v)`.
     Filter {
         name: String,
         input: Box<Expr>,
         args: Vec<Expr>,
+        /// `name = value` keyword arguments (passed as trailing `__keywords: true` object, Nunjucks-style).
+        kwargs: Vec<(String, Expr)>,
     },
     /// Array literal `[a, b, …]` with arbitrary expressions.
     List(Vec<Expr>),

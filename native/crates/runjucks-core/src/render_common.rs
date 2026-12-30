@@ -469,9 +469,12 @@ pub fn peel_builtin_upper_lower_length_chain<'a>(
     let mut names: Vec<&'a str> = Vec::new();
     loop {
         match e {
-            Expr::Filter { name, input, args }
-                if args.is_empty() && !custom_filters.contains_key(name) =>
-            {
+            Expr::Filter {
+                name,
+                input,
+                args,
+                kwargs,
+            } if args.is_empty() && kwargs.is_empty() && !custom_filters.contains_key(name) => {
                 let n = name.as_str();
                 if !matches!(
                     n,
@@ -583,9 +586,12 @@ pub fn peel_builtin_filter_chain_small<'a>(
     let mut heap: Vec<&'a str> = Vec::new();
     loop {
         match e {
-            Expr::Filter { name, input, args }
-                if args.is_empty() && !custom_filters.contains_key(name) =>
-            {
+            Expr::Filter {
+                name,
+                input,
+                args,
+                kwargs,
+            } if args.is_empty() && kwargs.is_empty() && !custom_filters.contains_key(name) => {
                 let n = name.as_str();
                 if !matches!(
                     n,
@@ -973,4 +979,18 @@ pub fn js_add(a: &Value, b: &Value) -> Value {
         return Value::String(s);
     }
     json_num(prim_to_number(&pa) + prim_to_number(&pb))
+}
+
+/// Appends a Nunjucks-style trailing `{ ...kwargs, "__keywords": true }` object to `arg_vals`
+/// when `kw_vals` is non-empty.
+pub(crate) fn append_filter_kwargs(arg_vals: &mut Vec<Value>, kw_vals: Vec<(String, Value)>) {
+    if kw_vals.is_empty() {
+        return;
+    }
+    let mut m = serde_json::Map::with_capacity(kw_vals.len() + 1);
+    for (k, v) in kw_vals {
+        m.insert(k, v);
+    }
+    m.insert("__keywords".to_string(), Value::Bool(true));
+    arg_vals.push(Value::Object(m));
 }

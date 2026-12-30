@@ -269,17 +269,29 @@ async fn render_node_into_inner(
             state.super_context = prev_super;
             res
         }
-        Node::FilterBlock { name, args, body } => {
+        Node::FilterBlock {
+            name,
+            args,
+            kwargs,
+            body,
+        } => {
             let mut captured = String::new();
             captured.reserve(body.len().saturating_mul(32));
             render_children_into_async(env, state, body, stack, &mut captured).await?;
-            let arg_vals: Vec<Value> = {
-                let mut v = Vec::with_capacity(args.len());
+            let mut arg_vals: Vec<Value> = {
+                let mut v = Vec::with_capacity(args.len() + usize::from(!kwargs.is_empty()));
                 for a in args {
                     v.push(eval_to_value_async(env, state, a, stack).await?);
                 }
                 v
             };
+            if !kwargs.is_empty() {
+                let mut kw_vals = Vec::with_capacity(kwargs.len());
+                for (k, v) in kwargs {
+                    kw_vals.push((k.clone(), eval_to_value_async(env, state, v, stack).await?));
+                }
+                crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
+            }
             // Check async filters first, then fall back to sync/builtin
             if let Some(af) = env.async_custom_filters.get(name.as_str()) {
                 let v = af(&Value::String(captured), &arg_vals).await?;

@@ -511,39 +511,7 @@ fn parse_block_name(rest: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-fn parse_filter_tag_header(rest: &str) -> Result<(String, Vec<Expr>)> {
-    let s = rest.trim();
-    if s.is_empty() {
-        return Err(RunjucksError::new("`filter` requires a filter name"));
-    }
-    if let Some(open_paren) = s.find('(') {
-        let name = s[..open_paren].trim();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(RunjucksError::new("invalid filter name"));
-        }
-        let after = &s[open_paren + 1..];
-        let close = after
-            .rfind(')')
-            .ok_or_else(|| RunjucksError::new("unclosed `)` in `filter` tag"))?;
-        let inner = after[..close].trim();
-        let tail = after[close + 1..].trim();
-        if !tail.is_empty() {
-            return Err(RunjucksError::new("unexpected tokens after `filter` call"));
-        }
-        let segs = split_top_level_commas(inner);
-        let args: Vec<Expr> = if segs.len() == 1 && segs[0].is_empty() {
-            vec![]
-        } else {
-            segs.into_iter().map(parse_expr).collect::<Result<_>>()?
-        };
-        return Ok((name.to_string(), args));
-    }
-    let (name, tail) = parse_simple_ident(s)?;
-    if !tail.is_empty() {
-        return Err(RunjucksError::new("unexpected tokens after filter name"));
-    }
-    Ok((name, vec![]))
-}
+
 
 fn parse_macro_header(rest: &str) -> Result<(String, Vec<MacroParam>)> {
     let rest = rest.trim();
@@ -814,11 +782,16 @@ fn parse_filter_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
         return Err(RunjucksError::new("internal: expected `filter` tag"));
     };
     let rest = strip_keyword_prefix(body, &["filter"])?;
-    let (name, args) = parse_filter_tag_header(rest)?;
+    let (name, args, kwargs) = crate::parser::expr::parse_filter_tag_header(rest)?;
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endfilter"], ctx)?;
     expect_tag(tokens, i, &["endfilter"])?;
-    Ok(Node::FilterBlock { name, args, body })
+    Ok(Node::FilterBlock {
+        name,
+        args,
+        kwargs,
+        body,
+    })
 }
 
 /// After `call`, optional `(a, b, …)` is the caller-signature; the rest must be a macro call expression.
