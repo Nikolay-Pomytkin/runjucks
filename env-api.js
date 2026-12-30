@@ -295,6 +295,8 @@ function install(P, helpers) {
     P.addAsyncFilter = function (name, func) {
       const result = origAddAsyncFilter.call(this, name, func)
       reg(this).filters[name] = func
+      // addAsyncFilter registrations return promises; they are not callback-style.
+      if (reg(this).asyncFilters) delete reg(this).asyncFilters[name]
       return result
     }
   }

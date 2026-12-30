@@ -272,6 +272,19 @@ const api = Object.assign({}, native, { configure, Environment })
 // Express `views` directory when the environment has no loader yet.
 const loaderConfigured = new WeakSet()
 const nativeLoaders = new WeakMap()
+const randomSeeds = new WeakMap()
+{
+  const proto = NativeEnvironment && NativeEnvironment.prototype
+  const origSetRandomSeed = proto && proto.setRandomSeed
+  if (typeof origSetRandomSeed === 'function') {
+    proto.setRandomSeed = function setRandomSeed(seed, ...rest) {
+      const result = origSetRandomSeed.call(this, seed, ...rest)
+      if (seed === undefined || seed === null) randomSeeds.delete(this)
+      else randomSeeds.set(this, seed)
+      return result
+    }
+  }
+}
 const apiHelpers = {}
 require('./env-api.js').install(NativeEnvironment.prototype, apiHelpers)
 function markUnmanaged(env) {
@@ -599,7 +612,7 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
 
   function setupFor(env) {
     const r = apiRegs.regs.get(env)
-    const setup = { opts: env.opts, filters: [], globals: [], tests: [], extensions: [] }
+    const setup = { opts: env.opts, filters: [], globals: [], tests: [], extensions: [], randomSeed: randomSeeds.has(env) ? randomSeeds.get(env) : null }
     const fns = { filters: new Map(), globals: new Map(), tests: new Map(), extensions: new Map() }
     if (r) {
       let id = 0

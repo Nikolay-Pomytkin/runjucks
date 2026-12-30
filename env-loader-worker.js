@@ -51,6 +51,7 @@ function decodeValue(v) {
 
 function buildEnv(setup) {
   const env = new (require('./index.js').Environment)(); if (setup.opts) env.configure(setup.opts)
+  if (setup.randomSeed !== undefined && setup.randomSeed !== null && typeof env.setRandomSeed === 'function') env.setRandomSeed(setup.randomSeed)
   env.__setNunjucksLoaderCallback((name, parent) => {
     const res = rpc({ type: 'load', name, parent: parent == null ? null : parent })
     if (res.error) throw new Error(res.error)

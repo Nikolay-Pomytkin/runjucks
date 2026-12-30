@@ -648,3 +648,23 @@ test('worker callback rendering honors setAutoescape and template-map snapshots'
   env.addFilter('later', later, true)
   assert.deepEqual(await cbOutcome((cb) => env.render('main', {}, cb)), { value: 'OLD' })
 })
+
+test('addAsyncFilter replacement clears callback-style metadata and worker keeps random seed', async () => {
+  const env = new runjucks.Environment(null)
+  env.addFilter('f', (v, cb) => cb(null, 'OLD'), true)
+  env.addAsyncFilter('f', (v) => 'NEW')
+  assert.equal(await env.renderStringAsync('{{ "x" | f }}'), 'NEW')
+  const cbResult = await Promise.race([
+    cbOutcome((cb) => env.renderString('{{ "x" | f }}', {}, cb)),
+    new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000)),
+  ])
+  assert.deepEqual(cbResult, { value: 'NEW' })
+
+  const seeded = new runjucks.Environment(null)
+  seeded.setRandomSeed(123)
+  const src = '{{ [1,2,3,4,5,6,7,8,9] | random }}{{ [1,2,3,4,5,6,7,8,9] | random }}{{ [1,2,3,4,5,6,7,8,9] | random }}'
+  const sync = seeded.renderString(src)
+  seeded.addFilter('later', (v, cb) => setTimeout(() => cb(null, v), 2), true)
+  assert.deepEqual(await cbOutcome((cb) => seeded.renderString(src, {}, cb)), { value: sync })
+  assert.equal(sync, '555')
+})
