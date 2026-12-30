@@ -139,6 +139,8 @@ pub(crate) struct CallerSync {
     /// Macro declarations and imports inside this caller body that shadow a captured local:
     /// (name, frame index), in declaration order.
     shadows: Vec<(String, usize)>,
+    /// Each caller() invocation is a separate function with fresh loop-length variables.
+    saved_loop_lens: AHashMap<usize, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,7 +504,9 @@ impl CtxStack {
             .unwrap_or(0);
         let read_boundary = inherited.max(wrapper);
         self.caller_fn_barriers = 0;
+        let saved_loop_lens = std::mem::take(&mut self.stale_loop_lens);
         self.caller_syncs.push(CallerSync {
+            saved_loop_lens,
             read_boundary,
             caller_depth,
             locals,
@@ -513,6 +517,7 @@ impl CtxStack {
 
     pub(crate) fn end_caller_sync(&mut self) {
         if let Some(sync) = self.caller_syncs.pop() {
+            self.stale_loop_lens = sync.saved_loop_lens;
             self.caller_fn_barriers = sync.saved_barriers;
         }
     }

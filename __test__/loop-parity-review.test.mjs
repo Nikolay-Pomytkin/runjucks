@@ -198,3 +198,46 @@ describe('tests, comparisons, and callbacks for surrogate strings', () => {
       'string:55357:string|string:55357:string;string:56832:string|string:56832:string;');
   });
 });
+
+describe('callback return values and repeated caller invocations', () => {
+  it('preserves surrogate units returned by callbacks', async () => {
+    const nj = new nunjucks.Environment(null, { autoescape: true });
+    const rj = new Environment(null, { autoescape: true });
+    for (const env of [nj, rj]) {
+      env.addFilter('identity', v => v);
+      env.addFilter('nested', v => ({ list: [v, '\ufffd'] }));
+      env.addFilter('safeIdentity', v => new nunjucks.runtime.SafeString(v));
+      env.addGlobal('globalIdentity', v => v);
+    }
+    rj.addAsyncFilter('asyncIdentity', v => v);
+    const cases = [
+      ['{% for c in emoji %}{{ c|identity }}{% endfor %}', '😀'],
+      ['{% for c in emoji %}{{ globalIdentity(c) }}{% endfor %}', '😀'],
+      ['{% for c in emoji %}{{ (c|nested).list[0] }}{{ (c|nested).list[1] }}{% endfor %}', null],
+      ['{% for c in emoji %}{{ c|safeIdentity }}{% endfor %}', '😀'],
+      ['{{ x|identity }}', '\ufffd\ue000']
+    ];
+    const ctx = { emoji: '😀', x: '\ufffd\ue000' };
+    for (const [src, literal] of cases) {
+      const expected = nj.renderString(src, ctx);
+      if (literal !== null) assert.equal(expected, literal);
+      assert.equal(rj.renderString(src, ctx), expected, src);
+      assert.equal(await rj.renderStringAsync(src, ctx), expected, src);
+    }
+    const src = '{% for c in emoji %}{% filter asyncIdentity %}{{ c }}{% endfilter %}{% endfor %}|{% for c in emoji %}{{ c|asyncIdentity }}{% endfor %}';
+    assert.equal(await rj.renderStringAsync(src, ctx), '😀|😀');
+  });
+
+  it('starts each caller invocation with fresh loop lengths', async () => {
+    const nj = new nunjucks.Environment(null, { autoescape: true });
+    const rj = new Environment(null, { autoescape: true });
+    const src = '{% macro m() %}{{caller([1])}}{{caller(null)}}{% endmacro %}{% call(xs) m() %}{% for x in xs %}{{x}}{% else %}E{% endfor %}{% endcall %}';
+    assert.equal(nj.renderString(src, {}), '1E');
+    assert.equal(rj.renderString(src, {}), '1E');
+    assert.equal(await rj.renderStringAsync(src, {}), '1E');
+
+    const outer = '{% macro m() %}{{ caller() }}{% endmacro %}{% for i in [1] %}{% for x in [1] %}{{x}}{% else %}O{% endfor %}{% call m() %}{% for x in [2] %}{{x}}{% else %}I{% endfor %}{% endcall %}{% for x in none %}{{x}}{% else %}O{% endfor %}{% endfor %}';
+    assert.equal(rj.renderString(outer, {}), nj.renderString(outer, {}));
+    assert.equal(await rj.renderStringAsync(outer, {}), await njAsync(nj, outer, {}));
+  });
+});

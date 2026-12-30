@@ -611,3 +611,13 @@ pub(crate) fn comparison_units(v: &Value) -> Option<Vec<u16>> {
 pub(crate) fn is_string(v: &Value) -> bool {
     v.is_string() || matches!(payload(v), Some((_, false)))
 }
+
+/// Preserve unpaired UTF-16 units returned by a JavaScript callback.
+#[doc(hidden)]
+pub fn from_host_units(units: &[u16], safe: bool) -> Option<Value> {
+    if String::from_utf16(units).is_ok() {
+        return None;
+    }
+    CREATED.store(true, Ordering::Relaxed);
+    Some(from_encoded(encode_units(units), safe))
+}

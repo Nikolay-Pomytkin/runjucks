@@ -118,7 +118,9 @@ impl JsFnRef {
             if let Some(v) = Self::convert_special_return(self.env, ret)? {
                 return Ok(v);
             }
-            serde_json::Value::from_napi_value(self.env, ret)
+            let mut value = serde_json::Value::from_napi_value(self.env, ret)?;
+            restore_callback_utf16(self.env, ret, &mut value, 0);
+            Ok(value)
         }
     }
 
@@ -144,6 +146,13 @@ impl JsFnRef {
             return Ok(None);
         };
         let s = serde_json::Value::from_napi_value(env, val)?;
+        if let serde_json::Value::String(_) = &s {
+            if let Some(units) = unsafe { read_js_utf16(env, val) } {
+                if let Some(v) = runjucks_core::utf16::from_host_units(&units, true) {
+                    return Ok(Some(v));
+                }
+            }
+        }
         Ok(Some(match s {
             serde_json::Value::String(s) => runjucks_core::value::mark_safe(s),
             other => other,
@@ -724,6 +733,89 @@ unsafe fn rendered_to_napi(env: sys::napi_env, s: &str, encoded: bool) -> Result
         )?;
     }
     Ok(ptr)
+}
+
+unsafe fn read_js_utf16(env: sys::napi_env, value: sys::napi_value) -> Option<Vec<u16>> {
+    let mut len = 0usize;
+    if unsafe { sys::napi_get_value_string_utf16(env, value, ptr::null_mut(), 0, &mut len) }
+        != sys::Status::napi_ok
+    {
+        return None;
+    }
+    let mut units = vec![0u16; len + 1];
+    let mut written = 0usize;
+    if unsafe {
+        sys::napi_get_value_string_utf16(env, value, units.as_mut_ptr(), len + 1, &mut written)
+    } != sys::Status::napi_ok
+    {
+        return None;
+    }
+    units.truncate(written);
+    Some(units)
+}
+
+fn has_replacement(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.contains('\u{FFFD}'),
+        serde_json::Value::Array(a) => a.iter().any(has_replacement),
+        serde_json::Value::Object(o) => o.values().any(has_replacement),
+        _ => false,
+    }
+}
+
+unsafe fn restore_callback_utf16(
+    env: sys::napi_env,
+    raw: sys::napi_value,
+    value: &mut serde_json::Value,
+    depth: usize,
+) {
+    use serde_json::Value as J;
+    if depth > 128 || !has_replacement(value) {
+        return;
+    }
+    let mut ty = 0;
+    if unsafe { sys::napi_typeof(env, raw, &mut ty) } != sys::Status::napi_ok {
+        return;
+    }
+    match value {
+        J::String(_) if ty == 4 => {
+            if let Some(units) = unsafe { read_js_utf16(env, raw) } {
+                if let Some(v) = runjucks_core::utf16::from_host_units(&units, false) {
+                    *value = v;
+                }
+            }
+        }
+        J::Array(items) if ty == 6 => {
+            let mut is_array = false;
+            if unsafe { sys::napi_is_array(env, raw, &mut is_array) } != sys::Status::napi_ok
+                || !is_array
+            {
+                return;
+            }
+            for (i, item) in items.iter_mut().enumerate() {
+                if !has_replacement(item) {
+                    continue;
+                }
+                let mut child = ptr::null_mut();
+                if unsafe { sys::napi_get_element(env, raw, i as u32, &mut child) }
+                    == sys::Status::napi_ok
+                {
+                    unsafe { restore_callback_utf16(env, child, item, depth + 1) };
+                }
+            }
+        }
+        J::Object(items) if ty == 6 => {
+            for (key, item) in items.iter_mut() {
+                if !has_replacement(item) {
+                    continue;
+                }
+                if let Some(child) = unsafe { JsFnRef::get_named(env, raw, key) } {
+                    unsafe { restore_callback_utf16(env, child, item, depth + 1) };
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 unsafe fn callback_utf16_to_napi(
