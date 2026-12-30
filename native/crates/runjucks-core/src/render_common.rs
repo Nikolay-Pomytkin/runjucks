@@ -142,6 +142,28 @@ pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
             CompareOp::Ge => matches!(relational(), Some(Ordering::Greater | Ordering::Equal)),
         };
     }
+    let encoded_array = |v: &Value| v.is_array() && crate::value::carries_surrogates(v);
+    if (left.is_array() || right.is_array())
+        && !matches!(op, CompareOp::StrictEq | CompareOp::StrictNe)
+        && (encoded_array(left) || encoded_array(right))
+    {
+        // Loose equality between two containers retains structural equality. Otherwise,
+        // arrays are coerced to strings, which must represent any captured strings inside.
+        let structural = matches!(op, CompareOp::Eq | CompareOp::Ne)
+            && comparison_container(left)
+            && comparison_container(right);
+        let nullish = matches!(op, CompareOp::Eq | CompareOp::Ne)
+            && (is_undef_or_null(left) || is_undef_or_null(right));
+        if !structural && !nullish {
+            let coerce = |v: &Value| -> Option<Value> {
+                encoded_array(v)
+                    .then(|| crate::value::filter_value_from_utf16(&comparison_utf16(v), false))
+            };
+            let l = coerce(left);
+            let r = coerce(right);
+            return compare_values(l.as_ref().unwrap_or(left), op, r.as_ref().unwrap_or(right));
+        }
+    }
     if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
         let l = crate::value::normalize_surrogate_compare(left);
         let r = crate::value::normalize_surrogate_compare(right);

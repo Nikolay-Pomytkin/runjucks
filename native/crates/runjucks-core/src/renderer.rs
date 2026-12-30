@@ -541,6 +541,27 @@ impl CtxStack {
             .last()
             .is_some_and(|&d| d < self.frames.len());
         if inside_isolated {
+            // Nunjucks only isolates writes made directly in the block frame. A loop nested
+            // in that block resolves existing template variables through its outer scopes.
+            let loop_inside_block = match (self.isolate_frames.last(), self.loop_stack.last()) {
+                (Some(&isolated), Some(lf)) => {
+                    self.frames.len() > isolated + 1 && lf.frame_depth > isolated
+                }
+                _ => false,
+            };
+            if loop_inside_block && self.template_root_vars.contains(name) {
+                if let Some(idx) = (0..self.frames.len())
+                    .rev()
+                    .find(|&idx| self.frames[idx].contains_key(name))
+                {
+                    Arc::make_mut(&mut self.frames[idx])
+                        .insert(name.to_string(), Binding::Owned(Arc::new(value)));
+                } else {
+                    self.set_root(name, value);
+                }
+                self.bump_revision();
+                return;
+            }
             if let Some(inner) = self.frames.last_mut() {
                 Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
                 self.bump_revision();

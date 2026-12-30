@@ -832,4 +832,100 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     )
   })
 
+  test('loops inside blocks update outer template variables but direct block writes stay isolated', async () => {
+    const templates = [
+      "{% set x='ROOT' %}{% block b %}{% for i in [1] %}{% set x='X' %}{% endfor %}{{ x }}{% endblock %}{{ x }}",
+      "{% set x='ROOT' %}{% block b %}{% set x='X' %}{{ x }}{% endblock %}{{ x }}",
+      "{% set x=none %}{% block b %}{% for i in [1] %}{% set x='X' %}{% endfor %}[{{ x }}]{% endblock %}[{{ x }}]",
+      "{% set x='ROOT' %}{% block b %}{% set x='B' %}{% for i in [1] %}{% set x='L' %}{{ x }}{% endfor %}{{ x }}{% endblock %}{{ x }}",
+      "{% set x='ROOT' %}{% block b %}{% block c %}{% for i in [1] %}{% set x='X' %}{{ x }}{% endfor %}{{ x }}{% endblock %}{{ x }}{% endblock %}{{ x }}",
+      "{% set x='A' %}{% block a %}{% set x='B' %}{% block b %}{% for i in [1] %}{% set x='X' %}{% endfor %}{{ x }}{% endblock %}|{{ x }}{% endblock %}|{{ x }}",
+      "{% set x='ROOT' %}{% block b %}{% for i in [1,2] %}{% for j in [1] %}{% set x %}X{{ i }}{% endset %}{% endfor %}{% endfor %}{{ x }}{% endblock %}{{ x }}",
+      "{% set x='ROOT' %}{% for y in ['L'] %}{% set x='L2' %}{% block b %}{% for j in [1] %}{% set x='X' %}{% endfor %}{{ x }}{% endblock %}|{{ x }}{% endfor %}|{{ x }}",
+      "{% set x='ROOT' %}{% block b %}{% for x in [1] %}{% set x='X' %}{{ x }}{% endfor %}{{ x }}{% endblock %}{{ x }}",
+      "{% set x='ROOT' %}{% for i in [1] %}{% block b %}{% set x='B' %}{{ x }}{% endblock %}{{ x }}{% endfor %}{{ x }}",
+      "{% block b %}{% for i in [1] %}{% set y='X' %}{{ y }}{% endfor %}[{{ y }}]{% endblock %}[{{ y }}]",
+    ]
+    for (const template of templates) await assertSame(template)
+    await assertSame(
+      "{% block b %}{% for i in [1] %}{% set x='X' %}{{ x }}{% endfor %}{{ x }}{% endblock %}{{ x }}",
+      { x: 'CTX' },
+    )
+  })
+
+  test('comparisons coerce arrays containing encoded captures to their represented strings', async () => {
+    for (const icon of ['\uE000', '\u0001', '1']) {
+      const pre = '{% set x %}{{ icon }}{% endset %}'
+      for (const expr of [
+        '[x] == icon',
+        'icon == [x]',
+        '[[x]] == icon',
+        '[x] != icon',
+        '[x] == x',
+        'x == [x]',
+        '[x] === icon',
+        'icon === [x]',
+        '[x] !== icon',
+        '[x] < icon',
+        '[x] <= icon',
+        '[x] > icon',
+        '[x] >= icon',
+        'icon >= [x]',
+        '[x] < [icon]',
+        '[x, null, missing, 2, [x]] == icon + ",,,2," + icon',
+        '[x] == 1',
+        '[x] < 2',
+        '2 > [x]',
+        '[x] == none',
+        '[x] != missing',
+        '[x] == false',
+        '[x] == {"a": 1}',
+      ]) {
+        await assertSame(pre + '{{ ' + expr + ' }}', { icon }, { autoescape: false })
+      }
+      await assertSame(
+        '{% macro m() %}{{ icon }}{% endmacro %}{{ [m()] == icon }}|{{ [m()] >= icon }}|{{ [m()] === icon }}',
+        { icon },
+      )
+    }
+  })
+
+  test('strict array comparisons retain the internal captured-value behavior', async () => {
+    const env = new runjucks.Environment()
+    const template =
+      '{% set x %}{{ icon }}{% endset %}{{ [x] === [x] }}|{{ [x] === [icon] }}|{{ [x] == [x] }}|{{ [x] !== [[x]] }}'
+    // Nunjucks compares distinct arrays by identity; runjucks uses structural equality.
+    assert.equal(env.renderString(template, { icon: '\uE000' }), 'true|false|true|true')
+    assert.equal(
+      await env.renderStringAsync(template, { icon: '\uE000' }),
+      'true|false|true|true',
+    )
+  })
+
+  test('comparisons distinguish unpaired UTF-16 units nested in arrays', async () => {
+    // Compare both halves of a surrogate pair against genuine private-use characters.
+    for (const expr of [
+      '[c] == marker',
+      '[c] == c',
+      '[c] < marker',
+      '[c] > marker',
+      '[[c]] >= c',
+      '[c] === c',
+      '[c, c] == marker',
+      '[c, marker] < [marker, c]',
+      '[c] < 2',
+    ]) {
+      await assertSame(
+        '{% for c in s %}{% set x %}{{ c }}{% endset %}{{ ' + expr + ' }}|{% endfor %}',
+        { s: '😀', marker: '' },
+      )
+    }
+    for (const marker of ['', '']) {
+      await assertSame(
+        '{% for c in s %}{{ [c] == marker }}|{{ [c] < marker }}|{{ [c] > marker }}|{% endfor %}',
+        { s: '😀', marker },
+      )
+    }
+  })
+
 })
