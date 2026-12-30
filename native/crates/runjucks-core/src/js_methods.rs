@@ -1791,6 +1791,26 @@ fn round_significant_digits(int: &str, frac: &str, min: usize, max: usize) -> (S
     )
 }
 
+fn locale_enum_option(
+    opts: Option<&Value>,
+    key: &str,
+    allowed: &[&'static str],
+    default: &'static str,
+) -> Result<&'static str> {
+    let Some(v) = opts.and_then(|o| o.get(key)) else {
+        return Ok(default);
+    };
+    if is_undefined_value(v) {
+        return Ok(default);
+    }
+    let value = js_str(v);
+    allowed.iter().copied().find(|a| *a == value).ok_or_else(|| {
+        RunjucksError::new(format!(
+            "RangeError: Value {value} out of range for Intl.NumberFormat options property {key}"
+        ))
+    })
+}
+
 fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
     let tag = requested_locale(args)?;
     let spec = locale_spec(&tag);
@@ -1806,15 +1826,47 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         .map(js_str)
         .unwrap_or_default()
         .to_ascii_uppercase();
+    let notation = locale_enum_option(
+        opts,
+        "notation",
+        &["standard", "scientific", "engineering", "compact"],
+        "standard",
+    )?;
+    let compact_display = locale_enum_option(opts, "compactDisplay", &["short", "long"], "short")?;
+    let loc = crate::js_locale::locale(&tag);
+    let unit = if style == "unit" {
+        let Some(v) = opts
+            .and_then(|o| o.get("unit"))
+            .filter(|v| !is_undefined_value(v))
+        else {
+            return Err(RunjucksError::new(
+                "TypeError: Invalid unit argument for Intl.NumberFormat() ''",
+            ));
+        };
+        let u = js_str(v);
+        if !crate::js_locale::valid_unit(&u) {
+            return Err(RunjucksError::new(format!(
+                "RangeError: Invalid unit argument for Intl.NumberFormat() '{u}'"
+            )));
+        }
+        Some(u)
+    } else {
+        None
+    };
+    let unit_display = if unit.is_some() {
+        locale_enum_option(opts, "unitDisplay", &["short", "long", "narrow"], "short")?
+    } else {
+        "short"
+    };
     let currency_digits = currency_fraction_digits(&currency_code);
     let default_max = if percent {
         0
-    } else if currency {
+    } else if currency && notation == "standard" {
         currency_digits
     } else {
         3
     };
-    let default_min = if currency { currency_digits } else { 0 };
+    let default_min = if currency && notation == "standard" { currency_digits } else { 0 };
     // Significant-digit precision, when requested, takes precedence over
     // fractional-digit precision.
     let significant = significant_digits(opts)?;
@@ -1873,23 +1925,109 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
         int_part = shifted.0;
         frac_part = shifted.1;
     }
-    let (mut int, mut frac) = if let Some((min, max)) = significant {
-        if non_finite {
-            ("0".to_string(), String::new())
+    let default_compact_rounding = notation == "compact"
+        && significant.is_none()
+        && explicit_max.is_none()
+        && explicit_min.is_none();
+    let round = |i: &str, f: &str| -> (String, String) {
+        if let Some((min, max)) = significant {
+            round_significant_digits(i, f, min, max)
+        } else if default_compact_rounding {
+            if crate::js_locale::magnitude(i, f).is_some_and(|m| m >= 2) {
+                round_decimal_to(i, f, 0)
+            } else {
+                round_significant_digits(i, f, 1, 2)
+            }
         } else {
-            round_significant_digits(&int_part, &frac_part, min, max)
+            let (i, mut f) = round_decimal_to(i, f, max_frac);
+            while f.len() < min_frac {
+                f.push('0');
+            }
+            (i, f)
         }
+    };
+
+    let mut exponent = None;
+    let mut compact_pattern: Option<&'static str> = None;
+    let (mut int, mut frac) = if non_finite {
+        ("0".to_string(), String::new())
+    } else if matches!(notation, "scientific" | "engineering") {
+        let engineering = notation == "engineering";
+        let normalize = |m: i32| if engineering { m.div_euclid(3) * 3 } else { m };
+        let mut exp = crate::js_locale::magnitude(&int_part, &frac_part)
+            .map(normalize)
+            .unwrap_or(0);
+        let (i, f) = crate::js_locale::scale(&int_part, &frac_part, -exp);
+        let mut rounded = round(&i, &f);
+        let limit = if engineering { 3 } else { 1 };
+        if rounded.0.len() > limit {
+            exp += if engineering { 3 } else { 1 };
+            let (i, f) = crate::js_locale::scale(&int_part, &frac_part, -exp);
+            rounded = round(&i, &f);
+        }
+        exponent = Some(exp);
+        rounded
+    } else if notation == "compact" {
+        let compact_loc = &loc;
+        let display = if currency { "short" } else { compact_display };
+        let mut entry = crate::js_locale::compact(
+            compact_loc,
+            display,
+            crate::js_locale::magnitude(&int_part, &frac_part),
+            "other",
+        );
+        let mut scale = entry.map(|e| e.0).unwrap_or(0);
+        let (i, f) = crate::js_locale::scale(&int_part, &frac_part, -scale);
+        let mut rounded = round(&i, &f);
+        if let Some(m) = crate::js_locale::magnitude(&rounded.0, &rounded.1) {
+            let next = crate::js_locale::compact(compact_loc, display, Some(m + scale), "other");
+            let next_scale = next.map(|e| e.0).unwrap_or(0);
+            if next_scale != scale {
+                scale = next_scale;
+                let (i, f) = crate::js_locale::scale(&int_part, &frac_part, -scale);
+                rounded = round(&i, &f);
+            }
+            entry = next;
+        }
+        if let Some((_, pattern)) = entry {
+            let mut plural = crate::js_locale::plural(&loc, &rounded.0, &rounded.1);
+            if rounded.0 == "1"
+                && rounded.1.is_empty()
+                && crate::js_locale::compact(&loc, display, Some(scale), "exact1")
+                    .is_some_and(|(scale_one, pattern_one)| {
+                        scale_one == scale && !pattern_one.contains("{0}")
+                    })
+            {
+                plural = "exact1";
+            }
+            compact_pattern = Some(pattern);
+            if let Some(m) = crate::js_locale::magnitude(&rounded.0, &rounded.1) {
+                if let Some((s, pattern)) =
+                    crate::js_locale::compact(&loc, display, Some(m + scale), plural)
+                {
+                    if s == scale {
+                        compact_pattern = Some(pattern);
+                    }
+                }
+            }
+        }
+        rounded
     } else {
-        let (i, mut f) = round_decimal_to(&int_part, &frac_part, max_frac);
-        while f.len() < min_frac {
-            f.push('0');
-        }
-        (i, f)
+        round(&int_part, &frac_part)
     };
     while int.len() < min_int {
         int.insert(0, '0');
     }
-    let grouped = if grouping && int.len() >= spec.min_group_digits {
+    let explicit_grouping = opts
+        .and_then(|o| o.get("useGrouping"))
+        .is_some_and(|v| !is_undefined_value(v));
+    let min_group_digits = if notation == "compact" && !explicit_grouping {
+        spec.min_group_digits.max(5)
+    } else {
+        spec.min_group_digits
+    };
+    let plural = crate::js_locale::plural(&loc, &int, &frac);
+    let grouped = if grouping && int.len() >= min_group_digits {
         group_digits(&int, spec.group, spec.indian)
     } else {
         int
@@ -1903,6 +2041,12 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
             number.push_str(spec.decimal);
             number.push_str(&frac);
         }
+    }
+    if let Some(exp) = exponent {
+        number.push_str(&crate::js_locale::exponent(&loc, exp));
+    }
+    if let Some(pattern) = compact_pattern {
+        number = pattern.replacen("{0}", &number, 1);
     }
     let sign = if neg { spec.minus } else { "" };
     let mut out = String::new();
@@ -1970,6 +2114,15 @@ fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
             out.push('\u{00a0}');
         }
         out.push('%');
+    }
+    if let Some(unit) = unit {
+        let plural = if non_finite { "other" } else { plural };
+        let pattern = crate::js_locale::unit_pattern(&loc, unit_display, plural, &unit);
+        if let Some((prefix, suffix)) = pattern.split_once("{0}") {
+            out = format!("{prefix}{out}{suffix}");
+        } else {
+            out = pattern;
+        }
     }
     Ok(out)
 }
