@@ -346,6 +346,12 @@ fn expect_tag(tokens: &[Token], i: &mut usize, kws: &[&str], ctx: &ParseCtx<'_>)
             "expected one of {kws:?}, found `{kw}`"
         )));
     }
+    // Nunjucks advanceAfterBlockEnd requires the block end right after the keyword.
+    if !strip_keyword_prefix(b, &[kw])?.trim().is_empty() {
+        return Err(RunjucksError::new(format!(
+            "expected block end in {kw} statement"
+        )));
+    }
     *i += 1;
     Ok(())
 }
@@ -420,7 +426,8 @@ fn parse_set_targets(lhs: &str) -> Result<Vec<String>> {
     for part in lhs.split(',') {
         let name = part.trim();
         if name.is_empty() {
-            continue;
+            // Nunjucks parseSet requires a primary expression for every comma-separated target.
+            return Err(RunjucksError::new("`set` target must be an identifier"));
         }
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(RunjucksError::new("`set` target must be an identifier"));
@@ -696,8 +703,6 @@ fn parse_block_name(rest: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-
-
 fn parse_macro_header(rest: &str) -> Result<(String, Vec<MacroParam>)> {
     let rest = rest.trim();
     let open = rest
@@ -808,6 +813,9 @@ fn parse_if_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
                 });
             }
             "else" => {
+                if !strip_keyword_prefix(b, &["else"])?.trim().is_empty() {
+                    return Err(RunjucksError::new("expected block end in else statement"));
+                }
                 *i += 1;
                 let body = parse_until_tags(tokens, i, &["endif"], ctx)?;
                 branches.push(IfBranch { cond: None, body });
@@ -815,6 +823,9 @@ fn parse_if_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
                 return Ok(Node::If { branches });
             }
             "endif" => {
+                if !strip_keyword_prefix(b, &["endif"])?.trim().is_empty() {
+                    return Err(RunjucksError::new("expected block end in endif statement"));
+                }
                 *i += 1;
                 return Ok(Node::If { branches });
             }
@@ -836,6 +847,11 @@ fn parse_for_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
     *i += 1;
     let body = parse_until_tags(tokens, i, &["else", "endfor"], ctx)?;
     let else_body = if peek_tag_keyword(tokens, *i, ctx).as_deref() == Some("else") {
+        if let Some(Token::Tag(eb)) = tokens.get(*i) {
+            if !strip_keyword_prefix(eb, &["else"])?.trim().is_empty() {
+                return Err(RunjucksError::new("expected block end in else statement"));
+            }
+        }
         *i += 1;
         Some(parse_until_tags(tokens, i, &["endfor"], ctx)?)
     } else {
@@ -868,11 +884,6 @@ fn parse_set_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Result
         });
     }
     let targets = parse_set_targets(after.trim())?;
-    if targets.len() != 1 {
-        return Err(RunjucksError::new(
-            "block `{% set %}` form allows only one target",
-        ));
-    }
     *i += 1;
     let body = parse_until_tags(tokens, i, &["endset"], ctx)?;
     expect_tag(tokens, i, &["endset"], ctx)?;
@@ -907,7 +918,10 @@ fn parse_switch_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
     *i += 1;
     // Content before the first `case` / `default` is dropped (Nunjucks `parseSwitch`).
     while *i < tokens.len()
-        && !matches!(peek_tag_keyword(tokens, *i, ctx), Some("case" | "default" | "endswitch"))
+        && !matches!(
+            peek_tag_keyword(tokens, *i, ctx),
+            Some("case" | "default" | "endswitch")
+        )
     {
         parse_node(tokens, i, ctx)?;
     }
@@ -961,6 +975,13 @@ fn parse_switch_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> Res
             expect_tag(tokens, i, &["endswitch"], ctx)?;
         }
         Some("endswitch") => {
+            if let Some(Token::Tag(eb)) = tokens.get(*i) {
+                if !strip_keyword_prefix(eb, &["endswitch"])?.trim().is_empty() {
+                    return Err(RunjucksError::new(
+                        "expected block end in endswitch statement",
+                    ));
+                }
+            }
             *i += 1;
         }
         _ => {
@@ -1105,9 +1126,16 @@ fn parse_raw_block(
     close_tags: &[&str],
     ctx: &ParseCtx<'_>,
 ) -> Result<Node> {
-    let Some(Token::Tag(_)) = tokens.get(*i) else {
+    let Some(Token::Tag(open)) = tokens.get(*i) else {
         return Err(RunjucksError::new("internal: expected raw/verbatim tag"));
     };
+    // Nunjucks advanceAfterBlockEnd: nothing but whitespace may follow 'raw' / 'verbatim'.
+    let open_kw = if close_tags.contains(&"endraw") { "raw" } else { "verbatim" };
+    if !strip_keyword_prefix(open, &[open_kw])?.trim().is_empty() {
+        return Err(RunjucksError::new(format!(
+            "expected block end in {open_kw} statement"
+        )));
+    }
     *i += 1;
     let mut content = String::new();
     if let Some(Token::Text(s)) = tokens.get(*i) {
@@ -1127,6 +1155,11 @@ fn parse_async_each_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) ->
     *i += 1;
     let body = parse_until_tags(tokens, i, &["else", "endeach"], ctx)?;
     let else_body = if peek_tag_keyword(tokens, *i, ctx).as_deref() == Some("else") {
+        if let Some(Token::Tag(eb)) = tokens.get(*i) {
+            if !strip_keyword_prefix(eb, &["else"])?.trim().is_empty() {
+                return Err(RunjucksError::new("expected block end in else statement"));
+            }
+        }
         *i += 1;
         Some(parse_until_tags(tokens, i, &["endeach"], ctx)?)
     } else {
@@ -1150,6 +1183,11 @@ fn parse_async_all_stmt(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
     *i += 1;
     let body = parse_until_tags(tokens, i, &["else", "endall"], ctx)?;
     let else_body = if peek_tag_keyword(tokens, *i, ctx).as_deref() == Some("else") {
+        if let Some(Token::Tag(eb)) = tokens.get(*i) {
+            if !strip_keyword_prefix(eb, &["else"])?.trim().is_empty() {
+                return Err(RunjucksError::new("expected block end in else statement"));
+            }
+        }
         *i += 1;
         Some(parse_until_tags(tokens, i, &["endall"], ctx)?)
     } else {
@@ -1196,6 +1234,9 @@ fn parse_if_async_chain(tokens: &[Token], i: &mut usize, ctx: &ParseCtx<'_>) -> 
                 });
             }
             "else" => {
+                if !strip_keyword_prefix(b, &["else"])?.trim().is_empty() {
+                    return Err(RunjucksError::new("expected block end in else statement"));
+                }
                 *i += 1;
                 let body = parse_until_tags(tokens, i, &["endif"], ctx)?;
                 branches.push(IfBranch { cond: None, body });

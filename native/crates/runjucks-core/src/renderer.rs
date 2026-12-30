@@ -6,8 +6,8 @@ use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState, RJ_CALLABLE};
 use crate::loader::TemplateLoader;
 use crate::render_common::{
-    add_like_js, apply_builtin_filter_chain_on_cow_value, js_to_number, compare_values, eval_in,
-    is_test_parts, is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, json_num,
+    add_like_js, apply_builtin_filter_chain_on_cow_value, compare_values, eval_in, is_test_parts,
+    is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, js_to_number, json_num,
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
@@ -168,7 +168,11 @@ impl CtxStack {
         if !self.frames.is_empty() {
             self.frames.pop();
             let new_len = self.frames.len();
-            while self.loop_stack.last().is_some_and(|lf| lf.frame_depth >= new_len) {
+            while self
+                .loop_stack
+                .last()
+                .is_some_and(|lf| lf.frame_depth >= new_len)
+            {
                 self.loop_stack.pop();
             }
             self.bump_revision();
@@ -582,7 +586,12 @@ impl CtxStack {
             }
         }
         for (depth, f) in self.frames.iter().enumerate() {
-            if let Some(lf) = self.loop_stack.iter().rev().find(|lf| lf.frame_depth == depth) {
+            if let Some(lf) = self
+                .loop_stack
+                .iter()
+                .rev()
+                .find(|lf| lf.frame_depth == depth)
+            {
                 let mut lm = Map::with_capacity(7);
                 crate::render_common::fill_loop_object(&mut lm, lf.index0, lf.len);
                 m.insert("loop".to_string(), Value::Object(lm));
@@ -880,7 +889,10 @@ pub fn render_entry(
                     if matches!(child, Node::Extends { .. }) {
                         if parent_value.is_none() {
                             parent_value = Some(crate::value::value_to_string(&eval_to_value(
-                                env, state, &parent_expr, ctx_stack,
+                                env,
+                                state,
+                                &parent_expr,
+                                ctx_stack,
                             )?));
                         }
                     } else {
@@ -986,7 +998,10 @@ pub(crate) fn extends_parent_expr(root: &Node) -> Option<&Expr> {
 /// Output expressions are still evaluated for their side effects.
 /// Blocks render only when the root ancestor renders.
 pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
-    !matches!(node, Node::Text(_) | Node::Block { .. } | Node::Extends { .. })
+    !matches!(
+        node,
+        Node::Text(_) | Node::Block { .. } | Node::Extends { .. }
+    )
 }
 
 pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
@@ -1510,8 +1525,9 @@ fn render_node_into(
                 let mut captured = String::new();
                 captured.reserve(nodes.len().saturating_mul(32));
                 render_children_into(env, state, nodes, stack, &mut captured)?;
-                if let Some(t) = targets.first() {
-                    stack.set(t, Value::String(captured));
+                let binding = Binding::Owned(Arc::new(Value::String(captured)));
+                for t in targets {
+                    stack.set_binding(t, binding.clone());
                 }
             }
             Ok(())
@@ -1524,11 +1540,26 @@ fn render_node_into(
             let loader = state
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
-            let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
-            let name = state.resolve_template_ref(&name);
+            let name_val = eval_to_value(env, state, template, stack)?;
+            // Nunjucks 'getTemplate': only strings are template names (checked before loading,
+            // so 'ignore missing' does not suppress it). Nunjucks SafeStrings are objects too.
+            let Value::String(name) = &name_val else {
+                return Err(RunjucksError::new(format!(
+                    "template names must be a string: {}",
+                    crate::value::value_to_string(&name_val)
+                )));
+            };
+            let name = state.resolve_template_ref(name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
-                Err(_) if *ignore_missing => return Ok(()),
+                // 'ignore missing' only ignores templates that were not found; loader errors
+                // (e.g. reading a directory) still propagate, like Nunjucks.
+                Err(e)
+                    if *ignore_missing
+                        && e.raw_message().starts_with("template not found") =>
+                {
+                    return Ok(())
+                }
                 Err(e) => return Err(e),
             };
             state.note_loaded_template(&name);
@@ -2028,9 +2059,7 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
                 || cases
                     .iter()
                     .any(|c| expr_calls_caller(&c.cond) || nodes_may_mutate_outer(&c.body))
-                || default_body
-                    .as_deref()
-                    .is_some_and(nodes_may_mutate_outer)
+                || default_body.as_deref().is_some_and(nodes_may_mutate_outer)
         }
         Node::For {
             iter,
@@ -2074,8 +2103,7 @@ fn macro_may_mutate_outer(state: &mut RenderState<'_>, body: &[Node]) -> bool {
     if let Some(&cached) = state.macro_mutates_outer_cache.get(&key) {
         // The cached result only reflects the body itself; helper defaults can appear later
         // in the render (imports), so re-check them when the body was otherwise read-only.
-        return cached
-            || (nodes_contain_call(body) && any_macro_default_contains_call(state));
+        return cached || (nodes_contain_call(body) && any_macro_default_contains_call(state));
     }
     let mut computed = nodes_may_mutate_outer(body);
     // A call in the body may target a macro whose default argument runs caller() and
@@ -2096,7 +2124,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
         })
     };
     state.macro_scopes.iter().any(|defs| defaults_call(defs))
-        || state.macro_namespaces.values().any(|defs| defaults_call(defs))
+        || state
+            .macro_namespaces
+            .values()
+            .any(|defs| defaults_call(defs))
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
@@ -2157,7 +2188,6 @@ fn nodes_contain_call(nodes: &[Node]) -> bool {
     })
 }
 
-
 fn render_for_into(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -2170,9 +2200,8 @@ fn render_for_into(
 ) -> Result<()> {
     if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
         // An active lazy loop (the metadata object) shadows a root binding named loop.
-        let lazy_loop_shadows_root = var_name == "loop"
-            && !stack.loop_stack.is_empty()
-            && stack.active_loop().is_some();
+        let lazy_loop_shadows_root =
+            var_name == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some();
         if let (false, Some(Binding::RootKey { root, key })) =
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
@@ -2518,7 +2547,7 @@ fn eval_for_output_into(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::render_common::push_output_value(env, out, v, false)?;
+            crate::render_common::push_output_value(env, out, v, env.autoescape)?;
             Ok(())
         }
         Expr::Variable(name) => {
@@ -2919,7 +2948,16 @@ fn render_macro_body_shared_scoped_into(
 
     if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
         let mut frame = AHashMap::with_capacity(cap);
-        populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
+        populate_macro_frame(
+            env,
+            state,
+            m,
+            positional,
+            kwargs,
+            outer,
+            module_closure,
+            &mut frame,
+        )?;
         outer.frames.push(Arc::new(frame));
         outer.bump_revision();
         let res = render_macro_body_with_owner(env, state, m, outer, out);
@@ -2929,7 +2967,16 @@ fn render_macro_body_shared_scoped_into(
 
     let mut stack = outer.fork_isolated();
     let mut frame = AHashMap::with_capacity(cap);
-    populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
+    populate_macro_frame(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        &mut frame,
+    )?;
     stack.frames.push(Arc::new(frame));
     stack.bump_revision();
     render_macro_body_with_owner(env, state, m, &mut stack, out)
@@ -3010,10 +3057,21 @@ fn render_macro_call_shared_into(
     out: &mut String,
 ) -> Result<()> {
     with_evaluated_macro_args(
-        env, state, args, kwargs, stack,
+        env,
+        state,
+        args,
+        kwargs,
+        stack,
         |state, stack, arg_vals, kw_vals| {
             render_macro_body_shared_into(
-                env, state, mdef, arg_vals, kw_vals, stack, module_closure, out,
+                env,
+                state,
+                mdef,
+                arg_vals,
+                kw_vals,
+                stack,
+                module_closure,
+                out,
             )
         },
     )
@@ -3087,7 +3145,16 @@ fn render_macro_call_shared(
     module_closure: Option<&HashMap<String, Value>>,
 ) -> Result<String> {
     let mut out = String::with_capacity(mdef.body.len().saturating_mul(32));
-    render_macro_call_shared_into(env, state, mdef, args, kwargs, stack, module_closure, &mut out)?;
+    render_macro_call_shared_into(
+        env,
+        state,
+        mdef,
+        args,
+        kwargs,
+        stack,
+        module_closure,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -3104,9 +3171,8 @@ fn render_caller_invocation_shared_into(
     // `caller()` runs in the scope of the `{% call %}` block, so parameters bound by a
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
-    let res = render_caller_invocation_scoped_into(
-        env, state, frame, positional, kwargs, stack, out,
-    );
+    let res =
+        render_caller_invocation_scoped_into(env, state, frame, positional, kwargs, stack, out);
     stack.restore_default_scope(hidden_default_scope);
     res
 }
@@ -3225,7 +3291,9 @@ fn eval_to_binding(
             }
         }
         Expr::Literal(v) => Ok(Binding::Owned(Arc::new(v.clone()))),
-        _ => Ok(Binding::Owned(Arc::new(eval_to_value(env, state, e, stack)?))),
+        _ => Ok(Binding::Owned(Arc::new(eval_to_value(
+            env, state, e, stack,
+        )?))),
     }
 }
 
@@ -3309,6 +3377,13 @@ where
     f(a.as_ref(), b.as_ref())
 }
 
+/// Marker standing in for a template macro used as a value (a JavaScript function in Nunjucks).
+pub(crate) fn macro_function_marker() -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(crate::globals::RJ_CALLABLE.to_string(), Value::Bool(true));
+    Value::Object(m)
+}
+
 fn eval_to_value(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -3346,10 +3421,9 @@ fn eval_to_value(
             }
             BinOp::Concat => {
                 if let Some(steps) = crate::render_common::concat_rhs_additive_chain(right) {
-                    let mut acc =
-                        Value::String(crate::value::js_to_string(&eval_to_value(
-                            env, state, left, stack,
-                        )?));
+                    let mut acc = Value::String(crate::value::js_to_string(&eval_to_value(
+                        env, state, left, stack,
+                    )?));
                     for step in steps {
                         match step {
                             crate::render_common::ConcatChainStep::First(e) => {
@@ -3444,10 +3518,11 @@ fn eval_to_value(
                         {
                             if !found {
                                 if let Some(ref kv) = key_owned {
-                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
-                                {
+                                    found =
+                                        crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env, stack, left, skip_root,
+                                )? {
                                     found = crate::render_common::js_in_array_eq(
                                         elem_cow.as_ref(),
                                         key_cow.as_ref(),
@@ -3459,13 +3534,17 @@ fn eval_to_value(
                             if !found {
                                 if let Some(ref kv) = key_owned {
                                     found = crate::render_common::js_in_array_eq(&ev, kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
                                         state.macro_namespaces.contains_key(root_name)
                                             || state.macro_namespace_values.contains_key(root_name)
-                                    })?
-                                {
-                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                    },
+                                )? {
+                                    found =
+                                        crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
                                 }
                             }
                         }
@@ -3483,14 +3562,17 @@ fn eval_to_value(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
-                            || (!env.globals.contains_key(n)
-                                && crate::globals::jinja_compat_value(n).is_some());
+                            || env.globals.contains_key(n)
+                            || crate::globals::jinja_compat_value(n).is_some()
+                            || state.lookup_macro(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
                     if let Expr::Variable(n) = &**left {
-                        if state.lookup_macro(n).is_some() {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -3499,18 +3581,48 @@ fn eval_to_value(
                     let v = match left.as_ref() {
                         Expr::Literal(lit) => Cow::Borrowed(lit),
                         Expr::Variable(_) | Expr::GetAttr { .. } => {
-                            if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                                env,
-                                stack,
-                                left,
-                                |root_name| {
-                                    state.macro_namespaces.contains_key(root_name)
-                                        || state.macro_namespace_values.contains_key(root_name)
-                                },
-                            )? {
-                                b
+                            if let Expr::Variable(n) = &**left {
+                                if stack.get_ref(n.as_str()).is_none()
+                                    && state.lookup_macro(n.as_str()).is_some()
+                                {
+                                    Cow::Owned(macro_function_marker())
+                                } else {
+                                    {
+                                        if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                            env,
+                                            stack,
+                                            left,
+                                            |root_name| {
+                                                state.macro_namespaces.contains_key(root_name)
+                                                    || state
+                                                        .macro_namespace_values
+                                                        .contains_key(root_name)
+                                            },
+                                        )? {
+                                            b
+                                        } else {
+                                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                        }
+                                    }
+                                }
                             } else {
-                                Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                {
+                                    if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                        env,
+                                        stack,
+                                        left,
+                                        |root_name| {
+                                            state.macro_namespaces.contains_key(root_name)
+                                                || state
+                                                    .macro_namespace_values
+                                                    .contains_key(root_name)
+                                        },
+                                    )? {
+                                        b
+                                    } else {
+                                        Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                    }
+                                }
                             }
                         }
                         _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
@@ -3528,18 +3640,46 @@ fn eval_to_value(
                 let v = match left.as_ref() {
                     Expr::Literal(lit) => Cow::Borrowed(lit),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                            env,
-                            stack,
-                            left,
-                            |root_name| {
-                                state.macro_namespaces.contains_key(root_name)
-                                    || state.macro_namespace_values.contains_key(root_name)
-                            },
-                        )? {
-                            b
+                        if let Expr::Variable(n) = &**left {
+                            if stack.get_ref(n.as_str()).is_none()
+                                && state.lookup_macro(n.as_str()).is_some()
+                            {
+                                Cow::Owned(macro_function_marker())
+                            } else {
+                                {
+                                    if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                        env,
+                                        stack,
+                                        left,
+                                        |root_name| {
+                                            state.macro_namespaces.contains_key(root_name)
+                                                || state
+                                                    .macro_namespace_values
+                                                    .contains_key(root_name)
+                                        },
+                                    )? {
+                                        b
+                                    } else {
+                                        Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                    }
+                                }
+                            }
                         } else {
-                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                            {
+                                if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
+                                        state.macro_namespaces.contains_key(root_name)
+                                            || state.macro_namespace_values.contains_key(root_name)
+                                    },
+                                )? {
+                                    b
+                                } else {
+                                    Cow::Owned(eval_to_value(env, state, left, stack)?)
+                                }
+                            }
                         }
                     }
                     _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
@@ -3673,7 +3813,9 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value(env, state, idx_e, stack)?;
-                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
+                Ok(crate::render_common::js_member_lookup_in_state(
+                    state, &b, &i,
+                ))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(
@@ -3746,7 +3888,8 @@ fn eval_to_value(
                         }
                         return crate::js_regex::test_value(state, &base_v, &arg_vals);
                     }
-                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr) {
+                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr)
+                    {
                         return Ok(result);
                     }
                 }
@@ -3881,13 +4024,18 @@ fn eval_to_value(
                             ));
                         }
                         "length" => {
-                            return Ok(match crate::filters::value_length_nullable(input_v.as_ref()) {
-                                Some(n) => json!(n),
-                                None => crate::value::undefined_value(),
-                            });
+                            return Ok(
+                                match crate::filters::value_length_nullable(input_v.as_ref()) {
+                                    Some(n) => json!(n),
+                                    None => crate::value::undefined_value(),
+                                },
+                            );
                         }
                         "capitalize" => {
-                            crate::filters::check_chain_filter_input("capitalize", input_v.as_ref())?;
+                            crate::filters::check_chain_filter_input(
+                                "capitalize",
+                                input_v.as_ref(),
+                            )?;
                             return Ok(crate::filters::chain_capitalize_like_builtin(
                                 input_v.as_ref(),
                             ));
@@ -3938,15 +4086,12 @@ fn eval_to_value(
                 let input_v = match input.as_ref() {
                     Expr::Literal(v) => Cow::Borrowed(v),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Some(v) = resolve_plain_value_or_attr_chain_ref(
-                            env,
-                            stack,
-                            input,
-                            |root_name| {
+                        if let Some(v) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, input, |root_name| {
                                 state.macro_namespaces.contains_key(root_name)
                                     || state.macro_namespace_values.contains_key(root_name)
-                            },
-                        )? {
+                            })?
+                        {
                             v
                         } else {
                             Cow::Owned(eval_to_value(env, state, input, stack)?)
@@ -3998,15 +4143,12 @@ fn eval_to_value(
                         .collect::<Result<_>>()?;
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
-                if let Some(input_v) = resolve_plain_value_or_attr_chain_ref(
-                    env,
-                    stack,
-                    input,
-                    |root_name| {
+                if let Some(input_v) =
+                    resolve_plain_value_or_attr_chain_ref(env, stack, input, |root_name| {
                         state.macro_namespaces.contains_key(root_name)
                             || state.macro_namespace_values.contains_key(root_name)
-                    },
-                )? {
+                    })?
+                {
                     if name == "replace"
                         && arg_vals.first().is_some_and(crate::value::is_regexp_value)
                     {
