@@ -108,6 +108,55 @@ groups['literals, escapes, and aggregates'].push(
   "{{ '" + '\\\'' + "' }}",
 )
 
+
+// Identity recovery regressions: no re-evaluation of stateful operands, recorded member
+// identities for `first`/`last`, and `{% set %}` identity resolved before overwriting.
+groups['object identity recovery'] = [
+  "{% set c=cycler(true,false) %}{{ (arr if c.next() else o) == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ (c.next() and arr) == arr }}|{{ c.next() }}",
+  "{% set c=cycler(false,true) %}{{ (c.next() or arr) == arr }}|{{ c.next() }}",
+  "{% set c=cycler(0,1) %}{{ items[c.next()] == items[0] }}|{{ c.next() }}",
+  "{% set c=cycler(0,1) %}{{ items[c.next() + 1] == items[1] }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ ((arr if c.next() else o) | default(o)) == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ (o if c.next() else arr) | default(arr) == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ ((arr if c.next() else o) | list) == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ ((items if c.next() else []) | first) == items[0] }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ ((items if c.next() else []) | last) == items[2] }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ ((items if c.next() else []) | reverse)[0] == items[2] }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ ((items if c.next() else []) | reverse)[c.next() + 1] == items[0] }}",
+  "{% set c=cycler(true,false) %}{% set p = (arr if c.next() else o) %}{{ p == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{% set p = (arr if c.next() else o) | list %}{{ p == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{% set p = (items if c.next() else []) | reverse %}{{ p[0] == items[2] }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{% set p = [(arr if c.next() else o)] %}{{ p[0] == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{% for i in ((items if c.next() else []) | reverse) %}{{ i == items[loop.revindex0] }},{% endfor %}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{% for i in (items if c.next() else []) %}{{ i == items[loop.index0] }},{% endfor %}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{% macro m(a) %}{{ a == arr }}{% endmacro %}{{ m(arr if c.next() else o) }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ (arr if c.next() else o) == (arr if c.next() else o) }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ [(arr if c.next() else o)][0] == arr }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ {k: (arr if c.next() else o)}.k == arr }}|{{ c.next() }}",
+  "{% set c=cycler(0,1) %}{% set k = c.next() %}{{ items[k] == items[0] }}",
+  "{% set c=cycler(true,false) %}{{ (arr if c.next() else o) != o }}|{{ c.next() }}",
+  "{% set c=cycler(true,false) %}{{ (arr if c.next() else o) === arr }}|{{ c.next() }}",
+  "{% set a=[] %}{% set b=[a] %}{{ b|first == a }}|{{ b|last == a }}",
+  "{% set a={} %}{% set b=[a] %}{{ b|first == a }}|{{ b|last == a }}",
+  "{% set a=[] %}{% set b=[o,a] %}{{ b|first == o }}|{{ b|last == a }}",
+  "{% set a=[] %}{% set b=[a] %}{% set e=b %}{{ e|first == a }}|{{ e|last == a }}",
+  "{% set a=[] %}{% set b=[a] %}{% set d={x: b} %}{{ d.x|first == a }}|{{ d.x|last == a }}|{{ d.x[0] == a }}",
+  "{% set a=[] %}{% set b=[a] %}{{ [b][0]|first == a }}|{{ {k: b}.k|last == a }}",
+  "{% set a=[] %}{% set b=[a] %}{% for x in [b] %}{{ x|first == a }}{% endfor %}",
+  "{% set a=[] %}{% set b=[a] %}{% macro m(x) %}{{ x|first == a }}{% endmacro %}{{ m(b) }}",
+  "{% set a=[] %}{% set b=[[a]] %}{{ b|first|first == a }}|{{ b|last|last == a }}",
+  "{% set b=[arr] %}{% set d={x:b} %}{{ d.x|first == arr }}|{{ d.x|last == arr }}",
+  "{% set arr=[[1],[2]] %}{% set a=arr %}{% set arr=arr[0] %}{{ arr == a[0] }}|{{ arr == a[1] }}",
+  "{% set arr=[1,2] %}{% set a=arr %}{% set arr=[arr] %}{{ arr[0] == a }}",
+  "{% set arr=[[1],[2]] %}{% set a=arr %}{% set arr=[arr[1]] %}{{ arr[0] == a[1] }}|{{ arr[0] == a[0] }}",
+  "{% set arr=[[1],[2]] %}{% set a=arr %}{% set arr=arr[1] %}{% set arr=[arr] %}{{ arr[0] == a[1] }}",
+  "{% set items=[[1],[2],[3]] %}{% set a=items %}{% set items = items | reverse %}{{ items[0] == a[2] }}|{{ items[2] == a[0] }}",
+  "{% set arr=[[1],[2]] %}{% set a=arr %}{% set arr=a[0] if true else arr %}{{ arr == a[0] }}",
+  "{% set o={k:1} %}{% set p=o %}{% set o={x: o} %}{{ o.x == p }}",
+  "{% set arr=[[1],[2]] %}{% set a=arr %}{% set arr=arr[0] %}{% set arr=arr %}{{ arr == a[0] }}",
+]
+
 for (const [name, templates] of Object.entries(groups)) {
   test(`expression parity: ${name}`, async () => {
     for (const autoescape of [true, false]) {

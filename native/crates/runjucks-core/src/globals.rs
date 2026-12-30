@@ -39,6 +39,7 @@ pub fn value_is_callable(v: &Value) -> bool {
         Value::Object(o) => {
             o.contains_key(RJ_BUILTIN)
                 || o.contains_key(RJ_CALLABLE)
+                || crate::value::macro_ref_index(v).is_some()
                 || parse_joiner_id(v).is_some()
         }
         _ => false,
@@ -193,6 +194,13 @@ impl CyclerState {
             self.pos = 0;
         }
         self.current()
+    }
+
+    pub(crate) fn current_ref(&self) -> Option<&Value> {
+        if self.pos < 0 {
+            return None;
+        }
+        self.items.get(self.pos as usize)
     }
 
     /// `null` initially and after reset; otherwise the value returned by the last `next()`.
@@ -427,4 +435,9 @@ pub(crate) fn jinja_compat_value(name: &str) -> Option<&'static serde_json::Valu
         "None" => Some(&values[2]),
         _ => None,
     }
+}
+
+/// The stored item a cycler most recently returned, so callers can recover its identity.
+pub(crate) fn cycler_current_ref<'a>(state: &'a crate::renderer::RenderState<'_>, id: usize) -> Option<&'a Value> {
+    state.cyclers.get(id)?.current_ref()
 }

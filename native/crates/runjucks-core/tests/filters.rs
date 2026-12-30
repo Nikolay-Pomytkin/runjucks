@@ -220,7 +220,17 @@ fn batch_and_join_attr() {
     )
     .unwrap();
     assert_eq!(out, json!([[1, 2], [3, 4], [5, 6]]));
+    // Nunjucks `if (fillWith)` uses JS truthiness: truthy pads, falsy (e.g. 0) does not.
     let with_fill = apply_builtin(
+        &env,
+        &mut rng,
+        "batch",
+        &json!([1, 2, 3]),
+        &[json!(2), json!("x")],
+    )
+    .unwrap();
+    assert_eq!(with_fill, json!([[1, 2], [3, "x"]]));
+    let with_falsy_fill = apply_builtin(
         &env,
         &mut rng,
         "batch",
@@ -228,7 +238,7 @@ fn batch_and_join_attr() {
         &[json!(2), json!(0)],
     )
     .unwrap();
-    assert_eq!(with_fill, json!([[1, 2], [3, 0]]));
+    assert_eq!(with_falsy_fill, json!([[1, 2], [3]]));
     let joined = apply_builtin(
         &env,
         &mut rng,
