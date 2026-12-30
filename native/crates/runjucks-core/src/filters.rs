@@ -101,6 +101,9 @@ pub(crate) fn value_length_nullable(input: &Value) -> Option<usize> {
     if let Some(items) = crate::value::match_items(input) {
         return Some(items.len());
     }
+    if let Some(units) = crate::value::utf16_units_value(input) {
+        return Some(units.len());
+    }
     match input {
         Value::String(s) => Some(s.encode_utf16().count()),
         Value::Array(a) => Some(a.len()),

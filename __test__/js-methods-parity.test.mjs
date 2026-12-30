@@ -1119,6 +1119,16 @@ const cases = [
   ["{% set m = 'banana'.match(r/a/) | list | default([]) %}{{ m.index }}", {}, true],
   ["{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:0}) }}", {}, true],
   ["{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:1}) }}", {}, true],
+  ["{{ '2'.match(r/2/) * 2 }}", {}, false],
+  ["{{ '123'.slice('2'.match(r/2/)) }}", {}, false],
+  ["{% set m = '2'.match(r/2/) %}{{ m * 3 }}", {}, false],
+  ["{% set s = '😀a'.slice(1) %}{{ s.length }}|{{ s | length }}", {}, false],
+  ["{% set s = 'a😀'.slice(0, 2) %}{{ s | length }}|{{ s.length }}", {}, false],
+  ["{{ '2'.match(r/2/) * 2 }}", {}, true],
+  ["{{ '123'.slice('2'.match(r/2/)) }}", {}, true],
+  ["{% set m = '2'.match(r/2/) %}{{ m * 3 }}", {}, true],
+  ["{% set s = '😀a'.slice(1) %}{{ s.length }}|{{ s | length }}", {}, true],
+  ["{% set s = 'a😀'.slice(0, 2) %}{{ s | length }}|{{ s.length }}", {}, true],
 ]
 
 function attempt(fn) {

@@ -1117,6 +1117,16 @@ const CASES: &[(&str, &str, bool, Option<&str>)] = &[
     ("{% set m = 'banana'.match(r/a/) | list | default([]) %}{{ m.index }}", "{}", true, Some("1")),
     ("{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:0}) }}", "{}", true, Some("$1")),
     ("{{ (1.25).toLocaleString('en-US', {style:'currency', currency:'USD', maximumFractionDigits:1}) }}", "{}", true, Some("$1.3")),
+    ("{{ '2'.match(r/2/) * 2 }}", "{}", false, Some("4")),
+    ("{{ '123'.slice('2'.match(r/2/)) }}", "{}", false, Some("3")),
+    ("{% set m = '2'.match(r/2/) %}{{ m * 3 }}", "{}", false, Some("6")),
+    ("{% set s = '😀a'.slice(1) %}{{ s.length }}|{{ s | length }}", "{}", false, Some("2|2")),
+    ("{% set s = 'a😀'.slice(0, 2) %}{{ s | length }}|{{ s.length }}", "{}", false, Some("2|2")),
+    ("{{ '2'.match(r/2/) * 2 }}", "{}", true, Some("4")),
+    ("{{ '123'.slice('2'.match(r/2/)) }}", "{}", true, Some("3")),
+    ("{% set m = '2'.match(r/2/) %}{{ m * 3 }}", "{}", true, Some("6")),
+    ("{% set s = '😀a'.slice(1) %}{{ s.length }}|{{ s | length }}", "{}", true, Some("2|2")),
+    ("{% set s = 'a😀'.slice(0, 2) %}{{ s | length }}|{{ s.length }}", "{}", true, Some("2|2")),
 ];
 
 fn render(template: &str, ctx: &str, autoescape: bool) -> Result<String, String> {

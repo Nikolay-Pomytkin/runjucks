@@ -930,8 +930,13 @@ pub fn js_to_number(v: &Value) -> f64 {
         Value::String(s) => js_string_to_number(s),
         Value::Array(_) => js_string_to_number(&crate::value::js_to_string(v)),
         Value::Object(_) => {
-            if crate::value::is_marked_safe(v) {
-                js_string_to_number(&crate::value::value_to_string_raw(v))
+            if crate::value::is_marked_safe(v)
+                || crate::value::is_utf16_string(v)
+                || crate::value::match_items(v).is_some()
+            {
+                // SafeStrings, unpaired-surrogate strings, and non-global match
+                // results (arrays) coerce through their string form.
+                js_string_to_number(&crate::value::js_to_string(v))
             } else {
                 // "[object Object]" / function source -> NaN
                 f64::NAN
