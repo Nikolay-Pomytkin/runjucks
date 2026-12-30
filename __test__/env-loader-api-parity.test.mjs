@@ -606,3 +606,26 @@ test('native loader templates are dispatched by lookup name, not loader path met
   })
   assert.deepEqual(rel, { value: 'C' })
 })
+
+test('builtin filter getters preserve undefined operands and ignore later overrides', () => {
+  for (const lib of [runjucks, nunjucks]) {
+    const env = new lib.Environment(null)
+    assert.equal(env.getFilter('default')(undefined, 'F'), 'F')
+    assert.equal(env.getFilter('d')(undefined, 'F'), 'F')
+    assert.equal(env.getFilter('default')(null, 'F'), null)
+    const e2 = new lib.Environment(null)
+    const old = e2.getFilter('upper')
+    e2.addFilter('upper', (v) => old(v) + '!')
+    assert.equal(old('hi'), 'HI')
+    assert.equal(e2.renderString('{{ "hi" | upper }}'), 'HI!')
+  }
+})
+
+test('ignored-missing native templates render empty through worker callbacks', async () => {
+  const env = new runjucks.Environment(null)
+  env.setTemplateMap({ main: 'M' })
+  const t = env.getTemplate('missing', false, null, true)
+  assert.equal(t.render({}), '')
+  env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v + '!'), 2), true)
+  assert.deepEqual(await cbOutcome((cb) => t.render({}, cb)), { value: '' })
+})

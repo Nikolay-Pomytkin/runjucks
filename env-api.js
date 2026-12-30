@@ -170,6 +170,15 @@ function install(P, helpers) {
     return '__rj_args[' + v + ']'
   }
 
+  // Builtins are evaluated in a private environment so later overrides of the same
+  // name do not capture calls through a previously retrieved builtin.
+  let builtinEvalEnv = null
+  function encodeGetterArg(v) {
+    if (v === undefined) return { __runjucks_undefined: true }
+    if (Array.isArray(v)) return v.map(encodeGetterArg)
+    return v
+  }
+
   function builtinFilterFn(env, name) {
     const r = reg(env)
     if (!r.builtinFilters[name]) {
@@ -177,7 +186,8 @@ function install(P, helpers) {
         const call = args.length > 1 || (args.length === 1 && name !== 'abs')
         const argSrc = args.slice(1).map((_, i) => literal(i + 1)).join(', ')
         const src = '{{ __rj_args[0] | ' + name + (call ? '(' + argSrc + ')' : '') + ' | dump | safe }}'
-        const dumped = env.renderString(src, { __rj_args: args })
+        if (!builtinEvalEnv) builtinEvalEnv = new (require('./index.js').Environment)()
+        const dumped = builtinEvalEnv.renderString(src, { __rj_args: args.map(encodeGetterArg) })
         if (dumped === '') return undefined
         const parsed = JSON.parse(dumped)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.val === 'string' && Object.keys(parsed).length === 2 && 'length' in parsed) {

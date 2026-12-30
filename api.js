@@ -361,7 +361,10 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     const lookup = nativeLookupName(args)
     const remember = (tmpl) => {
       if (tmpl && typeof tmpl === 'object' && !templateSources.has(tmpl)) {
-        if (lookup) templateSources.set(tmpl, { env, named: lookup })
+        if (!lookup) return tmpl
+        // ignore_missing returns an empty template (path '') that must not be reloaded by name.
+        if (tmpl.path === '') templateSources.set(tmpl, { env, src: '', path: '' })
+        else templateSources.set(tmpl, { env, named: lookup })
       }
       return tmpl
     }
