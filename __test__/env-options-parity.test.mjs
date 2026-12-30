@@ -341,6 +341,21 @@ const cases = [
   ["{% raw -%} x {% endraw %}  {{ 1 }}\n", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
   ["{% verbatim %}\nabc", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
   ["a{% verbatim %}\r\nabc", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": true}, {"x": "X"}],
+  ["{% if true -%}{% raw %}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% verbatim %}x{% endverbatim %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": false}, {"x": "X"}],
+  ["a{{- \"\" -}}{% raw %}x{% endraw %}\n  y", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% raw %}  x{% endraw %}y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% raw %}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% verbatim %}x{% endverbatim %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["a{{- \"\" -}}{% raw %}x{% endraw %}\n  y", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% raw %}  x{% endraw %}y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": true, "lstripBlocks": false}, {"x": "X"}],
+  ["{% if true -%}{% raw %}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
+  ["{% if true -%}{% verbatim %}x{% endverbatim %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
+  ["a{{- \"\" -}}{% raw %}x{% endraw %}\n  y", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
+  ["{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
+  ["{% if true -%}{% raw %}  x{% endraw %}y{% endif %}", {"dev": false, "autoescape": true, "throwOnUndefined": false, "trimBlocks": false, "lstripBlocks": true}, {"x": "X"}],
 ]
 
 function outcome(fn) {

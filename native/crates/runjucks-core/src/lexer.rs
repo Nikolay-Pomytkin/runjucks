@@ -570,7 +570,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         !rest.contains('=')
     }
 
-    fn consume_tag_at_position(&mut self) -> Result<String> {
+    fn consume_tag_at_position(&mut self) -> Result<(String, bool)> {
         let start = self.position;
         let rest = self.rest();
         let (body, total, trim_close) = match parse_tag_prefix(rest, &self.delims) {
@@ -586,7 +586,7 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
         if self.opts.trim_blocks {
             self.trim_block_newline = true;
         }
-        Ok(body)
+        Ok((body, trim_close))
     }
 
     fn end_tag_name(mode: LexerMode) -> &'static str {
@@ -832,18 +832,22 @@ impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
                 Some((0, OpenKind::Tag { .. })) => {
                     self.cancel_nonadjacent_raw_strip();
                     let tag_start = self.position;
-                    let body = self.consume_tag_at_position()?;
+                    let (body, own_trim_close) = self.consume_tag_at_position()?;
                     self.record_start(tag_start);
                     if body == "raw" || body.starts_with("raw ") {
                         self.block_open_start = tag_start;
                         self.mode = LexerMode::Raw;
-                        self.raw_open_trim_close = self.strip_leading_next_text;
+                        // Only this opener's own close marker counts; a '-' inherited from a
+                        // preceding trimming tag does not strip after the raw end tag.
+                        self.raw_open_trim_close = own_trim_close;
                         self.strip_leading_next_text = false;
+                        self.strip_only_adjacent_text = false;
                     } else if body == "verbatim" || body.starts_with("verbatim ") {
                         self.mode = LexerMode::Verbatim;
                         self.block_open_start = tag_start;
-                        self.raw_open_trim_close = self.strip_leading_next_text;
+                        self.raw_open_trim_close = own_trim_close;
                         self.strip_leading_next_text = false;
+                        self.strip_only_adjacent_text = false;
                     }
                     return Ok(Some(Token::Tag(body)));
                 }

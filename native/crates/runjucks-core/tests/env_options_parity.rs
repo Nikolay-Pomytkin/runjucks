@@ -3349,6 +3349,136 @@ const CASES: &[Case] = &[
         ctx: || json!({"x": "X"}),
         expect: Some("aabc"),
     },
+    Case {
+        src: "{% if true -%}{% raw %}x{% endraw %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("x  y"),
+    },
+    Case {
+        src: "{% if true -%}{% verbatim %}x{% endverbatim %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("x  y"),
+    },
+    Case {
+        src: "a{{- \"\" -}}{% raw %}x{% endraw %}\n  y",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("ax\n  y"),
+    },
+    Case {
+        src: "{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("xy"),
+    },
+    Case {
+        src: "{% if true -%}{% raw %}  x{% endraw %}y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("  xy"),
+    },
+    Case {
+        src: "{% if true -%}{% raw %}x{% endraw %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("x  y"),
+    },
+    Case {
+        src: "{% if true -%}{% verbatim %}x{% endverbatim %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("x  y"),
+    },
+    Case {
+        src: "a{{- \"\" -}}{% raw %}x{% endraw %}\n  y",
+        setup: |env| {
+            let _ = &env;
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("ax\n  y"),
+    },
+    Case {
+        src: "{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("xy"),
+    },
+    Case {
+        src: "{% if true -%}{% raw %}  x{% endraw %}y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.trim_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("  xy"),
+    },
+    Case {
+        src: "{% if true -%}{% raw %}x{% endraw %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("x  y"),
+    },
+    Case {
+        src: "{% if true -%}{% verbatim %}x{% endverbatim %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("x  y"),
+    },
+    Case {
+        src: "a{{- \"\" -}}{% raw %}x{% endraw %}\n  y",
+        setup: |env| {
+            let _ = &env;
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("ax\n  y"),
+    },
+    Case {
+        src: "{% if true -%}{% raw -%}x{% endraw %}  y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("xy"),
+    },
+    Case {
+        src: "{% if true -%}{% raw %}  x{% endraw %}y{% endif %}",
+        setup: |env| {
+            let _ = &env;
+            env.lstrip_blocks = true;
+        },
+        ctx: || json!({"x": "X"}),
+        expect: Some("  xy"),
+    },
 ];
 
 #[test]
