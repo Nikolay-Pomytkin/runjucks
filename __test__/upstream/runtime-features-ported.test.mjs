@@ -1256,6 +1256,54 @@ test.describe('nunjucks 3.2.4 runtime features', () => {
     }
   })
 
+  test('imported bindings are not automatically re-exported', async () => {
+    const map = {
+      dep: "{% set x='X' %}{% macro dm() %}D{% endmacro %}",
+      lib: "{% from 'dep' import x, dm %}{% macro lm() %}{{ x }}{{ dm() }}{% endmacro %}{% set y = 'Y' %}",
+      lib2: "{% import 'dep' as d %}",
+      libb: "{% block b %}{% import 'dep' as d %}{% macro bm() %}B{% endmacro %}{% endblock %}",
+      a1: "{% import 'lib' as l %}{{ l.x is defined }}|{{ l.dm is defined }}|{{ l.lm is defined }}|{{ l.y }}|{{ l.lm() }}",
+      a2: "{% import 'lib2' as l %}{{ l.d is defined }}|{{ l.x is defined }}",
+      a3: "{% from 'lib' import lm, y %}{{ lm() }}{{ y }}",
+      a4: "{% import 'libb' as l %}{{ l.bm is defined }}|{{ l.d is defined }}",
+      a5: "{% from 'lib' import x %}",
+    }
+    const L = nunjucks.Loader.extend({
+      getSource(name) {
+        const src = map[name]
+        return src === undefined ? null : { src, path: name, noCache: true }
+      },
+    })
+    const ne = new nunjucks.Environment(new L(), { autoescape: false })
+    const env = new runjucks.Environment()
+    env.setTemplateMap(map)
+    const outcome = async (f) => {
+      try {
+        return 'ok:' + (await f())
+      } catch (e) {
+        return 'err:' + /cannot import '[^']*'/.exec(e.message)[0]
+      }
+    }
+    for (const name of ['a1', 'a2', 'a3', 'a4', 'a5']) {
+      const expected = await outcome(() => ne.render(name, {}))
+      assert.equal(await outcome(() => env.renderTemplate(name, {})), expected, name)
+      assert.equal(await outcome(() => env.renderTemplateAsync(name, {})), expected, 'async ' + name)
+    }
+  })
+
+  test('strict equality keeps encoded SafeString object semantics', async () => {
+    for (const t of [
+      '{% macro m() %}{{ icon }}{% endmacro %}{% set x=m() %}{{ x === icon }}|{{ x !== icon }}',
+      '{% macro m() %}{{ icon }}{% endmacro %}{% set x=m() %}{{ icon === x }}|{{ icon !== x }}',
+      '{% macro m() %}{{ icon }}{% endmacro %}{{ m() === icon }}|{{ m() !== icon }}',
+      '{% macro m() %}{{ icon }}{% endmacro %}{% set x=m() %}{{ x == icon }}|{{ x != icon }}',
+      '{% macro m() %}{{ icon }}{% endmacro %}{% set x=m() %}{{ x === x }}',
+      '{% set x %}{{ icon }}{% endset %}{{ x === icon }}|{{ x !== icon }}',
+    ]) {
+      await assertSame(t, { icon: '\uE000' })
+    }
+  })
+
   test('dynamic template loading decodes captured template names', async () => {
     for (const icon of ['\uE000', '\u0001', '\uE7FF', 'plain']) {
       const capture = '{% set name %}{{ icon }}.njk{% endset %}'

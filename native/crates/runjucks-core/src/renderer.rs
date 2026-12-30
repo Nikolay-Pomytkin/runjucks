@@ -93,6 +93,7 @@ pub(crate) fn assign_macro_binding(
     stack: &mut CtxStack,
     name: &str,
     value: Value,
+    export: bool,
 ) {
     if state.macro_assigns_locally() && !stack.frames_are_empty() {
         stack.set_local(name, value);
@@ -103,7 +104,9 @@ pub(crate) fn assign_macro_binding(
         stack.set_local(name, value.clone());
         if !existed {
             stack.assign_root_var(name, value);
-            state.note_export(name);
+            if export {
+                state.note_export(name);
+            }
         }
     } else if let Some(frame) = stack.frames.iter_mut().rev().find(|f| f.contains_key(name)) {
         // Replace the visible macro parameter or local binding; writing only the root would
@@ -112,7 +115,9 @@ pub(crate) fn assign_macro_binding(
         stack.bump_revision();
     } else {
         stack.assign_root_var(name, value);
-        state.note_export(name);
+        if export {
+            state.note_export(name);
+        }
     }
 }
 
@@ -1220,7 +1225,7 @@ fn render_inheritance_setup_node(
     }
     if let Node::MacroDef(def) = node {
         let handle = state.store_macro(Arc::new(def.clone()), None);
-        assign_macro_binding(state, ctx_stack, &def.name, handle);
+        assign_macro_binding(state, ctx_stack, &def.name, handle, true);
         return Ok(());
     }
     let prev = std::mem::replace(&mut state.inheritance_setup, true);
@@ -1789,7 +1794,7 @@ fn render_node_into(
             for (k, v) in exported {
                 ns.insert(k, v);
             }
-            assign_macro_binding(state, stack, alias, Value::Object(ns));
+            assign_macro_binding(state, stack, alias, Value::Object(ns), false);
             Ok(())
         }
         Node::FromImport {
@@ -1815,7 +1820,7 @@ fn render_node_into(
             for (export_name, alias_opt) in names {
                 let local = alias_opt.as_ref().unwrap_or(export_name);
                 if let Some(v) = exported.get(export_name) {
-                    assign_macro_binding(state, stack, local, v.clone());
+                    assign_macro_binding(state, stack, local, v.clone(), false);
                 } else {
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
                 }
@@ -2032,7 +2037,7 @@ fn render_node_into(
         )),
         Node::MacroDef(def) => {
             let handle = state.store_macro(Arc::new(def.clone()), None);
-            assign_macro_binding(state, stack, &def.name, handle);
+            assign_macro_binding(state, stack, &def.name, handle, true);
             Ok(())
         }
     }

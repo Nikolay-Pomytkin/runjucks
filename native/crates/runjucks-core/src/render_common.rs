@@ -164,12 +164,28 @@ pub fn compare_values(left: &Value, op: CompareOp, right: &Value) -> bool {
         }
     }
     if crate::value::carries_surrogates(left) || crate::value::carries_surrogates(right) {
-        let l = crate::value::normalize_surrogate_compare(left);
-        let r = crate::value::normalize_surrogate_compare(right);
+        let strict = matches!(op, CompareOp::StrictEq | CompareOp::StrictNe);
+        // A safe (SafeString) wrapper is an object: strict equality never equates it with a
+        // primitive string, even when its contents are output-encoded.
+        let strict_safe = |v: &Value| strict && crate::value::is_marked_safe(v);
+        let l = if strict_safe(left) {
+            None
+        } else {
+            crate::value::normalize_surrogate_compare(left)
+        };
+        let r = if strict_safe(right) {
+            None
+        } else {
+            crate::value::normalize_surrogate_compare(right)
+        };
         if l.is_some() || r.is_some() {
             let l = l.as_ref().unwrap_or(left);
             let r = r.as_ref().unwrap_or(right);
             return compare_values(l, op, r);
+        }
+        if strict && (crate::value::is_marked_safe(left) || crate::value::is_marked_safe(right)) {
+            let eq = js_strict_eq(left, right);
+            return if matches!(op, CompareOp::StrictEq) { eq } else { !eq };
         }
     }
     match op {

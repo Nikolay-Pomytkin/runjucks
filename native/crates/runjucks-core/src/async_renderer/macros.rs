@@ -561,7 +561,7 @@ pub(super) async fn render_inheritance_setup_node_async(
     }
     if let Node::MacroDef(def) = node {
         let handle = state.store_macro(std::sync::Arc::new(def.clone()), None);
-        crate::renderer::assign_macro_binding(state, ctx_stack, &def.name, handle);
+        crate::renderer::assign_macro_binding(state, ctx_stack, &def.name, handle, true);
         return Ok(());
     }
     let prev = std::mem::replace(&mut state.inheritance_setup, true);

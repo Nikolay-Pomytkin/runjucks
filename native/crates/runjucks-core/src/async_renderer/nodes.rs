@@ -228,7 +228,7 @@ async fn render_node_into_inner(
             for (k, v) in exported {
                 ns.insert(k, v);
             }
-            crate::renderer::assign_macro_binding(state, stack, alias, Value::Object(ns));
+            crate::renderer::assign_macro_binding(state, stack, alias, Value::Object(ns), false);
             Ok(())
         }
         Node::FromImport {
@@ -256,7 +256,7 @@ async fn render_node_into_inner(
             for (export_name, alias_opt) in names {
                 let local = alias_opt.as_ref().unwrap_or(export_name);
                 if let Some(v) = exported.get(export_name) {
-                    crate::renderer::assign_macro_binding(state, stack, local, v.clone());
+                    crate::renderer::assign_macro_binding(state, stack, local, v.clone(), false);
                 } else {
                     return Err(RunjucksError::new(format!("cannot import '{export_name}'")));
                 }
@@ -503,7 +503,7 @@ async fn render_node_into_inner(
         }
         Node::MacroDef(def) => {
             let handle = state.store_macro(std::sync::Arc::new(def.clone()), None);
-            crate::renderer::assign_macro_binding(state, stack, &def.name, handle);
+            crate::renderer::assign_macro_binding(state, stack, &def.name, handle, true);
             Ok(())
         }
     }
