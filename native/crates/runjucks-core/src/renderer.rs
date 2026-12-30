@@ -6,8 +6,8 @@ use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState, RJ_CALLABLE};
 use crate::loader::TemplateLoader;
 use crate::render_common::{
-    add_like_js, apply_builtin_filter_chain_on_cow_value, js_to_number, compare_values, eval_in,
-    is_test_parts, is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, json_num,
+    add_like_js, apply_builtin_filter_chain_on_cow_value, compare_values, eval_in, is_test_parts,
+    is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, js_to_number, json_num,
     peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
     resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
@@ -88,6 +88,17 @@ pub(crate) struct LoopFrame {
     pub(crate) len: usize,
 }
 
+/// Scoping behavior of a runtime frame for `{% set %}` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    /// `for` loop frames and caller parameter frames: writes resolve upward.
+    Normal,
+    /// `{% block %}` and `{% call %}` body frames (`frame.push(true)`).
+    Isolated,
+    /// Macro frames (`new runtime.Frame()`), which have no parent frame.
+    Macro,
+}
+
 #[derive(Debug, Clone)]
 pub struct CtxStack {
     pub(crate) root: Arc<Map<String, Value>>,
@@ -99,6 +110,12 @@ pub struct CtxStack {
     /// dropped when that root name is reassigned.
     root_shared_cache: std::cell::OnceCell<Arc<std::cell::RefCell<AHashMap<String, Arc<Value>>>>>,
     pub(crate) frames: Vec<Arc<AHashMap<String, Binding>>>,
+    /// Parallel to [`Self::frames`]: how `{% set %}` writes resolve through each frame.
+    frame_kinds: Vec<FrameKind>,
+    /// Names bound in the Nunjucks top-level frame (assigned by a top-level `{% set %}`).
+    /// Context variables that were never assigned by the template live only in the Nunjucks
+    /// context, so a `{% set %}` inside a `for` loop does not overwrite them.
+    root_frame_names: HashSet<String>,
     pub(crate) loop_stack: Vec<LoopFrame>,
     stack_id: u64,
     /// Incremented on any binding change (frames, `set`, `set_local`, `loop` counter).
@@ -118,6 +135,8 @@ impl CtxStack {
             root_overlay: None,
             root_shared_cache: std::cell::OnceCell::new(),
             frames: Vec::new(),
+            frame_kinds: Vec::new(),
+            root_frame_names: HashSet::new(),
             loop_stack: Vec::new(),
             stack_id: Self::next_stack_id(),
             revision: 0,
@@ -131,6 +150,8 @@ impl CtxStack {
             root_overlay: self.root_overlay.clone(),
             root_shared_cache: self.root_shared_cache.clone(),
             frames: self.frames.clone(),
+            frame_kinds: self.frame_kinds.clone(),
+            root_frame_names: self.root_frame_names.clone(),
             loop_stack: self.loop_stack.clone(),
             stack_id: Self::next_stack_id(),
             revision: self.revision,
@@ -153,16 +174,75 @@ impl CtxStack {
     }
 
     pub(crate) fn push_frame_with_capacity(&mut self, capacity: usize) {
+        self.push_frame_kind(capacity, FrameKind::Normal);
+    }
+
+    fn push_frame_kind(&mut self, capacity: usize, kind: FrameKind) {
         self.frames
             .push(Arc::new(AHashMap::with_capacity(capacity)));
+        self.frame_kinds.push(kind);
         self.bump_revision();
+    }
+
+    /// Pushes a `{% block %}` / `caller()` frame: `{% set %}` directly inside it never writes
+    /// through to outer frames (Nunjucks `frame.push(true)`).
+    pub(crate) fn push_isolated_frame(&mut self) {
+        self.push_frame_kind(0, FrameKind::Isolated);
+    }
+
+    /// Pushes a macro frame. Nunjucks macros run on a fresh `Frame` with no parent, so writes
+    /// never resolve to the calling template's frames.
+    pub(crate) fn push_macro_frame(&mut self, frame: AHashMap<String, Binding>) {
+        self.frames.push(Arc::new(frame));
+        self.frame_kinds.push(FrameKind::Macro);
+        self.bump_revision();
+    }
+
+    /// Temporarily removes `caller` bindings inherited from an enclosing call when a macro is
+    /// invoked without its own `{% call %}` (Nunjucks macros run on a fresh frame and cannot see
+    /// the caller's `caller`). Returns the removed bindings for [`Self::restore_caller_bindings`].
+    pub(crate) fn hide_caller_binding(&mut self) -> Vec<(usize, Binding)> {
+        let mut removed = Vec::new();
+        for idx in 0..self.frames.len() {
+            if let Some(b) = self.frames[idx].get("caller") {
+                removed.push((idx, b.clone()));
+            }
+        }
+        for (idx, _) in &removed {
+            Arc::make_mut(&mut self.frames[*idx]).remove("caller");
+        }
+        removed
+    }
+
+    pub(crate) fn restore_caller_bindings(&mut self, removed: Vec<(usize, Binding)>) {
+        for (idx, b) in removed {
+            if let Some(frame) = self.frames.get_mut(idx) {
+                Arc::make_mut(frame).insert("caller".to_string(), b);
+            }
+        }
+    }
+
+    /// Binds `caller` in the current (macro) frame for a macro invoked from `{% call %}`.
+    pub(crate) fn bind_caller(&mut self) {
+        if let Some(inner) = self.frames.last_mut() {
+            Arc::make_mut(inner).insert(
+                "caller".to_string(),
+                Binding::Owned(Arc::new(Value::Bool(true))),
+            );
+            self.bump_revision();
+        }
     }
 
     pub fn pop_frame(&mut self) {
         if !self.frames.is_empty() {
             self.frames.pop();
+            self.frame_kinds.pop();
             let new_len = self.frames.len();
-            while self.loop_stack.last().is_some_and(|lf| lf.frame_depth >= new_len) {
+            while self
+                .loop_stack
+                .last()
+                .is_some_and(|lf| lf.frame_depth >= new_len)
+            {
                 self.loop_stack.pop();
             }
             self.bump_revision();
@@ -395,24 +475,45 @@ impl CtxStack {
                 return;
             }
         }
-        if let Some(idx) = (0..self.frames.len())
-            .rev()
-            .find(|&idx| self.frames[idx].contains_key(name))
-        {
-            Arc::make_mut(&mut self.frames[idx])
-                .insert(name.to_string(), Binding::Owned(Arc::new(value)));
-            self.bump_revision();
-            return;
+        // Mirror Nunjucks `frame.set(name, val, true)`:
+        //   resolve(name, forWrite) looks at this frame, then the parent unless this frame
+        //   isolates writes; the parent lookup does not carry `forWrite`, so writes from a
+        //   nested non-isolating frame (e.g. a `for` loop) pass through isolating frames.
+        //   If no frame holds the name, the value is stored in the current frame. Only the
+        //   top-level frame also writes through to the context.
+        let len = self.frames.len();
+        let current_kind = self.frame_kinds.last().copied();
+        let current_has = len > 0 && self.frames[len - 1].contains_key(name);
+        let blocked = matches!(current_kind, Some(FrameKind::Isolated)) && !current_has;
+        if !blocked {
+            let mut idx = len;
+            while idx > 0 {
+                idx -= 1;
+                if self.frames[idx].contains_key(name) {
+                    Arc::make_mut(&mut self.frames[idx])
+                        .insert(name.to_string(), Binding::Owned(Arc::new(value)));
+                    self.bump_revision();
+                    return;
+                }
+                if self.frame_kinds[idx] == FrameKind::Macro {
+                    break;
+                }
+                if idx == 0 && self.root_frame_names.contains(name) {
+                    self.set_root(name, value);
+                    self.bump_revision();
+                    return;
+                }
+            }
         }
-        if self.frames.is_empty() || self.root_contains(name) {
+        if len == 0 {
+            self.root_frame_names.insert(name.to_string());
             self.set_root(name, value);
             self.bump_revision();
             return;
         }
-        if let Some(inner) = self.frames.last_mut() {
-            Arc::make_mut(inner).insert(name.to_string(), Binding::Owned(Arc::new(value)));
-            self.bump_revision();
-        }
+        Arc::make_mut(&mut self.frames[len - 1])
+            .insert(name.to_string(), Binding::Owned(Arc::new(value)));
+        self.bump_revision();
     }
 
     /// Assign in the innermost frame only (for `for` / `loop.*` bindings so inner loops can shadow).
@@ -536,7 +637,12 @@ impl CtxStack {
             }
         }
         for (depth, f) in self.frames.iter().enumerate() {
-            if let Some(lf) = self.loop_stack.iter().rev().find(|lf| lf.frame_depth == depth) {
+            if let Some(lf) = self
+                .loop_stack
+                .iter()
+                .rev()
+                .find(|lf| lf.frame_depth == depth)
+            {
                 let mut lm = Map::with_capacity(7);
                 crate::render_common::fill_loop_object(&mut lm, lf.index0, lf.len);
                 m.insert("loop".to_string(), Value::Object(lm));
@@ -610,6 +716,42 @@ pub struct RenderState<'a> {
     macro_mutates_outer_cache: HashMap<(usize, usize), bool>,
     /// Cache top-level macro definitions by root-node slice identity.
     top_level_macro_cache: HashMap<(usize, usize), Arc<MacroScopeMap>>,
+    /// Depth of block bodies currently executing. Block bodies are separate JS functions in
+    /// Nunjucks, so `{% extends %}` inside a block cannot reach the root `parentTemplate`.
+    pub(crate) block_function_depth: usize,
+    /// Set while invoking the macro of a `{% call %}` so its frame binds `caller`.
+    pub(crate) next_macro_has_caller: bool,
+    /// Compile-time macro bindings per JS function scope (Nunjucks `frame.set(name, macro)` at
+    /// compile time). A macro name declared in the current function resolves to that declaration
+    /// rather than to the runtime context value.
+    pub(crate) lex_macros: Vec<LexMacroFrame>,
+    /// Runtime macro values stored on the Nunjucks context (`context.setVariable`).
+    pub(crate) context_macros: HashMap<String, Arc<MacroDef>>,
+    /// Parallel to [`Self::block_chains`]: whether each block layer is nested inside another
+    /// `{% block %}` in the template that defines it.
+    pub(crate) block_chain_nested: Option<HashMap<String, Vec<bool>>>,
+    /// Nesting flags for the blocks of the child template currently extending its parent.
+    pub(crate) pending_child_nested: HashMap<String, bool>,
+    /// Nesting flags accumulated while building block chains (internal to chain building).
+    pub(crate) built_nested: HashMap<String, Vec<bool>>,
+    /// Whether `super()` at the current point can see the lifted super result.
+    pub(crate) super_visible: Vec<i8>,
+    /// Lifted `super()` output for each executing block function.
+    pub(crate) lifted_super: Vec<Option<String>>,
+    /// Track `{% extends %}` executed while rendering a template root.
+    pub(crate) track_extends: bool,
+    /// Parent chosen by the last executed `{% extends %}` outside blocks.
+    pub(crate) dynamic_parent: Option<String>,
+    /// Macro definitions declared while a `{% block %}` function was executing.
+    pub(crate) block_defined_macros: std::collections::HashSet<usize>,
+}
+
+/// One compile-time scope for macro declarations.
+#[derive(Debug, Default)]
+pub(crate) struct LexMacroFrame {
+    pub(crate) names: HashMap<String, Arc<MacroDef>>,
+    /// Whether this scope is nested in another function scope (`for` loops, caller bodies).
+    pub(crate) has_parent: bool,
 }
 
 impl<'a> RenderState<'a> {
@@ -640,6 +782,18 @@ impl<'a> RenderState<'a> {
             extension_context_cache: None,
             macro_mutates_outer_cache: HashMap::new(),
             top_level_macro_cache: HashMap::new(),
+            block_function_depth: 0,
+            next_macro_has_caller: false,
+            lex_macros: Vec::new(),
+            context_macros: HashMap::new(),
+            block_chain_nested: None,
+            pending_child_nested: HashMap::new(),
+            built_nested: HashMap::new(),
+            super_visible: Vec::new(),
+            lifted_super: Vec::new(),
+            track_extends: false,
+            dynamic_parent: None,
+            block_defined_macros: std::collections::HashSet::new(),
         }
     }
 
@@ -774,13 +928,66 @@ impl<'a> RenderState<'a> {
         self.macro_scopes.pop();
     }
 
+    pub(crate) fn block_layer_nested(&self, name: &str, layer: usize, depth_before: usize) -> bool {
+        if let Some(map) = self.block_chain_nested.as_ref() {
+            if let Some(flags) = map.get(name) {
+                if let Some(flag) = flags.get(layer) {
+                    return *flag;
+                }
+            }
+        }
+        depth_before > 0
+    }
+
     pub fn lookup_macro(&self, name: &str) -> Option<&Arc<MacroDef>> {
+        for frame in self.lex_macros.iter().rev() {
+            if let Some(m) = frame.names.get(name) {
+                return Some(m);
+            }
+            if !frame.has_parent {
+                break;
+            }
+        }
+        if let Some(m) = self.context_macros.get(name) {
+            return Some(m);
+        }
         for scope in self.macro_scopes.iter().rev() {
             if let Some(m) = scope.get(name) {
                 return Some(m);
             }
         }
         None
+    }
+
+    pub(crate) fn push_lex_macros(&mut self, has_parent: bool) {
+        self.lex_macros.push(LexMacroFrame {
+            names: HashMap::new(),
+            has_parent,
+        });
+    }
+
+    pub(crate) fn pop_lex_macros(&mut self) {
+        self.lex_macros.pop();
+    }
+
+    /// Registers a `{% macro %}` executed at render time.
+    pub(crate) fn declare_macro(&mut self, def: &MacroDef) {
+        let arc = Arc::new(def.clone());
+        let mut scope = MacroScopeMap::new();
+        scope.insert(def.name.clone(), Arc::clone(&arc));
+        self.remember_macro_owners(&scope);
+        if self.lex_macros.is_empty() {
+            self.push_lex_macros(false);
+        }
+        let frame = self.lex_macros.last_mut().expect("lexical macro frame");
+        let context_level = !frame.has_parent;
+        frame.names.insert(def.name.clone(), Arc::clone(&arc));
+        if self.block_function_depth > 0 {
+            self.block_defined_macros.insert(Arc::as_ptr(&arc) as usize);
+        }
+        if context_level {
+            self.context_macros.insert(def.name.clone(), arc);
+        }
     }
 
     pub fn lookup_namespaced_macro(&self, ns: &str, macro_name: &str) -> Option<&Arc<MacroDef>> {
@@ -819,31 +1026,32 @@ pub fn render_entry(
     root: &Node,
     ctx_stack: &mut CtxStack,
 ) -> Result<String> {
-    if let Some((parent_expr, blocks)) = extract_layout_if_any(root)? {
-        let macro_base = state.macro_scopes.len();
-        let result = (|| {
-            let mut parent_value = None;
-            if let Node::Root(children) = root {
-                for child in children {
-                    if matches!(child, Node::Extends { .. }) {
-                        if parent_value.is_none() {
-                            parent_value = Some(crate::value::value_to_string(&eval_to_value(
-                                env, state, &parent_expr, ctx_stack,
-                            )?));
-                        }
-                    } else {
-                        render_inheritance_setup_node(env, state, child, ctx_stack)?;
-                    }
-                }
-            }
-            let parent_name = state.resolve_template_ref(&parent_value.unwrap_or_default());
-            render_extends(env, state, &parent_name, blocks, ctx_stack)
-        })();
-        state.macro_scopes.truncate(macro_base);
-        result
-    } else {
-        render_with_state(env, state, root, ctx_stack)
+    let has_extends = matches!(root, Node::Root(children) if nodes_contain_extends(children));
+    if !has_extends {
+        return render_with_state(env, state, root, ctx_stack);
     }
+    let macro_base = state.macro_scopes.len();
+    let prev_track = std::mem::replace(&mut state.track_extends, true);
+    let prev_parent = state.dynamic_parent.take();
+    let result = (|| {
+        let rendered = render_with_state(env, state, root, ctx_stack)?;
+        let Some(parent_value) = state.dynamic_parent.take() else {
+            return Ok(rendered);
+        };
+        let parent_name = state.resolve_template_ref(&parent_value);
+        state.pending_child_nested = collect_block_nesting_in_root(root);
+        render_extends(
+            env,
+            state,
+            &parent_name,
+            collect_blocks_in_root(root),
+            ctx_stack,
+        )
+    })();
+    state.track_extends = prev_track;
+    state.dynamic_parent = prev_parent;
+    state.macro_scopes.truncate(macro_base);
+    result
 }
 
 pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>> {
@@ -866,16 +1074,22 @@ pub(crate) fn extract_layout_if_any(root: &Node) -> Result<Option<ExtendsLayout>
     Ok(Some((parent, collect_blocks_in_root(root))))
 }
 
-fn collect_blocks_into(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
+fn collect_blocks_into(
+    nodes: &[Node],
+    out: &mut HashMap<String, Vec<Node>>,
+    nested_out: &mut HashMap<String, bool>,
+    nested: bool,
+) {
     for n in nodes {
         match n {
             Node::Block { name, body } => {
                 out.insert(name.clone(), body.clone());
-                collect_blocks_into(body, out);
+                nested_out.insert(name.clone(), nested);
+                collect_blocks_into(body, out, nested_out, true);
             }
             Node::If { branches } => {
                 for br in branches {
-                    collect_blocks_into(&br.body, out);
+                    collect_blocks_into(&br.body, out, nested_out, nested);
                 }
             }
             Node::Switch {
@@ -884,29 +1098,208 @@ fn collect_blocks_into(nodes: &[Node], out: &mut HashMap<String, Vec<Node>>) {
                 ..
             } => {
                 for c in cases {
-                    collect_blocks_into(&c.body, out);
+                    collect_blocks_into(&c.body, out, nested_out, nested);
                 }
                 if let Some(body) = default_body {
-                    collect_blocks_into(body, out);
+                    collect_blocks_into(body, out, nested_out, nested);
                 }
             }
             Node::For {
                 body, else_body, ..
             } => {
-                collect_blocks_into(body, out);
+                collect_blocks_into(body, out, nested_out, nested);
                 if let Some(eb) = else_body {
-                    collect_blocks_into(eb, out);
+                    collect_blocks_into(eb, out, nested_out, nested);
                 }
             }
             Node::FilterBlock { body, .. } => {
-                collect_blocks_into(body, out);
+                collect_blocks_into(body, out, nested_out, nested);
             }
             Node::Root(children) => {
-                collect_blocks_into(children, out);
+                collect_blocks_into(children, out, nested_out, nested);
             }
             _ => {}
         }
     }
+}
+
+fn expr_contains_super(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            matches!(callee.as_ref(), Expr::Variable(n) if n == "super")
+                || expr_contains_super(callee)
+                || args.iter().any(expr_contains_super)
+                || kwargs.iter().any(|(_, e)| expr_contains_super(e))
+        }
+        Expr::GetAttr { base, .. } => expr_contains_super(base),
+        Expr::GetItem { base, index } => expr_contains_super(base) || expr_contains_super(index),
+        Expr::Slice { start, stop, step } => {
+            start.as_deref().is_some_and(expr_contains_super)
+                || stop.as_deref().is_some_and(expr_contains_super)
+                || step.as_deref().is_some_and(expr_contains_super)
+        }
+        Expr::Filter {
+            input,
+            args,
+            kwargs,
+            ..
+        } => {
+            expr_contains_super(input)
+                || args.iter().any(expr_contains_super)
+                || kwargs.iter().any(|(_, e)| expr_contains_super(e))
+        }
+        Expr::List(items) => items.iter().any(expr_contains_super),
+        Expr::Dict(items) => items
+            .iter()
+            .any(|(k, v)| expr_contains_super(k) || expr_contains_super(v)),
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_super(cond)
+                || expr_contains_super(then_expr)
+                || else_expr.as_deref().is_some_and(expr_contains_super)
+        }
+        Expr::Unary { expr, .. } => expr_contains_super(expr),
+        Expr::Binary { left, right, .. } => expr_contains_super(left) || expr_contains_super(right),
+        Expr::Compare { head, rest } => {
+            expr_contains_super(head) || rest.iter().any(|(_, e)| expr_contains_super(e))
+        }
+        _ => false,
+    }
+}
+
+/// Whether Nunjucks' `liftSuper` walk would find a `super()` call in these nodes.
+pub(crate) fn nodes_contain_super(nodes: &[Node]) -> bool {
+    nodes.iter().any(node_contains_super)
+}
+
+fn node_contains_super(node: &Node) -> bool {
+    match node {
+        Node::Root(children) => nodes_contain_super(children),
+        Node::Output(exprs) => exprs.iter().any(expr_contains_super),
+        Node::If { branches } | Node::IfAsync { branches } => branches.iter().any(|b| {
+            b.cond.as_ref().is_some_and(expr_contains_super) || nodes_contain_super(&b.body)
+        }),
+        Node::For {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncEach {
+            iter,
+            body,
+            else_body,
+            ..
+        }
+        | Node::AsyncAll {
+            iter,
+            body,
+            else_body,
+            ..
+        } => {
+            expr_contains_super(iter)
+                || nodes_contain_super(body)
+                || else_body.as_deref().is_some_and(nodes_contain_super)
+        }
+        Node::Set { value, body, .. } => {
+            value.as_ref().is_some_and(expr_contains_super)
+                || body.as_deref().is_some_and(nodes_contain_super)
+        }
+        Node::Include { template, .. }
+        | Node::Import { template, .. }
+        | Node::FromImport { template, .. } => expr_contains_super(template),
+        Node::Switch {
+            expr,
+            cases,
+            default_body,
+        } => {
+            expr_contains_super(expr)
+                || cases
+                    .iter()
+                    .any(|c| expr_contains_super(&c.cond) || nodes_contain_super(&c.body))
+                || default_body.as_deref().is_some_and(nodes_contain_super)
+        }
+        Node::Extends { parent } => expr_contains_super(parent),
+        Node::Block { body, .. } => nodes_contain_super(body),
+        Node::MacroDef(def) => {
+            nodes_contain_super(&def.body)
+                || def
+                    .params
+                    .iter()
+                    .any(|p| p.default.as_ref().is_some_and(expr_contains_super))
+        }
+        Node::FilterBlock {
+            args, kwargs, body, ..
+        } => {
+            args.iter().any(expr_contains_super)
+                || kwargs.iter().any(|(_, e)| expr_contains_super(e))
+                || nodes_contain_super(body)
+        }
+        Node::CallBlock {
+            callee,
+            body,
+            caller_params,
+            ..
+        } => {
+            expr_contains_super(callee)
+                || nodes_contain_super(body)
+                || caller_params
+                    .iter()
+                    .any(|p| p.default.as_ref().is_some_and(expr_contains_super))
+        }
+        Node::ExtensionTag { body, .. } => body.as_deref().is_some_and(nodes_contain_super),
+        Node::Text(_) => false,
+    }
+}
+
+pub(crate) fn nodes_contain_extends(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Extends { .. } => true,
+        Node::Root(c) => nodes_contain_extends(c),
+        Node::Block { body, .. } => nodes_contain_extends(body),
+        Node::If { branches } | Node::IfAsync { branches } => {
+            branches.iter().any(|b| nodes_contain_extends(&b.body))
+        }
+        Node::For {
+            body, else_body, ..
+        }
+        | Node::AsyncEach {
+            body, else_body, ..
+        }
+        | Node::AsyncAll {
+            body, else_body, ..
+        } => nodes_contain_extends(body) || else_body.as_deref().is_some_and(nodes_contain_extends),
+        Node::Set { body, .. } => body.as_deref().is_some_and(nodes_contain_extends),
+        Node::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases.iter().any(|c| nodes_contain_extends(&c.body))
+                || default_body.as_deref().is_some_and(nodes_contain_extends)
+        }
+        Node::MacroDef(def) => nodes_contain_extends(&def.body),
+        Node::FilterBlock { body, .. } => nodes_contain_extends(body),
+        Node::CallBlock { body, .. } => nodes_contain_extends(body),
+        Node::ExtensionTag { body, .. } => body.as_deref().is_some_and(nodes_contain_extends),
+        _ => false,
+    })
+}
+
+/// Block name → whether that block is nested inside another `{% block %}` in this template.
+pub(crate) fn collect_block_nesting_in_root(root: &Node) -> HashMap<String, bool> {
+    let mut nested = HashMap::new();
+    if let Node::Root(children) = root {
+        collect_blocks_into(children, &mut HashMap::new(), &mut nested, false);
+    }
+    nested
 }
 
 pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, Vec<Node>> {
@@ -914,7 +1307,7 @@ pub(crate) fn collect_blocks_in_root(root: &Node) -> HashMap<String, Vec<Node>> 
         return HashMap::new();
     };
     let mut m = HashMap::new();
-    collect_blocks_into(children, &mut m);
+    collect_blocks_into(children, &mut m, &mut HashMap::new(), false);
     m
 }
 
@@ -934,7 +1327,10 @@ pub(crate) fn extends_parent_expr(root: &Node) -> Option<&Expr> {
 /// Output expressions are still evaluated for their side effects.
 /// Blocks render only when the root ancestor renders.
 pub(crate) fn inheritance_setup_executes(node: &Node) -> bool {
-    !matches!(node, Node::Text(_) | Node::Block { .. } | Node::Extends { .. })
+    !matches!(
+        node,
+        Node::Text(_) | Node::Block { .. } | Node::Extends { .. }
+    )
 }
 
 pub(crate) fn register_inheritance_macro(state: &mut RenderState<'_>, def: &MacroDef) {
@@ -998,39 +1394,48 @@ fn build_block_chains(
     let pushed = state.push_template_lenient(parent_name);
     let result = (|| {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
-        let (inherited, inherited_owners, root_ast): BlockChains =
-            if extends_parent_expr(parent_ast.as_ref()).is_some() {
-                let mut gp_name = None;
-                if let Node::Root(children) = parent_ast.as_ref() {
-                    for child in children {
-                        if let Node::Extends { parent } = child {
-                            if gp_name.is_none() {
-                                gp_name = Some(crate::value::value_to_string(&eval_to_value(
-                                    env, state, parent, ctx_stack,
-                                )?));
-                            }
-                        } else {
-                            render_inheritance_setup_node(env, state, child, ctx_stack)?;
-                        }
+        let local_nested = collect_block_nesting_in_root(parent_ast.as_ref());
+        let child_nested = std::mem::take(&mut state.pending_child_nested);
+        let gp_parent = if matches!(parent_ast.as_ref(), Node::Root(children) if nodes_contain_extends(children))
+        {
+            let prev_track = std::mem::replace(&mut state.track_extends, true);
+            let prev_dynamic = state.dynamic_parent.take();
+            if let Node::Root(children) = parent_ast.as_ref() {
+                for child in children {
+                    if matches!(child, Node::Extends { .. }) {
+                        render_node_into(env, state, child, ctx_stack, &mut String::new())?;
+                    } else {
+                        render_inheritance_setup_node(env, state, child, ctx_stack)?;
                     }
                 }
-                let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
-                let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
-                state.note_loaded_template(&gp_name);
-                build_block_chains(
-                    &gp_name,
-                    parent_name,
-                    gp_ast,
-                    &local_blocks,
-                    loader,
-                    visited,
-                    env,
-                    state,
-                    ctx_stack,
-                )?
-            } else {
-                (HashMap::new(), HashMap::new(), Arc::clone(&parent_ast))
-            };
+            }
+            let gp_name = state.dynamic_parent.take();
+            state.track_extends = prev_track;
+            state.dynamic_parent = prev_dynamic;
+            gp_name
+        } else {
+            None
+        };
+        let (inherited, inherited_owners, root_ast): BlockChains = if let Some(gp_name) = gp_parent
+        {
+            let gp_name = state.resolve_template_ref(&gp_name);
+            let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
+            state.note_loaded_template(&gp_name);
+            state.pending_child_nested = local_nested.clone();
+            build_block_chains(
+                &gp_name,
+                parent_name,
+                gp_ast,
+                &local_blocks,
+                loader,
+                visited,
+                env,
+                state,
+                ctx_stack,
+            )?
+        } else {
+            (HashMap::new(), HashMap::new(), Arc::clone(&parent_ast))
+        };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
         all_names.extend(local_blocks.keys().cloned());
@@ -1041,29 +1446,39 @@ fn build_block_chains(
                 .cloned(),
         );
 
+        let inherited_nested = std::mem::take(&mut state.built_nested);
         let mut out = HashMap::new();
         let mut owners_out: HashMap<String, Vec<String>> = HashMap::new();
+        let mut nested_out: HashMap<String, Vec<bool>> = HashMap::new();
         for name in all_names {
             let mut chain: Vec<Vec<Node>> = Vec::new();
             let mut owners: Vec<String> = Vec::new();
+            let mut nested_flags: Vec<bool> = Vec::new();
             if let Some(c) = immediate_child_overrides.get(&name) {
                 chain.push(c.clone());
                 owners.push(child_name.to_string());
+                nested_flags.push(child_nested.get(&name).copied().unwrap_or(false));
             }
             if let Some(rest) = inherited.get(&name) {
                 chain.extend(rest.iter().cloned());
                 if let Some(rest_owners) = inherited_owners.get(&name) {
                     owners.extend(rest_owners.iter().cloned());
                 }
+                if let Some(rest_nested) = inherited_nested.get(&name) {
+                    nested_flags.extend(rest_nested.iter().copied());
+                }
             } else if let Some(l) = local_blocks.get(&name) {
                 chain.push(l.clone());
                 owners.push(parent_name.to_string());
+                nested_flags.push(local_nested.get(&name).copied().unwrap_or(false));
             }
             if !chain.is_empty() {
                 owners_out.insert(name.clone(), owners);
+                nested_out.insert(name.clone(), nested_flags);
                 out.insert(name, chain);
             }
         }
+        state.built_nested = nested_out;
         let root_owner = inherited_owners
             .get(BLOCK_ROOT_OWNER_KEY)
             .and_then(|v| v.first())
@@ -1078,6 +1493,89 @@ fn build_block_chains(
     }
     visited.remove(parent_name);
     result
+}
+
+/// Render the parent block of `block_name` at `layer`, as Nunjucks does at the start of a
+/// block function when `liftSuper` found a `super()` call.
+
+/// `Some` when this `super()` is served by Nunjucks super lifting: the lifted parent output,
+/// or an empty string when the call sits in a nested block or macro that cannot see the hole.
+pub(crate) fn super_called_from_unlifted_macro(state: &RenderState<'_>) -> bool {
+    state.super_visible.last() == Some(&-1)
+}
+
+pub(crate) fn lifted_super_output(state: &RenderState<'_>) -> Option<String> {
+    match state.super_visible.last() {
+        Some(0) => Some(String::new()),
+        Some(1) => state.lifted_super.last().cloned().flatten(),
+        _ => None,
+    }
+}
+
+fn render_lifted_super(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    block_name: &str,
+    layer: usize,
+    stack: &mut CtxStack,
+) -> Result<Option<String>> {
+    let mut out = String::new();
+    render_parent_block_into(env, state, block_name, layer, stack, &mut out)?;
+    Ok(Some(out))
+}
+
+fn render_parent_block_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    block_name: &str,
+    layer: usize,
+    stack: &mut CtxStack,
+    out: &mut String,
+) -> Result<()> {
+    let (body_to_render, next) = {
+        let chains = state.block_chains.as_ref().ok_or_else(|| {
+            RunjucksError::new(format!("no super block available for \"{block_name}\""))
+        })?;
+        let chain = chains.get(block_name).ok_or_else(|| {
+            RunjucksError::new(format!("no super block available for \"{block_name}\""))
+        })?;
+        let next = layer + 1;
+        if next >= chain.len() {
+            return Err(RunjucksError::new(format!(
+                "no super block available for \"{block_name}\""
+            )));
+        }
+        (chain[next].clone(), next)
+    };
+    let nested = state.block_layer_nested(block_name, next, 0);
+    let prev = state.super_context.replace((block_name.to_string(), next));
+    let owner = state.block_owner(block_name, next);
+    let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+    stack.push_isolated_frame();
+    state.block_function_depth += 1;
+    state.push_lex_macros(false);
+    state.super_visible.push(if nested { 0 } else { 1 });
+    let lifted = if !nested && nodes_contain_super(&body_to_render) {
+        render_lifted_super(env, state, block_name, next, stack)
+    } else {
+        Ok(None)
+    };
+    let res = match lifted {
+        Ok(lifted) => {
+            state.lifted_super.push(lifted);
+            let res = render_children_into(env, state, &body_to_render, stack, out);
+            state.lifted_super.pop();
+            res
+        }
+        Err(e) => Err(e),
+    };
+    state.super_visible.pop();
+    state.pop_lex_macros();
+    state.block_function_depth -= 1;
+    stack.pop_frame();
+    state.defining_template = prev_defining;
+    state.super_context = prev;
+    res
 }
 
 fn render_extends(
@@ -1122,8 +1620,10 @@ fn render_extends(
     };
     let prev_chains = state.block_chains.take();
     let prev_owners = state.block_chain_owners.take();
+    let prev_nested = state.block_chain_nested.take();
     state.block_chains = Some(chains);
     state.block_chain_owners = Some(owners);
+    state.block_chain_nested = Some(std::mem::take(&mut state.built_nested));
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
@@ -1133,6 +1633,7 @@ fn render_extends(
     let out = out?;
     state.block_chains = prev_chains;
     state.block_chain_owners = prev_owners;
+    state.block_chain_nested = prev_nested;
     state.pop_template();
     Ok(out)
 }
@@ -1391,12 +1892,23 @@ fn render_node_into(
             if let Some(defs) = defs {
                 state.push_macros(defs);
             }
+            state.push_lex_macros(false);
             for child in nodes.iter() {
-                if matches!(child, Node::MacroDef(_) | Node::Extends { .. }) {
+                if matches!(child, Node::MacroDef(_)) {
+                    if let Node::MacroDef(def) = child {
+                        state.declare_macro(def);
+                    }
+                    continue;
+                }
+                if matches!(child, Node::Extends { .. }) {
+                    if state.track_extends {
+                        render_node_into(env, state, child, stack, out)?;
+                    }
                     continue;
                 }
                 render_node_into(env, state, child, stack, out)?;
             }
+            state.pop_lex_macros();
             while state.macro_scopes.len() > scope_base {
                 state.pop_macros();
             }
@@ -1428,7 +1940,12 @@ fn render_node_into(
             iter,
             body,
             else_body,
-        } => render_for_into(env, state, vars, iter, body, else_body.as_deref(), stack, out),
+        } => {
+            state.push_lex_macros(true);
+            let res = render_for_into(env, state, vars, iter, body, else_body.as_deref(), stack, out);
+            state.pop_lex_macros();
+            res
+        }
         Node::Set {
             targets,
             value,
@@ -1470,6 +1987,8 @@ fn render_node_into(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
+            // Macros declared by an included template do not leak into the includer.
+            let saved_context_macros = state.context_macros.clone();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry(env, state, included.as_ref(), &mut isolated)
@@ -1477,6 +1996,7 @@ fn render_node_into(
                 let mut scoped = CtxStack::from_root(stack.flatten());
                 render_entry(env, state, included.as_ref(), &mut scoped)
             };
+            state.context_macros = saved_context_macros;
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
             state.defining_template = saved_defining;
@@ -1548,9 +2068,20 @@ fn render_node_into(
             state.push_macros(Arc::new(scope));
             Ok(())
         }
-        Node::Extends { .. } => Err(RunjucksError::new(
-            "`extends` is only valid at the top level of a loaded template",
-        )),
+        Node::Extends { parent } => {
+            if state.track_extends {
+                if state.block_function_depth == 0 {
+                    let parent_name =
+                        crate::value::value_to_string(&eval_to_value(env, state, parent, stack)?);
+                    state.dynamic_parent = Some(parent_name);
+                }
+                Ok(())
+            } else {
+                Err(RunjucksError::new(
+                    "`extends` is only valid at the top level of a loaded template",
+                ))
+            }
+        }
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
             let (to_render, owner): (Vec<Node>, Option<String>) =
@@ -1563,10 +2094,37 @@ fn render_node_into(
                     // Without inheritance, the block executes where it stands (e.g. an imported macro).
                     (body.clone(), state.defining_template.clone())
                 };
+            if state.dynamic_parent.is_some() && state.block_function_depth == 0 {
+                // Top-level blocks are skipped once `{% extends %}` has selected a parent.
+                return Ok(());
+            }
+            let nested = state.block_layer_nested(name, 0, state.block_function_depth);
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
-            let res = render_children_into(env, state, &to_render, stack, out);
+            // Nunjucks compiles every block as its own function whose frame is `frame.push(true)`.
+            stack.push_isolated_frame();
+            state.block_function_depth += 1;
+            state.push_lex_macros(false);
+            state.super_visible.push(if nested { 0 } else { 1 });
+            let lifted = if !nested && nodes_contain_super(&to_render) {
+                render_lifted_super(env, state, name, 0, stack)
+            } else {
+                Ok(None)
+            };
+            let res = match lifted {
+                Ok(lifted) => {
+                    state.lifted_super.push(lifted);
+                    let res = render_children_into(env, state, &to_render, stack, out);
+                    state.lifted_super.pop();
+                    res
+                }
+                Err(e) => Err(e),
+            };
+            state.super_visible.pop();
+            state.pop_lex_macros();
+            state.block_function_depth -= 1;
+            stack.pop_frame();
             state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
@@ -1668,6 +2226,7 @@ fn render_node_into(
                             None
                         };
                     state.caller_stack.push(frame);
+                    state.next_macro_has_caller = true;
                     let res = render_macro_body_shared_into(
                         env,
                         state,
@@ -1727,7 +2286,10 @@ fn render_node_into(
         Node::IfAsync { .. } => Err(RunjucksError::new(
             "`{% ifAsync %}` requires async render mode; use `renderStringAsync()` or `renderTemplateAsync()`",
         )),
-        Node::MacroDef(_) => Ok(()),
+        Node::MacroDef(def) => {
+            state.declare_macro(def);
+            Ok(())
+        }
     }
 }
 
@@ -1961,9 +2523,7 @@ fn nodes_may_mutate_outer(nodes: &[Node]) -> bool {
                 || cases
                     .iter()
                     .any(|c| expr_calls_caller(&c.cond) || nodes_may_mutate_outer(&c.body))
-                || default_body
-                    .as_deref()
-                    .is_some_and(nodes_may_mutate_outer)
+                || default_body.as_deref().is_some_and(nodes_may_mutate_outer)
         }
         Node::For {
             iter,
@@ -2007,8 +2567,7 @@ fn macro_may_mutate_outer(state: &mut RenderState<'_>, body: &[Node]) -> bool {
     if let Some(&cached) = state.macro_mutates_outer_cache.get(&key) {
         // The cached result only reflects the body itself; helper defaults can appear later
         // in the render (imports), so re-check them when the body was otherwise read-only.
-        return cached
-            || (nodes_contain_call(body) && any_macro_default_contains_call(state));
+        return cached || (nodes_contain_call(body) && any_macro_default_contains_call(state));
     }
     let mut computed = nodes_may_mutate_outer(body);
     // A call in the body may target a macro whose default argument runs caller() and
@@ -2029,7 +2588,10 @@ fn any_macro_default_contains_call(state: &RenderState<'_>) -> bool {
         })
     };
     state.macro_scopes.iter().any(|defs| defaults_call(defs))
-        || state.macro_namespaces.values().any(|defs| defaults_call(defs))
+        || state
+            .macro_namespaces
+            .values()
+            .any(|defs| defaults_call(defs))
 }
 
 fn nodes_contain_call(nodes: &[Node]) -> bool {
@@ -2090,7 +2652,6 @@ fn nodes_contain_call(nodes: &[Node]) -> bool {
     })
 }
 
-
 fn render_for_into(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -2103,9 +2664,8 @@ fn render_for_into(
 ) -> Result<()> {
     if let (ForVars::Single(x), Expr::Variable(var_name)) = (vars, iter_expr) {
         // An active lazy loop (the metadata object) shadows a root binding named loop.
-        let lazy_loop_shadows_root = var_name == "loop"
-            && !stack.loop_stack.is_empty()
-            && stack.active_loop().is_some();
+        let lazy_loop_shadows_root =
+            var_name == "loop" && !stack.loop_stack.is_empty() && stack.active_loop().is_some();
         if let (false, Some(Binding::RootKey { root, key })) =
             (lazy_loop_shadows_root, stack.get_binding(var_name))
         {
@@ -2453,27 +3013,42 @@ fn eval_for_output_into(
         }
         Expr::GetAttr { base, attr } => {
             if !stack.loop_stack.is_empty() {
-              if let Expr::Variable(root) = base.as_ref() {
-                if root == "loop"
-                    && !state.macro_namespaces.contains_key("loop")
-                    && !state.macro_namespace_values.contains_key("loop")
-                {
-                    if let Some((i, len)) = stack.active_loop() {
-                        use std::fmt::Write as _;
-                        match attr.as_str() {
-                            "index" => { let _ = write!(out, "{}", i + 1); }
-                            "index0" => { let _ = write!(out, "{i}"); }
-                            "first" => out.push_str(if i == 0 { "true" } else { "false" }),
-                            "last" => out.push_str(if len > 0 && i + 1 == len { "true" } else { "false" }),
-                            "length" => { let _ = write!(out, "{len}"); }
-                            "revindex" => { let _ = write!(out, "{}", len.saturating_sub(i)); }
-                            "revindex0" => { let _ = write!(out, "{}", len.saturating_sub(1).saturating_sub(i)); }
-                            _ => {}
+                if let Expr::Variable(root) = base.as_ref() {
+                    if root == "loop"
+                        && !state.macro_namespaces.contains_key("loop")
+                        && !state.macro_namespace_values.contains_key("loop")
+                    {
+                        if let Some((i, len)) = stack.active_loop() {
+                            use std::fmt::Write as _;
+                            match attr.as_str() {
+                                "index" => {
+                                    let _ = write!(out, "{}", i + 1);
+                                }
+                                "index0" => {
+                                    let _ = write!(out, "{i}");
+                                }
+                                "first" => out.push_str(if i == 0 { "true" } else { "false" }),
+                                "last" => out.push_str(if len > 0 && i + 1 == len {
+                                    "true"
+                                } else {
+                                    "false"
+                                }),
+                                "length" => {
+                                    let _ = write!(out, "{len}");
+                                }
+                                "revindex" => {
+                                    let _ = write!(out, "{}", len.saturating_sub(i));
+                                }
+                                "revindex0" => {
+                                    let _ =
+                                        write!(out, "{}", len.saturating_sub(1).saturating_sub(i));
+                                }
+                                _ => {}
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                 }
-              }
             }
             let skip_root = |root_name: &str| {
                 state.macro_namespaces.contains_key(root_name)
@@ -2598,6 +3173,15 @@ fn eval_for_output_into(
                     if !args.is_empty() || !kwargs.is_empty() {
                         return Err(RunjucksError::new("`super()` takes no arguments"));
                     }
+                    if super_called_from_unlifted_macro(state) {
+                        return Err(RunjucksError::new(
+                            "Unable to call `super`, which is undefined or falsey",
+                        ));
+                    }
+                    if let Some(lifted) = lifted_super_output(state) {
+                        out.push_str(&lifted);
+                        return Ok(());
+                    }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
                     })?;
@@ -2623,7 +3207,14 @@ fn eval_for_output_into(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    // The parent block is its own block function: `frame.push(true)`.
+                    stack.push_isolated_frame();
+                    state.block_function_depth += 1;
+                    state.push_lex_macros(false);
                     let res = render_children_into(env, state, &body_to_render, stack, out);
+                    state.pop_lex_macros();
+                    state.block_function_depth -= 1;
+                    stack.pop_frame();
                     state.defining_template = prev_defining;
                     state.super_context = prev;
                     return res;
@@ -2820,20 +3411,52 @@ fn render_macro_body_shared_into(
 
     if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
         let mut frame = AHashMap::with_capacity(cap);
-        populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
-        outer.frames.push(Arc::new(frame));
-        outer.bump_revision();
+        populate_macro_frame(
+            env,
+            state,
+            m,
+            positional,
+            kwargs,
+            outer,
+            module_closure,
+            &mut frame,
+        )?;
+        outer.push_macro_frame(frame);
+        let hidden = prepare_macro_caller_binding(state, outer);
         let res = render_macro_body_with_owner(env, state, m, outer, out);
+        outer.restore_caller_bindings(hidden);
         outer.pop_frame();
         return res;
     }
 
     let mut stack = outer.fork_isolated();
     let mut frame = AHashMap::with_capacity(cap);
-    populate_macro_frame(env, state, m, positional, kwargs, outer, module_closure, &mut frame)?;
-    stack.frames.push(Arc::new(frame));
-    stack.bump_revision();
+    populate_macro_frame(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+        &mut frame,
+    )?;
+    stack.push_macro_frame(frame);
+    prepare_macro_caller_binding(state, &mut stack);
     render_macro_body_with_owner(env, state, m, &mut stack, out)
+}
+
+/// Applies Nunjucks `caller` visibility for a macro whose frame was just pushed.
+fn prepare_macro_caller_binding(
+    state: &mut RenderState<'_>,
+    stack: &mut CtxStack,
+) -> Vec<(usize, Binding)> {
+    if std::mem::take(&mut state.next_macro_has_caller) {
+        stack.bind_caller();
+        Vec::new()
+    } else {
+        stack.hide_caller_binding()
+    }
 }
 
 /// Renders a macro body with relative references anchored to the template that defined the macro.
@@ -2844,13 +3467,21 @@ fn render_macro_body_with_owner(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    state.push_lex_macros(false);
     let owner = state.macro_owner(m);
     let prev_defining = if owner.is_some() {
         Some(std::mem::replace(&mut state.defining_template, owner))
     } else {
         None
     };
+    // Macros compile to functions with a fresh frame, so a lifted `super()` hole is not visible.
+    let hides_super = state
+        .block_defined_macros
+        .contains(&(m as *const MacroDef as usize));
+    state.super_visible.push(if hides_super { 0 } else { -1 });
     let res = render_children_into(env, state, &m.body, stack, out);
+    state.super_visible.pop();
+    state.pop_lex_macros();
     if let Some(prev) = prev_defining {
         state.defining_template = prev;
     }
@@ -2911,10 +3542,21 @@ fn render_macro_call_shared_into(
     out: &mut String,
 ) -> Result<()> {
     with_evaluated_macro_args(
-        env, state, args, kwargs, stack,
+        env,
+        state,
+        args,
+        kwargs,
+        stack,
         |state, stack, arg_vals, kw_vals| {
             render_macro_body_shared_into(
-                env, state, mdef, arg_vals, kw_vals, stack, module_closure, out,
+                env,
+                state,
+                mdef,
+                arg_vals,
+                kw_vals,
+                stack,
+                module_closure,
+                out,
             )
         },
     )
@@ -2988,7 +3630,16 @@ fn render_macro_call_shared(
     module_closure: Option<&HashMap<String, Value>>,
 ) -> Result<String> {
     let mut out = String::with_capacity(mdef.body.len().saturating_mul(32));
-    render_macro_call_shared_into(env, state, mdef, args, kwargs, stack, module_closure, &mut out)?;
+    render_macro_call_shared_into(
+        env,
+        state,
+        mdef,
+        args,
+        kwargs,
+        stack,
+        module_closure,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -3002,16 +3653,22 @@ fn render_caller_invocation_shared_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
+    // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
+    stack.push_isolated_frame();
+    state.push_lex_macros(true);
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
+            state.pop_lex_macros();
+            stack.pop_frame();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
         let res = render_children_into(env, state, &frame.body, stack, out);
+        state.pop_lex_macros();
         state.defining_template = prev_defining;
+        stack.pop_frame();
         return res;
     }
-    stack.push_frame_with_capacity(frame.params.len());
     for (i, p) in frame.params.iter().enumerate() {
         let val = if let Some(v) = positional.get(i) {
             Arc::clone(v)
@@ -3026,6 +3683,7 @@ fn render_caller_invocation_shared_into(
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
     let res = render_children_into(env, state, &frame.body, stack, out);
+    state.pop_lex_macros();
     state.defining_template = prev_defining;
     stack.pop_frame();
     res
@@ -3107,7 +3765,9 @@ fn eval_to_binding(
             }
         }
         Expr::Literal(v) => Ok(Binding::Owned(Arc::new(v.clone()))),
-        _ => Ok(Binding::Owned(Arc::new(eval_to_value(env, state, e, stack)?))),
+        _ => Ok(Binding::Owned(Arc::new(eval_to_value(
+            env, state, e, stack,
+        )?))),
     }
 }
 
@@ -3283,7 +3943,9 @@ fn eval_to_value(
                 })?;
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
-                        return Ok(Value::Bool(stack.defined(n)));
+                        return Ok(Value::Bool(
+                            stack.defined(n) || state.lookup_macro(n).is_some(),
+                        ));
                     }
                 }
                 if test_name == "callable" {
@@ -3326,15 +3988,12 @@ fn eval_to_value(
                 let v = match left.as_ref() {
                     Expr::Literal(lit) => Cow::Borrowed(lit),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Some(b) = resolve_plain_value_or_attr_chain_ref(
-                            env,
-                            stack,
-                            left,
-                            |root_name| {
+                        if let Some(b) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
                                 state.macro_namespaces.contains_key(root_name)
                                     || state.macro_namespace_values.contains_key(root_name)
-                            },
-                        )? {
+                            })?
+                        {
                             b
                         } else {
                             Cow::Owned(eval_to_value(env, state, left, stack)?)
@@ -3575,7 +4234,8 @@ fn eval_to_value(
                         }
                         return crate::js_regex::test_value(state, &base_v, &arg_vals);
                     }
-                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr) {
+                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr)
+                    {
                         return Ok(result);
                     }
                 }
@@ -3603,6 +4263,14 @@ fn eval_to_value(
                     if !args.is_empty() || !kw_vals.is_empty() {
                         return Err(RunjucksError::new("`super()` takes no arguments"));
                     }
+                    if super_called_from_unlifted_macro(state) {
+                        return Err(RunjucksError::new(
+                            "Unable to call `super`, which is undefined or falsey",
+                        ));
+                    }
+                    if let Some(lifted) = lifted_super_output(state) {
+                        return Ok(mark_safe(lifted));
+                    }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
                     })?;
@@ -3628,7 +4296,14 @@ fn eval_to_value(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    // The parent block is its own block function: `frame.push(true)`.
+                    stack.push_isolated_frame();
+                    state.block_function_depth += 1;
+                    state.push_lex_macros(false);
                     let s = render_children(env, state, &body_to_render, stack);
+                    state.pop_lex_macros();
+                    state.block_function_depth -= 1;
+                    stack.pop_frame();
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
@@ -3710,13 +4385,18 @@ fn eval_to_value(
                             ));
                         }
                         "length" => {
-                            return Ok(match crate::filters::value_length_nullable(input_v.as_ref()) {
-                                Some(n) => json!(n),
-                                None => crate::value::undefined_value(),
-                            });
+                            return Ok(
+                                match crate::filters::value_length_nullable(input_v.as_ref()) {
+                                    Some(n) => json!(n),
+                                    None => crate::value::undefined_value(),
+                                },
+                            );
                         }
                         "capitalize" => {
-                            crate::filters::check_chain_filter_input("capitalize", input_v.as_ref())?;
+                            crate::filters::check_chain_filter_input(
+                                "capitalize",
+                                input_v.as_ref(),
+                            )?;
                             return Ok(crate::filters::chain_capitalize_like_builtin(
                                 input_v.as_ref(),
                             ));
@@ -3767,15 +4447,12 @@ fn eval_to_value(
                 let input_v = match input.as_ref() {
                     Expr::Literal(v) => Cow::Borrowed(v),
                     Expr::Variable(_) | Expr::GetAttr { .. } => {
-                        if let Some(v) = resolve_plain_value_or_attr_chain_ref(
-                            env,
-                            stack,
-                            input,
-                            |root_name| {
+                        if let Some(v) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, input, |root_name| {
                                 state.macro_namespaces.contains_key(root_name)
                                     || state.macro_namespace_values.contains_key(root_name)
-                            },
-                        )? {
+                            })?
+                        {
                             v
                         } else {
                             Cow::Owned(eval_to_value(env, state, input, stack)?)
@@ -3827,15 +4504,12 @@ fn eval_to_value(
                         .collect::<Result<_>>()?;
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
-                if let Some(input_v) = resolve_plain_value_or_attr_chain_ref(
-                    env,
-                    stack,
-                    input,
-                    |root_name| {
+                if let Some(input_v) =
+                    resolve_plain_value_or_attr_chain_ref(env, stack, input, |root_name| {
                         state.macro_namespaces.contains_key(root_name)
                             || state.macro_namespace_values.contains_key(root_name)
-                    },
-                )? {
+                    })?
+                {
                     if name == "replace"
                         && arg_vals.first().is_some_and(crate::value::is_regexp_value)
                     {

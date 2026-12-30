@@ -310,11 +310,12 @@ mod tests {
         );
         let mut env = Environment::default();
         env.loader = Some(map_loader(m));
-        let out = env
+        let err = env
             .render_template_async("child.html", json!({ "x": "outer" }))
             .await
-            .unwrap();
-        assert_eq!(out, "parent|outer");
+            .unwrap_err();
+        // Nunjucks 3.2.4: `super()` inside a top-level macro is a call to an undefined `super`.
+        assert!(err.to_string().contains("Unable to call `super`"), "{err}");
     }
 
     /// Loop metadata refresh and lazy loop shadowing of a root loop array (async).
@@ -323,7 +324,8 @@ mod tests {
         let env = Environment::default();
         let out = env
             .render_string_async(
-                "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}".to_string(),
+                "{% for x in [1,2] %}{{ loop.index }};{% set loop = {'index': 99} %}{% endfor %}"
+                    .to_string(),
                 json!({}),
             )
             .await
@@ -344,9 +346,13 @@ mod tests {
         let env = Environment::default();
         let t = "{% macro m(v=caller()) %}{{ x }}{% endmacro %}{% macro wrap() %}{{ m() }}|{{ x }}{% endmacro %}{% call wrap() %}{% set x = 'changed' %}{% endcall %}".to_string();
         let sync_out = env.render_string(t.clone(), json!({ "x": "old" })).unwrap();
-        let async_out = env.render_string_async(t, json!({ "x": "old" })).await.unwrap();
-        assert_eq!(sync_out, "old|changed");
-        assert_eq!(async_out, "old|changed");
+        let async_out = env
+            .render_string_async(t, json!({ "x": "old" }))
+            .await
+            .unwrap();
+        // Caller bodies are isolated frames, so `{% set x %}` inside `{% call %}` does not leak.
+        assert_eq!(sync_out, "old|old");
+        assert_eq!(async_out, "old|old");
     }
 
     /// Async output streaming matches sync rendering across output expression kinds.
@@ -364,7 +370,10 @@ mod tests {
             let mut env = Environment::default();
             env.autoescape = autoescape;
             let sync_out = env.render_string(tpl.to_string(), ctx.clone()).unwrap();
-            let async_out = env.render_string_async(tpl.to_string(), ctx.clone()).await.unwrap();
+            let async_out = env
+                .render_string_async(tpl.to_string(), ctx.clone())
+                .await
+                .unwrap();
             assert_eq!(sync_out, async_out, "template: {tpl}");
         }
     }
@@ -378,12 +387,23 @@ mod tests {
             "main.njk".to_string(),
             "A{% include \"part.njk\" %}B{% include \"part.njk\" without context %}C{% include \"nope.njk\" ignore missing %}D{% include \"main2.njk\" %}".to_string(),
         );
-        m.insert("main2.njk".to_string(), "{% extends \"base.njk\" %}{% block b %}child{% endblock %}".to_string());
-        m.insert("base.njk".to_string(), "({% block b %}base{% endblock %})".to_string());
+        m.insert(
+            "main2.njk".to_string(),
+            "{% extends \"base.njk\" %}{% block b %}child{% endblock %}".to_string(),
+        );
+        m.insert(
+            "base.njk".to_string(),
+            "({% block b %}base{% endblock %})".to_string(),
+        );
         let mut env = Environment::default();
         env.loader = Some(map_loader(m));
-        let sync_out = env.render_template("main.njk", serde_json::json!({ "v": 7 })).unwrap();
-        let async_out = env.render_template_async("main.njk", serde_json::json!({ "v": 7 })).await.unwrap();
+        let sync_out = env
+            .render_template("main.njk", serde_json::json!({ "v": 7 }))
+            .unwrap();
+        let async_out = env
+            .render_template_async("main.njk", serde_json::json!({ "v": 7 }))
+            .await
+            .unwrap();
         assert_eq!(sync_out, "A[7]B[]CD(child)");
         assert_eq!(async_out, sync_out);
     }
@@ -458,7 +478,10 @@ mod tests {
             }),
         );
         let out = env
-            .render_string_async("{% filter shout %}hi {{ n }}{% endfilter %}!".into(), serde_json::json!({ "n": 2 }))
+            .render_string_async(
+                "{% filter shout %}hi {{ n }}{% endfilter %}!".into(),
+                serde_json::json!({ "n": 2 }),
+            )
             .await
             .unwrap();
         assert_eq!(out, "HI 2!");
@@ -468,7 +491,10 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("kaboom"));
         let err = env
-            .render_string_async("{% filter boom %}a{% endfilter %}".into(), serde_json::json!({}))
+            .render_string_async(
+                "{% filter boom %}a{% endfilter %}".into(),
+                serde_json::json!({}),
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("kaboom"));
@@ -484,9 +510,7 @@ async fn async_renderer_filter_kwargs_builtin_block_and_custom() {
         std::sync::Arc::new(|input, args| {
             let input = input.clone();
             let args = args.to_vec();
-            Box::pin(async move {
-                Ok(serde_json::json!({ "input": input, "args": args }))
-            })
+            Box::pin(async move { Ok(serde_json::json!({ "input": input, "args": args })) })
         }),
     );
 
@@ -520,4 +544,102 @@ async fn async_renderer_filter_kwargs_builtin_block_and_custom() {
         .await
         .unwrap();
     assert_eq!(block_custom, "[object Object]");
+}
+
+#[cfg(feature = "async")]
+mod block_extends_parity {
+    use runjucks_core::loader::map_loader;
+    use runjucks_core::Environment;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn async_block_set_caller_and_extends_match_nunjucks_324() {
+        let env = Environment::default();
+        assert_eq!(
+            env.render_string_async(
+                "{% set x = 'outer' %}{% block b %}{% set x = 'block' %}{{ x }}{% endblock %}|{{ x }}".into(),
+                json!({}),
+            )
+            .await
+            .unwrap(),
+            "block|outer"
+        );
+        assert_eq!(
+            env.render_string_async(
+                "{% macro m() %}[{{ caller() if caller else 'no caller' }}]{% endmacro %}{{ m() }}{% call m() %}C{% endcall %}".into(),
+                json!({}),
+            )
+            .await
+            .unwrap(),
+            "[no caller][C]"
+        );
+        assert_eq!(
+            env.render_string_async(
+                "{% block b %}{% macro m() %}M{% endmacro %}{{ m() }}{% endblock %}|{{ m is defined }}".into(),
+                json!({}),
+            )
+            .await
+            .unwrap(),
+            "M|true"
+        );
+
+        let mut templates = HashMap::new();
+        templates.insert(
+            "base.njk".into(),
+            "{% set v = 'base' %}{% block b %}{% endblock %}|{{ v }}".into(),
+        );
+        templates.insert("a.njk".into(), "A:{% block x %}{% endblock %}".into());
+        templates.insert("b.njk".into(), "B:{% block x %}{% endblock %}".into());
+        templates.insert(
+            "root.njk".into(),
+            "{% block outer %}[{% block inner %}R{% endblock %}]{% endblock %}".into(),
+        );
+        templates.insert(
+            "mid.njk".into(),
+            "{% extends 'root.njk' %}{% block outer %}M[{% block inner %}{{ super() }}{% endblock %}]{% endblock %}".into(),
+        );
+        templates.insert(
+            "macrobase.njk".into(),
+            "{% block b %}{% endblock %}|{% block c %}{{ m is defined }}{% endblock %}".into(),
+        );
+        let mut env = Environment::default();
+        env.loader = Some(map_loader(templates));
+        assert_eq!(
+            env.render_string_async(
+                "{% extends 'base.njk' %}{% block b %}{% set v = 'inblock' %}{{ v }}{% endblock %}|{{ v }}".into(),
+                json!({}),
+            )
+            .await
+            .unwrap(),
+            "inblock|base"
+        );
+        assert_eq!(
+            env.render_string_async(
+                "{% if use %}{% extends 'a.njk' %}{% else %}{% extends 'b.njk' %}{% endif %}{% block x %}C{% endblock %}".into(),
+                json!({ "use": false }),
+            )
+            .await
+            .unwrap(),
+            "B:C"
+        );
+        assert_eq!(
+            env.render_string_async(
+                "{% extends 'mid.njk' %}{% block inner %}L+{{ super() }}{% endblock %}".into(),
+                json!({}),
+            )
+            .await
+            .unwrap(),
+            "M[L+]"
+        );
+        assert_eq!(
+            env.render_string_async(
+                "{% extends 'macrobase.njk' %}{% macro m() %}childmacro{% endmacro %}{% block b %}{{ m() }}{% endblock %}".into(),
+                json!({}),
+            )
+            .await
+            .unwrap(),
+            "childmacro|true"
+        );
+    }
 }

@@ -5,10 +5,9 @@ use crate::environment::Environment;
 use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, RJ_CALLABLE};
 use crate::render_common::{
-    add_like_js, apply_builtin_filter_chain_on_cow_value, js_to_number,
-    collect_attr_chain_from_getattr, compare_values, eval_in, is_test_parts, is_truthy,
-    jinja_slice_array, json_num, peel_builtin_upper_lower_length_chain,
-    resolve_plain_value_or_attr_chain_ref,
+    add_like_js, apply_builtin_filter_chain_on_cow_value, collect_attr_chain_from_getattr,
+    compare_values, eval_in, is_test_parts, is_truthy, jinja_slice_array, js_to_number, json_num,
+    peel_builtin_upper_lower_length_chain, resolve_plain_value_or_attr_chain_ref,
 };
 use crate::renderer::{CtxStack, RenderState};
 use crate::value::{is_undefined_value, mark_safe, undefined_value};
@@ -289,60 +288,48 @@ async fn eval_to_value_inner(
             }
             BinOp::Sub => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
-                    let x =
-                        js_to_number(a);
-                    let y =
-                        js_to_number(b);
+                    let x = js_to_number(a);
+                    let y = js_to_number(b);
                     Ok(json_num(x - y))
                 })
                 .await
             }
             BinOp::Mul => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
-                    let x =
-                        js_to_number(a);
-                    let y =
-                        js_to_number(b);
+                    let x = js_to_number(a);
+                    let y = js_to_number(b);
                     Ok(json_num(x * y))
                 })
                 .await
             }
             BinOp::Div => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
-                    let x =
-                        js_to_number(a);
-                    let y =
-                        js_to_number(b);
+                    let x = js_to_number(a);
+                    let y = js_to_number(b);
                     Ok(json_num(x / y))
                 })
                 .await
             }
             BinOp::FloorDiv => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
-                    let x =
-                        js_to_number(a);
-                    let y =
-                        js_to_number(b);
+                    let x = js_to_number(a);
+                    let y = js_to_number(b);
                     Ok(json_num((x / y).floor()))
                 })
                 .await
             }
             BinOp::Mod => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
-                    let x =
-                        js_to_number(a);
-                    let y =
-                        js_to_number(b);
+                    let x = js_to_number(a);
+                    let y = js_to_number(b);
                     Ok(json_num(x % y))
                 })
                 .await
             }
             BinOp::Pow => {
                 eval_binary_pair_async(env, state, stack, left, right, |a, b| {
-                    let x =
-                        js_to_number(a);
-                    let y =
-                        js_to_number(b);
+                    let x = js_to_number(a);
+                    let y = js_to_number(b);
                     Ok(json_num(x.powf(y)))
                 })
                 .await
@@ -372,7 +359,9 @@ async fn eval_to_value_inner(
                 })?;
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
-                        return Ok(Value::Bool(stack.defined(n)));
+                        return Ok(Value::Bool(
+                            stack.defined(n) || state.lookup_macro(n).is_some(),
+                        ));
                     }
                 }
                 if test_name == "callable" {
@@ -660,7 +649,8 @@ async fn eval_to_value_inner(
                         }
                         return crate::js_regex::test_value(state, &base_v, &arg_vals);
                     }
-                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr) {
+                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr)
+                    {
                         return Ok(result);
                     }
                 }
@@ -688,6 +678,14 @@ async fn eval_to_value_inner(
                     if !args.is_empty() || !kw_vals.is_empty() {
                         return Err(RunjucksError::new("`super()` takes no arguments"));
                     }
+                    if state.super_visible.last() == Some(&-1) {
+                        return Err(RunjucksError::new(
+                            "Unable to call `super`, which is undefined or falsey",
+                        ));
+                    }
+                    if let Some(lifted) = crate::renderer::lifted_super_output(state) {
+                        return Ok(mark_safe(lifted));
+                    }
                     let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
                         RunjucksError::new("`super()` is only valid inside a `{% block %}`")
                     })?;
@@ -713,7 +711,14 @@ async fn eval_to_value_inner(
                     let prev = state.super_context.replace((block_name.clone(), next));
                     let owner = state.block_owner(&block_name, next);
                     let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+                    // The parent block is its own block function: `frame.push(true)`.
+                    stack.push_isolated_frame();
+                    state.block_function_depth += 1;
+                    state.push_lex_macros(false);
                     let s = render_children_async(env, state, &body_to_render, stack).await;
+                    state.pop_lex_macros();
+                    state.block_function_depth -= 1;
+                    stack.pop_frame();
                     state.defining_template = prev_defining;
                     let s = s?;
                     state.super_context = prev;
@@ -832,13 +837,18 @@ async fn eval_to_value_inner(
                             ));
                         }
                         "length" => {
-                            return Ok(match crate::filters::value_length_nullable(input_v.as_ref()) {
-                                Some(n) => serde_json::json!(n),
-                                None => crate::value::undefined_value(),
-                            });
+                            return Ok(
+                                match crate::filters::value_length_nullable(input_v.as_ref()) {
+                                    Some(n) => serde_json::json!(n),
+                                    None => crate::value::undefined_value(),
+                                },
+                            );
                         }
                         "capitalize" => {
-                            crate::filters::check_chain_filter_input("capitalize", input_v.as_ref())?;
+                            crate::filters::check_chain_filter_input(
+                                "capitalize",
+                                input_v.as_ref(),
+                            )?;
                             return Ok(crate::filters::chain_capitalize_like_builtin(
                                 input_v.as_ref(),
                             ));
@@ -1065,7 +1075,8 @@ pub(super) async fn eval_for_output_into_async(
                         }
                         "length" => {
                             use std::fmt::Write;
-                            let _ = write!(out, "{}", crate::filters::value_length(input_v.as_ref()));
+                            let _ =
+                                write!(out, "{}", crate::filters::value_length(input_v.as_ref()));
                             return Ok(());
                         }
                         "capitalize" => {
@@ -1127,8 +1138,7 @@ pub(super) async fn eval_for_output_into_async(
                             return Ok(());
                         }
                         "title" => {
-                            let v =
-                                crate::filters::filter_title(&Value::String(s.clone()));
+                            let v = crate::filters::filter_title(&Value::String(s.clone()));
                             crate::value::push_value_for_output(out, &v, env.autoescape);
                             return Ok(());
                         }
@@ -1153,4 +1163,74 @@ pub(super) async fn eval_for_output_into_async(
             Ok(())
         }
     }
+}
+
+pub(super) async fn render_lifted_super_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    block_name: &str,
+    layer: usize,
+    stack: &mut CtxStack,
+) -> Result<Option<String>> {
+    let out = Box::pin(render_parent_block_async(
+        env, state, block_name, layer, stack,
+    ))
+    .await?;
+    Ok(Some(out))
+}
+
+async fn render_parent_block_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    block_name: &str,
+    layer: usize,
+    stack: &mut CtxStack,
+) -> Result<String> {
+    let (body_to_render, next) = {
+        let chains = state.block_chains.as_ref().ok_or_else(|| {
+            RunjucksError::new(format!("no super block available for \"{block_name}\""))
+        })?;
+        let chain = chains.get(block_name).ok_or_else(|| {
+            RunjucksError::new(format!("no super block available for \"{block_name}\""))
+        })?;
+        let next = layer + 1;
+        if next >= chain.len() {
+            return Err(RunjucksError::new(format!(
+                "no super block available for \"{block_name}\""
+            )));
+        }
+        (chain[next].clone(), next)
+    };
+    let nested = state.block_layer_nested(block_name, next, 0);
+    let prev = state.super_context.replace((block_name.to_string(), next));
+    let owner = state.block_owner(block_name, next);
+    let prev_defining = std::mem::replace(&mut state.defining_template, owner);
+    stack.push_isolated_frame();
+    state.block_function_depth += 1;
+    state.push_lex_macros(false);
+    state.super_visible.push(if nested { 0 } else { 1 });
+    let lifted = if !nested && crate::renderer::nodes_contain_super(&body_to_render) {
+        Box::pin(render_lifted_super_async(
+            env, state, block_name, next, stack,
+        ))
+        .await
+    } else {
+        Ok(None)
+    };
+    let res = match lifted {
+        Ok(lifted) => {
+            state.lifted_super.push(lifted);
+            let res = render_children_async(env, state, &body_to_render, stack).await;
+            state.lifted_super.pop();
+            res
+        }
+        Err(e) => Err(e),
+    };
+    state.super_visible.pop();
+    state.pop_lex_macros();
+    state.block_function_depth -= 1;
+    stack.pop_frame();
+    state.defining_template = prev_defining;
+    state.super_context = prev;
+    res
 }

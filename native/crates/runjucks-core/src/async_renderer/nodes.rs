@@ -63,12 +63,21 @@ async fn render_node_into_inner(
             if let Some(defs) = defs {
                 state.push_macros(defs);
             }
+            state.push_lex_macros(false);
             for child in nodes.iter() {
-                if matches!(child, Node::MacroDef(_) | Node::Extends { .. }) {
+                if let Node::MacroDef(def) = child {
+                    state.declare_macro(def);
+                    continue;
+                }
+                if matches!(child, Node::Extends { .. }) {
+                    if state.track_extends {
+                        render_node_into_async(env, state, child, stack, out).await?;
+                    }
                     continue;
                 }
                 render_node_into_async(env, state, child, stack, out).await?;
             }
+            state.pop_lex_macros();
             while state.macro_scopes.len() > scope_base {
                 state.pop_macros();
             }
@@ -117,7 +126,8 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            render_for_async_into(
+            state.push_lex_macros(true);
+            let res = render_for_async_into(
                 env,
                 state,
                 vars,
@@ -127,7 +137,9 @@ async fn render_node_into_inner(
                 stack,
                 out,
             )
-            .await
+            .await;
+            state.pop_lex_macros();
+            res
         }
         Node::Set {
             targets,
@@ -172,6 +184,7 @@ async fn render_node_into_inner(
             // defining-template override until it returns.
             let saved_defining = state.defining_template.take();
             let prev_setup = std::mem::replace(&mut state.inheritance_setup, false);
+            let saved_context_macros = state.context_macros.clone();
             let rendered = if matches!(with_context, Some(false)) {
                 let mut isolated = CtxStack::from_root(Map::new());
                 render_entry_into_async(env, state, included.as_ref(), &mut isolated, out).await
@@ -179,6 +192,7 @@ async fn render_node_into_inner(
                 let mut scoped = CtxStack::from_root(stack.flatten());
                 render_entry_into_async(env, state, included.as_ref(), &mut scoped, out).await
             };
+            state.context_macros = saved_context_macros;
             state.inheritance_setup = prev_setup;
             let rendered = rendered?;
             state.defining_template = saved_defining;
@@ -265,9 +279,21 @@ async fn render_node_into_inner(
             state.push_macros(Arc::new(scope));
             Ok(())
         }
-        Node::Extends { .. } => Err(RunjucksError::new(
-            "`extends` is only valid at the top level of a loaded template",
-        )),
+        Node::Extends { parent } => {
+            if state.track_extends {
+                if state.block_function_depth == 0 {
+                    let parent_name = crate::value::value_to_string(
+                        &super::eval::eval_to_value_async(env, state, parent, stack).await?,
+                    );
+                    state.dynamic_parent = Some(parent_name);
+                }
+                Ok(())
+            } else {
+                Err(RunjucksError::new(
+                    "`extends` is only valid at the top level of a loaded template",
+                ))
+            }
+        }
         Node::Block { .. } if state.inheritance_setup => Ok(()),
         Node::Block { name, body } => {
             let (to_render, owner): (Vec<crate::ast::Node>, Option<String>) =
@@ -280,10 +306,35 @@ async fn render_node_into_inner(
                     // Without inheritance, the block executes where it stands (e.g. an imported macro).
                     (body.clone(), state.defining_template.clone())
                 };
+            if state.dynamic_parent.is_some() && state.block_function_depth == 0 {
+                return Ok(());
+            }
+            let nested = state.block_layer_nested(name, 0, state.block_function_depth);
             let prev_super = state.super_context.take();
             state.super_context = Some((name.clone(), 0));
             let prev_defining = std::mem::replace(&mut state.defining_template, owner);
-            let res = render_children_into_async(env, state, &to_render, stack, out).await;
+            stack.push_isolated_frame();
+            state.block_function_depth += 1;
+            state.push_lex_macros(false);
+            state.super_visible.push(if nested { 0 } else { 1 });
+            let lifted = if !nested && crate::renderer::nodes_contain_super(&to_render) {
+                super::eval::render_lifted_super_async(env, state, name, 0, stack).await
+            } else {
+                Ok(None)
+            };
+            let res = match lifted {
+                Ok(lifted) => {
+                    state.lifted_super.push(lifted);
+                    let res = render_children_into_async(env, state, &to_render, stack, out).await;
+                    state.lifted_super.pop();
+                    res
+                }
+                Err(e) => Err(e),
+            };
+            state.super_visible.pop();
+            state.pop_lex_macros();
+            state.block_function_depth -= 1;
+            stack.pop_frame();
             state.defining_template = prev_defining;
             state.super_context = prev_super;
             res
@@ -374,6 +425,7 @@ async fn render_node_into_inner(
                 params: std::sync::Arc::clone(caller_params),
             };
             state.caller_stack.push(frame);
+            state.next_macro_has_caller = true;
             let module_closure_owned =
                 if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
                     if let crate::ast::Expr::Variable(ns) = base.as_ref() {
@@ -433,7 +485,8 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            render_for_async_into(
+            state.push_lex_macros(true);
+            let res = render_for_async_into(
                 env,
                 state,
                 vars,
@@ -443,7 +496,9 @@ async fn render_node_into_inner(
                 stack,
                 out,
             )
-            .await
+            .await;
+            state.pop_lex_macros();
+            res
         }
         Node::AsyncAll {
             vars,
@@ -451,7 +506,8 @@ async fn render_node_into_inner(
             body,
             else_body,
         } => {
-            render_for_async_into(
+            state.push_lex_macros(true);
+            let res = render_for_async_into(
                 env,
                 state,
                 vars,
@@ -461,7 +517,9 @@ async fn render_node_into_inner(
                 stack,
                 out,
             )
-            .await
+            .await;
+            state.pop_lex_macros();
+            res
         }
         Node::IfAsync { branches } => {
             for br in branches {
@@ -487,7 +545,10 @@ async fn render_node_into_inner(
             }
             Ok(())
         }
-        Node::MacroDef(_) => Ok(()),
+        Node::MacroDef(def) => {
+            state.declare_macro(def);
+            Ok(())
+        }
     }
 }
 

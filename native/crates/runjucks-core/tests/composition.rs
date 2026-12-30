@@ -228,3 +228,91 @@ fn no_loader_include_errors() {
         .unwrap_err();
     assert!(err.to_string().contains("include"));
 }
+
+#[test]
+fn block_set_caller_and_extends_match_nunjucks_324() {
+    use runjucks_core::loader::map_loader;
+    use std::collections::HashMap;
+
+    let env = Environment::default();
+    assert_eq!(
+        env.render_string(
+            "{% set x = 'outer' %}{% block b %}{% set x = 'block' %}{{ x }}{% endblock %}|{{ x }}"
+                .into(),
+            json!({}),
+        )
+        .unwrap(),
+        "block|outer"
+    );
+    assert_eq!(
+        env.render_string(
+            "{% macro m() %}[{{ caller() if caller else 'no caller' }}]{% endmacro %}{{ m() }}{% call m() %}C{% endcall %}".into(),
+            json!({}),
+        )
+        .unwrap(),
+        "[no caller][C]"
+    );
+    assert_eq!(
+        env.render_string(
+            "{% block b %}{% macro m() %}M{% endmacro %}{{ m() }}{% endblock %}|{{ m is defined }}"
+                .into(),
+            json!({}),
+        )
+        .unwrap(),
+        "M|true"
+    );
+
+    let mut templates = HashMap::new();
+    templates.insert(
+        "base.njk".into(),
+        "{% set v = 'base' %}{% block b %}{% endblock %}|{{ v }}".into(),
+    );
+    templates.insert("a.njk".into(), "A:{% block x %}{% endblock %}".into());
+    templates.insert("b.njk".into(), "B:{% block x %}{% endblock %}".into());
+    templates.insert(
+        "root.njk".into(),
+        "{% block outer %}[{% block inner %}R{% endblock %}]{% endblock %}".into(),
+    );
+    templates.insert(
+        "mid.njk".into(),
+        "{% extends 'root.njk' %}{% block outer %}M[{% block inner %}{{ super() }}{% endblock %}]{% endblock %}".into(),
+    );
+    templates.insert(
+        "macrobase.njk".into(),
+        "{% block b %}{% endblock %}|{% block c %}{{ m is defined }}{% endblock %}".into(),
+    );
+    let mut env = Environment::default();
+    env.loader = Some(map_loader(templates));
+    assert_eq!(
+        env.render_string(
+            "{% extends 'base.njk' %}{% block b %}{% set v = 'inblock' %}{{ v }}{% endblock %}|{{ v }}".into(),
+            json!({}),
+        )
+        .unwrap(),
+        "inblock|base"
+    );
+    assert_eq!(
+        env.render_string(
+            "{% if use %}{% extends 'a.njk' %}{% else %}{% extends 'b.njk' %}{% endif %}{% block x %}C{% endblock %}".into(),
+            json!({ "use": false }),
+        )
+        .unwrap(),
+        "B:C"
+    );
+    assert_eq!(
+        env.render_string(
+            "{% extends 'mid.njk' %}{% block inner %}L+{{ super() }}{% endblock %}".into(),
+            json!({}),
+        )
+        .unwrap(),
+        "M[L+]"
+    );
+    assert_eq!(
+        env.render_string(
+            "{% extends 'macrobase.njk' %}{% macro m() %}childmacro{% endmacro %}{% block b %}{{ m() }}{% endblock %}".into(),
+            json!({}),
+        )
+        .unwrap(),
+        "childmacro|true"
+    );
+}

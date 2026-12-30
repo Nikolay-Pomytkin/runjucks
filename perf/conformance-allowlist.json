@@ -293,6 +293,17 @@
     "edge_ws_comment_control_newlines",
     "edge_ws_raw_block_contents",
     "edge_ws_for_loop_trim",
-    "edge_ws_verbatim_with_whitespace_and_tags"
+    "edge_ws_verbatim_with_whitespace_and_tags",
+    "edge_set_block_scope_isolation",
+    "edge_block_scoped_set_in_extends",
+    "edge_block_new_set_does_not_leak",
+    "edge_macro_caller_undefined_without_call",
+    "edge_nested_call_caller",
+    "edge_extends_conditional",
+    "edge_extends_conditional_true",
+    "edge_extends_super_in_nested_blocks_multilevel",
+    "edge_extends_child_block_set_and_macro",
+    "edge_macro_defined_in_block",
+    "edge_super_lifted_before_set"
   ]
 }
