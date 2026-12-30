@@ -160,6 +160,7 @@ async fn render_node_into_inner(
             let name = crate::value::value_to_string(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
+            let name = state.resolve_template_ref(&name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
                 Err(_) if *ignore_missing => return Ok(()),
@@ -190,6 +191,7 @@ async fn render_node_into_inner(
             let name = crate::value::value_to_string(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
+            let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.push_template(&name)?;
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
@@ -220,6 +222,7 @@ async fn render_node_into_inner(
             let name = crate::value::value_to_string(
                 &eval_to_value_async(env, state, template, stack).await?,
             );
+            let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.push_template(&name)?;
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;

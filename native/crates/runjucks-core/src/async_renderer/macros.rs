@@ -258,7 +258,7 @@ async fn build_block_chains_inner(
                         }
                     }
                 }
-                let gp_name = gp_name.unwrap_or_default();
+                let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains_async(
                     &gp_name,

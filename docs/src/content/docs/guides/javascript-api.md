@@ -10,7 +10,7 @@ Types ship in `index.d.ts`; the [generated API reference](../../api/) is the sou
 | Export | Role |
 |--------|------|
 | `renderString(template, context)` | Render a string with the **default** environment (see `configure`). |
-| `configure(options?)` | Create or update the module default `Environment` (Nunjucks-style). Returns that environment. |
+| `configure(path?, options?)` | Create the module default `Environment` (Nunjucks-style). `path` may be a directory or an array of directories searched in order; a plain object first argument is treated as options. `options.express` registers the environment on an Express app. Returns that environment. |
 | `render(name, context)` | Render a **named** template from the default env’s template map. |
 | `reset()` | Clear the module default environment (mainly for tests). |
 | `compile(src, env?, path?, eagerCompile?)` | Build a `Template` from source; optional env and eager validation. |

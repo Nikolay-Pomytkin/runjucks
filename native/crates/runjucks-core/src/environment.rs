@@ -373,6 +373,15 @@ impl Environment {
         name: &str,
         loader: &(dyn TemplateLoader + Send + Sync),
     ) -> Result<Arc<Node>> {
+        self.load_and_parse_named_inner(name, loader)
+            .map_err(|e| with_template_name(name, e))
+    }
+
+    fn load_and_parse_named_inner(
+        &self,
+        name: &str,
+        loader: &(dyn TemplateLoader + Send + Sync),
+    ) -> Result<Arc<Node>> {
         if loader.cache_keys_are_stable() {
             let sig = self.current_parse_signature();
             let loader_id = loader_identity(loader);
@@ -784,10 +793,11 @@ impl Environment {
         let mut stack = renderer::CtxStack::from_root(root);
         let mut state = renderer::RenderState::new(Some(loader.as_ref()), self.random_seed);
         state.push_template(name)?;
-        renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())?;
-        let out = renderer::render_entry(self, &mut state, ast.as_ref(), &mut stack)?;
+        let out = renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())
+            .and_then(|()| renderer::render_entry(self, &mut state, ast.as_ref(), &mut stack))
+            .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.pop_template();
-        Ok(out)
+        out
     }
 
     /// Registers an async filter. Called as `(input, args…) → Promise<Value>`.
@@ -830,15 +840,36 @@ impl Environment {
         let loader_ref = self.loader.as_ref().map(|l| l.as_ref());
         let mut state = renderer::RenderState::new(loader_ref, self.random_seed);
         state.push_template(name)?;
-        renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())?;
-        let out = crate::async_renderer::entry::render_entry_async(
-            self,
-            &mut state,
-            ast.as_ref(),
-            &mut stack,
-        )
-        .await?;
+        let out = async {
+            renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())?;
+            crate::async_renderer::entry::render_entry_async(self, &mut state, ast.as_ref(), &mut stack)
+                .await
+        }
+        .await
+        .map_err(|e| with_render_template_name(&state.stack, name, e));
         state.pop_template();
-        Ok(out)
+        out
     }
+}
+
+/// Prefixes a load/parse error with the template name (`(name) message`) unless the message
+/// already mentions that name (e.g. `template not found: name`) or already carries a template
+/// prefix from a nested include/extends.
+fn with_template_name(name: &str, err: RunjucksError) -> RunjucksError {
+    let msg = err.to_string();
+    if name.is_empty() || msg.contains(name) || msg.starts_with('(') {
+        return err;
+    }
+    RunjucksError::new(format!("({name}) {msg}"))
+}
+
+/// Prefixes a runtime render error with the template it occurred in (the innermost template on
+/// the include/extends stack), unless the message already names a template.
+fn with_render_template_name(
+    stack: &[String],
+    entry: &str,
+    err: RunjucksError,
+) -> RunjucksError {
+    let name = stack.last().map(String::as_str).unwrap_or(entry);
+    with_template_name(name, err)
 }

@@ -627,6 +627,19 @@ impl<'a> RenderState<'a> {
         self.stack.pop();
     }
 
+    /// Resolves a template reference used by `{% include %}`, `{% extends %}`, `{% import %}` and
+    /// `{% from %}` against the template that contains it, like Nunjucks `resolveTemplate`:
+    /// names starting with `./` or `../` are relative to the current template's directory; all
+    /// other names are returned unchanged (loader-root relative).
+    pub fn resolve_template_ref(&self, name: &str) -> String {
+        if crate::loader::is_relative_template_ref(name) {
+            if let Some(parent) = self.stack.last() {
+                return crate::loader::resolve_relative_template_name(parent, name);
+            }
+        }
+        name.to_string()
+    }
+
     pub fn push_macros(&mut self, defs: Arc<MacroScopeMap>) {
         self.macro_scopes.push(defs);
     }
@@ -697,7 +710,7 @@ pub fn render_entry(
                     }
                 }
             }
-            let parent_name = parent_value.unwrap_or_default();
+            let parent_name = state.resolve_template_ref(&parent_value.unwrap_or_default());
             render_extends(env, state, &parent_name, blocks, ctx_stack)
         })();
         state.macro_scopes.truncate(macro_base);
@@ -860,7 +873,7 @@ fn build_block_chains(
                         }
                     }
                 }
-                let gp_name = gp_name.unwrap_or_default();
+                let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 build_block_chains(
                     &gp_name,
@@ -1118,6 +1131,8 @@ pub(crate) fn scan_literal_extends_graph(
     let Expr::Literal(Value::String(path)) = expr else {
         return Ok(());
     };
+    let resolved = state.resolve_template_ref(path);
+    let path = &resolved;
     state.push_template(path)?;
     let nested = env.load_and_parse_named(path, loader)?;
     let r = scan_literal_extends_graph(env, state, nested.as_ref(), loader);
@@ -1142,6 +1157,8 @@ pub(crate) fn scan_literal_import_graph(
         let Expr::Literal(Value::String(path)) = template_expr else {
             continue;
         };
+        let resolved = state.resolve_template_ref(path);
+        let path = &resolved;
         state.push_template(path)?;
         let nested = env.load_and_parse_named(path, loader)?;
         scan_literal_import_graph(env, state, nested.as_ref(), loader)?;
@@ -1248,6 +1265,7 @@ fn render_node_into(
                 .loader
                 .ok_or_else(|| RunjucksError::new("`include` requires a template loader"))?;
             let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = state.resolve_template_ref(&name);
             let included = match env.load_and_parse_named(&name, loader) {
                 Ok(ast) => ast,
                 Err(_) if *ignore_missing => return Ok(()),
@@ -1277,6 +1295,7 @@ fn render_node_into(
                 .loader
                 .ok_or_else(|| RunjucksError::new("`import` requires a template loader"))?;
             let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.push_template(&name)?;
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
@@ -1299,6 +1318,7 @@ fn render_node_into(
                 .loader
                 .ok_or_else(|| RunjucksError::new("`from` requires a template loader"))?;
             let name = crate::value::value_to_string(&eval_to_value(env, state, template, stack)?);
+            let name = state.resolve_template_ref(&name);
             let imported = env.load_and_parse_named(&name, loader)?;
             state.push_template(&name)?;
             scan_literal_import_graph(env, state, imported.as_ref(), loader)?;
