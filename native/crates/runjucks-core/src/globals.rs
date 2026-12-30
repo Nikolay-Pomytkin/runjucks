@@ -293,6 +293,9 @@ pub fn parse_joiner_id(v: &Value) -> Option<usize> {
 
 
 fn match_result_property(v: &Value, items: &[Value], attr: &str) -> Value {
+    if attr == "length" {
+        return json!(items.len());
+    }
     if matches!(attr, "index" | "input" | "groups") {
         return v
             .get(attr)

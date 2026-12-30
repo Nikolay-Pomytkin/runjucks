@@ -322,7 +322,7 @@ fn dispatch(
     match name {
         "hasOwnProperty" => Ok(Value::Bool(has_own_property(recv, kind, args.first()))),
         "toString" => to_string_method(recv, kind, args),
-        "toLocaleString" => to_locale_string(recv, kind),
+        "toLocaleString" => to_locale_string(recv, kind, args),
         "valueOf" => Ok(match kind {
             Kind::Safe => Value::String(value_to_string_raw(recv).into_owned()),
             _ => recv.clone(),
@@ -452,11 +452,11 @@ fn to_string_method(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
     Ok(Value::String(js_str(recv)))
 }
 
-fn to_locale_string(recv: &Value, kind: Kind) -> Result<Value> {
+fn to_locale_string(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
     match kind {
         Kind::Num => {
             let x = crate::render_common::js_to_number(recv);
-            Ok(Value::String(number_to_locale_string(x)))
+            Ok(Value::String(format_locale_number(x, args)?))
         }
         Kind::Arr => {
             let a = crate::value::array_like(recv).unwrap();
@@ -466,7 +466,7 @@ fn to_locale_string(recv: &Value, kind: Kind) -> Result<Value> {
                     parts.push(String::new());
                 } else {
                     let k = kind_of(el);
-                    parts.push(match to_locale_string(el, k)? {
+                    parts.push(match to_locale_string(el, k, args)? {
                         Value::String(s) => s,
                         other => js_str(&other),
                     });
@@ -1396,4 +1396,225 @@ fn round_decimal_to(int: &str, frac: &str, digits: usize) -> (String, String) {
         String::from_utf8(int_digits).unwrap_or_else(|_| int.to_string()),
         frac.trim_end_matches('0').to_string(),
     )
+}
+
+struct LocaleSpec {
+    group: &'static str,
+    decimal: &'static str,
+    indian: bool,
+    minus: &'static str,
+    /// Some locales (es-ES, it-IT, pl-PL, pt-PT) do not group four-digit integers.
+    min_group_digits: usize,
+}
+
+fn locale_spec(tag: &str) -> LocaleSpec {
+    let lower = tag.to_ascii_lowercase();
+    let lang = lower.split(['-', '_']).next().unwrap_or("");
+    let indian = lower.contains("-in") || lower.ends_with("_in") || lang == "hi";
+    let (group, decimal, minus) = if indian {
+        (",", ".", "-")
+    } else if matches!(lang, "de" | "es" | "it" | "pt" | "nl" | "id" | "tr" | "da" | "el" | "ro" | "hr") {
+        (".", ",", "-")
+    } else if lang == "fr" {
+        ("\u{202f}", ",", "-")
+    } else if matches!(lang, "ru" | "pl" | "uk" | "cs" | "fi") {
+        ("\u{00a0}", ",", "-")
+    } else if lang == "sv" {
+        ("\u{00a0}", ",", "\u{2212}")
+    } else {
+        (",", ".", "-")
+    };
+    let min_group_digits = if matches!(lang, "es" | "it" | "pl" | "pt") && !lower.contains("mx") {
+        5
+    } else {
+        4
+    };
+    // pt-BR groups four-digit numbers; pt-PT does not.
+    let min_group_digits = if lower.starts_with("pt-br") { 4 } else { min_group_digits };
+    LocaleSpec {
+        group,
+        decimal,
+        indian,
+        minus,
+        min_group_digits,
+    }
+}
+
+fn requested_locale(args: &[Value]) -> Result<String> {
+    let Some(v) = args.first() else {
+        return Ok("en-US".to_string());
+    };
+    if is_undefined_value(v) {
+        return Ok("en-US".to_string());
+    }
+    let tag = match v {
+        Value::Array(a) => a
+            .first()
+            .map(js_str)
+            .unwrap_or_else(|| "en-US".to_string()),
+        other => js_str(other),
+    };
+    if tag.contains('_') {
+        return Err(RunjucksError::new(
+            "RangeError: Incorrect locale information provided",
+        ));
+    }
+    Ok(tag)
+}
+
+fn option_usize(opts: Option<&Value>, key: &str) -> Option<usize> {
+    let v = opts?.get(key)?;
+    if is_undefined_value(v) || v.is_null() {
+        return None;
+    }
+    let n = crate::render_common::js_to_number(v);
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some(n.trunc() as usize)
+}
+
+fn option_bool(opts: Option<&Value>, key: &str, default: bool) -> bool {
+    match opts.and_then(|o| o.get(key)) {
+        None => default,
+        Some(v) if is_undefined_value(v) => default,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => crate::render_common::is_truthy(v),
+    }
+}
+
+fn shift_decimal(int: &str, frac: &str, places: usize) -> (String, String) {
+    let mut digits = String::from(int);
+    digits.push_str(frac);
+    let point = int.len() + places;
+    if digits.len() < point {
+        digits.push_str(&"0".repeat(point - digits.len()));
+    }
+    let (i, f) = digits.split_at(point);
+    let i = i.trim_start_matches('0');
+    (
+        if i.is_empty() { "0".to_string() } else { i.to_string() },
+        f.to_string(),
+    )
+}
+
+fn group_digits(int: &str, sep: &str, indian: bool) -> String {
+    let chars: Vec<char> = int.chars().collect();
+    let n = chars.len();
+    if n <= 3 {
+        return int.to_string();
+    }
+    let mut out = String::new();
+    if !indian {
+        for (i, c) in chars.iter().enumerate() {
+            if i > 0 && (n - i) % 3 == 0 {
+                out.push_str(sep);
+            }
+            out.push(*c);
+        }
+        return out;
+    }
+    // Indian grouping: last three digits, then groups of two.
+    let head = n - 3;
+    for (i, c) in chars.iter().enumerate() {
+        if i > 0 && i < head && (head - i) % 2 == 0 {
+            out.push_str(sep);
+        }
+        if i == head {
+            out.push_str(sep);
+        }
+        out.push(*c);
+    }
+    out
+}
+
+fn format_locale_number(x: f64, args: &[Value]) -> Result<String> {
+    if !x.is_finite() {
+        return Ok(number_to_locale_string(x));
+    }
+    let tag = requested_locale(args)?;
+    let spec = locale_spec(&tag);
+    let opts = args.get(1).filter(|v| v.is_object() && !is_undefined_value(v));
+    let style = opts
+        .and_then(|o| o.get("style"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("decimal");
+    let percent = style == "percent";
+    let currency = style == "currency";
+    let default_max = if percent { 0 } else if currency { 2 } else { 3 };
+    let default_min = if currency { 2 } else { 0 };
+    let mut max_frac = option_usize(opts, "maximumFractionDigits").unwrap_or(default_max);
+    let mut min_frac = option_usize(opts, "minimumFractionDigits").unwrap_or(default_min);
+    if min_frac > max_frac {
+        max_frac = min_frac;
+    }
+    if max_frac > 100 {
+        max_frac = 100;
+    }
+    if min_frac > 100 {
+        min_frac = 100;
+    }
+    let min_int = option_usize(opts, "minimumIntegerDigits").unwrap_or(1).max(1);
+    let grouping = option_bool(opts, "useGrouping", true);
+
+    let neg = x.is_sign_negative();
+    let dec = format!("{}", x.abs());
+    let (mut int_part, mut frac_part) = match dec.split_once('.') {
+        Some((i, f)) => (i.to_string(), f.to_string()),
+        None => (dec, String::new()),
+    };
+    if percent {
+        let shifted = shift_decimal(&int_part, &frac_part, 2);
+        int_part = shifted.0;
+        frac_part = shifted.1;
+    }
+    let (mut int, mut frac) = round_decimal_to(&int_part, &frac_part, max_frac);
+    while frac.len() < min_frac {
+        frac.push('0');
+    }
+    while int.len() < min_int {
+        int.insert(0, '0');
+    }
+    let grouped = if grouping && int.len() >= spec.min_group_digits {
+        group_digits(&int, spec.group, spec.indian)
+    } else {
+        int
+    };
+    let mut out = String::new();
+    if neg {
+        out.push_str(spec.minus);
+    }
+    if currency {
+        let code = opts
+            .and_then(|o| o.get("currency"))
+            .map(js_str)
+            .unwrap_or_default();
+        if code.is_empty() {
+            return Err(RunjucksError::new(
+                "TypeError: Currency code is required with currency style.",
+            ));
+        }
+        let symbol = match code.to_ascii_uppercase().as_str() {
+            "USD" => "$".to_string(),
+            "EUR" => "€".to_string(),
+            "GBP" => "£".to_string(),
+            "JPY" => "¥".to_string(),
+            other => format!("{other}\u{00a0}"),
+        };
+        out.push_str(&symbol);
+    }
+    out.push_str(&grouped);
+    if !frac.is_empty() {
+        out.push_str(spec.decimal);
+        out.push_str(&frac);
+    }
+    if percent {
+        let lang = tag.to_ascii_lowercase();
+        let lang = lang.split(['-', '_']).next().unwrap_or("");
+        if matches!(lang, "de" | "fr" | "es" | "ru") {
+            out.push('\u{00a0}');
+        }
+        out.push('%');
+    }
+    Ok(out)
 }
