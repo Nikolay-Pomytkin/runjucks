@@ -90,7 +90,7 @@ fn try_apply_peeled_builtin_filter_chain_value(
                                 o => crate::value::value_to_string(&o),
                             };
                         }
-                        "length" => return Some(Ok(json!(current.chars().count()))),
+                        "length" => return Some(Ok(json!(crate::filters::str_utf16_len(&current)))),
                         _ => unreachable!(),
                     }
                 }
@@ -437,10 +437,11 @@ fn eval_pure_sync(
                         {
                             if !found {
                                 if let Some(ref kv) = key_owned {
-                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
-                                {
+                                    found =
+                                        crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env, stack, left, skip_root,
+                                )? {
                                     found = crate::render_common::js_in_array_eq(
                                         elem_cow.as_ref(),
                                         key_cow.as_ref(),
@@ -452,13 +453,17 @@ fn eval_pure_sync(
                             if !found {
                                 if let Some(ref kv) = key_owned {
                                     found = crate::render_common::js_in_array_eq(&ev, kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
                                         state.macro_namespaces.contains_key(root_name)
                                             || state.macro_namespace_values.contains_key(root_name)
-                                    })?
-                                {
-                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                    },
+                                )? {
+                                    found =
+                                        crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
                                 }
                             }
                         }
@@ -486,14 +491,17 @@ fn eval_pure_sync(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
-                            || (!env.globals.contains_key(n)
-                                && crate::globals::jinja_compat_value(n).is_some());
+                            || env.globals.contains_key(n)
+                            || crate::globals::jinja_compat_value(n).is_some()
+                            || state.lookup_macro(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
                     if let Expr::Variable(n) = &**left {
-                        if state.lookup_macro(n).is_some() {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
                             return Ok(Value::Bool(true));
                         }
                     }
@@ -503,7 +511,15 @@ fn eval_pure_sync(
                     arg_vals.push(eval_pure_sync(env, state, ae, stack)?);
                 }
                 let v = match &**left {
-                    Expr::Variable(n) => env.resolve_variable_ref(stack, n)?,
+                    Expr::Variable(n) => {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
+                            Cow::Owned(crate::renderer::macro_function_marker())
+                        } else {
+                            env.resolve_variable_ref(stack, n)?
+                        }
+                    }
                     _ => Cow::Owned(eval_pure_sync(env, state, left, stack)?),
                 };
                 if matches!(test_name, "equalto" | "eq" | "sameas") && arg_exprs.len() == 1 {
@@ -880,10 +896,11 @@ async fn eval_to_value_inner(
                         {
                             if !found {
                                 if let Some(ref kv) = key_owned {
-                                    found = crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, skip_root)?
-                                {
+                                    found =
+                                        crate::render_common::js_in_array_eq(elem_cow.as_ref(), kv);
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env, stack, left, skip_root,
+                                )? {
                                     found = crate::render_common::js_in_array_eq(
                                         elem_cow.as_ref(),
                                         key_cow.as_ref(),
@@ -895,13 +912,17 @@ async fn eval_to_value_inner(
                             if !found {
                                 if let Some(ref kv) = key_owned {
                                     found = crate::render_common::js_in_array_eq(&ev, kv);
-                                } else if let Some(key_cow) =
-                                    resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                                } else if let Some(key_cow) = resolve_plain_value_or_attr_chain_ref(
+                                    env,
+                                    stack,
+                                    left,
+                                    |root_name| {
                                         state.macro_namespaces.contains_key(root_name)
                                             || state.macro_namespace_values.contains_key(root_name)
-                                    })?
-                                {
-                                    found = crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
+                                    },
+                                )? {
+                                    found =
+                                        crate::render_common::js_in_array_eq(&ev, key_cow.as_ref());
                                 }
                             }
                         }
@@ -929,21 +950,32 @@ async fn eval_to_value_inner(
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
                         let defined = stack.defined(n)
-                            || (!env.globals.contains_key(n)
-                                && crate::globals::jinja_compat_value(n).is_some());
+                            || env.globals.contains_key(n)
+                            || crate::globals::jinja_compat_value(n).is_some()
+                            || state.lookup_macro(n).is_some();
                         return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
                     if let Expr::Variable(n) = &**left {
-                        if state.lookup_macro(n).is_some() {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
                             return Ok(Value::Bool(true));
                         }
                     }
                 }
                 if arg_exprs.is_empty() {
                     let v = match &**left {
-                        Expr::Variable(n) => env.resolve_variable_ref(stack, n)?,
+                        Expr::Variable(n) => {
+                            if stack.get_ref(n.as_str()).is_none()
+                                && state.lookup_macro(n.as_str()).is_some()
+                            {
+                                Cow::Owned(crate::renderer::macro_function_marker())
+                            } else {
+                                env.resolve_variable_ref(stack, n)?
+                            }
+                        }
                         _ => Cow::Owned(eval_to_value_async(env, state, left, stack).await?),
                     };
                     return Ok(Value::Bool(env.apply_is_test(
@@ -957,7 +989,15 @@ async fn eval_to_value_inner(
                     arg_vals.push(eval_to_value_async(env, state, ae, stack).await?);
                 }
                 let v = match &**left {
-                    Expr::Variable(n) => env.resolve_variable_ref(stack, n)?,
+                    Expr::Variable(n) => {
+                        if stack.get_ref(n.as_str()).is_none()
+                            && state.lookup_macro(n.as_str()).is_some()
+                        {
+                            Cow::Owned(crate::renderer::macro_function_marker())
+                        } else {
+                            env.resolve_variable_ref(stack, n)?
+                        }
+                    }
                     _ => Cow::Owned(eval_to_value_async(env, state, left, stack).await?),
                 };
                 if matches!(test_name, "equalto" | "eq" | "sameas") && arg_exprs.len() == 1 {
@@ -1125,7 +1165,9 @@ async fn eval_to_value_inner(
                     return Ok(undefined_value());
                 }
                 let i = eval_to_value_async(env, state, idx_e, stack).await?;
-                Ok(crate::render_common::js_member_lookup_in_state(state, &b, &i))
+                Ok(crate::render_common::js_member_lookup_in_state(
+                    state, &b, &i,
+                ))
             }
         },
         Expr::Slice { .. } => Err(RunjucksError::new(
@@ -1188,7 +1230,8 @@ async fn eval_to_value_inner(
                         }
                         return crate::js_regex::test_value(state, &base_v, &arg_vals);
                     }
-                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr) {
+                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr)
+                    {
                         return Ok(result);
                     }
                 }
@@ -1391,7 +1434,7 @@ async fn eval_to_value_inner(
                     match name.as_str() {
                         "upper" => return Ok(Value::String(s.to_uppercase())),
                         "lower" => return Ok(Value::String(s.to_lowercase())),
-                        "length" => return Ok(json!(s.chars().count())),
+                        "length" => return Ok(json!(crate::filters::str_utf16_len(s))),
                         "capitalize" => {
                             return Ok(Value::String(crate::filters::capitalize_string_slice(s)));
                         }
@@ -1525,7 +1568,7 @@ fn eval_output_expr_sync(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::render_common::push_output_value(env, out, v, false)?;
+            crate::render_common::push_output_value(env, out, v, env.autoescape)?;
             Ok(())
         }
         Expr::Variable(name) => {
@@ -1629,7 +1672,7 @@ async fn eval_for_output_into_inner(
 ) -> Result<()> {
     match e {
         Expr::Literal(v) => {
-            crate::render_common::push_output_value(env, out, v, false)?;
+            crate::render_common::push_output_value(env, out, v, env.autoescape)?;
             Ok(())
         }
         Expr::Variable(name) => {
@@ -1691,7 +1734,7 @@ async fn eval_for_output_into_inner(
                                         };
                                     }
                                     "length" => {
-                                        let s = current.chars().count().to_string();
+                                        let s = crate::filters::str_utf16_len(&current).to_string();
                                         if env.autoescape {
                                             crate::filters::push_escaped_html(out, &s);
                                         } else {
@@ -1791,7 +1834,7 @@ async fn eval_for_output_into_inner(
                         }
                         "length" => {
                             use std::fmt::Write;
-                            let _ = write!(out, "{}", s.chars().count());
+                            let _ = write!(out, "{}", crate::filters::str_utf16_len(s));
                             return Ok(());
                         }
                         "capitalize" => {

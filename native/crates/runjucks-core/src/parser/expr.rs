@@ -93,7 +93,11 @@ fn parse_number(input: &str) -> IResult<&str, Value> {
         recognize((
             opt(char('-')),
             alt((recognize((digit1, char('.'), opt(digit1))), digit1)),
-            opt((alt((char('e'), char('E'))), opt(alt((char('+'), char('-')))), digit1)),
+            opt((
+                alt((char('e'), char('E'))),
+                opt(alt((char('+'), char('-')))),
+                digit1,
+            )),
         )),
         |s: &str| -> std::result::Result<Value, ()> {
             let has_exp = s.contains('e') || s.contains('E');
@@ -630,8 +634,7 @@ fn is_additive_chain(e: &Expr) -> bool {
             ..
         } => true,
         Expr::Unary {
-            op: UnaryOp::Group,
-            ..
+            op: UnaryOp::Group, ..
         } => true,
         _ => false,
     }
@@ -763,16 +766,6 @@ fn parse_filter_chain(input: &str, mut node: Expr) -> IResult<&str, Expr> {
 
 fn parse_unary_no_filters(input: &str) -> IResult<&str, Expr> {
     let t = trim_start(input);
-    if let Some(rest) = parse_keyword(t, "not") {
-        let (rest, e) = parse_unary_no_filters(rest)?;
-        return Ok((
-            rest,
-            Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(e),
-            },
-        ));
-    }
     if t.starts_with('-')
         && t.as_bytes()
             .get(1)
@@ -829,8 +822,91 @@ fn parse_pow(input: &str) -> IResult<&str, Expr> {
     Ok((rest, acc))
 }
 
+/// Prefix `not`.
+///
+/// Nunjucks parses `not` loosely (parseNot calls parseIn), but compiles it to JavaScript `!`
+/// without parentheses. JS `!` binds tighter than `**`? No: `!` binds looser than `**` and
+/// tighter than `*`, `/`, `+`, `-`, `~`, and comparisons, so `not 2 * 3` is `(!2) * 3` and
+/// `not 2 ** 2` is `!(2 ** 2)`. `is` compiles to `test.call(...) === true`, and `!` binds
+/// tighter than `===`, so `not x is odd` is `(!test) === true`, i.e. the negation of the test
+/// when the test returns a boolean. `in` compiles to a call, so `not` negates the `in` result.
+fn parse_not_prefix(input: &str) -> IResult<&str, Expr> {
+    let t = trim_start(input);
+    let Some(rest) = parse_keyword(t, "not") else {
+        return parse_pow(input);
+    };
+    let (rest, e) = parse_not_prefix(rest)?;
+    let (rest, e) = parse_is_in_suffix(rest, e)?;
+    Ok((
+        rest,
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(e),
+        },
+    ))
+}
+
+/// Applies trailing `is [not] test` and `[not] in` operators to an already parsed operand.
+fn parse_is_in_suffix(input: &str, mut acc: Expr) -> IResult<&str, Expr> {
+    let mut rest = input;
+    loop {
+        let r = trim_start(rest);
+        if let Some(r2) = parse_keyword(r, "is") {
+            let mut after = trim_start(r2);
+            let mut negated = false;
+            if let Some(r3) = parse_keyword(after, "not") {
+                negated = true;
+                after = trim_start(r3);
+            }
+            let (r3, rhs) = parse_compare(after)?;
+            rest = r3;
+            let node = Expr::Binary {
+                op: BinOp::Is,
+                left: Box::new(acc),
+                right: Box::new(rhs),
+            };
+            acc = if negated {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(node),
+                }
+            } else {
+                node
+            };
+            continue;
+        }
+        let (invert, after_not) = if let Some(r2) = parse_keyword(r, "not") {
+            let r3 = trim_start(r2);
+            if let Some(r4) = parse_keyword(r3, "in") {
+                (true, r4)
+            } else {
+                break;
+            }
+        } else if let Some(r2) = parse_keyword(r, "in") {
+            (false, r2)
+        } else {
+            break;
+        };
+        let (r2, rhs) = parse_is(after_not)?;
+        rest = r2;
+        let mut node = Expr::Binary {
+            op: BinOp::In,
+            left: Box::new(acc),
+            right: Box::new(rhs),
+        };
+        if invert {
+            node = Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(node),
+            };
+        }
+        acc = node;
+    }
+    Ok((rest, acc))
+}
+
 fn parse_mod(input: &str) -> IResult<&str, Expr> {
-    let (mut rest, mut acc) = parse_pow(input)?;
+    let (mut rest, mut acc) = parse_not_prefix(input)?;
     loop {
         let r = trim_start(rest);
         if let Some(r2) = r.strip_prefix('%') {
@@ -1236,7 +1312,9 @@ fn try_parse_simple_path(s: &str) -> Option<Expr> {
         while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
             j += 1;
         }
-        let base = node.take().unwrap_or_else(|| Expr::Variable(head.to_string()));
+        let base = node
+            .take()
+            .unwrap_or_else(|| Expr::Variable(head.to_string()));
         node = Some(Expr::GetAttr {
             base: Box::new(base),
             attr: s[start..j].to_string(),
@@ -1289,8 +1367,8 @@ pub(crate) fn parse_filter_tag_header(rest: &str) -> Result<(String, Vec<Expr>, 
     if s.is_empty() {
         return Err(RunjucksError::new("`filter` requires a filter name"));
     }
-    let (after_name, name) = parse_filter_name(s)
-        .map_err(|_| RunjucksError::new("invalid filter name"))?;
+    let (after_name, name) =
+        parse_filter_name(s).map_err(|_| RunjucksError::new("invalid filter name"))?;
     let after_name = trim_start(after_name);
     let (tail, (args, kwargs)) = if let Some(inner) = after_name.strip_prefix('(') {
         parse_call_argument_list(inner)
