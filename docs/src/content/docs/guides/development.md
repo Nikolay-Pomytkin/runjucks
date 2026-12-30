@@ -27,4 +27,4 @@ For notes on running a Nunjucks-style Mocha harness against `renderString`, see 
 
 ## Parity backlog
 
-A detailed, maintainer-oriented checklist of behavior vs Nunjucks lives in **`NUNJUCKS_PARITY.md`** in the repository. End users should rely on [Template language](./syntax/), [JavaScript API](./javascript-api/), and [Limitations](./limitations/) instead.
+A detailed, maintainer-oriented checklist of behavior vs Nunjucks lives in [`ai_docs/NUNJUCKS_PARITY.md`](https://github.com/Nikolay-Pomytkin/runjucks/blob/main/ai_docs/NUNJUCKS_PARITY.md) in the repository. End users should rely on [Template language](../syntax/), [JavaScript API](../javascript-api/), and [Limitations](../limitations/) instead.

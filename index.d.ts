@@ -3,7 +3,7 @@
 export declare class Environment {
   constructor()
   /** Renders with this environment. `Env` is required so custom filters can call back into JavaScript synchronously. */
-  renderString(template: string, context: any): string
+  renderString(template: string, context?: any): string
   /** Same as [`render_string`], but context is a JSON string (see [`render_string_from_json`]). */
   renderStringFromJson(template: string, contextJson: string): string
   /** Same as [`render_string_from_json_buffer`] for this environment. */
@@ -52,7 +52,7 @@ export declare class Environment {
    */
   setLoaderRoot(path: string): void
   /** Renders a named template from the map set via [`set_template_map`]. */
-  renderTemplate(name: string, context: any): string
+  renderTemplate(name: string, context?: any): string
   /**
    * Registers an async filter `(input, ...args) => any`.
    * The function is called synchronously on the main thread during render, but registered
@@ -76,12 +76,12 @@ export declare class Environment {
    * `!Send`, preventing off-thread execution. True non-blocking rendering would require
    * an `Arc<Mutex<...>>`-based state design in a future major version.
    */
-  renderStringAsync(template: string, context: any): Promise<string>
+  renderStringAsync(template: string, context?: any): Promise<string>
   /**
    * Async render of a named template. Returns a `Promise<string>`.
    * Same blocking-then-Promise-wrap behavior as [`render_string_async`].
    */
-  renderTemplateAsync(name: string, context: any): Promise<string>
+  renderTemplateAsync(name: string, context?: any): Promise<string>
 }
 export type JsEnvironment = Environment
 
@@ -89,11 +89,14 @@ export type JsEnvironment = Environment
 export declare class Template {
   /** `new Template(src, env?, path?, eagerCompile?)` — mirror [`compile`]. */
   constructor(src: string, env?: JsEnvironment | undefined | null, path?: string | undefined | null, eagerCompile?: boolean | undefined | null)
-  render(context: any): string
+  render(context?: any): string
   /** Optional path for this template (Nunjucks uses it for errors; inline [`compile`] / `new Template` only). */
   get path(): string | null
 }
 export type JsTemplate = Template
+
+/** Internal support for the per-thread install-jinja-compat switch. */
+export declare function __setJinjaCompat(enabled: boolean): void
 
 /** `compile(src, env?, path?, eagerCompile?)` — Nunjucks-compatible factory for [`Template`]. */
 export declare function compile(src: string, env?: Environment | undefined | null, path?: string | undefined | null, eagerCompile?: boolean | undefined | null): Template
@@ -120,9 +123,9 @@ export interface ExtensionDescriptor {
 }
 
 /** Top-level `render(name, ctx)` using the environment from [`configure_default`]. */
-export declare function render(name: string, context: any): string
+export declare function render(name: string, context?: any): string
 
-export declare function renderString(template: string, context: any): string
+export declare function renderString(template: string, context?: any): string
 
 /**
  * Like [`render_string`], but the context is **JSON text** (e.g. from `JSON.stringify(ctx)` in JS).

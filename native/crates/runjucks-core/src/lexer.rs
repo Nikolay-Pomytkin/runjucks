@@ -318,7 +318,8 @@ fn find_var_close(after_open: &str, d: &Delims) -> Result<(usize, usize)> {
                 if rest.starts_with(vs.as_str()) {
                     return Err(RunjucksError::new(format!(
                         "nested `{vs}` inside a variable expression is not allowed"
-                    )));
+                    ))
+                    .with_offset(i));
                 }
                 if is_regex_literal_start(after_open, i) {
                     state = StringScan::Regex;
@@ -443,8 +444,38 @@ enum LexerMode {
 }
 
 /// Incremental lexer over a template string.
+///
+/// `RECORD` is only enabled on the error path (`tokenize_with_starts`); the normal lexer uses
+/// `RECORD = false`, so token-start recording compiles away entirely.
 #[derive(Debug, Clone)]
-pub struct Lexer<'a> {
+pub struct Lexer<'a>(LexerInner<'a, false>);
+
+impl<'a> Lexer<'a> {
+    pub fn new(input: &'a str) -> Self {
+        Self(LexerInner::with_options(input, LexerOptions::default()))
+    }
+
+    pub fn with_options(input: &'a str, opts: LexerOptions) -> Self {
+        Self(LexerInner::with_options(input, opts))
+    }
+
+    pub fn next_token(&mut self) -> Result<Option<Token>> {
+        self.0.next_token()
+    }
+
+    #[inline]
+    pub fn rest(&self) -> &'a str {
+        self.0.rest()
+    }
+
+    #[inline]
+    pub fn is_eof(&self) -> bool {
+        self.0.is_eof()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LexerInner<'a, const RECORD: bool> {
     input: &'a str,
     position: usize,
     mode: LexerMode,
@@ -456,9 +487,16 @@ pub struct Lexer<'a> {
     delims: Delims,
     /// After a `{% … %}` tag when `trim_blocks` is on, strip the first newline from the next text.
     trim_block_newline: bool,
+    /// Source byte offset where the `{% raw %}` / `{% verbatim %}` tag that entered the current
+    /// raw/verbatim mode began (used only to locate unclosed-block errors).
+    block_open_start: usize,
+    /// When set, records the source start offset of every emitted token (error path only).
+    record_starts: Option<Vec<usize>>,
+    /// Start offset of the pending token (raw/verbatim literal followed by its end tag).
+    pending_start: usize,
 }
 
-impl<'a> Lexer<'a> {
+impl<'a, const RECORD: bool> LexerInner<'a, RECORD> {
     pub fn new(input: &'a str) -> Self {
         Self::with_options(input, LexerOptions::default())
     }
@@ -476,6 +514,18 @@ impl<'a> Lexer<'a> {
             opts,
             tags,
             trim_block_newline: false,
+            block_open_start: 0,
+            record_starts: None,
+            pending_start: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn record_start(&mut self, start: usize) {
+        if RECORD {
+            if let Some(starts) = self.record_starts.as_mut() {
+                starts.push(start);
+            }
         }
     }
 
@@ -490,6 +540,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_comment(&mut self) -> Result<()> {
+        let start = self.position;
         let cs = &self.tags.comment_start;
         let ce = &self.tags.comment_end;
         let rest = self.rest();
@@ -500,9 +551,11 @@ impl<'a> Lexer<'a> {
         }
         let after_cs = &rest[cs.len()..];
         let Some(end_rel_after_cs) = after_cs.find(ce.as_str()) else {
-            return Err(RunjucksError::new(format!(
-                "unclosed comment: expected `{ce}` after `{cs}`"
-            )));
+            return Err(locate_lexer_error(
+                RunjucksError::new(format!("unclosed comment: expected `{ce}` after `{cs}`")),
+                self.input,
+                start,
+            ));
         };
         let inner = &after_cs[..end_rel_after_cs];
         if inner.ends_with('-') {
@@ -513,6 +566,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_variable(&mut self, trim_open: bool) -> Result<Token> {
+        let start = self.position;
         let rest = self.rest();
         let open_len = if rest.starts_with(self.delims.variable_start_trim.as_str()) {
             self.delims.variable_start_trim.len()
@@ -521,7 +575,13 @@ impl<'a> Lexer<'a> {
         };
         self.position += open_len;
         let after_open = self.rest();
-        let (body_end, close_len) = find_var_close(after_open, &self.delims)?;
+        let (body_end, close_len) = match find_var_close(after_open, &self.delims) {
+            Ok(v) => v,
+            Err(e) => {
+                let e = shift_relative_offset(e, open_len);
+                return Err(locate_lexer_error(e, self.input, start));
+            }
+        };
         let trim_close = after_open[body_end..].starts_with(self.delims.variable_end_trim.as_str());
         let body = &after_open[..body_end];
         let expr = apply_var_trim(body, trim_open, trim_close);
@@ -533,8 +593,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_tag_at_position(&mut self) -> Result<String> {
+        let start = self.position;
         let rest = self.rest();
-        let (body, total, trim_close) = parse_tag_prefix(rest, &self.delims)?;
+        let (body, total, trim_close) = match parse_tag_prefix(rest, &self.delims) {
+            Ok(v) => v,
+            Err(e) => return Err(locate_lexer_error(e, self.input, start)),
+        };
         self.position += total;
         if trim_close {
             self.strip_leading_next_text = true;
@@ -565,14 +629,23 @@ impl<'a> Lexer<'a> {
         let open_name = Self::open_tag_name(mode);
         let end_name = Self::end_tag_name(mode);
         let rest = self.rest();
-        let idx = find_matching_block_close(rest, open_name, end_name, &self.delims)?;
+        let idx = match find_matching_block_close(rest, open_name, end_name, &self.delims) {
+            Ok(v) => v,
+            // Unclosed raw/verbatim: point at the opening `{% raw %}` / `{% verbatim %}` tag.
+            Err(e) => return Err(locate_lexer_error(e, self.input, self.block_open_start)),
+        };
+        let literal_start = self.position;
         let mut literal = rest[..idx].to_string();
         // Consume `trimBlocks` from the opening `{% raw %}` / `{% verbatim %}` tag so it does not
         // apply to text that follows `{% endraw %}` / `{% endverbatim %}` (matches Nunjucks).
         self.apply_leading_strip(&mut literal);
         self.position += idx;
         let rest2 = self.rest();
-        let (body, total, trim_close) = parse_tag_prefix(rest2, &self.delims)?;
+        let close_start = self.position;
+        let (body, total, trim_close) = match parse_tag_prefix(rest2, &self.delims) {
+            Ok(v) => v,
+            Err(e) => return Err(locate_lexer_error(e, self.input, close_start)),
+        };
         self.position += total;
         if trim_close {
             self.strip_leading_next_text = true;
@@ -580,8 +653,11 @@ impl<'a> Lexer<'a> {
         self.mode = LexerMode::Normal;
         if !literal.is_empty() {
             self.pending = Some(Token::Tag(body));
+            self.pending_start = close_start;
+            self.record_start(literal_start);
             return Ok(Some(Token::Text(literal)));
         }
+        self.record_start(close_start);
         Ok(Some(Token::Tag(body)))
     }
 
@@ -634,9 +710,11 @@ impl<'a> Lexer<'a> {
 
             match next_opener(rest, &self.delims) {
                 None => {
+                    let start = self.position;
                     let mut text = rest.to_owned();
                     self.apply_leading_strip(&mut text);
                     self.position = self.input.len();
+                    self.record_start(start);
                     return Ok(Some(Token::Text(text)));
                 }
                 Some((0, OpenKind::Comment { .. })) => {
@@ -644,16 +722,23 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 Some((0, OpenKind::Tag { .. })) => {
+                    let tag_start = self.position;
                     let body = self.consume_tag_at_position()?;
+                    self.record_start(tag_start);
                     if body == "raw" || body.starts_with("raw ") {
+                        self.block_open_start = tag_start;
                         self.mode = LexerMode::Raw;
                     } else if body == "verbatim" || body.starts_with("verbatim ") {
                         self.mode = LexerMode::Verbatim;
+                        self.block_open_start = tag_start;
                     }
                     return Ok(Some(Token::Tag(body)));
                 }
                 Some((0, OpenKind::Var { trim_open })) => {
-                    return self.consume_variable(trim_open).map(Some);
+                    let start = self.position;
+                    let t = self.consume_variable(trim_open)?;
+                    self.record_start(start);
+                    return Ok(Some(t));
                 }
                 Some((idx, kind)) => {
                     let mut text = rest[..idx].to_owned();
@@ -669,10 +754,12 @@ impl<'a> Lexer<'a> {
                         text.truncate(keep);
                     }
                     self.apply_lstrip_trailing(&mut text, kind);
+                    let start = self.position;
                     self.position += idx;
                     if text.is_empty() {
                         continue;
                     }
+                    self.record_start(start);
                     return Ok(Some(Token::Text(text)));
                 }
             }
@@ -681,6 +768,7 @@ impl<'a> Lexer<'a> {
 
     pub fn next_token(&mut self) -> Result<Option<Token>> {
         if let Some(t) = self.pending.take() {
+            self.record_start(self.pending_start);
             return Ok(Some(t));
         }
         match self.mode {
@@ -688,6 +776,54 @@ impl<'a> Lexer<'a> {
             LexerMode::Raw | LexerMode::Verbatim => self.next_token_block_mode(),
         }
     }
+}
+
+/// Resolves a lexer error's recorded (region-relative) byte offset to an absolute 1-based
+/// line/column in `input`. `region_start` is the absolute offset of the region the error was
+/// raised in. Error path only.
+#[cold]
+#[inline(never)]
+fn locate_lexer_error(err: RunjucksError, input: &str, region_start: usize) -> RunjucksError {
+    if err.line().is_some() {
+        return err;
+    }
+    let rel = err.offset().unwrap_or(0);
+    let abs = region_start.saturating_add(rel).min(input.len());
+    let (line, column) = crate::errors::line_col_at(input, abs);
+    err.with_offset(abs).with_location(line, column)
+}
+
+/// Converts an offset relative to the region body (after the opener) into one relative to the
+/// opener itself (error path only).
+#[cold]
+#[inline(never)]
+fn shift_relative_offset(err: RunjucksError, open_len: usize) -> RunjucksError {
+    match err.offset() {
+        Some(rel) => err.with_offset(rel + open_len),
+        None => err,
+    }
+}
+
+/// Tokenizes `input` and also returns the source byte offset at which each token starts
+/// (parallel to the returned tokens). Used only on the error path to map parser token
+/// indices back to source positions.
+#[cold]
+#[inline(never)]
+pub(crate) fn tokenize_with_starts(
+    input: &str,
+    opts: LexerOptions,
+) -> Result<(Vec<Token>, Vec<usize>)> {
+    if input.is_empty() {
+        return Ok((vec![Token::Text(String::new())], vec![0]));
+    }
+    let mut lexer = LexerInner::<true>::with_options(input, opts);
+    lexer.record_starts = Some(Vec::new());
+    let mut tokens = Vec::new();
+    while let Some(t) = lexer.next_token()? {
+        tokens.push(t);
+    }
+    let starts = lexer.record_starts.take().unwrap_or_default();
+    Ok((tokens, starts))
 }
 
 /// Tokenizes the full `input` into a [`Vec`] of [`Token`]s.
@@ -712,7 +848,7 @@ pub fn tokenize_with_options(input: &str, opts: LexerOptions) -> Result<Vec<Toke
     if input.is_empty() {
         return Ok(vec![Token::Text(String::new())]);
     }
-    let mut lexer = Lexer::with_options(input, opts);
+    let mut lexer = LexerInner::<false>::with_options(input, opts);
     // Heuristic: fewer tokens for long plain-text runs; more when delimiter-heavy. Cap to avoid huge
     // allocations on pathological inputs (full arena/interning is deferred until parse benches justify it).
     // Slightly higher estimate on delimiter-heavy templates reduces `Vec` growth (validate with

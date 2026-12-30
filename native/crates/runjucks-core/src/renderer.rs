@@ -598,6 +598,8 @@ pub struct RenderState<'a> {
     pub cyclers: Vec<CyclerState>,
     /// Stateful `joiner(...)` instances.
     pub joiners: Vec<JoinerState>,
+    /// UTF-16 lastIndex of global and sticky regular expressions.
+    pub(crate) regex_last_indices: Vec<usize>,
     /// PRNG for `| random` (lazily initialized using `rng_seed` or entropy on first use).
     rng: Option<SmallRng>,
     rng_seed: Option<u64>,
@@ -632,6 +634,7 @@ impl<'a> RenderState<'a> {
             caller_stack: Vec::new(),
             cyclers: Vec::new(),
             joiners: Vec::new(),
+            regex_last_indices: Vec::new(),
             rng: None,
             rng_seed,
             extension_context_cache: None,
@@ -1703,9 +1706,12 @@ fn render_node_into(
             } else {
                 None
             };
+            // Drop any stale flag left by a host callback that failed after marking its output.
+            let _ = crate::extension::take_last_extension_output_safe();
             let rendered = handler(&ctx_for_handler, args.as_str(), body_s)?;
+            let output_marked_safe = crate::extension::take_last_extension_output_safe();
             state.extension_context_cache = Some((sid, rev, ctx_for_handler));
-            if env.should_escape_extension_output(extension_name) {
+            if !output_marked_safe && env.should_escape_extension_output(extension_name) {
                 out.push_str(&crate::filters::escape_html(&rendered));
             } else {
                 out.push_str(&rendered);
@@ -2508,7 +2514,11 @@ fn eval_for_output_into(
                             return Ok(());
                         }
                         (Value::Object(o), Expr::Literal(Value::String(k))) => {
-                            if let Some(item) = o.get(k) {
+                            if let Some(item) =
+                                crate::globals::dynamic_property(state, base_val.as_ref(), k)
+                            {
+                                push_value_for_output(out, &item, env.autoescape);
+                            } else if let Some(item) = o.get(k) {
                                 push_value_for_output(out, item, env.autoescape);
                             }
                             return Ok(());
@@ -3090,6 +3100,8 @@ fn eval_to_binding(
                 Ok(b)
             } else if let Some(v) = env.globals.get(name) {
                 Ok(Binding::Owned(Arc::new(v.clone())))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
+                Ok(Binding::Owned(Arc::new(v.clone())))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
             } else {
@@ -3117,6 +3129,8 @@ fn eval_to_shared_value(
             if let Some(v) = stack.get_shared(name) {
                 Ok(v)
             } else if let Some(v) = env.globals.get(name) {
+                Ok(Arc::new(v.clone()))
+            } else if let Some(v) = crate::globals::jinja_compat_value(name) {
                 Ok(Arc::new(v.clone()))
             } else if env.throw_on_undefined {
                 Err(RunjucksError::new(format!("undefined variable: `{name}`")))
@@ -3273,7 +3287,10 @@ fn eval_to_value(
                 })?;
                 if test_name == "defined" {
                     if let Expr::Variable(n) = &**left {
-                        return Ok(Value::Bool(stack.defined(n)));
+                        let defined = stack.defined(n)
+                            || (!env.globals.contains_key(n)
+                                && crate::globals::jinja_compat_value(n).is_some());
+                        return Ok(Value::Bool(defined));
                     }
                 }
                 if test_name == "callable" {
@@ -3403,6 +3420,9 @@ fn eval_to_value(
             if is_undefined_value(&b) || b.is_null() {
                 return Ok(undefined_value());
             }
+            if let Some(v) = crate::globals::dynamic_property(state, &b, attr) {
+                return Ok(v);
+            }
             match b {
                 Value::Object(o) => Ok(o.get(attr).cloned().unwrap_or_else(undefined_value)),
                 _ => Ok(undefined_value()),
@@ -3457,6 +3477,11 @@ fn eval_to_value(
                         }
                         Expr::Literal(Value::String(k)) => match base_val.as_ref() {
                             Value::Object(o) => {
+                                if let Some(v) =
+                                    crate::globals::dynamic_property(state, base_val.as_ref(), k)
+                                {
+                                    return Ok(v);
+                                }
                                 return Ok(o.get(k).cloned().unwrap_or_else(undefined_value));
                             }
                             _ => return Ok(undefined_value()),
@@ -3478,6 +3503,9 @@ fn eval_to_value(
                         Ok(a.get(idx).cloned().unwrap_or_else(undefined_value))
                     }
                     (Value::Object(o), Value::String(k)) => {
+                        if let Some(v) = crate::globals::dynamic_property(state, &b, k) {
+                            return Ok(v);
+                        }
                         Ok(o.get(k).cloned().unwrap_or_else(undefined_value))
                     }
                     _ => Ok(undefined_value()),
@@ -3552,29 +3580,30 @@ fn eval_to_value(
                                 "regex `.test` does not accept keyword arguments",
                             ));
                         }
-                        if arg_vals.len() != 1 {
-                            return Err(RunjucksError::new(
-                                "regex `.test` expects exactly one argument",
-                            ));
-                        }
-                        let Some((pat, fl)) = crate::value::regexp_pattern_flags(&base_v) else {
-                            return Err(RunjucksError::new("invalid regex value"));
-                        };
-                        let s = crate::value::value_to_string(&arg_vals[0]);
-                        return Ok(Value::Bool(crate::js_regex::regexp_test(&pat, &fl, &s)?));
+                        return crate::js_regex::test_value(state, &base_v, &arg_vals);
+                    }
+                    if let Some(result) = crate::globals::call_joiner_property(state, &base_v, attr) {
+                        return Ok(result);
                     }
                 }
             }
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
-                if attr == "next" && arg_vals.is_empty() && kw_vals.is_empty() {
+                if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
                     let b = eval_to_value(env, state, base, stack)?;
                     if let Some(id) = parse_cycler_id(&b) {
-                        if let Some(c) = state.cyclers.get_mut(id) {
-                            return Ok(c.next());
-                        }
-                        return Ok(Value::Null);
+                        return Ok(crate::globals::call_cycler(state, id, attr));
+                    }
+                    if let Some(result) = crate::globals::call_joiner_property(state, &b, attr) {
+                        return Ok(result);
                     }
                 }
+            }
+            if crate::globals::is_direct_joiner_call(callee) {
+                let v = eval_to_value(env, state, callee, stack)?;
+                if let Some(result) = crate::globals::call_joiner(state, &v) {
+                    return Ok(result);
+                }
+                return Err(RunjucksError::new("called expression is not callable"));
             }
             if let Expr::Variable(name) = callee.as_ref() {
                 if name == "super" {
@@ -3613,11 +3642,11 @@ fn eval_to_value(
                     return Ok(mark_safe(s));
                 }
 
-                if arg_vals.is_empty() {
+                if !state.joiners.is_empty() {
                     let v = env.resolve_variable_ref(stack, name)?;
                     if let Some(id) = parse_joiner_id(v.as_ref()) {
                         if let Some(j) = state.joiners.get_mut(id) {
-                            return Ok(Value::String(j.invoke()));
+                            return Ok(j.invoke_value());
                         }
                     }
                 }
@@ -3635,6 +3664,19 @@ fn eval_to_value(
                 }
             }
 
+            if !state.joiners.is_empty() && !matches!(callee.as_ref(), Expr::Variable(_)) {
+                // Method calls above may already have evaluated their base. Only evaluate
+                // indirect callees that have not been evaluated by those branches.
+                let repeated = matches!(callee.as_ref(), Expr::GetAttr { attr, .. }
+                    if attr == "test"
+                        || (matches!(attr.as_str(), "next" | "reset") && kw_vals.is_empty()));
+                if !repeated {
+                    let v = eval_to_value(env, state, callee, stack)?;
+                    if let Some(result) = crate::globals::call_joiner(state, &v) {
+                        return Ok(result);
+                    }
+                }
+            }
             Err(RunjucksError::new(
                 "only template macros, built-in globals (`range`, `cycler`, `joiner`), registered global callables, or `super`/`caller` are supported for `()` expressions",
             ))
@@ -3768,6 +3810,11 @@ fn eval_to_value(
                         .collect::<Result<_>>()?;
                     crate::render_common::append_filter_kwargs(&mut arg_vals, kw_vals);
                 }
+                if let Some(result) =
+                    crate::js_regex::try_stateful_replace(env, state, name, lit, &arg_vals)
+                {
+                    return result;
+                }
                 return crate::filters::apply_builtin(env, state.rng(), name, lit, &arg_vals);
             }
             // Literal arguments cannot mutate the input, so it can remain borrowed.
@@ -3796,6 +3843,17 @@ fn eval_to_value(
                             || state.macro_namespace_values.contains_key(root_name)
                     },
                 )? {
+                    if name == "replace"
+                        && arg_vals.first().is_some_and(crate::value::is_regexp_value)
+                    {
+                        let owned = input_v.into_owned();
+                        return crate::js_regex::try_stateful_replace(
+                            env, state, name, &owned, &arg_vals,
+                        )
+                        .unwrap_or_else(|| {
+                            crate::filters::apply_builtin(env, state.rng(), name, &owned, &arg_vals)
+                        });
+                    }
                     return crate::filters::apply_builtin(
                         env,
                         state.rng(),
@@ -3834,6 +3892,10 @@ fn eval_to_value(
                 Some(shared) => (Some(shared), Value::Null),
                 None => (None, eval_to_value(env, state, input, stack)?),
             };
+            // Filter arguments can advance a cycler or regex, so capture dynamic input first.
+            let dynamic = shared_input
+                .as_ref()
+                .and_then(|shared| crate::globals::dynamic_path(state, shared.as_ref(), input));
             let mut arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
@@ -3862,8 +3924,17 @@ fn eval_to_value(
                         _ => Some(v),
                     }
                 }
-                match get_path(shared.as_ref(), input) {
+
+                match if dynamic.is_some() {
+                    None
+                } else {
+                    get_path(shared.as_ref(), input)
+                } {
                     Some(v) => v,
+                    None if dynamic.is_some() => {
+                        missing = dynamic.unwrap();
+                        &missing
+                    }
                     None => {
                         missing = undefined_value();
                         &missing
@@ -3872,6 +3943,15 @@ fn eval_to_value(
             } else {
                 &owned_input
             };
+            if name == "replace" && arg_vals.first().is_some_and(crate::value::is_regexp_value) {
+                let owned = input_v.clone();
+                if let Some(result) =
+                    crate::js_regex::try_stateful_replace(env, state, name, &owned, &arg_vals)
+                {
+                    return result;
+                }
+                return crate::filters::apply_builtin(env, state.rng(), name, &owned, &arg_vals);
+            }
             crate::filters::apply_builtin(env, state.rng(), name, input_v, &arg_vals)
         }
         Expr::List(items) => {
@@ -3897,11 +3977,7 @@ fn eval_to_value(
             Ok(Value::Object(m))
         }
         Expr::RegexLiteral { pattern, flags } => {
-            let mut m = Map::new();
-            m.insert(crate::value::RJ_REGEXP.to_string(), Value::Bool(true));
-            m.insert("pattern".to_string(), Value::String(pattern.clone()));
-            m.insert("flags".to_string(), Value::String(flags.clone()));
-            Ok(Value::Object(m))
+            crate::js_regex::literal_value(state, pattern, flags)
         }
     }
 }

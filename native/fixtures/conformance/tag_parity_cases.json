@@ -818,5 +818,558 @@
     "template": "{% set s = 'hello %}' %}{{ s }}",
     "context": {},
     "expected": "hello %}"
+  },
+  {
+    "id": "edge_for_nested_loop_vars",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for r in rows %}{% set outer = loop %}{% for c in r %}{{ outer.index }}.{{ loop.index }}{{ 'L' if loop.last }}{{ 'F' if outer.first }};{% endfor %}|{% endfor %}",
+    "context": {
+      "rows": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          4
+        ],
+        [
+          5,
+          6
+        ]
+      ]
+    },
+    "expected": "1.1F;1.2F;1.3LF;|2.1L;|3.1;3.2L;|"
+  },
+  {
+    "id": "edge_for_loop_revindex0_length",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in items %}{{ loop.index0 }}/{{ loop.revindex }}/{{ loop.revindex0 }}/{{ loop.length }} {% endfor %}",
+    "context": {
+      "items": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    "expected": "0/3/2/3 1/2/1/3 2/1/0/3 "
+  },
+  {
+    "id": "edge_for_else_nonempty_skips_else",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in items %}{{ i }}{% else %}EMPTY{% endfor %}|{% for i in none %}{{ i }}{% else %}NONE{% endfor %}|{% for i in missing %}{{ i }}{% else %}MISSING{% endfor %}",
+    "context": {
+      "items": [
+        1
+      ]
+    },
+    "expected": "1|NONE|MISSING"
+  },
+  {
+    "id": "edge_for_unpack_three_and_missing",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for a, b, c in triples %}{{ a }}{{ b }}[{{ c }}];{% endfor %}",
+    "context": {
+      "triples": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          4,
+          5
+        ]
+      ]
+    },
+    "expected": "12[3];45[];"
+  },
+  {
+    "id": "edge_for_loop_var_in_condition",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in range(1, 7) %}{% if loop.index is divisibleby(2) %}{{ i }}{% elif loop.first %}F{% endif %}{% endfor %}",
+    "context": {},
+    "expected": "F246"
+  },
+  {
+    "id": "edge_for_set_accumulates_outer",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set total = 0 %}{% for i in items %}{% set total = total + i %}{% endfor %}{{ total }}|{% for i in items %}{% set last = i %}{% endfor %}{{ last }}",
+    "context": {
+      "items": [
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "expected": "10|"
+  },
+  {
+    "id": "edge_for_nested_set_outer_loop_var",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in [1, 2] %}{% for j in [10] %}{% set i = i + j %}{% endfor %}{{ i }},{% endfor %}",
+    "context": {},
+    "expected": "11,12,"
+  },
+  {
+    "id": "edge_for_loop_cycle_via_index0",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in items %}{{ ['odd','even'][loop.index0 % 2] }}:{{ i }} {% endfor %}",
+    "context": {
+      "items": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ]
+    },
+    "expected": "odd:a even:b odd:c even:d "
+  },
+  {
+    "id": "edge_for_else_after_filtered_empty_array",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in items | reject('odd') %}{{ i }}{% else %}no evens{% endfor %}|{% for i in items | select('odd') %}{{ i }}{% else %}none{% endfor %}",
+    "context": {
+      "items": [
+        1,
+        3,
+        5
+      ]
+    },
+    "expected": "no evens|135"
+  },
+  {
+    "id": "edge_for_nested_else_and_loop_last_comma",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for r in rows %}[{% for c in r %}{{ c }}{% if not loop.last %},{% endif %}{% else %}-{% endfor %}]{% endfor %}",
+    "context": {
+      "rows": [
+        [
+          1,
+          2
+        ],
+        [],
+        [
+          3
+        ]
+      ]
+    },
+    "expected": "[1,2][-][3]"
+  },
+  {
+    "id": "edge_for_range_loop_length",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in range(0, 10, 3) %}{{ i }}{% if loop.last %}={{ loop.length }}{% endif %} {% endfor %}",
+    "context": {},
+    "expected": "0 3 6 9=4 "
+  },
+  {
+    "id": "edge_for_loop_in_macro_scope",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro m(xs) %}{% for x in xs %}{{ loop.revindex }}{{ x }}{% endfor %}{% endmacro %}{{ m([1,2]) }}{{ m(['a']) }}",
+    "context": {},
+    "expected": "21121a"
+  },
+  {
+    "id": "edge_switch_no_match_no_default",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "[{% switch x %}{% case 1 %}A{% case 2 %}B{% endswitch %}]",
+    "context": {
+      "x": 3
+    },
+    "expected": "[]"
+  },
+  {
+    "id": "edge_switch_loose_vs_strict",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% switch x %}{% case '1' %}str{% case 1 %}num{% default %}none{% endswitch %}|{% switch y %}{% case 1 %}num{% case '1' %}str{% default %}none{% endswitch %}|{% switch z %}{% case true %}T{% case 1 %}one{% default %}none{% endswitch %}",
+    "context": {
+      "x": 1,
+      "y": "1",
+      "z": 1
+    },
+    "expected": "num|str|one"
+  },
+  {
+    "id": "edge_switch_no_fallthrough",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% switch 1 %}{% case 1 %}A{% case 2 %}B{% default %}D{% endswitch %}|{% switch 2 %}{% case 1 %}A{% case 2 %}B{% default %}D{% endswitch %}",
+    "context": {},
+    "expected": "A|B"
+  },
+  {
+    "id": "edge_switch_expression_cases",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% switch n %}{% case 1 + 1 %}two{% case a * 3 %}six{% case 'x' ~ 'y' %}xy{% default %}other{% endswitch %}",
+    "context": {
+      "n": 6,
+      "a": 2
+    },
+    "expected": "six"
+  },
+  {
+    "id": "edge_switch_case_variable_and_filter",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% switch s %}{% case t | upper %}upper{% case t %}plain{% default %}other{% endswitch %}|{% switch n | int %}{% case 3 %}three{% default %}no{% endswitch %}",
+    "context": {
+      "s": "AB",
+      "t": "ab",
+      "n": "3.7"
+    },
+    "expected": "upper|three"
+  },
+  {
+    "id": "edge_switch_inside_macro_and_set",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro label(x) %}{% switch x %}{% case 0 %}zero{% case false %}false{% default %}other{% endswitch %}{% endmacro %}{{ label(0) }}{{ label(false) }}{{ label('') }}",
+    "context": {},
+    "expected": "zerofalseother"
+  },
+  {
+    "id": "edge_switch_null_undefined_distinct",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% switch a %}{% case null %}null{% default %}d{% endswitch %}|{% switch b %}{% case null %}null{% default %}d{% endswitch %}|{% switch b %}{% case none %}none{% default %}d{% endswitch %}",
+    "context": {
+      "a": null
+    },
+    "expected": "null|d|d"
+  },
+  {
+    "id": "edge_switch_case_body_tags",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% switch k %}{% case 'list' %}{% for i in items %}{{ i }}{% endfor %}{% case 'obj' %}{% for k, v in o %}{{ k }}{% endfor %}{% default %}{% if items %}has{% endif %}{% endswitch %}",
+    "context": {
+      "k": "obj",
+      "items": [
+        1
+      ],
+      "o": {
+        "z": 1
+      }
+    },
+    "expected": "z"
+  },
+  {
+    "id": "edge_set_multi_target_unpack",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set a, b = [1, 2] %}{{ a }}{{ b }}|{% set c, d = pair %}{{ c }}-{{ d }}|{% set e, f, g = [1] %}{{ e }}[{{ f }}][{{ g }}]",
+    "context": {
+      "pair": [
+        3,
+        4
+      ]
+    },
+    "expected": "1,21,2|3,4-3,4|1[1][1]"
+  },
+  {
+    "id": "edge_set_inside_if_visible",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set x = 'a' %}{% if true %}{% set x = 'b' %}{% set y = 'new' %}{% endif %}{{ x }}{{ y }}",
+    "context": {},
+    "expected": "bnew"
+  },
+  {
+    "id": "edge_set_macro_scope_isolation",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set x = 'outer' %}{% macro m() %}{% set x = 'inner' %}{{ x }}{% endmacro %}{{ m() }}|{{ x }}",
+    "context": {},
+    "expected": "inner|outer"
+  },
+  {
+    "id": "edge_set_block_capture_loop",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set list %}{% for i in items %}{{ i }}{% if not loop.last %},{% endif %}{% endfor %}{% endset %}[{{ list | trim }}]",
+    "context": {
+      "items": [
+        1,
+        2,
+        3
+      ]
+    },
+    "expected": "[1,2,3]"
+  },
+  {
+    "id": "edge_set_reassign_in_nested_for",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set s = '' %}{% for i in [1,2] %}{% for j in ['a'] %}{% set s = s ~ i ~ j %}{% endfor %}{% endfor %}{{ s }}",
+    "context": {},
+    "expected": "1a2a"
+  },
+  {
+    "id": "edge_set_block_filter_after_capture",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set x %}  Hello {{ name }}  {% endset %}{{ x | trim | upper }}|{{ x | length }}",
+    "context": {
+      "name": "bob"
+    },
+    "expected": "HELLO BOB|13"
+  },
+  {
+    "id": "edge_set_multi_target_in_for_scope",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set a, b = 0 %}{% for i in [1, 2] %}{% set a, b = [i, i * 10] %}{{ a }}{{ b }};{% endfor %}{{ a }}{{ b }}",
+    "context": {},
+    "expected": "1,101,10;2,202,20;2,202,20"
+  },
+  {
+    "id": "edge_set_in_elif_branches",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set r = 'none' %}{% if a %}{% set r = 'a' %}{% elif b %}{% set r = 'b' %}{% else %}{% set r = 'c' %}{% endif %}{{ r }}",
+    "context": {
+      "a": false,
+      "b": true
+    },
+    "expected": "b"
+  },
+  {
+    "id": "edge_macro_caller_args_kwargs",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro wrap(x) %}[{{ x }}:{{ caller(1, k=2) }}]{% endmacro %}{% call(a, k=0) wrap('w') %}{{ a }}-{{ k }}{% endcall %}",
+    "context": {},
+    "expected": "[w:1-2]"
+  },
+  {
+    "id": "edge_macro_recursive_via_self",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro fact(n) %}{% if n <= 1 %}1{% else %}{{ n * fact(n - 1) }}{% endif %}{% endmacro %}{{ fact(5) }}",
+    "context": {},
+    "expected": "120"
+  },
+  {
+    "id": "edge_macro_nested_call_blocks",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro outer() %}<o>{{ caller() }}</o>{% endmacro %}{% macro inner() %}<i>{{ caller() }}</i>{% endmacro %}{% call outer() %}{% call inner() %}x{% endcall %}{% endcall %}",
+    "context": {},
+    "expected": "<o><i>x</i></o>"
+  },
+  {
+    "id": "edge_macro_call_body_sees_caller_scope",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% set v = 'outer' %}{% macro m() %}{% set v = 'macro' %}{{ caller() }}{% endmacro %}{% call m() %}{{ v }}{% endcall %}",
+    "context": {},
+    "expected": "macro"
+  },
+  {
+    "id": "edge_macro_output_autoescape",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro m(x) %}<{{ x }}>{% endmacro %}{{ m('<a>') }}|{{ m('<a>') | safe }}",
+    "context": {},
+    "expected": "<&lt;a&gt;>|<&lt;a&gt;>"
+  },
+  {
+    "id": "edge_macro_default_uses_context_var",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro m(a, b=base) %}{{ a }}/{{ b }}{% endmacro %}{{ m(1) }}|{{ m(1, 5) }}",
+    "context": {
+      "base": 9
+    },
+    "expected": "1/9|1/5"
+  },
+  {
+    "id": "edge_macro_kwargs_override_default",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro link(href, text='click', cls='btn') %}<a href=\"{{ href }}\" class=\"{{ cls }}\">{{ text }}</a>{% endmacro %}{{ link('/', cls='x') }}{{ link(text='go', href='/y') }}",
+    "context": {},
+    "expected": "<a href=\"/\" class=\"x\">click</a><a href=\"/y\" class=\"btn\">go</a>"
+  },
+  {
+    "id": "edge_macro_caller_multiple_invocations",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro rep(n) %}{% for i in range(n) %}{{ caller(i) }}{% endfor %}{% endmacro %}{% call(i) rep(3) %}[{{ i }}]{% endcall %}",
+    "context": {},
+    "expected": "[0][1][2]"
+  },
+  {
+    "id": "edge_macro_recursive_tree",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% macro tree(node) %}{{ node.name }}{% if node.children %}({% for c in node.children %}{{ tree(c) }}{% if not loop.last %},{% endif %}{% endfor %}){% endif %}{% endmacro %}{{ tree(root) }}",
+    "context": {
+      "root": {
+        "name": "a",
+        "children": [
+          {
+            "name": "b"
+          },
+          {
+            "name": "c",
+            "children": [
+              {
+                "name": "d"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "expected": "a(b,c(d))"
+  },
+  {
+    "id": "edge_extends_multilevel_super_chain",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% extends 'mid.njk' %}{% block b %}L({{ super() }}){% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "root.njk": "{% block b %}R{% endblock %}",
+        "mid.njk": "{% extends 'root.njk' %}{% block b %}M({{ super() }}){% endblock %}"
+      }
+    },
+    "expected": "L(M(R))"
+  },
+  {
+    "id": "edge_extends_nested_block_default_uses_child_outer",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% extends 'base.njk' %}{% block outer %}X{% block inner %}Y{% endblock %}Z{% endblock %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "base.njk": "{% block outer %}{% block inner %}i{% endblock %}|{% block other %}o{% endblock %}{% endblock %}"
+      }
+    },
+    "expected": "XYZ"
+  },
+  {
+    "id": "edge_extends_child_set_overrides_parent_set",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% extends 'base.njk' %}{% set t = 'child' %}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "base.njk": "{% set t = 'parent' %}{{ t }}|{% block b %}{{ t }}{% endblock %}"
+      }
+    },
+    "expected": "parent|parent"
+  },
+  {
+    "id": "edge_extends_block_not_overridden_and_extra_child_block",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% extends 'base.njk' %}{% block unused %}never{% endblock %}tail-discarded",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "base.njk": "A{% block a %}da{% endblock %}B{% block b %}db{% endblock %}"
+      }
+    },
+    "expected": "AdaBdb"
+  },
+  {
+    "id": "edge_extends_parent_uses_child_block_in_loop",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% extends 'base.njk' %}{% block item %}({{ i }}){% endblock %}",
+    "context": {
+      "items": [
+        1,
+        2
+      ]
+    },
+    "env": {
+      "templateMap": {
+        "base.njk": "{% for i in items %}{% block item %}{{ i }}{% endblock %}{% endfor %}"
+      }
+    },
+    "expected": "(1)(2)"
+  },
+  {
+    "id": "edge_include_dynamic_name",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% include name %}{% include 'dir/' ~ name %}",
+    "context": {
+      "name": "p.njk"
+    },
+    "env": {
+      "templateMap": {
+        "p.njk": "P",
+        "dir/p.njk": "D"
+      }
+    },
+    "expected": "PD"
+  },
+  {
+    "id": "edge_from_import_as_alias",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% from 'lib.njk' import greet as g, val as v %}{{ g('N') }}{{ v }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "lib.njk": "{% set val = 5 %}{% macro greet(n) %}Hi {{ n }}{% endmacro %}"
+      }
+    },
+    "expected": "Hi N5"
+  },
+  {
+    "id": "edge_include_sets_do_not_leak",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% include 'p.njk' %}|{{ inner }}|{{ m is defined }}",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "p.njk": "{% set inner = 1 %}{% macro m() %}M{% endmacro %}{{ inner }}{{ m() }}"
+      }
+    },
+    "expected": "1M||false"
+  },
+  {
+    "id": "edge_include_ignore_missing_then_content",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "[{% include 'nope.njk' ignore missing %}][{% include 'p.njk' ignore missing %}]",
+    "context": {},
+    "env": {
+      "templateMap": {
+        "p.njk": "P"
+      }
+    },
+    "expected": "[][P]"
+  },
+  {
+    "id": "edge_filter_block_with_kwargs_and_set",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% filter truncate(5) %}hello world{% endfilter %}|{% set c %}{% filter upper %}abc{% endfilter %}{% endset %}{{ c }}|{% filter default('d', true) %}{% endfilter %}",
+    "context": {},
+    "expected": "hello...|ABC|d"
+  },
+  {
+    "id": "edge_ws_mixed_control_tags",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "a  \n  {%- if true -%}  \n  b  \n  {%- endif -%}  \n  c",
+    "context": {},
+    "expected": "abc"
+  },
+  {
+    "id": "edge_ws_variable_control",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "x   {{- '  y  ' -}}   z|x   {{- 'y' }}   z|x   {{ 'y' -}}   z",
+    "context": {},
+    "expected": "x  y  z|xy   z|x   yz"
+  },
+  {
+    "id": "edge_ws_comment_control_newlines",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "1\n\n  {#- c -#}  \n\n2\n  {#- l #}  \n3\n  {# r -#}  \n4",
+    "context": {},
+    "expected": "12  \n3\n  4"
+  },
+  {
+    "id": "edge_ws_raw_block_contents",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% raw %}  {{ x }}  {% if %} {# c #} {% endraw %}|{% verbatim %}{% endraw %}{% endverbatim %}",
+    "context": {
+      "x": 1
+    },
+    "expected": "  {{ x }}  {% if %} {# c #} |{% endraw %}"
+  },
+  {
+    "id": "edge_ws_for_loop_trim",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "{% for i in [1,2] -%}\n  {{ i }}\n{%- endfor %}|{% for i in [1,2] %}\n  {{- i -}}\n{% endfor %}",
+    "context": {},
+    "expected": "12|12"
+  },
+  {
+    "id": "edge_ws_verbatim_with_whitespace_and_tags",
+    "source": "nunjucks 3.2.4 edge-case vector (tag parity)",
+    "template": "a {% verbatim %}  {% for x in y %} {{ x }} {% endfor %}  {% endverbatim %} b|{% raw %}{{- x -}}{%- if -%}{% endraw %}",
+    "context": {},
+    "expected": "a   {% for x in y %} {{ x }} {% endfor %}   b|{{- x -}}{%- if -%}"
   }
 ]

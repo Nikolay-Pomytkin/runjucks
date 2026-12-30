@@ -1,3 +1,5 @@
+/// <reference lib="dom" />
+
 export interface FetchTemplateMapEntry {
   name: string
   url: string | URL
@@ -18,6 +20,6 @@ export interface FetchTemplateMapOptions {
 
 /** Fetch remote template sources; pass the result to Environment#setTemplateMap. */
 export declare function fetchTemplateMap(
-  entries: FetchTemplateMapEntry[],
-  options?: FetchTemplateMapOptions,
+  entries: Iterable<FetchTemplateMapEntry>,
+  options?: FetchTemplateMapOptions | null,
 ): Promise<Record<string, string>>

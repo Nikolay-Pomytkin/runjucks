@@ -19,7 +19,7 @@ flowchart LR
   R -->|"string"| JS
 ```
 
-The npm package is a **thin binding layer** around that engine. If you work on the Rust code, browse the **[Rust API (rustdoc)](../contributing/rust/)** on this site or open the repo layout described there.
+The async renderer writes expressions, asynchronous loops, and included templates directly into the same kind of output buffer. The npm package is a **thin binding layer** around that engine. If you work on the Rust code, browse the **[Rust API (rustdoc)](../../contributing/rust/)** on this site or open the repo layout described there.
 
 ## Reference implementation
 

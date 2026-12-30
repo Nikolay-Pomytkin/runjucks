@@ -64,3 +64,34 @@ pub(crate) use template::is_reserved_tag_keyword;
 pub fn parse_expr(source: &str) -> Result<Expr> {
     expr::parse_expression(source)
 }
+
+/// Resolves the line/column of a parse error produced for `source` (whose tokens start at the
+/// byte offsets `starts`, as returned by [`crate::lexer::tokenize_with_starts`]).
+///
+/// Error path only. Errors that already carry a line, or that carry no token index, are returned
+/// unchanged.
+#[cold]
+#[inline(never)]
+pub(crate) fn locate_parse_error(
+    err: crate::errors::RunjucksError,
+    source: &str,
+    tokens: &[Token],
+    starts: &[usize],
+) -> crate::errors::RunjucksError {
+    if err.line().is_some() {
+        return err;
+    }
+    let Some(index) = err.token_index() else {
+        return err;
+    };
+    let offset = match starts.get(index) {
+        Some(&start) => start,
+        // EOF: point just past the last token's start, i.e. the end of the source.
+        None => {
+            let _ = tokens;
+            source.len()
+        }
+    };
+    let (line, column) = crate::errors::line_col_at(source, offset);
+    err.with_location(line, column)
+}
