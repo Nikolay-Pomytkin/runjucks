@@ -1,0 +1,1345 @@
+//! Read-only JavaScript prototype method calls on template values
+//! (`s.trim()`, `a.join('-')`, `n.toFixed(2)`, `o.hasOwnProperty(k)`, …), matching
+//! Nunjucks 3.2.4, which evaluates them as real JavaScript method calls via
+//! `runtime.memberLookup`.
+//!
+//! Shared by the sync renderer and the async renderer so both dispatch identically.
+
+use crate::errors::{Result, RunjucksError};
+use crate::renderer::RenderState;
+use crate::value::{
+    is_marked_safe, is_regexp_value, is_undefined_value, nonfinite_kind, value_to_string_raw,
+};
+use serde_json::Value;
+
+/// Prototype methods implemented here (used to decide whether a failed call is a
+/// method call at all).
+const METHODS: &[&str] = &[
+    "trim",
+    "trimStart",
+    "trimLeft",
+    "trimEnd",
+    "trimRight",
+    "toLowerCase",
+    "toUpperCase",
+    "toLocaleLowerCase",
+    "toLocaleUpperCase",
+    "split",
+    "slice",
+    "substring",
+    "substr",
+    "startsWith",
+    "endsWith",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "at",
+    "repeat",
+    "padStart",
+    "padEnd",
+    "replace",
+    "replaceAll",
+    "concat",
+    "toString",
+    "toLocaleString",
+    "valueOf",
+    "match",
+    "search",
+    "join",
+    "flat",
+    "toFixed",
+    "hasOwnProperty",
+];
+
+const STRING_ONLY: &[&str] = &[
+    "trim",
+    "trimStart",
+    "trimLeft",
+    "trimEnd",
+    "trimRight",
+    "toLowerCase",
+    "toUpperCase",
+    "toLocaleLowerCase",
+    "toLocaleUpperCase",
+    "split",
+    "substring",
+    "substr",
+    "startsWith",
+    "endsWith",
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "repeat",
+    "padStart",
+    "padEnd",
+    "replace",
+    "replaceAll",
+    "match",
+    "search",
+];
+
+/// JavaScript `ToString`. Numeric literals such as `0.0` are stored as JSON floats and
+/// serialize as `"0.0"`; JavaScript prints them as `"0"`.
+fn js_str(v: &Value) -> String {
+    if let Value::Number(n) = v {
+        if n.is_f64() {
+            if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e21 {
+                    return format!("{}", f as i128);
+                }
+            }
+        }
+    }
+    crate::value::js_to_string(v)
+}
+
+fn not_callable(name: &str) -> RunjucksError {
+    RunjucksError::new(format!(
+        "unable to call `.{name}()`, which is undefined or not a function"
+    ))
+}
+
+fn type_error(msg: impl Into<String>) -> RunjucksError {
+    RunjucksError::new(format!("TypeError: {}", msg.into()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Str,
+    Safe,
+    Arr,
+    Num,
+    Bool,
+    Obj,
+    Regexp,
+    Nullish,
+}
+
+fn kind_of(v: &Value) -> Kind {
+    if is_undefined_value(v) || v.is_null() {
+        return Kind::Nullish;
+    }
+    match v {
+        Value::String(_) => Kind::Str,
+        Value::Array(_) => Kind::Arr,
+        Value::Number(_) => Kind::Num,
+        Value::Bool(_) => Kind::Bool,
+        Value::Object(_) => {
+            if is_marked_safe(v) {
+                Kind::Safe
+            } else if nonfinite_kind(v).is_some() {
+                Kind::Num
+            } else if is_regexp_value(v) {
+                Kind::Regexp
+            } else {
+                Kind::Obj
+            }
+        }
+        Value::Null => Kind::Nullish,
+    }
+}
+
+/// Canonical array index string (`"0"`, `"12"`, but not `"01"` or `"-1"`).
+fn canonical_index(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<usize>().ok()
+}
+
+/// `true` if `name` is an own data property of the receiver, which shadows any
+/// prototype method of the same name (calling it then throws in JavaScript).
+fn own_property_shadows(recv: &Value, kind: Kind, name: &str) -> bool {
+    match kind {
+        Kind::Obj => recv.get(name).is_some(),
+        Kind::Safe => name == "val" || name == "length",
+        Kind::Regexp => name == "lastIndex",
+        Kind::Str => false,
+        _ => {
+            if name == "length" && matches!(kind, Kind::Arr) {
+                return true;
+            }
+            if kind == Kind::Arr {
+                if let (Some(i), Value::Array(a)) = (canonical_index(name), recv) {
+                    return i < a.len();
+                }
+            }
+            false
+        }
+    }
+}
+
+fn string_own_index(s: &str, name: &str) -> bool {
+    if name == "length" {
+        return true;
+    }
+    canonical_index(name).is_some_and(|i| i < s.encode_utf16().count())
+}
+
+/// JavaScript `ToIntegerOrInfinity` (returns f64; may be ±inf).
+fn to_integer(v: Option<&Value>, default: f64) -> f64 {
+    let Some(v) = v else {
+        return default;
+    };
+    if is_undefined_value(v) {
+        return default;
+    }
+    let n = crate::render_common::js_to_number(v);
+    if n.is_nan() {
+        0.0
+    } else {
+        n.trunc()
+    }
+}
+
+fn to_uint32(v: Option<&Value>) -> u32 {
+    let Some(v) = v else {
+        return 0;
+    };
+    let n = crate::render_common::js_to_number(v);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let m = n.trunc() % 4294967296.0;
+    let m = if m < 0.0 { m + 4294967296.0 } else { m };
+    m as u32
+}
+
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn from_units(u: &[u16]) -> String {
+    String::from_utf16_lossy(u)
+}
+
+/// Clamp a possibly negative relative index like `slice` does.
+fn slice_index(i: f64, len: usize) -> usize {
+    let len_f = len as f64;
+    if i == f64::NEG_INFINITY {
+        return 0;
+    }
+    if i < 0.0 {
+        (len_f + i).max(0.0) as usize
+    } else {
+        i.min(len_f) as usize
+    }
+}
+
+fn clamp_pos(i: f64, len: usize) -> usize {
+    if i <= 0.0 {
+        0
+    } else if i >= len as f64 {
+        len
+    } else {
+        i as usize
+    }
+}
+
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// String argument coercion; `None` means the argument was omitted.
+fn arg_string(args: &[Value], i: usize) -> Option<String> {
+    args.get(i).map(js_str)
+}
+
+fn is_regexp_arg(args: &[Value], i: usize) -> bool {
+    args.get(i).is_some_and(is_regexp_value)
+}
+
+/// Try to dispatch `recv.name(args)` as a JavaScript prototype method.
+///
+/// Returns `None` when `name` is not one of the implemented prototype methods, so the
+/// caller can continue with its existing "not callable" handling. Otherwise returns the
+/// method result or the error JavaScript/Nunjucks would raise.
+pub(crate) fn call_value_method(
+    state: &mut RenderState<'_>,
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+) -> Option<Result<Value>> {
+    if !METHODS.contains(&name) {
+        return None;
+    }
+    Some(dispatch(state, recv, name, args))
+}
+
+fn dispatch(
+    state: &mut RenderState<'_>,
+    recv: &Value,
+    name: &str,
+    args: &[Value],
+) -> Result<Value> {
+    let kind = kind_of(recv);
+    if kind == Kind::Nullish {
+        return Err(not_callable(name));
+    }
+    let shadowed = if kind == Kind::Str {
+        string_own_index(recv.as_str().unwrap_or(""), name)
+    } else {
+        own_property_shadows(recv, kind, name)
+    };
+    if shadowed {
+        return Err(not_callable(name));
+    }
+    let is_str = matches!(kind, Kind::Str | Kind::Safe);
+    if STRING_ONLY.contains(&name) && !is_str {
+        return Err(not_callable(name));
+    }
+    match name {
+        "hasOwnProperty" => Ok(Value::Bool(has_own_property(recv, kind, args.first()))),
+        "toString" => to_string_method(recv, kind, args),
+        "toLocaleString" => to_locale_string(recv, kind),
+        "valueOf" => Ok(match kind {
+            Kind::Safe => Value::String(value_to_string_raw(recv).into_owned()),
+            _ => recv.clone(),
+        }),
+        "toFixed" => {
+            if kind != Kind::Num {
+                return Err(not_callable(name));
+            }
+            let x = crate::render_common::js_to_number(recv);
+            let f = to_integer(args.first(), 0.0);
+            if !(0.0..=100.0).contains(&f) {
+                return Err(RunjucksError::new(
+                    "RangeError: toFixed() digits argument must be between 0 and 100",
+                ));
+            }
+            Ok(Value::String(number_to_fixed(x, f as usize)))
+        }
+        "join" | "flat" => {
+            if kind != Kind::Arr {
+                return Err(not_callable(name));
+            }
+            let Value::Array(a) = recv else {
+                return Err(not_callable(name));
+            };
+            if name == "join" {
+                let sep = match args.first() {
+                    None => ",".to_string(),
+                    Some(v) if is_undefined_value(v) => ",".to_string(),
+                    Some(v) => js_str(v),
+                };
+                Ok(Value::String(array_join(a, &sep)))
+            } else {
+                let depth = match args.first() {
+                    None => 1.0,
+                    Some(v) if is_undefined_value(v) => 1.0,
+                    Some(v) => to_integer(Some(v), 1.0),
+                };
+                let mut out = Vec::new();
+                flatten_into(a, depth, &mut out);
+                Ok(Value::Array(out))
+            }
+        }
+        "at" => {
+            let idx = to_integer(args.first(), 0.0);
+            match kind {
+                Kind::Arr => {
+                    let a = recv.as_array().unwrap();
+                    let len = a.len() as f64;
+                    let k = if idx < 0.0 { len + idx } else { idx };
+                    if k < 0.0 || k >= len {
+                        Ok(crate::value::undefined_value())
+                    } else {
+                        Ok(a[k as usize].clone())
+                    }
+                }
+                Kind::Str | Kind::Safe => {
+                    let u = units(&value_to_string_raw(recv));
+                    let len = u.len() as f64;
+                    let k = if idx < 0.0 { len + idx } else { idx };
+                    if k < 0.0 || k >= len {
+                        Ok(crate::value::undefined_value())
+                    } else {
+                        Ok(Value::String(from_units(&u[k as usize..k as usize + 1])))
+                    }
+                }
+                _ => Err(not_callable(name)),
+            }
+        }
+        "slice" | "includes" | "indexOf" | "lastIndexOf" | "concat" => match kind {
+            Kind::Arr => array_method(recv.as_array().unwrap(), name, args),
+            Kind::Str | Kind::Safe => string_method(state, &value_to_string_raw(recv), name, args),
+            _ => Err(not_callable(name)),
+        },
+        _ => {
+            if is_str {
+                string_method(state, &value_to_string_raw(recv), name, args)
+            } else {
+                Err(not_callable(name))
+            }
+        }
+    }
+}
+
+fn has_own_property(recv: &Value, kind: Kind, key: Option<&Value>) -> bool {
+    let k = key.map(js_str).unwrap_or_else(|| "undefined".to_string());
+    match kind {
+        Kind::Obj => recv.get(&k).is_some(),
+        Kind::Safe => k == "val" || k == "length",
+        Kind::Regexp => k == "lastIndex",
+        Kind::Arr => {
+            if k == "length" {
+                return true;
+            }
+            match (canonical_index(&k), recv.as_array()) {
+                (Some(i), Some(a)) => i < a.len(),
+                _ => false,
+            }
+        }
+        Kind::Str => string_own_index(recv.as_str().unwrap_or(""), &k),
+        _ => false,
+    }
+}
+
+fn to_string_method(recv: &Value, kind: Kind, args: &[Value]) -> Result<Value> {
+    if kind == Kind::Num {
+        let x = crate::render_common::js_to_number(recv);
+        let radix = match args.first() {
+            None => 10.0,
+            Some(v) if is_undefined_value(v) => 10.0,
+            Some(v) => to_integer(Some(v), 10.0),
+        };
+        if radix == 10.0 {
+            return Ok(Value::String(js_str(recv)));
+        }
+        if !(2.0..=36.0).contains(&radix) {
+            return Err(RunjucksError::new(
+                "RangeError: toString() radix argument must be between 2 and 36",
+            ));
+        }
+        return Ok(Value::String(number_to_radix_string(x, radix as u32)));
+    }
+    Ok(Value::String(js_str(recv)))
+}
+
+fn to_locale_string(recv: &Value, kind: Kind) -> Result<Value> {
+    match kind {
+        Kind::Num => {
+            let x = crate::render_common::js_to_number(recv);
+            Ok(Value::String(number_to_locale_string(x)))
+        }
+        Kind::Arr => {
+            let a = recv.as_array().unwrap();
+            let mut parts = Vec::with_capacity(a.len());
+            for el in a {
+                if el.is_null() || is_undefined_value(el) {
+                    parts.push(String::new());
+                } else {
+                    let k = kind_of(el);
+                    parts.push(match to_locale_string(el, k)? {
+                        Value::String(s) => s,
+                        other => js_str(&other),
+                    });
+                }
+            }
+            Ok(Value::String(parts.join(",")))
+        }
+        _ => Ok(Value::String(js_str(recv))),
+    }
+}
+
+/// en-US grouping of a JS number string (`1234567.891` → `1,234,567.891`).
+fn group_en_us(s: &str) -> String {
+    if s.contains('e') || s == "NaN" || s.ends_with("Infinity") {
+        return s.to_string();
+    }
+    let (sign, rest) = match s.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", s),
+    };
+    let (int, frac) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut grouped = String::new();
+    let n = int.len();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (n - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    match frac {
+        Some(f) => format!("{sign}{grouped}.{f}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+fn array_join(a: &[Value], sep: &str) -> String {
+    let mut out = String::new();
+    for (i, el) in a.iter().enumerate() {
+        if i > 0 {
+            out.push_str(sep);
+        }
+        if el.is_null() || is_undefined_value(el) {
+            continue;
+        }
+        out.push_str(&js_str(el));
+    }
+    out
+}
+
+fn flatten_into(a: &[Value], depth: f64, out: &mut Vec<Value>) {
+    for el in a {
+        match el {
+            Value::Array(inner) if depth > 0.0 => flatten_into(inner, depth - 1.0, out),
+            _ => out.push(el.clone()),
+        }
+    }
+}
+
+/// JavaScript `SameValueZero` (Array `includes`).
+fn same_value_zero(a: &Value, b: &Value) -> bool {
+    let an = a.is_number() || nonfinite_kind(a).is_some();
+    let bn = b.is_number() || nonfinite_kind(b).is_some();
+    if an && bn {
+        let x = crate::render_common::js_to_number(a);
+        let y = crate::render_common::js_to_number(b);
+        return x == y || (x.is_nan() && y.is_nan());
+    }
+    crate::render_common::js_strict_eq(a, b)
+}
+
+fn array_method(a: &[Value], name: &str, args: &[Value]) -> Result<Value> {
+    let len = a.len();
+    match name {
+        "slice" => {
+            let start = slice_index(to_integer(args.first(), 0.0), len);
+            let end = match args.get(1) {
+                None => len,
+                Some(v) if is_undefined_value(v) => len,
+                Some(v) => slice_index(to_integer(Some(v), 0.0), len),
+            };
+            Ok(Value::Array(if start < end {
+                a[start..end].to_vec()
+            } else {
+                Vec::new()
+            }))
+        }
+        "concat" => {
+            let mut out = a.to_vec();
+            for arg in args {
+                match arg {
+                    Value::Array(inner) => out.extend(inner.iter().cloned()),
+                    other => out.push(other.clone()),
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        "includes" | "indexOf" => {
+            let needle = args
+                .first()
+                .cloned()
+                .unwrap_or_else(crate::value::undefined_value);
+            let from = to_integer(args.get(1), 0.0);
+            let mut start = if from < 0.0 {
+                (len as f64 + from).max(0.0)
+            } else {
+                from
+            };
+            if start > len as f64 {
+                start = len as f64;
+            }
+            let found = a
+                .iter()
+                .enumerate()
+                .skip(start as usize)
+                .find(|(_, el)| {
+                    if name == "includes" {
+                        same_value_zero(el, &needle)
+                    } else {
+                        crate::render_common::js_strict_eq(el, &needle)
+                    }
+                })
+                .map(|(i, _)| i);
+            if name == "includes" {
+                Ok(Value::Bool(found.is_some()))
+            } else {
+                Ok(json_i(found.map(|i| i as i64).unwrap_or(-1)))
+            }
+        }
+        "lastIndexOf" => {
+            let needle = args
+                .first()
+                .cloned()
+                .unwrap_or_else(crate::value::undefined_value);
+            if len == 0 {
+                return Ok(json_i(-1));
+            }
+            let from = match args.get(1) {
+                None => len as f64 - 1.0,
+                Some(v) if is_undefined_value(v) => len as f64 - 1.0,
+                Some(v) => to_integer(Some(v), 0.0),
+            };
+            let start = if from >= 0.0 {
+                from.min(len as f64 - 1.0)
+            } else {
+                len as f64 + from
+            };
+            if start < 0.0 {
+                return Ok(json_i(-1));
+            }
+            for i in (0..=start as usize).rev() {
+                if crate::render_common::js_strict_eq(&a[i], &needle) {
+                    return Ok(json_i(i as i64));
+                }
+            }
+            Ok(json_i(-1))
+        }
+        _ => Err(not_callable(name)),
+    }
+}
+
+fn json_i(i: i64) -> Value {
+    Value::Number(i.into())
+}
+
+fn find_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(from.min(hay.len()));
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
+}
+
+fn rfind_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(from.min(hay.len()));
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    let max_start = (hay.len() - needle.len()).min(from);
+    (0..=max_start)
+        .rev()
+        .find(|&i| hay[i..i + needle.len()] == *needle)
+}
+
+/// ECMAScript `GetSubstitution` for a string search value (no captures).
+fn substitute_string(
+    out: &mut Vec<u16>,
+    hay: &[u16],
+    pos: usize,
+    matched_len: usize,
+    repl: &[u16],
+) {
+    let mut i = 0;
+    while i < repl.len() {
+        if repl[i] == b'$' as u16 && i + 1 < repl.len() {
+            match u8::try_from(repl[i + 1]).unwrap_or(0) {
+                b'$' => {
+                    out.push(b'$' as u16);
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    out.extend_from_slice(&hay[pos..pos + matched_len]);
+                    i += 2;
+                    continue;
+                }
+                96 => {
+                    out.extend_from_slice(&hay[..pos]);
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.extend_from_slice(&hay[pos + matched_len..]);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(repl[i]);
+        i += 1;
+    }
+}
+
+fn string_replace(hay: &[u16], search: &[u16], repl: &[u16], all: bool) -> Vec<u16> {
+    let mut out = Vec::with_capacity(hay.len());
+    if search.is_empty() {
+        // Empty search: insert before the first unit (replace) or between every unit (replaceAll).
+        substitute_string(&mut out, hay, 0, 0, repl);
+        if !all {
+            out.extend_from_slice(hay);
+            return out;
+        }
+        for (i, u) in hay.iter().enumerate() {
+            out.push(*u);
+            substitute_string(&mut out, hay, i + 1, 0, repl);
+        }
+        return out;
+    }
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(pos) = find_units(hay, search, search_from) {
+        out.extend_from_slice(&hay[cursor..pos]);
+        substitute_string(&mut out, hay, pos, search.len(), repl);
+        cursor = pos + search.len();
+        if !all {
+            break;
+        }
+        search_from = cursor;
+    }
+    out.extend_from_slice(&hay[cursor..]);
+    out
+}
+
+fn pad(s: &[u16], args: &[Value], at_start: bool) -> Vec<u16> {
+    let target = to_integer(args.first(), 0.0);
+    if target <= s.len() as f64 {
+        return s.to_vec();
+    }
+    let filler = match args.get(1) {
+        None => vec![b' ' as u16],
+        Some(v) if is_undefined_value(v) => vec![b' ' as u16],
+        Some(v) => units(&js_str(v)),
+    };
+    if filler.is_empty() {
+        return s.to_vec();
+    }
+    // Guard against absurd lengths.
+    let target = target.min(1e8) as usize;
+    let fill_len = target - s.len();
+    let mut fill = Vec::with_capacity(fill_len);
+    while fill.len() < fill_len {
+        let take = (fill_len - fill.len()).min(filler.len());
+        fill.extend_from_slice(&filler[..take]);
+    }
+    let mut out = Vec::with_capacity(target);
+    if at_start {
+        out.extend(fill);
+        out.extend_from_slice(s);
+    } else {
+        out.extend_from_slice(s);
+        out.extend(fill);
+    }
+    out
+}
+
+fn string_method(
+    state: &mut RenderState<'_>,
+    s: &str,
+    name: &str,
+    args: &[Value],
+) -> Result<Value> {
+    let u = units(s);
+    let len = u.len();
+    let str_val = |v: Vec<u16>| Ok(Value::String(from_units(&v)));
+    match name {
+        "trim" => Ok(Value::String(s.trim_matches(is_js_whitespace).to_string())),
+        "trimStart" | "trimLeft" => Ok(Value::String(
+            s.trim_start_matches(is_js_whitespace).to_string(),
+        )),
+        "trimEnd" | "trimRight" => Ok(Value::String(
+            s.trim_end_matches(is_js_whitespace).to_string(),
+        )),
+        "toLowerCase" | "toLocaleLowerCase" => Ok(Value::String(s.to_lowercase())),
+        "toUpperCase" | "toLocaleUpperCase" => Ok(Value::String(s.to_uppercase())),
+        "slice" => {
+            let start = slice_index(to_integer(args.first(), 0.0), len);
+            let end = match args.get(1) {
+                None => len,
+                Some(v) if is_undefined_value(v) => len,
+                Some(v) => slice_index(to_integer(Some(v), 0.0), len),
+            };
+            str_val(if start < end {
+                u[start..end].to_vec()
+            } else {
+                Vec::new()
+            })
+        }
+        "substring" => {
+            let a = clamp_pos(to_integer(args.first(), 0.0), len);
+            let b = match args.get(1) {
+                None => len,
+                Some(v) if is_undefined_value(v) => len,
+                Some(v) => clamp_pos(to_integer(Some(v), 0.0), len),
+            };
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            str_val(u[lo..hi].to_vec())
+        }
+        "substr" => {
+            let start = slice_index(to_integer(args.first(), 0.0), len);
+            let count = match args.get(1) {
+                None => len,
+                Some(v) if is_undefined_value(v) => len,
+                Some(v) => {
+                    let n = to_integer(Some(v), 0.0);
+                    if n <= 0.0 {
+                        0
+                    } else {
+                        n.min(len as f64) as usize
+                    }
+                }
+            };
+            let end = (start + count).min(len);
+            str_val(u[start..end].to_vec())
+        }
+        "charAt" => {
+            let i = to_integer(args.first(), 0.0);
+            if i < 0.0 || i >= len as f64 {
+                Ok(Value::String(String::new()))
+            } else {
+                str_val(vec![u[i as usize]])
+            }
+        }
+        "charCodeAt" => {
+            let i = to_integer(args.first(), 0.0);
+            if i < 0.0 || i >= len as f64 {
+                Ok(crate::value::nonfinite_value(f64::NAN).unwrap())
+            } else {
+                Ok(json_i(u[i as usize] as i64))
+            }
+        }
+        "codePointAt" => {
+            let i = to_integer(args.first(), 0.0);
+            if i < 0.0 || i >= len as f64 {
+                return Ok(crate::value::undefined_value());
+            }
+            let i = i as usize;
+            let first = u[i];
+            if (0xD800..=0xDBFF).contains(&first) && i + 1 < len {
+                let second = u[i + 1];
+                if (0xDC00..=0xDFFF).contains(&second) {
+                    let cp = 0x10000 + (((first as u32) - 0xD800) << 10) + (second as u32 - 0xDC00);
+                    return Ok(json_i(cp as i64));
+                }
+            }
+            Ok(json_i(first as i64))
+        }
+        "indexOf" | "includes" | "startsWith" => {
+            if name != "indexOf" && is_regexp_arg(args, 0) {
+                return Err(type_error(format!(
+                    "First argument to String.prototype.{name} must not be a regular expression"
+                )));
+            }
+            let needle = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            let pos = clamp_pos(to_integer(args.get(1), 0.0), len);
+            match name {
+                "indexOf" => {
+                    let found = find_units(&u, &needle, pos);
+                    Ok(json_i(found.map(|i| i as i64).unwrap_or(-1)))
+                }
+                "includes" => Ok(Value::Bool(find_units(&u, &needle, pos).is_some())),
+                _ => {
+                    let ok = pos + needle.len() <= len && u[pos..pos + needle.len()] == needle[..];
+                    Ok(Value::Bool(ok))
+                }
+            }
+        }
+        "endsWith" => {
+            if is_regexp_arg(args, 0) {
+                return Err(type_error(
+                    "First argument to String.prototype.endsWith must not be a regular expression",
+                ));
+            }
+            let needle = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            let end = match args.get(1) {
+                None => len,
+                Some(v) if is_undefined_value(v) => len,
+                Some(v) => clamp_pos(to_integer(Some(v), 0.0), len),
+            };
+            let ok = needle.len() <= end && u[end - needle.len()..end] == needle[..];
+            Ok(Value::Bool(ok))
+        }
+        "lastIndexOf" => {
+            let needle = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            let pos = match args.get(1) {
+                None => f64::INFINITY,
+                Some(v) => {
+                    let n = crate::render_common::js_to_number(v);
+                    if n.is_nan() {
+                        f64::INFINITY
+                    } else {
+                        n.trunc()
+                    }
+                }
+            };
+            let from = if pos < 0.0 {
+                0
+            } else if pos >= len as f64 {
+                len
+            } else {
+                pos as usize
+            };
+            let found = rfind_units(&u, &needle, from);
+            Ok(json_i(found.map(|i| i as i64).unwrap_or(-1)))
+        }
+        "repeat" => {
+            let n = to_integer(args.first(), 0.0);
+            if n < 0.0 || n == f64::INFINITY {
+                return Err(RunjucksError::new("RangeError: Invalid count value"));
+            }
+            let n = n.min(1e8) as usize;
+            Ok(Value::String(s.repeat(n)))
+        }
+        "padStart" => str_val(pad(&u, args, true)),
+        "padEnd" => str_val(pad(&u, args, false)),
+        "concat" => {
+            let mut out = s.to_string();
+            for a in args {
+                out.push_str(&js_str(a));
+            }
+            Ok(Value::String(out))
+        }
+        "replace" | "replaceAll" => {
+            let all = name == "replaceAll";
+            let repl = arg_string(args, 1).unwrap_or_else(|| "undefined".to_string());
+            if is_regexp_arg(args, 0) {
+                let re = args.first().unwrap();
+                if all && !crate::js_regex::regexp_is_global(re) {
+                    return Err(type_error(
+                        "String.prototype.replaceAll called with a non-global RegExp argument",
+                    ));
+                }
+                let replace_args = vec![re.clone(), Value::String(repl)];
+                return crate::js_regex::replace_value(
+                    Some(state),
+                    &Value::String(s.to_string()),
+                    &replace_args,
+                )
+                .unwrap_or_else(|| Ok(Value::String(s.to_string())));
+            }
+            let search = units(&arg_string(args, 0).unwrap_or_else(|| "undefined".to_string()));
+            str_val(string_replace(&u, &search, &units(&repl), all))
+        }
+        "split" => {
+            let limit = match args.get(1) {
+                None => u32::MAX,
+                Some(v) if is_undefined_value(v) => u32::MAX,
+                Some(v) => to_uint32(Some(v)),
+            };
+            let sep = args.first();
+            if sep.is_none() || sep.is_some_and(is_undefined_value) {
+                if limit == 0 {
+                    return Ok(Value::Array(vec![]));
+                }
+                return Ok(Value::Array(vec![Value::String(s.to_string())]));
+            }
+            if let Some(re) = sep.filter(|v| is_regexp_value(v)) {
+                return crate::js_regex::regexp_split(re, s, limit);
+            }
+            if limit == 0 {
+                return Ok(Value::Array(vec![]));
+            }
+            let sep = units(&js_str(sep.unwrap()));
+            let mut parts: Vec<Value> = Vec::new();
+            if sep.is_empty() {
+                for unit in u.iter().take(limit as usize) {
+                    parts.push(Value::String(from_units(&[*unit])));
+                }
+                return Ok(Value::Array(parts));
+            }
+            let mut start = 0usize;
+            while (parts.len() as u64) < limit as u64 {
+                match find_units(&u, &sep, start) {
+                    Some(pos) => {
+                        parts.push(Value::String(from_units(&u[start..pos])));
+                        start = pos + sep.len();
+                        if parts.len() as u64 >= limit as u64 {
+                            return Ok(Value::Array(parts));
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if (parts.len() as u64) < limit as u64 {
+                parts.push(Value::String(from_units(&u[start..])));
+            }
+            Ok(Value::Array(parts))
+        }
+        "match" => {
+            let re_owned;
+            let re = match args.first() {
+                None => {
+                    re_owned = crate::js_regex::regexp_from_string("")?;
+                    &re_owned
+                }
+                Some(v) if is_undefined_value(v) => {
+                    re_owned = crate::js_regex::regexp_from_string("")?;
+                    &re_owned
+                }
+                Some(v) if is_regexp_value(v) => v,
+                other => {
+                    let pattern = other.map(js_str).unwrap_or_else(|| "undefined".to_string());
+                    re_owned = crate::js_regex::regexp_from_string(&pattern)?;
+                    &re_owned
+                }
+            };
+            crate::js_regex::regexp_match(state, re, s)
+        }
+        "search" => {
+            let re_owned;
+            let re = match args.first() {
+                None => {
+                    re_owned = crate::js_regex::regexp_from_string("")?;
+                    &re_owned
+                }
+                Some(v) if is_undefined_value(v) => {
+                    re_owned = crate::js_regex::regexp_from_string("")?;
+                    &re_owned
+                }
+                Some(v) if is_regexp_value(v) => v,
+                other => {
+                    let pattern = other.map(js_str).unwrap_or_else(|| "undefined".to_string());
+                    re_owned = crate::js_regex::regexp_from_string(&pattern)?;
+                    &re_owned
+                }
+            };
+            crate::js_regex::regexp_search(re, s)
+        }
+        _ => Err(not_callable(name)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Big unsigned integers for exact number formatting.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Big(Vec<u32>); // little-endian base 1e9 limbs
+
+const BASE: u64 = 1_000_000_000;
+
+impl Big {
+    fn from_u64(mut v: u64) -> Self {
+        let mut limbs = Vec::new();
+        while v > 0 {
+            limbs.push((v % BASE) as u32);
+            v /= BASE;
+        }
+        Big(limbs)
+    }
+
+    fn mul_small(&mut self, m: u32) {
+        let mut carry = 0u64;
+        for limb in self.0.iter_mut() {
+            let cur = *limb as u64 * m as u64 + carry;
+            *limb = (cur % BASE) as u32;
+            carry = cur / BASE;
+        }
+        while carry > 0 {
+            self.0.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+
+    fn mul_pow2(&mut self, mut bits: u32) {
+        while bits > 0 {
+            let step = bits.min(29);
+            self.mul_small(1u32 << step);
+            bits -= step;
+        }
+    }
+
+    fn mul_pow10(&mut self, mut n: usize) {
+        while n > 0 {
+            let step = n.min(9);
+            self.mul_small(10u32.pow(step as u32));
+            n -= step;
+        }
+    }
+
+    /// Divide by 2, returning the remainder bit.
+    fn div2_rem(&mut self) -> u32 {
+        let mut rem = 0u64;
+        for limb in self.0.iter_mut().rev() {
+            let cur = rem * BASE + *limb as u64;
+            *limb = (cur / 2) as u32;
+            rem = cur % 2;
+        }
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        rem as u32
+    }
+
+    /// Divide by small `d`, returning remainder.
+    fn add_small(&mut self, v: u32) {
+        let mut carry = v as u64;
+        let mut i = 0;
+        while carry > 0 {
+            if i == self.0.len() {
+                self.0.push(0);
+            }
+            let cur = self.0[i] as u64 + carry;
+            self.0[i] = (cur % BASE) as u32;
+            carry = cur / BASE;
+            i += 1;
+        }
+    }
+
+    fn to_decimal(&self) -> String {
+        if self.0.is_empty() {
+            return "0".to_string();
+        }
+        let mut s = self.0.last().unwrap().to_string();
+        for limb in self.0.iter().rev().skip(1) {
+            s.push_str(&format!("{limb:09}"));
+        }
+        s
+    }
+}
+
+/// Decompose finite non-zero `x` into `mantissa * 2^exp`.
+fn decompose(x: f64) -> (u64, i32) {
+    let bits = x.abs().to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if raw_exp == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), raw_exp - 1075)
+    }
+}
+
+/// `Number.prototype.toFixed`.
+fn number_to_fixed(x: f64, f: usize) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    let neg = x < 0.0;
+    if !x.is_finite() {
+        return if neg { "-Infinity" } else { "Infinity" }.to_string();
+    }
+    if x.abs() >= 1e21 {
+        return js_str(&crate::render_common::json_num(x));
+    }
+    let n_dec = if x == 0.0 {
+        "0".to_string()
+    } else {
+        let (m, e) = decompose(x);
+        let mut num = Big::from_u64(m);
+        num.mul_pow10(f);
+        if e >= 0 {
+            num.mul_pow2(e as u32);
+            num.to_decimal()
+        } else {
+            // round(num / 2^k), ties up
+            let k = (-e) as u32;
+            // quotient via binary long division is slow for big k; use repeated division by 2
+            // with remainder tracking: q = num >> k, r = num & (2^k - 1).
+            // q = num >> k; round up when the remainder is at least half (ties -> larger n).
+            let mut q = num.clone();
+            let mut top_rem_bit = 0u32;
+            for _ in 0..k {
+                // Bits come out lowest first; the highest remainder bit is the last one.
+                top_rem_bit = q.div2_rem();
+            }
+            let round_up = top_rem_bit == 1;
+            if round_up {
+                q.add_small(1);
+            }
+            q.to_decimal()
+        }
+    };
+    let mut m = n_dec;
+    if f != 0 {
+        if m.len() <= f {
+            m = format!("{}{}", "0".repeat(f + 1 - m.len()), m);
+        }
+        let point = m.len() - f;
+        m = format!("{}.{}", &m[..point], &m[point..]);
+    }
+    if neg {
+        format!("-{m}")
+    } else {
+        m
+    }
+}
+
+const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Unbiased binary exponent as V8 `Double::Exponent()` computes it for the
+/// `integer / radix` check (significand in `[0.5, 1)`).
+fn v8_exponent(x: f64) -> i32 {
+    let bits = x.to_bits();
+    let raw = ((bits >> 52) & 0x7ff) as i32;
+    if raw == 0 {
+        -1074
+    } else {
+        raw - 1075
+    }
+}
+
+/// `Number.prototype.toString(radix)` for radix != 10, replicating V8's
+/// `DoubleToRadixStringView` (double arithmetic, so large integers lose low digits).
+fn number_to_radix_string(x: f64, radix: u32) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-Infinity" } else { "Infinity" }.to_string();
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let radix_f = radix as f64;
+    let negative = x < 0.0;
+    let value = if negative { -x } else { x };
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    let mut delta = 0.5 * (value.next_up() - value);
+    delta = delta.max(f64::from_bits(1));
+    let mut frac: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        frac.push(b'.');
+        loop {
+            fraction *= radix_f;
+            delta *= radix_f;
+            let mut digit = fraction.trunc() as u32;
+            frac.push(DIGITS[digit as usize]);
+            fraction -= digit as f64;
+            if (fraction > 0.5 || (fraction == 0.5 && (digit & 1) == 1)) && fraction + delta > 1.0 {
+                loop {
+                    if frac.last() == Some(&b'.') {
+                        frac.pop();
+                        integer += 1.0;
+                        break;
+                    }
+                    let c = *frac.last().unwrap();
+                    digit = if c > b'9' {
+                        (c - b'a' + 10) as u32
+                    } else {
+                        (c - b'0') as u32
+                    };
+                    frac.pop();
+                    if digit + 1 < radix {
+                        frac.push(DIGITS[(digit + 1) as usize]);
+                        break;
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+    let mut ints: Vec<u8> = Vec::new();
+    while v8_exponent(integer / radix_f) > 0 {
+        integer /= radix_f;
+        ints.push(b'0');
+    }
+    loop {
+        let remainder = integer % radix_f;
+        ints.push(DIGITS[remainder.trunc() as usize]);
+        integer = (integer - remainder) / radix_f;
+        if integer <= 0.0 {
+            break;
+        }
+    }
+    ints.reverse();
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&ints).unwrap());
+    out.push_str(std::str::from_utf8(&frac).unwrap());
+    out
+}
+
+/// If `callee` is a member access (`base.name` or `base[expr]`), return the base
+/// expression and the property name.
+pub(crate) fn member_call_target<'e>(
+    env: &crate::environment::Environment,
+    state: &mut RenderState<'_>,
+    callee: &'e crate::ast::Expr,
+    stack: &mut crate::renderer::CtxStack,
+) -> Result<Option<(&'e crate::ast::Expr, String)>> {
+    use crate::ast::Expr;
+    match callee {
+        Expr::GetAttr { base, attr } => Ok(Some((base.as_ref(), attr.clone()))),
+        Expr::GetItem { base, index } if !matches!(index.as_ref(), Expr::Slice { .. }) => {
+            let key = crate::renderer::eval_to_value(env, state, index, stack)?;
+            Ok(Some((base.as_ref(), js_str(&key))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Async counterpart of [`member_call_target`].
+#[cfg(feature = "async")]
+pub(crate) async fn member_call_target_async<'e>(
+    env: &crate::environment::Environment,
+    state: &mut RenderState<'_>,
+    callee: &'e crate::ast::Expr,
+    stack: &mut crate::renderer::CtxStack,
+) -> Result<Option<(&'e crate::ast::Expr, String)>> {
+    use crate::ast::Expr;
+    match callee {
+        Expr::GetAttr { base, attr } => Ok(Some((base.as_ref(), attr.clone()))),
+        Expr::GetItem { base, index } if !matches!(index.as_ref(), Expr::Slice { .. }) => {
+            let key =
+                crate::async_renderer::eval::eval_to_value_async(env, state, index, stack).await?;
+            Ok(Some((base.as_ref(), js_str(&key))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// en-US `Number.prototype.toLocaleString()` with default options
+/// (maximumFractionDigits 3, grouping).
+fn number_to_locale_string(x: f64) -> String {
+    if !x.is_finite() {
+        return js_str(&crate::render_common::json_num(x));
+    }
+    let neg = x < 0.0;
+    let fixed = if x.abs() >= 1e21 {
+        // Large doubles are integers; expand exactly instead of using exponent notation.
+        let (m, e) = decompose(x);
+        let mut big = Big::from_u64(m);
+        if e >= 0 {
+            big.mul_pow2(e as u32);
+        }
+        big.to_decimal()
+    } else {
+        number_to_fixed(x.abs(), 3)
+    };
+    let (int, frac) = match fixed.split_once('.') {
+        Some((i, f)) => (i.to_string(), f.trim_end_matches('0').to_string()),
+        None => (fixed.clone(), String::new()),
+    };
+    let grouped = group_en_us(&int);
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    out.push_str(&grouped);
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(&frac);
+    }
+    out
+}

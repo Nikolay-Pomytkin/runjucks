@@ -32,6 +32,7 @@ pub mod errors;
 pub mod extension;
 pub mod filters;
 pub mod globals;
+mod js_methods;
 mod js_regex;
 pub mod lexer;
 pub mod loader;

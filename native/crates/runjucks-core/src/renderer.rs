@@ -3278,7 +3278,7 @@ where
     f(a.as_ref(), b.as_ref())
 }
 
-fn eval_to_value(
+pub(crate) fn eval_to_value(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
@@ -3650,9 +3650,11 @@ fn eval_to_value(
                 .iter()
                 .map(|(k, e)| Ok((k.clone(), eval_to_value(env, state, e, stack)?)))
                 .collect::<Result<_>>()?;
+            let mut method_base: Option<Value> = None;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
                     let base_v = eval_to_value(env, state, base, stack)?;
+                    method_base = Some(base_v.clone());
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -3669,6 +3671,7 @@ fn eval_to_value(
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
                     let b = eval_to_value(env, state, base, stack)?;
+                    method_base = Some(b.clone());
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -3754,6 +3757,21 @@ fn eval_to_value(
                     if let Some(result) = crate::globals::call_joiner(state, &v) {
                         return Ok(result);
                     }
+                }
+            }
+            if let Some((base, name)) =
+                crate::js_methods::member_call_target(env, state, callee, stack)?
+            {
+                let recv = match method_base {
+                    Some(v) => v,
+                    None => eval_to_value(env, state, base, stack)?,
+                };
+                let mut call_args = arg_vals;
+                crate::render_common::append_filter_kwargs(&mut call_args, kw_vals);
+                if let Some(result) =
+                    crate::js_methods::call_value_method(state, &recv, &name, &call_args)
+                {
+                    return result;
                 }
             }
             Err(RunjucksError::new(

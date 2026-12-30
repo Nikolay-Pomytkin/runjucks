@@ -126,7 +126,7 @@ async fn eval_slice_bound_async(
     }
 }
 
-pub(super) fn eval_to_value_async<'a>(
+pub(crate) fn eval_to_value_async<'a>(
     env: &'a Environment,
     state: &'a mut RenderState<'_>,
     e: &'a Expr,
@@ -1057,9 +1057,11 @@ async fn eval_to_value_inner(
             for (k, e) in kwargs {
                 kw_vals.push((k.clone(), eval_to_value_async(env, state, e, stack).await?));
             }
+            let mut method_base: Option<Value> = None;
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if attr == "test" {
                     let base_v = eval_to_value_async(env, state, base, stack).await?;
+                    method_base = Some(base_v.clone());
                     if crate::value::is_regexp_value(&base_v) {
                         if !kw_vals.is_empty() {
                             return Err(RunjucksError::new(
@@ -1076,6 +1078,7 @@ async fn eval_to_value_inner(
             if let Expr::GetAttr { base, attr } = callee.as_ref() {
                 if (attr == "next" || attr == "reset") && kw_vals.is_empty() {
                     let b = eval_to_value_async(env, state, base, stack).await?;
+                    method_base = Some(b.clone());
                     if let Some(id) = parse_cycler_id(&b) {
                         return Ok(crate::globals::call_cycler(state, id, attr));
                     }
@@ -1201,6 +1204,21 @@ async fn eval_to_value_inner(
                     if let Some(result) = crate::globals::call_joiner(state, &v) {
                         return Ok(result);
                     }
+                }
+            }
+            if let Some((base, name)) =
+                crate::js_methods::member_call_target_async(env, state, callee, stack).await?
+            {
+                let recv = match method_base {
+                    Some(v) => v,
+                    None => eval_to_value_async(env, state, base, stack).await?,
+                };
+                let mut call_args = arg_vals;
+                crate::render_common::append_filter_kwargs(&mut call_args, kw_vals);
+                if let Some(result) =
+                    crate::js_methods::call_value_method(state, &recv, &name, &call_args)
+                {
+                    return result;
                 }
             }
             Err(RunjucksError::new(
