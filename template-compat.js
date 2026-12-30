@@ -3,6 +3,27 @@
 // Nunjucks-compatible argument overloads shared by api.js and index.js.
 const installed = Symbol.for('runjucks.templateApiCompat')
 
+function sourceString(src) {
+  if (typeof src === 'string') return src
+  const tag = Object.prototype.toString.call(src)
+  if (tag === '[object String]') return String(src)
+  if (tag === '[object Object]') {
+    if (src.type === 'string') {
+      if (typeof src.obj !== 'string') {
+        throw new Error('src must be a string or an object describing the source')
+      }
+      return src.obj
+    }
+    if (src.type === 'code') {
+      throw new Error("Precompiled template objects of type 'code' are not supported by Runjucks")
+    }
+    throw new Error(
+      'Unexpected template object type ' + src.type + "; expected 'code', or 'string'",
+    )
+  }
+  return src
+}
+
 function install(native) {
   if (!native || !native.Environment || !native.Template || native[installed]) return
 
@@ -51,27 +72,6 @@ function install(native) {
   function remember(tmpl, env) {
     if (env) environments.set(tmpl, env)
     return tmpl
-  }
-
-  function sourceString(src) {
-    if (typeof src === 'string') return src
-    const tag = Object.prototype.toString.call(src)
-    if (tag === '[object String]') return String(src)
-    if (tag === '[object Object]') {
-      if (src.type === 'string') {
-        if (typeof src.obj !== 'string') {
-          throw new Error('src must be a string or an object describing the source')
-        }
-        return src.obj
-      }
-      if (src.type === 'code') {
-        throw new Error("Precompiled template objects of type 'code' are not supported by Runjucks")
-      }
-      throw new Error(
-        'Unexpected template object type ' + src.type + "; expected 'code', or 'string'",
-      )
-    }
-    return src
   }
 
   function normalizeTemplateArgs(src, env, path, eagerCompile) {
@@ -287,4 +287,4 @@ function install(native) {
   Object.defineProperty(native, installed, { value: true })
 }
 
-module.exports = { install }
+module.exports = { install, sourceString }

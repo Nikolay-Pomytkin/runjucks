@@ -164,9 +164,13 @@ test('configure(path?, opts?) accepts Nunjucks argument shapes', () => {
     env = runjucks.configure([dir2], { autoescape: false })
     assert.equal(env.renderTemplate('y.njk', {}), 'TWO')
 
-    // Options-only form keeps previous behavior (no loader).
+    // Options-only form uses a FileSystemLoader searching the current directory, like Nunjucks.
     env = runjucks.configure({ autoescape: false })
-    assert.throws(() => env.renderTemplate('x.njk', {}), /no template loader/)
+    assert.throws(() => env.renderTemplate('x.njk', {}), /template not found/)
+    assert.deepEqual(
+      env.loaders.map((l) => l.searchPaths),
+      nunjucks.configure({ autoescape: false }).loaders.map((l) => l.searchPaths),
+    )
     env = runjucks.configure()
     assert.ok(env instanceof Environment)
     runjucks.reset()
