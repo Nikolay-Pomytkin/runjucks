@@ -324,8 +324,39 @@ pub fn decode_custom_filter_value(v: Value) -> Value {
     }
 }
 
+/// Decode a callback value while retaining the SafeString wrapper.
+pub fn decode_callback_preserving_safe(v: Value) -> Value {
+    if (encoded_output_of(&v).is_some() || surrogate_unit_of(&v).is_some()) && is_marked_safe(&v) {
+        if let Some(decoded) = decoded_surrogate_string(&v) {
+            return mark_safe(decoded);
+        }
+    }
+    if encoded_output_of(&v).is_some() || surrogate_unit_of(&v).is_some() {
+        return decode_custom_filter_value(v);
+    }
+    match v {
+        Value::Array(items) => Value::Array(
+            items.into_iter().map(decode_callback_preserving_safe).collect(),
+        ),
+        Value::Object(obj) => Value::Object(
+            obj.into_iter()
+                .map(|(k, v)| (k, decode_callback_preserving_safe(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Decode callback values for hosts that can represent unpaired UTF-16 units.
 pub fn preserve_custom_filter_value(v: Value) -> Value {
+    if is_marked_safe(&v)
+        && (encoded_output_of(&v).is_some() || surrogate_unit_of(&v).is_some())
+    {
+        if has_unpaired_surrogates(&v) {
+            return v;
+        }
+        return decode_callback_preserving_safe(v);
+    }
     if has_unpaired_surrogates(&v) {
         return v;
     }

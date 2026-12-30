@@ -383,7 +383,7 @@ async fn render_node_into_inner(
                     let parent_val =
                         super::eval::eval_to_value_async(env, state, parent, stack).await?;
                     let parent_name =
-                        crate::renderer::require_template_name_string(&parent_val)?.to_owned();
+                        crate::renderer::require_template_name_string(&parent_val)?.into_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())

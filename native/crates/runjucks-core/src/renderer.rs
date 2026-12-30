@@ -3271,7 +3271,7 @@ fn render_node_into_deep(
             if state.track_extends {
                 if state.block_function_depth == 0 {
                     let parent_val = eval_to_value(env, state, parent, stack)?;
-                    let parent_name = require_template_name_string(&parent_val)?.to_owned();
+                    let parent_name = require_template_name_string(&parent_val)?.into_owned();
                     state.dynamic_parent = Some(parent_name);
                 }
                 Ok(())

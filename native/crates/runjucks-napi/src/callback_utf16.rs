@@ -12,6 +12,21 @@ pub unsafe fn to_js(env: sys::napi_env, v: &Value) -> Result<sys::napi_value> {
     if !runjucks_core::value::contains_internal_encoding(v) {
         return Value::to_napi_value(env, v.clone());
     }
+    if (runjucks_core::value::surrogate_unit_of(v).is_some()
+        || runjucks_core::value::encoded_output_of(v).is_some())
+        && runjucks_core::value::is_marked_safe(v)
+    {
+        let units = runjucks_core::value::filter_utf16(v);
+        let primitive = runjucks_core::value::filter_value_from_utf16(&units, false);
+        let text = to_js(env, &primitive)?;
+        let mut obj = ptr::null_mut();
+        check_status!(sys::napi_create_object(env, &mut obj), "create SafeString callback value")?;
+        check_status!(
+            sys::napi_set_property(env, obj, key(env, runjucks_core::value::RJ_SAFE)?, text),
+            "set SafeString callback value"
+        )?;
+        return Ok(obj);
+    }
     if runjucks_core::value::surrogate_unit_of(v).is_some()
         || runjucks_core::value::encoded_output_of(v).is_some()
     {
@@ -148,6 +163,16 @@ pub unsafe fn from_js(env: sys::napi_env, v: sys::napi_value) -> Result<Value> {
                     )?;
                     if typeof_value(env, item)? != 0 {
                         obj.insert(k, from_js(env, item)?);
+                    }
+                }
+                if obj.len() == 1 {
+                    if let Some(inner) = obj.get(runjucks_core::value::RJ_SAFE) {
+                        if runjucks_core::value::has_unpaired_surrogates(inner) {
+                            return Ok(runjucks_core::value::filter_value_from_utf16(
+                                &runjucks_core::value::filter_utf16(inner),
+                                true,
+                            ));
+                        }
                     }
                 }
                 Ok(Value::Object(obj))

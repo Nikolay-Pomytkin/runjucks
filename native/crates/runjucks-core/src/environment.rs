@@ -361,7 +361,7 @@ impl Environment {
         if self.preserve_callback_utf16 {
             crate::value::preserve_custom_filter_value(v)
         } else {
-            crate::value::decode_custom_filter_value(v)
+            crate::value::decode_callback_preserving_safe(v)
         }
     }
 

@@ -2637,14 +2637,14 @@ fn apply_builtin_with_args(
         if let Some(f) = env.custom_filters.get(name) {
             if args.iter().any(crate::value::contains_internal_encoding) {
                 let input = if crate::value::contains_internal_encoding(input) {
-                    crate::value::decode_custom_filter_value(input.clone())
+                    crate::value::decode_callback_preserving_safe(input.clone())
                 } else {
                     input.clone()
                 };
                 let args: Vec<Value> = args
                     .iter()
                     .cloned()
-                    .map(crate::value::decode_custom_filter_value)
+                    .map(crate::value::decode_callback_preserving_safe)
                     .collect();
                 return f(&input, &args);
             }
@@ -2752,6 +2752,22 @@ fn apply_builtin_with_args(
                 }
             }
         }
+        // JSON.stringify ignores object-valued indentation arguments.
+        if !custom && name == "dump" {
+            for (original, target) in args.iter().zip(decoded.iter_mut()) {
+                if is_marked_safe(original) {
+                    *target = normalize_builtin_arg(original);
+                } else if let (Value::Object(kw), Value::Object(values)) = (original, target) {
+                    if kw.get("__keywords") == Some(&Value::Bool(true)) {
+                        for (key, value) in kw {
+                            if is_marked_safe(value) {
+                                values.insert(key.clone(), normalize_builtin_arg(value));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Batch and slice store their fill values unchanged.
         if !custom && matches!(name, "batch" | "slice") && args.len() > 1 {
             decoded[1] = args[1].clone();
@@ -2852,7 +2868,7 @@ fn apply_builtin_dispatch(
     // filters always receive decoded strings.
     if matches!(input, Value::Array(_)) && crate::value::contains_internal_encoding(input) {
         if let Some(f) = env.custom_filters.get(name) {
-            let decoded = crate::value::decode_custom_filter_value(input.clone());
+            let decoded = crate::value::decode_callback_preserving_safe(input.clone());
             return f(&decoded, args);
         }
     }
@@ -2876,11 +2892,18 @@ fn apply_builtin_dispatch(
         {
             if let Some(f) = env.custom_filters.get(name) {
                 if obj.values().any(crate::value::contains_internal_encoding) {
-                    let decoded = crate::value::decode_custom_filter_value(input.clone());
+                    let decoded = crate::value::decode_callback_preserving_safe(input.clone());
                     return f(&decoded, args);
                 }
             }
         }
+    }
+    if is_marked_safe(input)
+        && is_internal_filter_string(input)
+        && env.custom_filters.contains_key(name)
+    {
+        let f = &env.custom_filters[name];
+        return f(&env.callback_value(input.clone()), args);
     }
     if let Some(decoded) = crate::value::decoded_surrogate_string(input).filter(|_| {
         !(SKIP_SURROGATE.with(|f| f.get()) && matches!(input, Value::Array(_)))
