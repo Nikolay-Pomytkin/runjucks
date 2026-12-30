@@ -22,6 +22,26 @@ export declare function configure(
 
 declare module './index' {
   interface Environment {
+
+    /** Nunjucks `new Environment(loaders?, opts?)`. */
+    loaders: EnvironmentLoader[]
+    opts: {
+      dev: boolean
+      autoescape: boolean | string | number | null
+      throwOnUndefined: boolean
+      trimBlocks: boolean
+      lstripBlocks: boolean
+      tags?: unknown
+    }
+    addFilter(name: string, func: unknown, async?: boolean): this
+    getFilter(name: string): (...args: any[]) => any
+    addGlobal(name: string, value: unknown): this
+    getGlobal(name: string): any
+    addTest(name: string, func: unknown): this
+    getTest(name: string): (...args: any[]) => boolean
+    addExtension(name: string, extension: unknown): this
+    on(event: string, listener: (...args: any[]) => void): this
+    emit(event: string, ...args: any[]): boolean
     /** Nunjucks `Environment.express(app)`: render Express views with this environment. */
     express(app: unknown): Environment
   }
@@ -48,6 +68,62 @@ export declare const runtime: {
   copySafeness(dest: unknown, target: { toString(): string }): string | SafeString
 }
 
+
+/** Source descriptor returned by Nunjucks-style loaders. */
+export interface LoaderSource {
+  src: string
+  path?: string
+  noCache?: boolean
+}
+
+/** Nunjucks `Loader` base class: relative resolution helpers and `update` / `load` events. */
+export declare class Loader {
+  resolve(from: string, to: string): string
+  isRelative(filename: string): boolean
+  on(event: string, listener: (...args: any[]) => void): this
+  emit(event: string, ...args: any[]): boolean
+  cache?: Record<string, unknown>
+}
+
+export interface FileSystemLoaderOptions {
+  noCache?: boolean
+  watch?: boolean
+}
+
+/** Nunjucks `FileSystemLoader`. */
+export declare class FileSystemLoader extends Loader {
+  constructor(searchPaths?: string | string[] | null, opts?: FileSystemLoaderOptions | boolean | null)
+  searchPaths: string[]
+  noCache: boolean
+  getSource(name: string): LoaderSource | null
+}
+
+/** Synchronous Nunjucks-style loader. */
+export interface CustomLoader {
+  async?: boolean
+  getSource(name: string): LoaderSource | string | null | undefined
+  isRelative?(filename: string): boolean
+  resolve?(from: string, to: string): string
+  on?(event: string, listener: (...args: any[]) => void): unknown
+  cache?: Record<string, unknown>
+}
+
+/** Asynchronous Nunjucks-style loader (`async: true`, callback-style `getSource`). */
+export interface AsyncCustomLoader {
+  async: true
+  getSource(name: string, callback: (err: Error | null, res?: LoaderSource | null) => void): void
+  isRelative?(filename: string): boolean
+  resolve?(from: string, to: string): string
+  on?(event: string, listener: (...args: any[]) => void): unknown
+  cache?: Record<string, unknown>
+}
+
+export type EnvironmentLoader = Loader | CustomLoader | AsyncCustomLoader
+export type EnvironmentLoaders = EnvironmentLoader | EnvironmentLoader[] | null | undefined
+
+export interface EnvironmentOptions extends NunjucksConfigureOptions {
+  dev?: boolean
+}
 
 /** Error-first callback used by Nunjucks-compatible rendering methods. */
 export type RenderCallback = (err: Error | null, result?: string) => void

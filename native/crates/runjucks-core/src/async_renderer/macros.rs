@@ -319,16 +319,20 @@ async fn render_macro_body_with_owner_into_async(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    let owner = state.macro_owner(m);
-    let prev_defining = if owner.is_some() {
-        Some(std::mem::replace(&mut state.defining_template, owner))
-    } else {
-        None
-    };
+    let prev_defining = state.enter_macro_owner(m);
+    state.push_lex_macros(false);
+    let hides_super = state
+        .block_defined_macros
+        .contains(&(m as *const crate::ast::MacroDef as usize));
+    state.super_visible.push(if hides_super { 0 } else { -1 });
+    let prev_frame_owner = stack.switch_owner(state.macro_frame_owner(m));
+    stack.enter_macro_function();
     let res = render_children_into_async(env, state, &m.body, stack, out).await;
-    if let Some(prev) = prev_defining {
-        state.defining_template = prev;
-    }
+    stack.leave_macro_function();
+    stack.restore_owner(prev_frame_owner);
+    state.super_visible.pop();
+    state.pop_lex_macros();
+    state.restore_defining_context(prev_defining);
     res
 }
 
@@ -377,6 +381,8 @@ async fn render_macro_body_bindings_scoped_into_async(
     module_closure: Option<&HashMap<String, Value>>,
     out: &mut String,
 ) -> Result<()> {
+    // Claim the pending caller before evaluating default arguments (see sync renderer).
+    let has_caller = std::mem::take(&mut state.next_macro_has_caller);
     let cap = module_closure.map_or(0, HashMap::len) + m.params.len();
 
     // Defaults are evaluated against the caller's context and may run caller() (or another
@@ -388,7 +394,7 @@ async fn render_macro_body_bindings_scoped_into_async(
         .any(|p| p.default.as_ref().is_some_and(expr_contains_call));
     let publications_mark = state.context_publications.len();
 
-    if !defaults_may_mutate && !macro_may_mutate_outer(state, &m.body) {
+    if has_caller || (!defaults_may_mutate && !macro_may_mutate_outer(state, &m.body)) {
         let mut frame = ahash::AHashMap::with_capacity(cap);
         populate_macro_frame_async(
             env,
@@ -401,10 +407,19 @@ async fn render_macro_body_bindings_scoped_into_async(
             &mut frame,
         )
         .await?;
-        outer.frames.push(Arc::new(frame));
-        outer.bump_revision();
+        outer.push_macro_frame(frame);
+        outer.set_top_frame_owner(state.macro_frame_owner(m));
+        outer.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
         outer.enter_parentless_import_scope();
+        let hidden = if has_caller {
+            outer.bind_caller();
+            Vec::new()
+        } else {
+            outer.hide_caller_binding()
+        };
         let res = render_macro_body_with_owner_into_async(env, state, m, outer, out).await;
+        // The helper ran on the caller's stack: give an enclosing wrapper its caller back.
+        outer.restore_caller_bindings(hidden);
         outer.leave_parentless_import_scope();
         outer.pop_frame();
         crate::renderer::replay_context_publications(state, outer, publications_mark);
@@ -424,10 +439,17 @@ async fn render_macro_body_bindings_scoped_into_async(
         &mut frame,
     )
     .await?;
-    stack.frames.push(Arc::new(frame));
-    stack.bump_revision();
+    stack.push_macro_frame(frame);
+    stack.set_top_frame_owner(state.macro_frame_owner(m));
+    stack.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
     stack.enter_parentless_import_scope();
+    if has_caller {
+        stack.bind_caller();
+    } else {
+        stack.hide_caller_binding();
+    }
     let res = render_macro_body_with_owner_into_async(env, state, m, &mut stack, out).await;
+    stack.leave_parentless_import_scope();
     // The isolated copy drops root writes; context publications (imports in macro bodies)
     // still belong to the caller's template context.
     crate::renderer::replay_context_publications(state, outer, publications_mark);
@@ -480,6 +502,128 @@ pub(super) async fn render_macro_body_async(
         .await
 }
 
+pub(super) async fn render_macro_body_shared_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Arc<Value>],
+    kwargs: &[(String, Arc<Value>)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+) -> Result<String> {
+    // A macro invoked from another macro's default argument does not see that macro's
+    // parameters (Nunjucks macro frames do not inherit the caller's scope).
+    let hidden_outer = outer.take_default_scope();
+    let res = render_macro_body_shared_scoped_async(
+        env,
+        state,
+        m,
+        positional,
+        kwargs,
+        outer,
+        module_closure,
+    )
+    .await;
+    outer.restore_default_scope(hidden_outer);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_macro_body_shared_scoped_async(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    m: &MacroDef,
+    positional: &[Arc<Value>],
+    kwargs: &[(String, Arc<Value>)],
+    outer: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+) -> Result<String> {
+    // Claim the pending caller before evaluating default arguments (see sync renderer).
+    let has_caller = std::mem::take(&mut state.next_macro_has_caller);
+    // Defaults are evaluated against the caller's context and may run caller() (or another
+    // macro that does), which can assign outer variables. The isolated snapshot must be taken
+    // before that happens so the macro body does not observe those assignments.
+    let mut stack = outer.fork_isolated();
+    let mut frame: ahash::AHashMap<String, Binding> = ahash::AHashMap::with_capacity(
+        module_closure.map_or(0, HashMap::len) + m.params.len(),
+    );
+    if let Some(mc) = module_closure {
+        for (k, v) in mc {
+            frame.insert(k.clone(), Binding::Owned(Arc::new(v.clone())));
+        }
+    }
+    // Nunjucks binds arguments left to right, so a default expression sees earlier
+    // parameters (and `undefined` for an omitted one without a value). The partially bound
+    // parameters are visible only to the default expressions, not to macro bodies that a
+    // default invokes.
+    let needs_param_scope = m.params.iter().any(|p| p.default.is_some());
+    let saved_default_scope = if needs_param_scope {
+        let saved = outer.take_default_scope();
+        outer.restore_default_scope(Some(frame.clone()));
+        Some(saved)
+    } else {
+        None
+    };
+    let bind_res = async {
+        for (i, p) in m.params.iter().enumerate() {
+            let val = if let Some(v) = positional.get(i) {
+                Binding::Owned(Arc::clone(v))
+            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| k.as_str() == p.name.as_str()) {
+                Binding::Owned(Arc::clone(v))
+            } else if let Some(ref d) = p.default {
+                Binding::Owned(Arc::new(eval_to_value_async(env, state, d, outer).await?))
+            } else {
+                Binding::Owned(Arc::new(undefined_value()))
+            };
+            if needs_param_scope {
+                if let Some(scope) = outer.default_scope_mut() {
+                    scope.insert(p.name.clone(), val.clone());
+                }
+            }
+            frame.insert(p.name.clone(), val);
+        }
+        Ok::<(), RunjucksError>(())
+    }
+    .await;
+    if let Some(saved) = saved_default_scope {
+        outer.restore_default_scope(saved);
+    }
+    bind_res?;
+    // A wrapper invoked from {% call %} must run on the caller's stack so assignments made by
+    // its caller() body to the defining scope's compile-time locals are not lost with a fork.
+    if has_caller {
+        stack = std::mem::replace(outer, CtxStack::from_root(Default::default()));
+    }
+    stack.push_macro_frame(frame);
+    stack.set_top_frame_owner(state.macro_frame_owner(m));
+    stack.mark_top_frame(crate::renderer::FrameRole::Macro, m.params.iter().filter(|p| p.default.is_none()).map(|p| p.name.clone()).collect());
+    if has_caller {
+        stack.bind_caller();
+    } else {
+        stack.hide_caller_binding();
+    }
+    let prev_defining = state.enter_macro_owner(m);
+    state.push_lex_macros(false);
+    let hides_super = state
+        .block_defined_macros
+        .contains(&(m as *const crate::ast::MacroDef as usize));
+    state.super_visible.push(if hides_super { 0 } else { -1 });
+    let prev_frame_owner = stack.switch_owner(state.macro_frame_owner(m));
+    stack.enter_macro_function();
+    let res = render_children_async(env, state, &m.body, &mut stack).await;
+    stack.leave_macro_function();
+    stack.restore_owner(prev_frame_owner);
+    state.super_visible.pop();
+    state.pop_lex_macros();
+    state.restore_defining_context(prev_defining);
+    if has_caller {
+        stack.pop_frame();
+        *outer = stack;
+    }
+    res
+}
+
+
 pub(super) async fn render_caller_invocation_async(
     env: &Environment,
     state: &mut RenderState<'_>,
@@ -492,8 +636,14 @@ pub(super) async fn render_caller_invocation_async(
     // default argument that invokes it are not visible.
     let hidden_default_scope = stack.take_default_scope();
     let publications_mark = state.context_publications.len();
+    let scope_base = state.macro_scopes.len();
+    let detached = stack.enter_caller_body(frame.frame_owner, frame.frame_depth);
+    let prev_frame_owner = stack.switch_owner(frame.frame_owner);
     let res =
-            render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+        render_caller_invocation_scoped_async(env, state, frame, positional, kwargs, stack).await;
+    stack.restore_owner(prev_frame_owner);
+    stack.reattach_frames(detached);
+    state.macro_scopes.truncate(scope_base);
     // `{% call %}` bodies may run on a copy of the defining stack; context publications
     // (imports in macro bodies declared there) still reach the template context.
     crate::renderer::replay_context_publications(state, stack, publications_mark);
@@ -537,18 +687,37 @@ async fn render_caller_invocation_scoped_async(
             return res;
         }
     }
+    // `caller` bodies are compiled as macros that keep the frame: `frame.push(true)`.
+    stack.push_isolated_frame();
+    stack.begin_caller_sync(frame);
+    // The call body closes over the `{% call %}` site, not the wrapper macro.
+    let saved_lex_macros = std::mem::replace(&mut state.lex_macros, frame.lex_macros.clone());
+    state.push_lex_macros(true);
+    state.super_visible.push(frame.super_visible.unwrap_or(1));
     stack.enter_caller_import_scope();
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
+            state.super_visible.pop();
+            state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
+            stack.end_caller_sync();
+            stack.pop_frame();
+            stack.leave_caller_import_scope();
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
         let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+        let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
         let res = render_children_async(env, state, &frame.body, stack).await;
+        state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
         state.defining_template = prev_defining;
+        state.defining_path = prev_defining_path;
+        stack.end_caller_sync();
+            stack.pop_frame();
+        state.super_visible.pop();
         stack.leave_caller_import_scope();
         return res;
     }
-    stack.push_frame_with_capacity(frame.params.len());
     let kw_lookup = (!kwargs.is_empty()).then(|| {
         kwargs
             .iter()
@@ -564,17 +733,34 @@ async fn render_caller_invocation_scoped_async(
         {
             Arc::new((*v).clone())
         } else if let Some(ref d) = p.default {
-            Arc::new(eval_to_value_async(env, state, d, stack).await?)
+            match eval_to_value_async(env, state, d, stack).await {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    state.pop_lex_macros();
+                    state.lex_macros = saved_lex_macros;
+                    state.super_visible.pop();
+                    stack.end_caller_sync();
+            stack.pop_frame();
+                    stack.leave_caller_import_scope();
+                    return Err(e);
+                }
+            }
         } else {
             Arc::new(Value::Null)
         };
         stack.insert_local_shared(&p.name, val);
     }
     let prev_defining = std::mem::replace(&mut state.defining_template, frame.defining.clone());
+    let prev_defining_path = std::mem::replace(&mut state.defining_path, frame.defining_path.clone());
     let out = render_children_async(env, state, &frame.body, stack).await;
+    state.pop_lex_macros();
+            state.lex_macros = saved_lex_macros;
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     let out = out?;
-    stack.pop_frame();
+    stack.end_caller_sync();
+            stack.pop_frame();
+    state.super_visible.pop();
     stack.leave_caller_import_scope();
     Ok(out)
 }
@@ -614,13 +800,22 @@ pub(super) async fn render_extends_async(
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
+    let saved_descendants = std::mem::take(&mut state.descendant_overrides);
     let child_name = match state.stack.len() {
         1 => state.root_template.map(str::to_string),
         len if len >= 2 => Some(state.stack[len - 2].clone()),
         _ => None,
     }
     .unwrap_or_default();
-    let (chains, owners, root_ast) = match build_block_chains_async(
+    let leaf_nested = state.pending_child_nested.clone();
+    for (name, body) in &blocks {
+        state.descendant_overrides.entry(name.clone()).or_default().push((
+            body.clone(),
+            child_name.clone(),
+            leaf_nested.get(name).copied().unwrap_or(false),
+        ));
+    }
+    let (chains, owners, root_ast, pre_rendered) = match build_block_chains_async(
         parent_name,
         &child_name,
         parent_ast,
@@ -636,22 +831,32 @@ pub(super) async fn render_extends_async(
         Ok(v) => v,
         Err(e) => {
             state.macro_scopes.truncate(macro_base);
+            state.descendant_overrides = saved_descendants;
             return Err(e);
         }
     };
     let prev_chains = state.block_chains.take();
     let prev_owners = state.block_chain_owners.take();
+    let prev_nested = state.block_chain_nested.take();
     state.block_chains = Some(chains);
     state.block_chain_owners = Some(owners);
+    state.block_chain_nested = Some(std::mem::take(&mut state.built_nested));
     // References outside blocks in the root ancestor resolve against that ancestor.
     let root_owner = state.block_root_owner();
     let prev_defining = std::mem::replace(&mut state.defining_template, root_owner);
-    let out = super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await;
+    let prev_defining_path = state.defining_path.take();
+    let out = match pre_rendered {
+        Some(out) => Ok(out),
+        None => super::nodes::render_node_async(env, state, root_ast.as_ref(), ctx_stack).await,
+    };
     state.defining_template = prev_defining;
+    state.defining_path = prev_defining_path;
     state.macro_scopes.truncate(macro_base);
+    state.descendant_overrides = saved_descendants;
     let out = out?;
     state.block_chains = prev_chains;
     state.block_chain_owners = prev_owners;
+    state.block_chain_nested = prev_nested;
     state.pop_template();
     Ok(out)
 }
@@ -667,7 +872,7 @@ fn build_block_chains_async<'a>(
     env: &'a Environment,
     state: &'a mut RenderState<'_>,
     ctx_stack: &'a mut CtxStack,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::renderer::BlockChains>> + 'a>>
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<crate::renderer::BuiltChains>> + 'a>>
 {
     Box::pin(build_block_chains_inner(
         parent_name,
@@ -693,8 +898,11 @@ async fn build_block_chains_inner(
     env: &Environment,
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
-) -> Result<crate::renderer::BlockChains> {
-    if !visited.insert(parent_name.to_string()) {
+) -> Result<crate::renderer::BuiltChains> {
+    // Key by resolved identity: the same relative name can refer to different files
+    // from different directories.
+    let visit_key = state.cycle_identity(parent_name);
+    if !visited.insert(visit_key.clone()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
@@ -703,26 +911,56 @@ async fn build_block_chains_inner(
     let pushed = state.push_template_lenient(parent_name);
     let result = async {
         let local_blocks = collect_blocks_in_root(parent_ast.as_ref());
-        let (inherited, inherited_owners, root_ast): crate::renderer::BlockChains =
-            if extends_parent_expr(parent_ast.as_ref()).is_some() {
-                let mut gp_name = None;
-                if let Node::Root(children) = parent_ast.as_ref() {
-                    for child in children {
-                        if let Node::Extends { parent } = child {
-                            if gp_name.is_none() {
-                                gp_name = Some(crate::value::value_to_string(
-                                    &eval_to_value_async(env, state, parent, ctx_stack).await?,
-                                ));
-                            }
-                        } else {
-                            render_inheritance_setup_node_async(env, state, child, ctx_stack)
-                                .await?;
-                        }
-                    }
+        let local_nested = crate::renderer::collect_block_nesting_in_root(parent_ast.as_ref());
+        let child_nested = std::mem::take(&mut state.pending_child_nested);
+        let mut rendered_here: Option<String> = None;
+        let gp_parent = if matches!(parent_ast.as_ref(), Node::Root(children) if crate::renderer::nodes_contain_extends(children)) {
+                // Render this parent fully, exactly once (see sync build_block_chains).
+                let partial = crate::renderer::partial_block_chains(
+                    parent_name,
+                    child_name,
+                    &local_blocks,
+                    &local_nested,
+                    &state.descendant_overrides,
+                );
+                let prev_chains = state.block_chains.replace(partial.0);
+                let prev_owners = state.block_chain_owners.replace(partial.1);
+                let prev_nested = state.block_chain_nested.replace(partial.2);
+                let prev_defining =
+                    std::mem::replace(&mut state.defining_template, Some(parent_name.to_string()));
+                let prev_defining_path = state.defining_path.take();
+                let prev_track = std::mem::replace(&mut state.track_extends, true);
+                let prev_dynamic = state.dynamic_parent.take();
+                let rendered =
+                    super::nodes::render_node_async(env, state, parent_ast.as_ref(), ctx_stack).await;
+                let gp_name = state.dynamic_parent.take();
+                state.track_extends = prev_track;
+                state.dynamic_parent = prev_dynamic;
+                state.defining_template = prev_defining;
+                state.defining_path = prev_defining_path;
+                state.block_chains = prev_chains;
+                state.block_chain_owners = prev_owners;
+                state.block_chain_nested = prev_nested;
+                let rendered = rendered?;
+                if gp_name.is_none() {
+                    rendered_here = Some(rendered);
                 }
-                let gp_name = state.resolve_template_ref(&gp_name.unwrap_or_default());
+                gp_name
+            } else {
+                None
+            };
+        let (inherited, inherited_owners, root_ast, inherited_rendered): crate::renderer::BuiltChains = if let Some(gp_name) = gp_parent {
+                let gp_name = state.resolve_template_ref(&gp_name);
                 let gp_ast = env.load_and_parse_named(&gp_name, loader)?;
                 state.note_loaded_template(&gp_name);
+                for (name, body) in &local_blocks {
+                    state.descendant_overrides.entry(name.clone()).or_default().push((
+                        body.clone(),
+                        parent_name.to_string(),
+                        local_nested.get(name).copied().unwrap_or(false),
+                    ));
+                }
+                state.pending_child_nested = local_nested.clone();
                 build_block_chains_async(
                     &gp_name,
                     parent_name,
@@ -736,7 +974,12 @@ async fn build_block_chains_inner(
                 )
                 .await?
             } else {
-                (HashMap::new(), HashMap::new(), Arc::clone(&parent_ast))
+                (
+                    HashMap::new(),
+                    HashMap::new(),
+                    Arc::clone(&parent_ast),
+                    rendered_here,
+                )
             };
 
         let mut all_names: HashSet<String> = immediate_child_overrides.keys().cloned().collect();
@@ -748,29 +991,39 @@ async fn build_block_chains_inner(
                 .cloned(),
         );
 
+        let inherited_nested = std::mem::take(&mut state.built_nested);
         let mut out = HashMap::new();
         let mut owners_out: HashMap<String, Vec<String>> = HashMap::new();
+        let mut nested_out: HashMap<String, Vec<bool>> = HashMap::new();
         for name in all_names {
             let mut chain: Vec<Vec<Node>> = Vec::new();
             let mut owners: Vec<String> = Vec::new();
+            let mut nested_flags: Vec<bool> = Vec::new();
             if let Some(c) = immediate_child_overrides.get(&name) {
                 chain.push(c.clone());
                 owners.push(child_name.to_string());
+                nested_flags.push(child_nested.get(&name).copied().unwrap_or(false));
             }
             if let Some(rest) = inherited.get(&name) {
                 chain.extend(rest.iter().cloned());
                 if let Some(rest_owners) = inherited_owners.get(&name) {
                     owners.extend(rest_owners.iter().cloned());
                 }
+                if let Some(rest_nested) = inherited_nested.get(&name) {
+                    nested_flags.extend(rest_nested.iter().copied());
+                }
             } else if let Some(l) = local_blocks.get(&name) {
                 chain.push(l.clone());
                 owners.push(parent_name.to_string());
+                nested_flags.push(local_nested.get(&name).copied().unwrap_or(false));
             }
             if !chain.is_empty() {
                 owners_out.insert(name.clone(), owners);
+                nested_out.insert(name.clone(), nested_flags);
                 out.insert(name, chain);
             }
         }
+        state.built_nested = nested_out;
         let root_owner = inherited_owners
             .get(crate::renderer::BLOCK_ROOT_OWNER_KEY)
             .and_then(|v| v.first())
@@ -780,13 +1033,13 @@ async fn build_block_chains_inner(
             crate::renderer::BLOCK_ROOT_OWNER_KEY.to_string(),
             vec![root_owner],
         );
-        Ok((out, owners_out, root_ast))
+        Ok((out, owners_out, root_ast, inherited_rendered))
     }
     .await;
 
     if pushed {
         state.pop_template();
     }
-    visited.remove(parent_name);
+    visited.remove(&visit_key);
     result
 }

@@ -46,6 +46,9 @@
   "files": [
     "api.js",
     "template-compat.js",
+    "env-loaders.js",
+    "env-api.js",
+    "env-loader-worker.js",
     "api.d.ts",
     "index.js",
     "index.d.ts",
