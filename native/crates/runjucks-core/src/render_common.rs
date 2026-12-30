@@ -376,17 +376,34 @@ where
             }
         }
         Expr::GetAttr { .. } => {
-            let Some((root_name, attrs)) = collect_attr_chain_from_getattr(expr) else {
-                return Ok(None);
+            let mut inline_attrs = [""; 8];
+            let mut inline_len = 0usize;
+            let mut overflow_attrs: Vec<&str> = Vec::new();
+            let mut e = expr;
+            let root_name = loop {
+                match e {
+                    Expr::GetAttr { base, attr } => {
+                        if inline_len < inline_attrs.len() && overflow_attrs.is_empty() {
+                            inline_attrs[inline_len] = attr.as_str();
+                            inline_len += 1;
+                        } else {
+                            if overflow_attrs.is_empty() {
+                                overflow_attrs.extend_from_slice(&inline_attrs[..inline_len]);
+                            }
+                            overflow_attrs.push(attr.as_str());
+                        }
+                        e = base.as_ref();
+                    }
+                    Expr::Variable(name) => break name.as_str(),
+                    _ => return Ok(None),
+                }
             };
             if skip_root(root_name) {
                 return Ok(None);
             }
 
-            let mut cur = if stack.defined(root_name) {
-                stack
-                    .get_ref(root_name)
-                    .expect("internal error: variable marked defined but missing from stack")
+            let mut cur = if let Some(v) = stack.get_ref(root_name) {
+                v
             } else if let Some(v) = env.globals.get(root_name) {
                 v
             } else if env.throw_on_undefined {
@@ -397,18 +414,30 @@ where
                 return Ok(Some(Cow::Owned(crate::value::undefined_value())));
             };
 
-            for attr in attrs {
+            #[inline]
+            fn step<'v>(cur: &'v Value, attr: &str) -> Option<&'v Value> {
                 if is_undefined_value(cur) || cur.is_null() {
-                    return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                    return None;
                 }
                 match cur {
-                    Value::Object(obj) => {
-                        let Some(next) = obj.get(attr) else {
-                            return Ok(Some(Cow::Owned(crate::value::undefined_value())));
-                        };
-                        cur = next;
-                    }
-                    _ => return Ok(Some(Cow::Owned(crate::value::undefined_value()))),
+                    Value::Object(obj) => obj.get(attr),
+                    _ => None,
+                }
+            }
+
+            if overflow_attrs.is_empty() {
+                for &attr in inline_attrs[..inline_len].iter().rev() {
+                    let Some(next) = step(cur, attr) else {
+                        return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                    };
+                    cur = next;
+                }
+            } else {
+                for &attr in overflow_attrs.iter().rev() {
+                    let Some(next) = step(cur, attr) else {
+                        return Ok(Some(Cow::Owned(crate::value::undefined_value())));
+                    };
+                    cur = next;
                 }
             }
 
@@ -507,4 +536,143 @@ pub fn apply_builtin_filter_chain_on_cow_value(
         }
     }
     Ok(current.into_owned())
+}
+
+
+/// Stack-allocated builtin filter chain (up to 8 filters) to avoid heap `Vec` allocation on hot paths.
+pub enum SmallBuiltinFilterChain<'a> {
+    Inline([&'a str; 8], usize),
+    Heap(Vec<&'a str>),
+}
+
+impl<'a> SmallBuiltinFilterChain<'a> {
+    #[inline]
+    pub fn as_slice(&self) -> &[&'a str] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Peels a chain of built-in `upper` / `lower` / `capitalize` / `trim` / `title` / `length` filters
+/// without heap allocation for chains of length <= 8.
+pub fn peel_builtin_filter_chain_small<'a>(
+    mut e: &'a Expr,
+    custom_filters: &std::collections::HashMap<String, crate::environment::CustomFilter>,
+) -> Option<(SmallBuiltinFilterChain<'a>, &'a Expr)> {
+    let mut inline = [""; 8];
+    let mut len = 0usize;
+    let mut heap: Vec<&'a str> = Vec::new();
+    loop {
+        match e {
+            Expr::Filter { name, input, args }
+                if args.is_empty() && !custom_filters.contains_key(name) =>
+            {
+                let n = name.as_str();
+                if !matches!(
+                    n,
+                    "upper" | "lower" | "length" | "trim" | "capitalize" | "title"
+                ) {
+                    return None;
+                }
+                if heap.is_empty() && len < inline.len() {
+                    inline[len] = n;
+                    len += 1;
+                } else {
+                    if heap.is_empty() {
+                        heap.extend_from_slice(&inline[..len]);
+                    }
+                    heap.push(n);
+                }
+                e = input.as_ref();
+            }
+            _ => break,
+        }
+    }
+    if len == 0 && heap.is_empty() {
+        return None;
+    }
+    if heap.is_empty() {
+        inline[..len].reverse();
+        if !builtin_filter_chain_application_order_valid(&inline[..len]) {
+            return None;
+        }
+        Some((SmallBuiltinFilterChain::Inline(inline, len), e))
+    } else {
+        heap.reverse();
+        if !builtin_filter_chain_application_order_valid(&heap) {
+            return None;
+        }
+        Some((SmallBuiltinFilterChain::Heap(heap), e))
+    }
+}
+
+/// Applies a peeled builtin filter chain directly to a borrowed `&Value` and streams the formatted
+/// result into `out`, avoiding intermediate `Value::String` wrapping and extra clones.
+pub fn push_builtin_filter_chain_output(
+    out: &mut String,
+    input: &Value,
+    rev_names: &[&str],
+    autoescape: bool,
+) {
+    use std::fmt::Write;
+    if rev_names.len() == 1 && rev_names[0] == "length" {
+        let n = crate::filters::value_length(input);
+        let _ = write!(out, "{n}");
+        return;
+    }
+
+    let mut result_safe = crate::value::is_marked_safe(input);
+    let mut cur: Cow<'_, str> = match rev_names[0] {
+        "trim" | "title" => crate::value::value_to_string_raw(input),
+        _ => match input {
+            Value::String(s) => Cow::Borrowed(s.as_str()),
+            Value::Null => Cow::Borrowed(""),
+            _ => Cow::Owned(crate::value::value_to_string(input)),
+        },
+    };
+
+    for &n in rev_names {
+        match n {
+            "trim" => {
+                cur = match cur {
+                    Cow::Borrowed(s) => Cow::Borrowed(s.trim_matches(|c: char| c.is_whitespace())),
+                    Cow::Owned(s) => {
+                        let trimmed = s.trim_matches(|c: char| c.is_whitespace());
+                        if trimmed.len() == s.len() {
+                            Cow::Owned(s)
+                        } else {
+                            Cow::Owned(trimmed.to_string())
+                        }
+                    }
+                };
+            }
+            "upper" => {
+                cur = Cow::Owned(cur.to_uppercase());
+                result_safe = false;
+            }
+            "lower" => {
+                cur = Cow::Owned(cur.to_lowercase());
+                result_safe = false;
+            }
+            "capitalize" => {
+                cur = Cow::Owned(crate::filters::capitalize_string_slice(cur.as_ref()));
+            }
+            "title" => {
+                cur = Cow::Owned(crate::filters::title_string_slice(cur.as_ref()));
+            }
+            "length" => {
+                let _ = write!(out, "{}", cur.chars().count());
+                return;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    if autoescape && !result_safe {
+        crate::filters::push_escaped_html(out, cur.as_ref());
+    } else {
+        out.push_str(cur.as_ref());
+    }
 }

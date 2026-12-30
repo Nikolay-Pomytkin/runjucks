@@ -6,13 +6,12 @@ use crate::errors::{Result, RunjucksError};
 use crate::globals::{parse_cycler_id, parse_joiner_id, CyclerState, JoinerState, RJ_CALLABLE};
 use crate::loader::TemplateLoader;
 use crate::render_common::{
-    add_like_js, apply_builtin_filter_chain_on_cow_value, as_number,
-    collect_attr_chain_from_getattr, compare_values, eval_in, is_test_parts, is_truthy,
-    iterable_empty, iterable_from_value, jinja_slice_array, json_num,
-    peel_builtin_upper_lower_length_chain, resolve_plain_value_or_attr_chain_ref, ExtendsLayout,
-    Iterable,
+    add_like_js, apply_builtin_filter_chain_on_cow_value, as_number, compare_values, eval_in,
+    is_test_parts, is_truthy, iterable_empty, iterable_from_value, jinja_slice_array, json_num,
+    peel_builtin_filter_chain_small, push_builtin_filter_chain_output,
+    resolve_plain_value_or_attr_chain_ref, ExtendsLayout, Iterable,
 };
-use crate::value::{is_undefined_value, mark_safe, undefined_value};
+use crate::value::{is_undefined_value, mark_safe, push_value_for_output, undefined_value};
 use ahash::AHashMap;
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -823,20 +822,7 @@ fn render_node_into(
         Node::If { branches } => {
             for br in branches {
                 if let Some(cond) = &br.cond {
-                    let cond_truthy = {
-                        let skip_root = |root_name: &str| {
-                            state.macro_namespaces.contains_key(root_name)
-                                || state.macro_namespace_values.contains_key(root_name)
-                        };
-                        if let Some(v) =
-                            resolve_plain_value_or_attr_chain_ref(env, stack, cond, skip_root)?
-                        {
-                            is_truthy(v.as_ref())
-                        } else {
-                            is_truthy(&eval_to_value(env, state, cond, stack)?)
-                        }
-                    };
-                    if !cond_truthy {
+                    if !eval_is_truthy(env, state, cond, stack)? {
                         continue;
                     }
                 }
@@ -1019,62 +1005,60 @@ fn render_node_into(
                     "`{% call %}` expects a macro call expression such as `wrap()` or `ns.wrap()`",
                 ));
             };
-            let arg_vals: Vec<Value> = args
-                .iter()
-                .map(|a| eval_to_value(env, state, a, stack))
-                .collect::<Result<_>>()?;
-            let kw_vals: Vec<(String, Value)> = kwargs
-                .iter()
-                .map(|(k, e)| Ok((k.clone(), eval_to_value(env, state, e, stack)?)))
-                .collect::<Result<_>>()?;
-            let mdef = if let Expr::Variable(name) = macro_target.as_ref() {
-                state
-                    .lookup_macro(name)
-                    .cloned()
-                    .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?
-            } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
-                if let Expr::Variable(ns) = base.as_ref() {
-                    state
-                        .lookup_namespaced_macro(ns, attr)
-                        .cloned()
-                        .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?
-                } else {
-                    return Err(RunjucksError::new(
-                        "`{% call %}` only supports simple macro or `namespace.macro()` calls",
-                    ));
-                }
-            } else {
-                return Err(RunjucksError::new(
-                    "`{% call %}` only supports simple macro or `namespace.macro()` calls",
-                ));
-            };
-            let frame = CallerFrame {
-                body: body.clone(),
-                params: caller_params.clone(),
-            };
-            state.caller_stack.push(frame);
-            let module_closure_owned =
-                if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
-                    if let Expr::Variable(ns) = base.as_ref() {
-                        state.macro_namespace_values.get(ns).cloned()
+            // Evaluate arguments before resolving the macro or installing its caller.
+            with_evaluated_macro_args(
+                env, state, args, kwargs, stack,
+                |state, stack, arg_vals, kw_vals| {
+                    let mdef = if let Expr::Variable(name) = macro_target.as_ref() {
+                        state
+                            .lookup_macro(name)
+                            .cloned()
+                            .ok_or_else(|| RunjucksError::new(format!("unknown macro `{name}`")))?
+                    } else if let Expr::GetAttr { base, attr } = macro_target.as_ref() {
+                        if let Expr::Variable(ns) = base.as_ref() {
+                            state
+                                .lookup_namespaced_macro(ns, attr)
+                                .cloned()
+                                .ok_or_else(|| RunjucksError::new(format!("unknown macro `{ns}.{attr}`")))?
+                        } else {
+                            return Err(RunjucksError::new(
+                                "`{% call %}` only supports simple macro or `namespace.macro()` calls",
+                            ));
+                        }
                     } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-            let res = render_macro_body(
-                env,
-                state,
-                mdef.as_ref(),
-                &arg_vals,
-                &kw_vals,
-                stack,
-                module_closure_owned.as_ref(),
-            );
-            state.caller_stack.pop();
-            out.push_str(&res?);
-            Ok(())
+                        return Err(RunjucksError::new(
+                            "`{% call %}` only supports simple macro or `namespace.macro()` calls",
+                        ));
+                    };
+                    let frame = CallerFrame {
+                        body: body.clone(),
+                        params: caller_params.clone(),
+                    };
+                    let module_closure_owned =
+                        if let Expr::GetAttr { base, attr: _ } = macro_target.as_ref() {
+                            if let Expr::Variable(ns) = base.as_ref() {
+                                state.macro_namespace_values.get(ns).cloned()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    state.caller_stack.push(frame);
+                    let res = render_macro_body_shared_into(
+                        env,
+                        state,
+                        mdef.as_ref(),
+                        arg_vals,
+                        kw_vals,
+                        stack,
+                        module_closure_owned.as_ref(),
+                        out,
+                    );
+                    state.caller_stack.pop();
+                    res
+                },
+            )
         }
         Node::ExtensionTag {
             extension_name,
@@ -1452,83 +1436,172 @@ fn render_for_into(
     stack: &mut CtxStack,
     out: &mut String,
 ) -> Result<()> {
-    let v = eval_to_value(env, state, iter_expr, stack)?;
-    let it = iterable_from_value(v);
-    if iterable_empty(&it) {
-        return if let Some(eb) = else_body {
-            render_children_into(env, state, eb, stack, out)
-        } else {
-            Ok(())
-        };
-    }
-
-    stack.push_frame();
-
-    let loop_key = (body.as_ptr() as usize, body.len());
-    let needs_loop_object = if let Some(cached) = state.loop_usage_cache.get(&loop_key) {
-        *cached
-    } else {
-        let computed = nodes_use_variable_name(body, "loop");
-        state.loop_usage_cache.insert(loop_key, computed);
-        computed
-    };
-
-    match (vars, it) {
-        (ForVars::Single(x), Iterable::Rows(items)) => {
-            let len = items.len();
-            out.reserve(len.saturating_mul(16));
-            for (i, item) in items.into_iter().enumerate() {
-                if needs_loop_object {
-                    inject_loop(stack, i, len);
-                }
-                stack.set_local(x, item);
-                render_children_into(env, state, body, stack, out)?;
-            }
-        }
-        (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
-            let len = rows.len();
-            out.reserve(len.saturating_mul(16));
-            for (i, row) in rows.into_iter().enumerate() {
-                if needs_loop_object {
-                    inject_loop(stack, i, len);
-                }
-                if let Value::Array(cols) = row {
-                    for (u, name) in names.iter().enumerate() {
-                        let cell = cols.get(u).cloned().unwrap_or(Value::Null);
-                        stack.set_local(name, cell);
-                    }
+    let shared = eval_to_shared_value(env, state, iter_expr, stack)?;
+    match Arc::try_unwrap(shared) {
+        Ok(v) => {
+            let it = iterable_from_value(v);
+            if iterable_empty(&it) {
+                return if let Some(eb) = else_body {
+                    render_children_into(env, state, eb, stack, out)
                 } else {
-                    for name in names {
-                        stack.set_local(name, Value::Null);
+                    Ok(())
+                };
+            }
+
+            stack.push_frame();
+
+            let loop_key = (body.as_ptr() as usize, body.len());
+            let needs_loop_object = if let Some(cached) = state.loop_usage_cache.get(&loop_key) {
+                *cached
+            } else {
+                let computed = nodes_use_variable_name(body, "loop");
+                state.loop_usage_cache.insert(loop_key, computed);
+                computed
+            };
+
+            match (vars, it) {
+                (ForVars::Single(x), Iterable::Rows(items)) => {
+                    let len = items.len();
+                    out.reserve(len.saturating_mul(16));
+                    for (i, item) in items.into_iter().enumerate() {
+                        if needs_loop_object {
+                            inject_loop(stack, i, len);
+                        }
+                        stack.set_local(x, item);
+                        render_children_into(env, state, body, stack, out)?;
                     }
                 }
-                render_children_into(env, state, body, stack, out)?;
-            }
-        }
-        (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
-            let len = pairs.len();
-            out.reserve(len.saturating_mul(16));
-            for (i, (k, v)) in pairs.into_iter().enumerate() {
-                if needs_loop_object {
-                    inject_loop(stack, i, len);
+                (ForVars::Multi(names), Iterable::Rows(rows)) if names.len() >= 2 => {
+                    let len = rows.len();
+                    out.reserve(len.saturating_mul(16));
+                    for (i, row) in rows.into_iter().enumerate() {
+                        if needs_loop_object {
+                            inject_loop(stack, i, len);
+                        }
+                        if let Value::Array(cols) = row {
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else {
+                            for name in names {
+                                stack.set_local(name, Value::Null);
+                            }
+                        }
+                        render_children_into(env, state, body, stack, out)?;
+                    }
                 }
-                stack.set_local(&names[0], Value::String(k));
-                stack.set_local(&names[1], v);
-                render_children_into(env, state, body, stack, out)?;
+                (ForVars::Multi(names), Iterable::Pairs(pairs)) if names.len() == 2 => {
+                    let len = pairs.len();
+                    out.reserve(len.saturating_mul(16));
+                    for (i, (k, v)) in pairs.into_iter().enumerate() {
+                        if needs_loop_object {
+                            inject_loop(stack, i, len);
+                        }
+                        stack.set_local(&names[0], Value::String(k));
+                        stack.set_local(&names[1], v);
+                        render_children_into(env, state, body, stack, out)?;
+                    }
+                }
+                (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
+                    stack.pop_frame();
+                    return if let Some(eb) = else_body {
+                        render_children_into(env, state, eb, stack, out)
+                    } else {
+                        Ok(())
+                    };
+                }
             }
-        }
-        (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
+
             stack.pop_frame();
-            return if let Some(eb) = else_body {
-                render_children_into(env, state, eb, stack, out)
-            } else {
-                Ok(())
+            Ok(())
+        }
+        Err(arc_v) => {
+            let empty = match arc_v.as_ref() {
+                Value::Array(a) => a.is_empty(),
+                Value::Object(o) => o.is_empty(),
+                _ => true,
             };
+            if empty {
+                return if let Some(eb) = else_body {
+                    render_children_into(env, state, eb, stack, out)
+                } else {
+                    Ok(())
+                };
+            }
+
+            stack.push_frame();
+
+            let loop_key = (body.as_ptr() as usize, body.len());
+            let needs_loop_object = if let Some(cached) = state.loop_usage_cache.get(&loop_key) {
+                *cached
+            } else {
+                let computed = nodes_use_variable_name(body, "loop");
+                state.loop_usage_cache.insert(loop_key, computed);
+                computed
+            };
+
+            match (vars, arc_v.as_ref()) {
+                (ForVars::Single(x), Value::Array(items)) => {
+                    let len = items.len();
+                    out.reserve(len.saturating_mul(16));
+                    for (i, item) in items.iter().enumerate() {
+                        if needs_loop_object {
+                            inject_loop(stack, i, len);
+                        }
+                        stack.set_local(x, item.clone());
+                        render_children_into(env, state, body, stack, out)?;
+                    }
+                }
+                (ForVars::Multi(names), Value::Array(rows)) if names.len() >= 2 => {
+                    let len = rows.len();
+                    out.reserve(len.saturating_mul(16));
+                    for (i, row) in rows.iter().enumerate() {
+                        if needs_loop_object {
+                            inject_loop(stack, i, len);
+                        }
+                        if let Value::Array(cols) = row {
+                            for (u, name) in names.iter().enumerate() {
+                                let cell = cols.get(u).cloned().unwrap_or(Value::Null);
+                                stack.set_local(name, cell);
+                            }
+                        } else {
+                            for name in names {
+                                stack.set_local(name, Value::Null);
+                            }
+                        }
+                        render_children_into(env, state, body, stack, out)?;
+                    }
+                }
+                (ForVars::Multi(names), Value::Object(obj)) if names.len() == 2 => {
+                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    let len = keys.len();
+                    out.reserve(len.saturating_mul(16));
+                    for (i, k) in keys.into_iter().enumerate() {
+                        if needs_loop_object {
+                            inject_loop(stack, i, len);
+                        }
+                        let v = obj.get(k).cloned().unwrap_or(Value::Null);
+                        stack.set_local(&names[0], Value::String(k.to_string()));
+                        stack.set_local(&names[1], v);
+                        render_children_into(env, state, body, stack, out)?;
+                    }
+                }
+                (ForVars::Single(_), _) | (ForVars::Multi(_), _) => {
+                    stack.pop_frame();
+                    return if let Some(eb) = else_body {
+                        render_children_into(env, state, eb, stack, out)
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+
+            stack.pop_frame();
+            Ok(())
         }
     }
-
-    stack.pop_frame();
-    Ok(())
 }
 
 fn render_children(
@@ -1564,7 +1637,7 @@ fn render_output_into(
     out: &mut String,
 ) -> Result<()> {
     for e in exprs {
-        out.push_str(&eval_for_output(env, state, e, stack)?);
+        eval_for_output_into(env, state, e, stack, out)?;
     }
     Ok(())
 }
@@ -1595,17 +1668,18 @@ fn try_apply_peeled_builtin_filter_chain_value(
     if filter_chain_has_async_override(env, e) {
         return None;
     }
-    let (rev_names, leaf) = peel_builtin_upper_lower_length_chain(e, &env.custom_filters)?;
+    let (chain, leaf) = peel_builtin_filter_chain_small(e, &env.custom_filters)?;
+    let rev_names = chain.as_slice();
     let skip_root = |root_name: &str| {
         state.macro_namespaces.contains_key(root_name)
             || state.macro_namespace_values.contains_key(root_name)
     };
     match resolve_plain_value_or_attr_chain_ref(env, stack, leaf, skip_root) {
-        Ok(Some(v)) => Some(apply_builtin_filter_chain_on_cow_value(v, &rev_names)),
+        Ok(Some(v)) => Some(apply_builtin_filter_chain_on_cow_value(v, rev_names)),
         Ok(None) => match leaf {
             Expr::Literal(Value::String(s)) => {
                 let mut current = s.clone();
-                for n in &rev_names {
+                for n in rev_names {
                     match *n {
                         "upper" => current = current.to_uppercase(),
                         "lower" => current = current.to_lowercase(),
@@ -1618,12 +1692,7 @@ fn try_apply_peeled_builtin_filter_chain_value(
                             current = crate::filters::capitalize_string_slice(&current);
                         }
                         "title" => {
-                            current = match crate::filters::filter_title(&Value::String(
-                                std::mem::take(&mut current),
-                            )) {
-                                Value::String(s) => s,
-                                o => crate::value::value_to_string(&o),
-                            };
+                            current = crate::filters::title_string_slice(&current);
                         }
                         "length" => return Some(Ok(json!(current.chars().count()))),
                         _ => unreachable!(),
@@ -1638,24 +1707,242 @@ fn try_apply_peeled_builtin_filter_chain_value(
     }
 }
 
-fn eval_for_output(
+fn eval_is_truthy(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    expr: &Expr,
+    stack: &mut CtxStack,
+) -> Result<bool> {
+    match expr {
+        Expr::Literal(v) => Ok(is_truthy(v)),
+        Expr::Variable(_) | Expr::GetAttr { .. } => {
+            let skip_root = |root_name: &str| {
+                state.macro_namespaces.contains_key(root_name)
+                    || state.macro_namespace_values.contains_key(root_name)
+            };
+            if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, expr, skip_root)? {
+                Ok(is_truthy(v.as_ref()))
+            } else {
+                Ok(is_truthy(&eval_to_value(env, state, expr, stack)?))
+            }
+        }
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } => Ok(!eval_is_truthy(env, state, inner, stack)?),
+        Expr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            if !eval_is_truthy(env, state, left, stack)? {
+                Ok(false)
+            } else {
+                eval_is_truthy(env, state, right, stack)
+            }
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => {
+            if eval_is_truthy(env, state, left, stack)? {
+                Ok(true)
+            } else {
+                eval_is_truthy(env, state, right, stack)
+            }
+        }
+        _ => Ok(is_truthy(&eval_to_value(env, state, expr, stack)?)),
+    }
+}
+
+fn eval_for_output_into(
     env: &Environment,
     state: &mut RenderState<'_>,
     e: &Expr,
     stack: &mut CtxStack,
-) -> Result<String> {
+    out: &mut String,
+) -> Result<()> {
     match e {
-        Expr::Literal(v) => Ok(crate::value::value_to_string(v)),
+        Expr::Literal(v) => {
+            push_value_for_output(out, v, false);
+            Ok(())
+        }
         Expr::Variable(name) => {
             let v = env.resolve_variable_ref(stack, name)?;
-            let s = crate::value::value_to_string(v.as_ref());
-            if env.autoescape && !crate::value::is_marked_safe(v.as_ref()) {
-                Ok(crate::filters::escape_html(&s))
+            push_value_for_output(out, v.as_ref(), env.autoescape);
+            Ok(())
+        }
+        Expr::GetAttr { .. } => {
+            let skip_root = |root_name: &str| {
+                state.macro_namespaces.contains_key(root_name)
+                    || state.macro_namespace_values.contains_key(root_name)
+            };
+            if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
+                push_value_for_output(out, v.as_ref(), env.autoescape);
+                return Ok(());
+            }
+            let v = eval_to_value(env, state, e, stack)?;
+            push_value_for_output(out, &v, env.autoescape);
+            Ok(())
+        }
+        Expr::GetItem { base, index } => {
+            if matches!(
+                index.as_ref(),
+                Expr::Literal(Value::Number(_)) | Expr::Literal(Value::String(_))
+            ) {
+                let skip_root = |root_name: &str| {
+                    state.macro_namespaces.contains_key(root_name)
+                        || state.macro_namespace_values.contains_key(root_name)
+                };
+                if let Some(base_val) =
+                    resolve_plain_value_or_attr_chain_ref(env, stack, base, skip_root)?
+                {
+                    if is_undefined_value(base_val.as_ref()) || base_val.as_ref().is_null() {
+                        return Ok(());
+                    }
+                    match (base_val.as_ref(), index.as_ref()) {
+                        (Value::Array(a), Expr::Literal(Value::Number(n))) => {
+                            let idx = n
+                                .as_u64()
+                                .or_else(|| n.as_f64().map(|x| x as u64))
+                                .unwrap_or(0) as usize;
+                            if let Some(item) = a.get(idx) {
+                                push_value_for_output(out, item, env.autoescape);
+                            }
+                            return Ok(());
+                        }
+                        (Value::Object(o), Expr::Literal(Value::String(k))) => {
+                            if let Some(item) = o.get(k) {
+                                push_value_for_output(out, item, env.autoescape);
+                            }
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    }
+                }
+            }
+            let v = eval_to_value(env, state, e, stack)?;
+            push_value_for_output(out, &v, env.autoescape);
+            Ok(())
+        }
+        Expr::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let mut selected = if eval_is_truthy(env, state, cond, stack)? {
+                then_expr.as_ref()
+            } else if let Some(els) = else_expr {
+                els.as_ref()
             } else {
-                Ok(s)
+                return Ok(());
+            };
+            while let Expr::InlineIf {
+                cond,
+                then_expr,
+                else_expr,
+            } = selected
+            {
+                selected = if eval_is_truthy(env, state, cond, stack)? {
+                    then_expr.as_ref()
+                } else if let Some(els) = else_expr {
+                    els.as_ref()
+                } else {
+                    return Ok(());
+                };
+            }
+            if let Expr::Literal(v) = selected {
+                // Only a directly rendered literal skips escaping; a conditional
+                // renders the selected value with the environment's autoescape.
+                push_value_for_output(out, v, env.autoescape);
+                Ok(())
+            } else {
+                eval_for_output_into(env, state, selected, stack, out)
             }
         }
-        Expr::Filter { name, input, args } => {
+        Expr::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            if let Expr::Variable(name) = callee.as_ref() {
+                if let Some(mdef) = state.lookup_macro(name).cloned() {
+                    return render_macro_call_shared_into(
+                        env,
+                        state,
+                        mdef.as_ref(),
+                        args,
+                        kwargs,
+                        stack,
+                        None,
+                        out,
+                    );
+                }
+                if name == "caller" {
+                    let frame = state.caller_stack.last().cloned().ok_or_else(|| {
+                        RunjucksError::new(
+                            "`caller()` is only valid inside a macro invoked from `{% call %}`",
+                        )
+                    })?;
+                    return render_caller_call_shared_into(
+                        env, state, &frame, args, kwargs, stack, out,
+                    );
+                }
+                if name == "super" {
+                    if !args.is_empty() || !kwargs.is_empty() {
+                        return Err(RunjucksError::new("`super()` takes no arguments"));
+                    }
+                    let (block_name, layer) = state.super_context.clone().ok_or_else(|| {
+                        RunjucksError::new("`super()` is only valid inside a `{% block %}`")
+                    })?;
+                    let (body_to_render, next) = {
+                        let chains = state.block_chains.as_ref().ok_or_else(|| {
+                            RunjucksError::new(
+                                "`super()` requires template inheritance (`{% extends %}`)",
+                            )
+                        })?;
+                        let chain = chains.get(&block_name).ok_or_else(|| {
+                            RunjucksError::new(format!(
+                                "no super block available for `{block_name}`"
+                            ))
+                        })?;
+                        let next = layer + 1;
+                        if next >= chain.len() {
+                            return Err(RunjucksError::new(
+                                "no parent block available for `super()`",
+                            ));
+                        }
+                        (chain[next].clone(), next)
+                    };
+                    let prev = state.super_context.replace((block_name.clone(), next));
+                    let res = render_children_into(env, state, &body_to_render, stack, out);
+                    state.super_context = prev;
+                    return res;
+                }
+            }
+            if let Expr::GetAttr { base, attr } = callee.as_ref() {
+                if let Expr::Variable(ns) = base.as_ref() {
+                    if let Some(mdef) = state.lookup_namespaced_macro(ns, attr).cloned() {
+                        let mc = state.macro_namespace_values.get(ns).cloned();
+                        return render_macro_call_shared_into(
+                            env,
+                            state,
+                            mdef.as_ref(),
+                            args,
+                            kwargs,
+                            stack,
+                            mc.as_ref(),
+                            out,
+                        );
+                    }
+                }
+            }
+            let v = eval_to_value(env, state, e, stack)?;
+            push_value_for_output(out, &v, env.autoescape);
+            Ok(())
+        }
+        Expr::Filter { name, args, .. } => {
             #[cfg(feature = "async")]
             if env.async_custom_filters.contains_key(name) {
                 return Err(RunjucksError::new(format!(
@@ -1663,212 +1950,58 @@ fn eval_for_output(
                 )));
             }
             if args.is_empty() {
-                if let Some((rev_names, leaf)) =
-                    peel_builtin_upper_lower_length_chain(e, &env.custom_filters)
-                {
-                    let skip_root = |root_name: &str| {
-                        state.macro_namespaces.contains_key(root_name)
-                            || state.macro_namespace_values.contains_key(root_name)
-                    };
-                    if let Some(v) =
-                        resolve_plain_value_or_attr_chain_ref(env, stack, leaf, skip_root)?
+                #[cfg(feature = "async")]
+                let has_async = filter_chain_has_async_override(env, e);
+                #[cfg(not(feature = "async"))]
+                let has_async = false;
+                if !has_async {
+                    if let Some((chain, leaf)) =
+                        peel_builtin_filter_chain_small(e, &env.custom_filters)
                     {
-                        match apply_builtin_filter_chain_on_cow_value(v, &rev_names) {
-                            Ok(val) => {
-                                let s = crate::value::value_to_string(&val);
-                                let escape = env.autoescape && !crate::value::is_marked_safe(&val);
-                                if escape {
-                                    return Ok(crate::filters::escape_html(&s));
-                                }
-                                return Ok(s);
+                        let rev_names = chain.as_slice();
+                        let skip_root = |root_name: &str| {
+                            state.macro_namespaces.contains_key(root_name)
+                                || state.macro_namespace_values.contains_key(root_name)
+                        };
+                        if let Some(v) =
+                            resolve_plain_value_or_attr_chain_ref(env, stack, leaf, skip_root)?
+                        {
+                            push_builtin_filter_chain_output(
+                                out,
+                                v.as_ref(),
+                                rev_names,
+                                env.autoescape,
+                            );
+                            return Ok(());
+                        }
+                        match leaf {
+                            Expr::Literal(lit @ Value::String(_)) => {
+                                push_builtin_filter_chain_output(
+                                    out,
+                                    lit,
+                                    rev_names,
+                                    env.autoescape,
+                                );
+                                return Ok(());
                             }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    match leaf {
-                        Expr::Literal(Value::String(s)) => {
-                            let mut current = s.clone();
-                            for n in &rev_names {
-                                match *n {
-                                    "upper" => current = current.to_uppercase(),
-                                    "lower" => current = current.to_lowercase(),
-                                    "trim" => {
-                                        current = current
-                                            .trim_matches(|c: char| c.is_whitespace())
-                                            .to_string();
-                                    }
-                                    "capitalize" => {
-                                        current = crate::filters::capitalize_string_slice(&current);
-                                    }
-                                    "title" => {
-                                        current = match crate::filters::filter_title(
-                                            &Value::String(std::mem::take(&mut current)),
-                                        ) {
-                                            Value::String(s) => s,
-                                            o => crate::value::value_to_string(&o),
-                                        };
-                                    }
-                                    "length" => {
-                                        let s = current.chars().count().to_string();
-                                        let escape = env.autoescape;
-                                        return Ok(if escape {
-                                            crate::filters::escape_html(&s)
-                                        } else {
-                                            s
-                                        });
-                                    }
-                                    _ => unreachable!(),
-                                }
+                            Expr::Literal(Value::Array(a)) if rev_names == ["length"] => {
+                                use std::fmt::Write;
+                                let _ = write!(out, "{}", a.len());
+                                return Ok(());
                             }
-                            let escape = env.autoescape;
-                            return Ok(if escape {
-                                crate::filters::escape_html(&current)
-                            } else {
-                                current
-                            });
+                            _ => {}
                         }
-                        Expr::Literal(Value::Array(a)) if rev_names == ["length"] => {
-                            let s = a.len().to_string();
-                            let escape = env.autoescape;
-                            return Ok(if escape {
-                                crate::filters::escape_html(&s)
-                            } else {
-                                s
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if args.is_empty() && !env.custom_filters.contains_key(name) {
-                if let Expr::Variable(var_name) = input.as_ref() {
-                    let input_v = env.resolve_variable_ref(stack, var_name)?;
-                    match name.as_str() {
-                        "upper" => {
-                            let out =
-                                crate::value::value_to_string(input_v.as_ref()).to_uppercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
-                            } else {
-                                Ok(out)
-                            };
-                        }
-                        "lower" => {
-                            let out =
-                                crate::value::value_to_string(input_v.as_ref()).to_lowercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
-                            } else {
-                                Ok(out)
-                            };
-                        }
-                        "length" => {
-                            return Ok(crate::filters::value_length(input_v.as_ref()).to_string());
-                        }
-                        "capitalize" => {
-                            let out =
-                                crate::filters::chain_capitalize_like_builtin(input_v.as_ref());
-                            let s = crate::value::value_to_string(&out);
-                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
-                                Ok(crate::filters::escape_html(&s))
-                            } else {
-                                Ok(s)
-                            };
-                        }
-                        "trim" => {
-                            let out = crate::filters::chain_trim_like_builtin(input_v.as_ref());
-                            let s = crate::value::value_to_string(&out);
-                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
-                                Ok(crate::filters::escape_html(&s))
-                            } else {
-                                Ok(s)
-                            };
-                        }
-                        "title" => {
-                            let out = crate::filters::filter_title(input_v.as_ref());
-                            let s = crate::value::value_to_string(&out);
-                            return if env.autoescape && !crate::value::is_marked_safe(&out) {
-                                Ok(crate::filters::escape_html(&s))
-                            } else {
-                                Ok(s)
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                if let Expr::Literal(Value::String(s)) = input.as_ref() {
-                    match name.as_str() {
-                        "upper" => {
-                            let out = s.to_uppercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
-                            } else {
-                                Ok(out)
-                            };
-                        }
-                        "lower" => {
-                            let out = s.to_lowercase();
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
-                            } else {
-                                Ok(out)
-                            };
-                        }
-                        "length" => {
-                            return Ok(s.chars().count().to_string());
-                        }
-                        "capitalize" => {
-                            let out = crate::filters::capitalize_string_slice(s);
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&out))
-                            } else {
-                                Ok(out)
-                            };
-                        }
-                        "trim" => {
-                            let out =
-                                crate::filters::chain_trim_like_builtin(&Value::String(s.clone()));
-                            let t = crate::value::value_to_string(&out);
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&t))
-                            } else {
-                                Ok(t)
-                            };
-                        }
-                        "title" => {
-                            let out = crate::filters::filter_title(&Value::String(s.clone()));
-                            let t = crate::value::value_to_string(&out);
-                            return if env.autoescape {
-                                Ok(crate::filters::escape_html(&t))
-                            } else {
-                                Ok(t)
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                if let Expr::Literal(Value::Array(a)) = input.as_ref() {
-                    if name == "length" {
-                        return Ok(a.len().to_string());
                     }
                 }
             }
             let v = eval_to_value(env, state, e, stack)?;
-            let s = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                Ok(crate::filters::escape_html(&s))
-            } else {
-                Ok(s)
-            }
+            push_value_for_output(out, &v, env.autoescape);
+            Ok(())
         }
         _ => {
             let v = eval_to_value(env, state, e, stack)?;
-            let s = crate::value::value_to_string(&v);
-            if env.autoescape && !crate::value::is_marked_safe(&v) {
-                Ok(crate::filters::escape_html(&s))
-            } else {
-                Ok(s)
-            }
+            push_value_for_output(out, &v, env.autoescape);
+            Ok(())
         }
     }
 }
@@ -1912,32 +2045,16 @@ fn try_dispatch_builtin(
     )
 }
 
-fn render_macro_body(
-    env: &Environment,
-    state: &mut RenderState<'_>,
-    m: &MacroDef,
-    positional: &[Value],
-    kwargs: &[(String, Value)],
-    outer: &mut CtxStack,
-    module_closure: Option<&HashMap<String, Value>>,
-) -> Result<String> {
-    let positional: Vec<Arc<Value>> = positional.iter().cloned().map(Arc::new).collect();
-    let kwargs: Vec<(String, Arc<Value>)> = kwargs
-        .iter()
-        .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
-        .collect();
-    render_macro_body_shared(env, state, m, &positional, &kwargs, outer, module_closure)
-}
-
-fn render_macro_body_shared(
+fn render_macro_body_shared_into(
     env: &Environment,
     state: &mut RenderState<'_>,
     m: &MacroDef,
     positional: &[Arc<Value>],
-    kwargs: &[(String, Arc<Value>)],
+    kwargs: &[(&str, Arc<Value>)],
     outer: &mut CtxStack,
     module_closure: Option<&HashMap<String, Value>>,
-) -> Result<String> {
+    out: &mut String,
+) -> Result<()> {
     let mut stack = outer.fork_isolated();
     stack.push_frame_with_capacity(module_closure.map_or(0, HashMap::len) + m.params.len());
     if kwargs.is_empty() {
@@ -1963,8 +2080,6 @@ fn render_macro_body_shared(
             inner.insert(p.name.clone(), val);
         }
     } else {
-        let kw_lookup: HashMap<&str, &Arc<Value>> =
-            kwargs.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let inner = Arc::make_mut(
             stack
                 .frames
@@ -1979,8 +2094,8 @@ fn render_macro_body_shared(
         for (i, p) in m.params.iter().enumerate() {
             let val = if let Some(v) = positional.get(i) {
                 Arc::clone(v)
-            } else if let Some(v) = kw_lookup.get(p.name.as_str()) {
-                Arc::clone(*v)
+            } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
+                Arc::clone(v)
             } else if let Some(ref d) = p.default {
                 Arc::new(eval_to_value(env, state, d, outer)?)
             } else {
@@ -1989,39 +2104,123 @@ fn render_macro_body_shared(
             inner.insert(p.name.clone(), val);
         }
     }
-    render_children(env, state, &m.body, &mut stack)
+    render_children_into(env, state, &m.body, &mut stack, out)
 }
 
-/// Renders the `{% call %}` body for `caller()` / `caller(args…)` (Nunjucks `Caller` node).
-fn render_caller_invocation(
+fn render_macro_call_shared_into(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mdef: &MacroDef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+    out: &mut String,
+) -> Result<()> {
+    with_evaluated_macro_args(
+        env, state, args, kwargs, stack,
+        |state, stack, arg_vals, kw_vals| {
+            render_macro_body_shared_into(
+                env, state, mdef, arg_vals, kw_vals, stack, module_closure, out,
+            )
+        },
+    )
+}
+
+/// Evaluates positional and keyword arguments before invoking the macro.
+/// Up to three positional arguments are stored on the stack.
+fn with_evaluated_macro_args(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    render: impl FnOnce(
+        &mut RenderState<'_>,
+        &mut CtxStack,
+        &[Arc<Value>],
+        &[(&str, Arc<Value>)],
+    ) -> Result<()>,
+) -> Result<()> {
+    if kwargs.is_empty() {
+        match args {
+            [] => render(state, stack, &[], &[]),
+            [a0] => {
+                let arg_vals = [eval_to_shared_value(env, state, a0, stack)?];
+                render(state, stack, &arg_vals, &[])
+            }
+            [a0, a1] => {
+                let arg_vals = [
+                    eval_to_shared_value(env, state, a0, stack)?,
+                    eval_to_shared_value(env, state, a1, stack)?,
+                ];
+                render(state, stack, &arg_vals, &[])
+            }
+            [a0, a1, a2] => {
+                let arg_vals = [
+                    eval_to_shared_value(env, state, a0, stack)?,
+                    eval_to_shared_value(env, state, a1, stack)?,
+                    eval_to_shared_value(env, state, a2, stack)?,
+                ];
+                render(state, stack, &arg_vals, &[])
+            }
+            _ => {
+                let arg_vals: Vec<Arc<Value>> = args
+                    .iter()
+                    .map(|a| eval_to_shared_value(env, state, a, stack))
+                    .collect::<Result<_>>()?;
+                render(state, stack, &arg_vals, &[])
+            }
+        }
+    } else {
+        let arg_vals: Vec<Arc<Value>> = args
+            .iter()
+            .map(|a| eval_to_shared_value(env, state, a, stack))
+            .collect::<Result<_>>()?;
+        let kw_vals: Vec<(&str, Arc<Value>)> = kwargs
+            .iter()
+            .map(|(k, e)| Ok((k.as_str(), eval_to_shared_value(env, state, e, stack)?)))
+            .collect::<Result<_>>()?;
+        render(state, stack, &arg_vals, &kw_vals)
+    }
+}
+
+fn render_macro_call_shared(
+    env: &Environment,
+    state: &mut RenderState<'_>,
+    mdef: &MacroDef,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    stack: &mut CtxStack,
+    module_closure: Option<&HashMap<String, Value>>,
+) -> Result<String> {
+    let mut out = String::with_capacity(mdef.body.len().saturating_mul(32));
+    render_macro_call_shared_into(env, state, mdef, args, kwargs, stack, module_closure, &mut out)?;
+    Ok(out)
+}
+
+/// Renders the `{% call %}` body for `caller()` / `caller(args…)` directly into `out`.
+fn render_caller_invocation_shared_into(
     env: &Environment,
     state: &mut RenderState<'_>,
     frame: &CallerFrame,
-    positional: &[Value],
-    kwargs: &[(String, Value)],
+    positional: &[Arc<Value>],
+    kwargs: &[(&str, Arc<Value>)],
     stack: &mut CtxStack,
-) -> Result<String> {
+    out: &mut String,
+) -> Result<()> {
     if frame.params.is_empty() {
         if !positional.is_empty() || !kwargs.is_empty() {
             return Err(RunjucksError::new("`caller()` takes no arguments"));
         }
-        return render_children(env, state, &frame.body, stack);
+        return render_children_into(env, state, &frame.body, stack, out);
     }
     stack.push_frame_with_capacity(frame.params.len());
-    let kw_lookup = (!kwargs.is_empty()).then(|| {
-        kwargs
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect::<HashMap<_, _>>()
-    });
     for (i, p) in frame.params.iter().enumerate() {
         let val = if let Some(v) = positional.get(i) {
-            Arc::new(v.clone())
-        } else if let Some(v) = kw_lookup
-            .as_ref()
-            .and_then(|lookup| lookup.get(p.name.as_str()))
-        {
-            Arc::new((*v).clone())
+            Arc::clone(v)
+        } else if let Some((_, v)) = kwargs.iter().rev().find(|(k, _)| *k == p.name.as_str()) {
+            Arc::clone(v)
         } else if let Some(ref d) = p.default {
             Arc::new(eval_to_value(env, state, d, stack)?)
         } else {
@@ -2029,46 +2228,60 @@ fn render_caller_invocation(
         };
         stack.insert_local_shared(&p.name, val);
     }
-    let out = render_children(env, state, &frame.body, stack)?;
+    let res = render_children_into(env, state, &frame.body, stack, out);
     stack.pop_frame();
-    Ok(out)
+    res
 }
 
-fn render_macro_call_no_kwargs(
+fn render_caller_call_shared_into(
     env: &Environment,
     state: &mut RenderState<'_>,
-    mdef: &MacroDef,
+    frame: &CallerFrame,
     args: &[Expr],
+    kwargs: &[(String, Expr)],
     stack: &mut CtxStack,
-    module_closure: Option<&HashMap<String, Value>>,
-) -> Result<String> {
-    match args {
-        [] => render_macro_body_shared(env, state, mdef, &[], &[], stack, module_closure),
-        [a0] => {
-            let arg0 = eval_to_shared_value(env, state, a0, stack)?;
-            let arg_vals = [arg0];
-            render_macro_body_shared(env, state, mdef, &arg_vals, &[], stack, module_closure)
+    out: &mut String,
+) -> Result<()> {
+    if kwargs.is_empty() {
+        match args {
+            [] => render_caller_invocation_shared_into(env, state, frame, &[], &[], stack, out),
+            [a0] => {
+                let arg_vals = [eval_to_shared_value(env, state, a0, stack)?];
+                render_caller_invocation_shared_into(env, state, frame, &arg_vals, &[], stack, out)
+            }
+            [a0, a1] => {
+                let arg_vals = [
+                    eval_to_shared_value(env, state, a0, stack)?,
+                    eval_to_shared_value(env, state, a1, stack)?,
+                ];
+                render_caller_invocation_shared_into(env, state, frame, &arg_vals, &[], stack, out)
+            }
+            [a0, a1, a2] => {
+                let arg_vals = [
+                    eval_to_shared_value(env, state, a0, stack)?,
+                    eval_to_shared_value(env, state, a1, stack)?,
+                    eval_to_shared_value(env, state, a2, stack)?,
+                ];
+                render_caller_invocation_shared_into(env, state, frame, &arg_vals, &[], stack, out)
+            }
+            _ => {
+                let arg_vals: Vec<Arc<Value>> = args
+                    .iter()
+                    .map(|a| eval_to_shared_value(env, state, a, stack))
+                    .collect::<Result<_>>()?;
+                render_caller_invocation_shared_into(env, state, frame, &arg_vals, &[], stack, out)
+            }
         }
-        [a0, a1] => {
-            let arg0 = eval_to_shared_value(env, state, a0, stack)?;
-            let arg1 = eval_to_shared_value(env, state, a1, stack)?;
-            let arg_vals = [arg0, arg1];
-            render_macro_body_shared(env, state, mdef, &arg_vals, &[], stack, module_closure)
-        }
-        [a0, a1, a2] => {
-            let arg0 = eval_to_shared_value(env, state, a0, stack)?;
-            let arg1 = eval_to_shared_value(env, state, a1, stack)?;
-            let arg2 = eval_to_shared_value(env, state, a2, stack)?;
-            let arg_vals = [arg0, arg1, arg2];
-            render_macro_body_shared(env, state, mdef, &arg_vals, &[], stack, module_closure)
-        }
-        _ => {
-            let arg_vals: Vec<Value> = args
-                .iter()
-                .map(|a| eval_to_value(env, state, a, stack))
-                .collect::<Result<_>>()?;
-            render_macro_body(env, state, mdef, &arg_vals, &[], stack, module_closure)
-        }
+    } else {
+        let arg_vals: Vec<Arc<Value>> = args
+            .iter()
+            .map(|a| eval_to_shared_value(env, state, a, stack))
+            .collect::<Result<_>>()?;
+        let kw_vals: Vec<(&str, Arc<Value>)> = kwargs
+            .iter()
+            .map(|(k, e)| Ok((k.as_str(), eval_to_shared_value(env, state, e, stack)?)))
+            .collect::<Result<_>>()?;
+        render_caller_invocation_shared_into(env, state, frame, &arg_vals, &kw_vals, stack, out)
     }
 }
 
@@ -2101,24 +2314,46 @@ fn eval_binary_pair<F>(
     env: &Environment,
     state: &mut RenderState<'_>,
     stack: &mut CtxStack,
-    left: &Box<Expr>,
-    right: &Box<Expr>,
+    left: &Expr,
+    right: &Expr,
     f: F,
 ) -> Result<Value>
 where
     F: FnOnce(&Value, &Value) -> Result<Value>,
 {
-    let a = match left.as_ref() {
-        Expr::Variable(name) => env.resolve_variable_ref(stack, name)?,
+    let a = match left {
         Expr::Literal(v) => Cow::Borrowed(v),
-        _ => Cow::Owned(eval_to_value(env, state, left.as_ref(), stack)?),
+        Expr::Variable(_) | Expr::GetAttr { .. } => {
+            if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, left, |root_name| {
+                state.macro_namespaces.contains_key(root_name)
+                    || state.macro_namespace_values.contains_key(root_name)
+            })? {
+                v
+            } else {
+                Cow::Owned(eval_to_value(env, state, left, stack)?)
+            }
+        }
+        _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
     };
-    let b = match right.as_ref() {
-        Expr::Variable(name) => env.resolve_variable_ref(stack, name)?,
+    let b = match right {
         Expr::Literal(v) => Cow::Borrowed(v),
+        Expr::Variable(_) | Expr::GetAttr { .. } => {
+            if let Some(v) =
+                resolve_plain_value_or_attr_chain_ref(env, stack, right, |root_name| {
+                    state.macro_namespaces.contains_key(root_name)
+                        || state.macro_namespace_values.contains_key(root_name)
+                })?
+            {
+                v
+            } else {
+                let ao = a.into_owned();
+                let bv = eval_to_value(env, state, right, stack)?;
+                return f(&ao, &bv);
+            }
+        }
         _ => {
             let ao = a.into_owned();
-            let bv = eval_to_value(env, state, right.as_ref(), stack)?;
+            let bv = eval_to_value(env, state, right, stack)?;
             return f(&ao, &bv);
         }
     };
@@ -2135,14 +2370,7 @@ fn eval_to_value(
         Expr::Literal(v) => Ok(v.clone()),
         Expr::Variable(name) => env.resolve_variable(stack, name),
         Expr::Unary { op, expr } => match op {
-            UnaryOp::Not => {
-                if let Expr::Variable(name) = expr.as_ref() {
-                    let v = env.resolve_variable_ref(stack, name)?;
-                    return Ok(Value::Bool(!is_truthy(v.as_ref())));
-                }
-                let v = eval_to_value(env, state, expr, stack)?;
-                Ok(Value::Bool(!is_truthy(&v)))
-            }
+            UnaryOp::Not => Ok(Value::Bool(!eval_is_truthy(env, state, expr, stack)?)),
             UnaryOp::Neg => {
                 if let Expr::Variable(name) = expr.as_ref() {
                     let v = env.resolve_variable_ref(stack, name)?;
@@ -2171,11 +2399,12 @@ fn eval_to_value(
             BinOp::Add => {
                 eval_binary_pair(env, state, stack, left, right, |a, b| Ok(add_like_js(a, b)))
             }
-            BinOp::Concat => Ok(Value::String(format!(
-                "{}{}",
-                eval_for_output(env, state, left, stack)?,
-                eval_for_output(env, state, right, stack)?
-            ))),
+            BinOp::Concat => {
+                let mut s = String::new();
+                eval_for_output_into(env, state, left, stack, &mut s)?;
+                eval_for_output_into(env, state, right, stack, &mut s)?;
+                Ok(Value::String(s))
+            }
             BinOp::Sub => eval_binary_pair(env, state, stack, left, right, |a, b| {
                 let x = as_number(a).ok_or_else(|| RunjucksError::new("`-` expects numbers"))?;
                 let y = as_number(b).ok_or_else(|| RunjucksError::new("`-` expects numbers"))?;
@@ -2223,11 +2452,9 @@ fn eval_to_value(
                 }
                 eval_to_value(env, state, right, stack)
             }
-            BinOp::In => {
-                let key = eval_to_value(env, state, left, stack)?;
-                let container = eval_to_value(env, state, right, stack)?;
-                Ok(Value::Bool(eval_in(&key, &container)?))
-            }
+            BinOp::In => eval_binary_pair(env, state, stack, left, right, |k, c| {
+                Ok(Value::Bool(eval_in(k, c)?))
+            }),
             BinOp::Is => {
                 let (test_name, arg_exprs) = is_test_parts(right).ok_or_else(|| {
                     RunjucksError::new("`is` test must be an identifier, call, string, or null")
@@ -2245,8 +2472,23 @@ fn eval_to_value(
                     }
                 }
                 if arg_exprs.is_empty() {
-                    let v = match &**left {
-                        Expr::Variable(n) => env.resolve_variable_ref(stack, n)?,
+                    let v = match left.as_ref() {
+                        Expr::Literal(lit) => Cow::Borrowed(lit),
+                        Expr::Variable(_) | Expr::GetAttr { .. } => {
+                            if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                                env,
+                                stack,
+                                left,
+                                |root_name| {
+                                    state.macro_namespaces.contains_key(root_name)
+                                        || state.macro_namespace_values.contains_key(root_name)
+                                },
+                            )? {
+                                b
+                            } else {
+                                Cow::Owned(eval_to_value(env, state, left, stack)?)
+                            }
+                        }
                         _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
                     };
                     return Ok(Value::Bool(env.apply_is_test(
@@ -2259,8 +2501,23 @@ fn eval_to_value(
                     .iter()
                     .map(|e| eval_to_value(env, state, e, stack))
                     .collect::<Result<_>>()?;
-                let v = match &**left {
-                    Expr::Variable(n) => env.resolve_variable_ref(stack, n)?,
+                let v = match left.as_ref() {
+                    Expr::Literal(lit) => Cow::Borrowed(lit),
+                    Expr::Variable(_) | Expr::GetAttr { .. } => {
+                        if let Some(b) = resolve_plain_value_or_attr_chain_ref(
+                            env,
+                            stack,
+                            left,
+                            |root_name| {
+                                state.macro_namespaces.contains_key(root_name)
+                                    || state.macro_namespace_values.contains_key(root_name)
+                            },
+                        )? {
+                            b
+                        } else {
+                            Cow::Owned(eval_to_value(env, state, left, stack)?)
+                        }
+                    }
                     _ => Cow::Owned(eval_to_value(env, state, left, stack)?),
                 };
                 if matches!(test_name, "equalto" | "eq" | "sameas") && arg_exprs.len() == 1 {
@@ -2282,21 +2539,9 @@ fn eval_to_value(
         Expr::Compare { head, rest } => {
             if rest.len() == 1 {
                 let (op, rhs_e) = &rest[0];
-                match head.as_ref() {
-                    Expr::Variable(n) => {
-                        // RHS first: `resolve_variable_ref` borrows `stack` immutably while
-                        // `eval_to_value` needs `&mut` — evaluate RHS before LHS (same result for
-                        // pure compare expressions).
-                        let r = eval_to_value(env, state, rhs_e, stack)?;
-                        let left = env.resolve_variable_ref(stack, n)?;
-                        return Ok(Value::Bool(compare_values(left.as_ref(), *op, &r)));
-                    }
-                    _ => {
-                        let left = eval_to_value(env, state, head, stack)?;
-                        let r = eval_to_value(env, state, rhs_e, stack)?;
-                        return Ok(Value::Bool(compare_values(&left, *op, &r)));
-                    }
-                }
+                return eval_binary_pair(env, state, stack, head, rhs_e, |l, r| {
+                    Ok(Value::Bool(compare_values(l, *op, r)))
+                });
             }
             let mut acc = eval_to_value(env, state, head, stack)?;
             for (op, rhs_e) in rest.iter() {
@@ -2311,19 +2556,7 @@ fn eval_to_value(
             then_expr,
             else_expr,
         } => {
-            let cond_truthy = {
-                let skip_root = |root_name: &str| {
-                    state.macro_namespaces.contains_key(root_name)
-                        || state.macro_namespace_values.contains_key(root_name)
-                };
-                if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, cond, skip_root)?
-                {
-                    is_truthy(v.as_ref())
-                } else {
-                    is_truthy(&eval_to_value(env, state, cond, stack)?)
-                }
-            };
-            if cond_truthy {
+            if eval_is_truthy(env, state, cond, stack)? {
                 eval_to_value(env, state, then_expr, stack)
             } else if let Some(els) = else_expr {
                 eval_to_value(env, state, els, stack)
@@ -2347,25 +2580,12 @@ fn eval_to_value(
                     return Ok(undefined_value());
                 }
             }
-            if let Some((root_name, attrs)) = collect_attr_chain_from_getattr(e) {
-                if !state.macro_namespaces.contains_key(root_name)
-                    && !state.macro_namespace_values.contains_key(root_name)
-                {
-                    let mut cur = env.resolve_variable_ref(stack, root_name)?;
-                    for a in &attrs {
-                        if is_undefined_value(cur.as_ref()) || cur.as_ref().is_null() {
-                            return Ok(undefined_value());
-                        }
-                        match cur.as_ref() {
-                            Value::Object(o) => {
-                                cur =
-                                    Cow::Owned(o.get(*a).cloned().unwrap_or_else(undefined_value));
-                            }
-                            _ => return Ok(undefined_value()),
-                        }
-                    }
-                    return Ok(cur.into_owned());
-                }
+            let skip_root = |root_name: &str| {
+                state.macro_namespaces.contains_key(root_name)
+                    || state.macro_namespace_values.contains_key(root_name)
+            };
+            if let Some(v) = resolve_plain_value_or_attr_chain_ref(env, stack, e, skip_root)? {
+                return Ok(v.into_owned());
             }
             let b = eval_to_value(env, state, base, stack)?;
             if is_undefined_value(&b) || b.is_null() {
@@ -2460,34 +2680,46 @@ fn eval_to_value(
             args,
             kwargs,
         } => {
-            if kwargs.is_empty() {
-                if let Expr::Variable(name) = callee.as_ref() {
-                    if let Some(mdef) = state.lookup_macro(name).cloned() {
-                        let s = render_macro_call_no_kwargs(
+            if let Expr::Variable(name) = callee.as_ref() {
+                if let Some(mdef) = state.lookup_macro(name).cloned() {
+                    let s = render_macro_call_shared(
+                        env,
+                        state,
+                        mdef.as_ref(),
+                        args,
+                        kwargs,
+                        stack,
+                        None,
+                    )?;
+                    return Ok(mark_safe(s));
+                }
+                if name == "caller" {
+                    let frame = state.caller_stack.last().cloned().ok_or_else(|| {
+                        RunjucksError::new(
+                            "`caller()` is only valid inside a macro invoked from `{% call %}`",
+                        )
+                    })?;
+                    let mut s = String::with_capacity(frame.body.len().saturating_mul(32));
+                    render_caller_call_shared_into(
+                        env, state, &frame, args, kwargs, stack, &mut s,
+                    )?;
+                    return Ok(mark_safe(s));
+                }
+            }
+            if let Expr::GetAttr { base, attr } = callee.as_ref() {
+                if let Expr::Variable(ns) = base.as_ref() {
+                    if let Some(mdef) = state.lookup_namespaced_macro(ns, attr).cloned() {
+                        let mc = state.macro_namespace_values.get(ns).cloned();
+                        let s = render_macro_call_shared(
                             env,
                             state,
                             mdef.as_ref(),
                             args,
+                            kwargs,
                             stack,
-                            None,
+                            mc.as_ref(),
                         )?;
                         return Ok(mark_safe(s));
-                    }
-                }
-                if let Expr::GetAttr { base, attr } = callee.as_ref() {
-                    if let Expr::Variable(ns) = base.as_ref() {
-                        if let Some(mdef) = state.lookup_namespaced_macro(ns, attr).cloned() {
-                            let mc = state.macro_namespace_values.get(ns).cloned();
-                            let s = render_macro_call_no_kwargs(
-                                env,
-                                state,
-                                mdef.as_ref(),
-                                args,
-                                stack,
-                                mc.as_ref(),
-                            )?;
-                            return Ok(mark_safe(s));
-                        }
                     }
                 }
             }
@@ -2564,28 +2796,7 @@ fn eval_to_value(
                     state.super_context = prev;
                     return Ok(mark_safe(s));
                 }
-                if name == "caller" {
-                    let frame = state.caller_stack.last().cloned().ok_or_else(|| {
-                        RunjucksError::new(
-                            "`caller()` is only valid inside a macro invoked from `{% call %}`",
-                        )
-                    })?;
-                    let s =
-                        render_caller_invocation(env, state, &frame, &arg_vals, &kw_vals, stack)?;
-                    return Ok(mark_safe(s));
-                }
-                if let Some(mdef) = state.lookup_macro(name).cloned() {
-                    let s = render_macro_body(
-                        env,
-                        state,
-                        mdef.as_ref(),
-                        &arg_vals,
-                        &kw_vals,
-                        stack,
-                        None,
-                    )?;
-                    return Ok(mark_safe(s));
-                }
+
                 if arg_vals.is_empty() {
                     let v = env.resolve_variable_ref(stack, name)?;
                     if let Some(id) = parse_joiner_id(v.as_ref()) {
@@ -2607,23 +2818,7 @@ fn eval_to_value(
                     )));
                 }
             }
-            if let Expr::GetAttr { base, attr } = callee.as_ref() {
-                if let Expr::Variable(ns) = base.as_ref() {
-                    if let Some(mdef) = state.lookup_namespaced_macro(ns, attr).cloned() {
-                        let mc = state.macro_namespace_values.get(ns).cloned();
-                        let s = render_macro_body(
-                            env,
-                            state,
-                            mdef.as_ref(),
-                            &arg_vals,
-                            &kw_vals,
-                            stack,
-                            mc.as_ref(),
-                        )?;
-                        return Ok(mark_safe(s));
-                    }
-                }
-            }
+
             Err(RunjucksError::new(
                 "only template macros, built-in globals (`range`, `cycler`, `joiner`), registered global callables, or `super`/`caller` are supported for `()` expressions",
             ))
@@ -2653,13 +2848,7 @@ fn eval_to_value(
                             ));
                         }
                         "length" => {
-                            return Ok(match input_v.as_ref() {
-                                Value::String(s) => json!(s.chars().count()),
-                                Value::Array(a) => json!(a.len()),
-                                Value::Object(o) => json!(o.len()),
-                                v if is_undefined_value(v) => json!(0),
-                                _ => json!(0),
-                            });
+                            return Ok(json!(crate::filters::value_length(input_v.as_ref())));
                         }
                         "capitalize" => {
                             return Ok(crate::filters::chain_capitalize_like_builtin(
@@ -2706,12 +2895,120 @@ fn eval_to_value(
                     "`{name}` is an async filter and can only be used with `renderStringAsync()` or `renderTemplateAsync()`"
                 )));
             }
-            let input_v = eval_to_value(env, state, input, stack)?;
+            if args.is_empty() {
+                let input_v = match input.as_ref() {
+                    Expr::Literal(v) => Cow::Borrowed(v),
+                    Expr::Variable(_) | Expr::GetAttr { .. } => {
+                        if let Some(v) = resolve_plain_value_or_attr_chain_ref(
+                            env,
+                            stack,
+                            input,
+                            |root_name| {
+                                state.macro_namespaces.contains_key(root_name)
+                                    || state.macro_namespace_values.contains_key(root_name)
+                            },
+                        )? {
+                            v
+                        } else {
+                            Cow::Owned(eval_to_value(env, state, input, stack)?)
+                        }
+                    }
+                    _ => Cow::Owned(eval_to_value(env, state, input, stack)?),
+                };
+                return crate::filters::apply_builtin(
+                    env,
+                    &mut state.rng,
+                    name,
+                    input_v.as_ref(),
+                    &[],
+                );
+            }
+            if let Expr::Literal(lit) = input.as_ref() {
+                let arg_vals: Vec<Value> = args
+                    .iter()
+                    .map(|a| eval_to_value(env, state, a, stack))
+                    .collect::<Result<_>>()?;
+                return crate::filters::apply_builtin(env, &mut state.rng, name, lit, &arg_vals);
+            }
+            // Literal arguments cannot mutate the input, so it can remain borrowed.
+            if !env.throw_on_undefined
+                && matches!(input.as_ref(), Expr::Variable(_) | Expr::GetAttr { .. })
+                && args.iter().all(|a| matches!(a, Expr::Literal(_)))
+            {
+                let arg_vals: Vec<Value> = args
+                    .iter()
+                    .map(|a| eval_to_value(env, state, a, stack))
+                    .collect::<Result<_>>()?;
+                if let Some(input_v) = resolve_plain_value_or_attr_chain_ref(
+                    env,
+                    stack,
+                    input,
+                    |root_name| {
+                        state.macro_namespaces.contains_key(root_name)
+                            || state.macro_namespace_values.contains_key(root_name)
+                    },
+                )? {
+                    return crate::filters::apply_builtin(
+                        env,
+                        &mut state.rng,
+                        name,
+                        input_v.as_ref(),
+                        &arg_vals,
+                    );
+                }
+            }
+
+            // Snapshot the input before evaluating arguments that may mutate context.
+            let mut root = input.as_ref();
+            while let Expr::GetAttr { base, .. } = root {
+                root = base.as_ref();
+            }
+            let shared_root = match root {
+                Expr::Variable(root_name)
+                    if matches!(input.as_ref(), Expr::Variable(_))
+                        || (!state.macro_namespaces.contains_key(root_name)
+                            && !state.macro_namespace_values.contains_key(root_name)) =>
+                {
+                    stack.get_shared(root_name)
+                }
+                _ => None,
+            };
+            let (shared_input, owned_input) = match shared_root {
+                Some(shared) => (Some(shared), Value::Null),
+                None => (None, eval_to_value(env, state, input, stack)?),
+            };
             let arg_vals: Vec<Value> = args
                 .iter()
                 .map(|a| eval_to_value(env, state, a, stack))
                 .collect::<Result<_>>()?;
-            crate::filters::apply_builtin(env, &mut state.rng, name, &input_v, &arg_vals)
+            let missing;
+            let input_v = if let Some(shared) = shared_input.as_ref() {
+                fn get_path<'v>(v: &'v Value, e: &Expr) -> Option<&'v Value> {
+                    match e {
+                        Expr::GetAttr { base, attr } => {
+                            let parent = get_path(v, base)?;
+                            if is_undefined_value(parent) || parent.is_null() {
+                                return None;
+                            }
+                            match parent {
+                                Value::Object(o) => o.get(attr),
+                                _ => None,
+                            }
+                        }
+                        _ => Some(v),
+                    }
+                }
+                match get_path(shared.as_ref(), input) {
+                    Some(v) => v,
+                    None => {
+                        missing = undefined_value();
+                        &missing
+                    }
+                }
+            } else {
+                &owned_input
+            };
+            crate::filters::apply_builtin(env, &mut state.rng, name, input_v, &arg_vals)
         }
         Expr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
