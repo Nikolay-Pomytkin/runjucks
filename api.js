@@ -203,28 +203,50 @@ function normalizeTemplateSource(src) {
   return String(src)
 }
 
-function normalizeWorkerContext(value, seen) {
-  if (typeof value === 'function') return undefined
+function isSafeStringShape(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (!Object.prototype.hasOwnProperty.call(value, 'val') || typeof value.val !== 'string') return false
+  const proto = Object.getPrototypeOf(value)
+  return proto != null && Object.getPrototypeOf(proto) === String.prototype
+}
+
+// Replaces Nunjucks SafeString instances with the internal safe marker, which survives
+// JSON conversion. 'seen' tracks ancestors so shared references are copied independently.
+function markSafeStrings(value, seen) {
   if (value === null || typeof value !== 'object') return value
-  // 'seen' holds only the ancestors of the current value, so repeated (shared)
-  // references are normalized independently and only true cycles become null.
-  seen = seen || new Set()
-  if (seen.has(value)) return null
+  if (isSafeStringShape(value)) return { __runjucks_safe: value.val }
+  if (value instanceof String) return value.toString()
+  if (value instanceof Number || value instanceof Boolean) return value.valueOf()
+  if (typeof value.toJSON === 'function') return value
+  if (seen.has(value)) return value
   seen.add(value)
-  try {
-    if (Array.isArray(value)) return value.map((v) => {
-      const n = normalizeWorkerContext(v, seen)
-      return n === undefined ? null : n
-    })
-    const out = {}
-    for (const key of Object.keys(value)) {
-      const n = normalizeWorkerContext(value[key], seen)
-      if (n !== undefined) out[key] = n
-    }
-    return out
-  } finally {
-    seen.delete(value)
+  let out
+  if (Array.isArray(value)) {
+    out = value.map((v) => markSafeStrings(v, seen))
+  } else {
+    out = {}
+    for (const key of Object.keys(value)) out[key] = markSafeStrings(value[key], seen)
   }
+  seen.delete(value)
+  return out
+}
+
+// Worker contexts cross a structured-clone boundary, so normalize them with the same
+// JSON semantics as the native context converter: Date -> ISO string, toJSON hooks,
+// functions and undefined properties dropped, undefined array elements -> null,
+// shared references preserved, cycles rejected.
+function normalizeWorkerContext(value) {
+  if (value === null || typeof value !== 'object') return value
+  const json = JSON.stringify(markSafeStrings(value, new Set()))
+  return json === undefined ? {} : JSON.parse(json)
+}
+
+// Contexts reach the renderer through JSON conversion, which drops the SafeString
+// prototype shape. Rewrite SafeString values to the internal safe marker first so
+// safe values (e.g. from getFilter('safe')) stay unescaped, including nested ones.
+function prepareRenderContext(ctx) {
+  if (ctx === null || typeof ctx !== 'object') return ctx
+  return markSafeStrings(ctx, new Set())
 }
 
 let configuredDefaultEnv = null
@@ -935,6 +957,28 @@ if (NativeEnvironment && NativeEnvironment.prototype && typeof NativeEnvironment
     api.reset = function reset(...args) {
       configuredDefaultEnv = null
       return prevReset.apply(this, args)
+    }
+  }
+}
+
+// Preserve SafeString values in render contexts and globals.
+{
+  const P = NativeEnvironment.prototype
+  for (const method of ['render', 'renderString', 'renderTemplate', 'renderStringAsync', 'renderTemplateAsync']) {
+    const prev = P[method]
+    if (typeof prev !== 'function') continue
+    P[method] = function (first, ctx, ...rest) {
+      return prev.call(this, first, prepareRenderContext(ctx), ...rest)
+    }
+  }
+  const tp = api.Template && api.Template.prototype
+  if (tp) {
+    for (const method of ['render', 'renderAsync']) {
+      const prev = tp[method]
+      if (typeof prev !== 'function') continue
+      tp[method] = function (ctx, ...rest) {
+        return prev.call(this, prepareRenderContext(ctx), ...rest)
+      }
     }
   }
 }

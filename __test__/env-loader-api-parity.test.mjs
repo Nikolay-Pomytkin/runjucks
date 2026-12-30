@@ -497,3 +497,64 @@ test('native-loader getTemplate results render through callbacks with async filt
     assert.deepEqual(viaCb, direct, label + ' getTemplate callback')
   }
 })
+
+test('relative import and extends chains through same-named templates are not cycles', async () => {
+  const cases = {
+    importGraph: { '/v/main': 'A{% import "./sub/main" as a %}{{ a.x() }}', '/v/sub/main': 'B{% import "./sub/main" as b %}{{ b.x() }}{% macro x() %}X{% endmacro %}', '/v/sub/sub/main': '{% macro x() %}Y{% endmacro %}' },
+    extendsGraph: { '/v/main': '{% extends "./sub/main" %}{% block b %}M{% endblock %}', '/v/sub/main': '{% extends "./sub/main" %}{% block b %}S{% endblock %}', '/v/sub/sub/main': '{% block b %}B{% endblock %}' },
+  }
+  for (const [label, files] of Object.entries(cases)) {
+    const mk = (lib) => Object.assign(new lib.Loader(), { getSource(n) { const k = n.startsWith('/') ? n : '/v/' + n; return k in files ? { src: files[k], path: k } : null } })
+    const expected = label === 'importGraph' ? 'AX' : 'M'
+    assert.equal(new nunjucks.Environment(mk(nunjucks)).render('/v/main'), expected, label)
+    assert.equal(new runjucks.Environment(mk(runjucks)).render('/v/main'), expected, label)
+    assert.equal(await new runjucks.Environment(mk(runjucks)).getTemplate('/v/main').renderAsync({}), expected, label + ' async')
+  }
+  const cyc = { '/v/main': '{% extends "b" %}', '/v/b': '{% extends "/v/main" %}' }
+  const mk = (lib) => Object.assign(new lib.Loader(), { getSource(n) { const k = n.startsWith('/') ? n : '/v/' + n; return k in cyc ? { src: cyc[k], path: k } : null } })
+  assert.throws(() => new runjucks.Environment(mk(runjucks)).render('/v/main'), /circular/)
+})
+
+test('worker callback contexts follow native JSON conversion semantics', async () => {
+  const safe = runjucks.Environment ? new runjucks.Environment(null).getFilter('safe')('a<b') : null
+  const shared = { v: 'V' }
+  const ctx = { d: new Date('2025-01-01T00:00:00Z'), o: { toJSON() { return { v: 'VALUE' } } }, a: shared, b: shared, s: safe, n: { s: safe }, u: [undefined, 1] }
+  const src = '{{ d }}|{{ o.v }}|{{ a.v }}{{ b.v }}|{{ s }}|{{ n.s }}|{{ u | dump | safe }}'
+  const env = new runjucks.Environment(null)
+  const sync = env.renderString(src, ctx)
+  assert.equal(sync, '2025-01-01T00:00:00.000Z|VALUE|VV|a<b|a<b|[null,1]')
+  assert.deepEqual(await cbOutcome((cb) => env.renderString(src, ctx, cb)), { value: sync })
+  env.addFilter('later', (v, cb) => setTimeout(() => cb(null, v), 2), true)
+  assert.deepEqual(await cbOutcome((cb) => env.renderString(src, ctx, cb)), { value: sync })
+  const cyc = {}
+  cyc.self = cyc
+  assert.ok((await cbOutcome((cb) => env.renderString('{{ c }}', { c: cyc }, cb))).error)
+})
+
+test('filter, test, and global getters return composable Nunjucks values', () => {
+  for (const lib of [runjucks, nunjucks]) {
+    const env = new lib.Environment(null)
+    const x = env.getFilter('safe')('a<b')
+    assert.equal(env.renderString('[{{ x }}]', { x }), '[a<b]')
+    env.addFilter('safe2', env.getFilter('safe'))
+    assert.equal(env.renderString('[{{ "a<b" | safe2 }}]'), '[a<b]')
+    env.addGlobal('gx', x)
+    assert.equal(env.renderString('[{{ gx }}]'), '[a<b]')
+    assert.equal(env.getGlobal('gx'), x)
+    const y = env.getFilter('escape')('<')
+    assert.equal(env.renderString('[{{ y }}]', { y }), '[&lt;]')
+
+    assert.equal(env.getTest('defined')(undefined), false)
+    assert.equal(env.getTest('undefined')(undefined), true)
+    assert.equal(env.getTest('callable')(() => {}), true)
+    assert.equal(env.getTest('escaped')(x), true)
+    assert.equal(env.getTest('escaped')('a'), false)
+
+    const c = env.getGlobal('cycler')('a', 'b')
+    assert.equal(c.next() + c.next() + c.next(), 'aba')
+    c.reset()
+    assert.equal(c.next(), 'a')
+    const j = env.getGlobal('joiner')(';')
+    assert.equal(j() + '|' + j() + '|' + j(), '|;|;')
+  }
+})

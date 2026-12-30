@@ -650,7 +650,10 @@ async fn build_block_chains_inner(
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
 ) -> Result<crate::renderer::BlockChains> {
-    if !visited.insert(parent_name.to_string()) {
+    // Key by resolved identity: the same relative name can refer to different files
+    // from different directories.
+    let visit_key = state.cycle_identity(parent_name);
+    if !visited.insert(visit_key.clone()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
@@ -743,6 +746,6 @@ async fn build_block_chains_inner(
     if pushed {
         state.pop_template();
     }
-    visited.remove(parent_name);
+    visited.remove(&visit_key);
     result
 }

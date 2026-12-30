@@ -116,6 +116,56 @@ function install(P, helpers) {
     }
   }
 
+  // Nunjucks SafeString shape: own string 'val' whose prototype's prototype is String.prototype.
+  const safeStringProto = Object.create(String.prototype)
+  Object.defineProperty(safeStringProto, 'valueOf', {
+    value: function valueOf() {
+      return this.val
+    },
+    writable: true,
+    configurable: true,
+  })
+  Object.defineProperty(safeStringProto, 'toString', {
+    value: function toString() {
+      return this.val
+    },
+    writable: true,
+    configurable: true,
+  })
+  // Globals are stored through JSON conversion too; hand SafeStrings over as the
+  // internal safe marker while the registry keeps the original value.
+  function safeGlobalValue(value) {
+    if (value === null || typeof value !== 'object') return value
+    const isSafe = (v) => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return false
+      if (!Object.prototype.hasOwnProperty.call(v, 'val') || typeof v.val !== 'string') return false
+      const proto = Object.getPrototypeOf(v)
+      return proto != null && Object.getPrototypeOf(proto) === String.prototype
+    }
+    const walk = (v, seen) => {
+      if (v === null || typeof v !== 'object') return v
+      if (isSafe(v)) return { __runjucks_safe: v.val }
+      if (typeof v.toJSON === 'function') return v
+      if (seen.has(v)) return v
+      seen.add(v)
+      let out
+      if (Array.isArray(v)) out = v.map((el) => walk(el, seen))
+      else {
+        out = {}
+        for (const key of Object.keys(v)) out[key] = walk(v[key], seen)
+      }
+      seen.delete(v)
+      return out
+    }
+    return walk(value, new Set())
+  }
+
+  function makeSafeString(val) {
+    const out = Object.create(safeStringProto)
+    out.val = String(val)
+    return out
+  }
+
   function literal(v) {
     return '__rj_args[' + v + ']'
   }
@@ -131,9 +181,7 @@ function install(P, helpers) {
         if (dumped === '') return undefined
         const parsed = JSON.parse(dumped)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.val === 'string' && Object.keys(parsed).length === 2 && 'length' in parsed) {
-          const safe = new String(parsed.val)
-          safe.val = parsed.val
-          return safe
+          return makeSafeString(parsed.val)
         }
         return parsed
       }
@@ -141,16 +189,83 @@ function install(P, helpers) {
     return r.builtinFilters[name]
   }
 
+  // Built-in tests operate on the original JavaScript operands (Nunjucks semantics),
+  // so undefined, functions, and SafeStrings are not altered by context conversion.
+  const BUILTIN_TEST_FNS = {
+    callable: (value) => typeof value === 'function',
+    defined: (value) => value !== undefined,
+    divisibleby: (one, two) => one % two === 0,
+    escaped: (value) => isSafeStringLike(value),
+    equalto: (one, two) => one === two,
+    even: (value) => value % 2 === 0,
+    falsy: (value) => !value,
+    ge: (one, two) => one >= two,
+    greaterthan: (one, two) => one > two,
+    le: (one, two) => one <= two,
+    lessthan: (one, two) => one < two,
+    lower: (value) => value.toLowerCase() === value,
+    ne: (one, two) => one !== two,
+    null: (value) => value === null,
+    number: (value) => typeof value === 'number',
+    odd: (value) => value % 2 === 1,
+    string: (value) => typeof value === 'string',
+    truthy: (value) => !!value,
+    undefined: (value) => value === undefined,
+    upper: (value) => value.toUpperCase() === value,
+    iterable: (value) => !!value[Symbol.iterator],
+    mapping: (value) => {
+      const bool = value !== null && value !== undefined && typeof value === 'object' && !Array.isArray(value)
+      return bool && !(value instanceof Set)
+    },
+  }
+  BUILTIN_TEST_FNS.eq = BUILTIN_TEST_FNS.equalto
+  BUILTIN_TEST_FNS.sameas = BUILTIN_TEST_FNS.equalto
+  BUILTIN_TEST_FNS.gt = BUILTIN_TEST_FNS.greaterthan
+  BUILTIN_TEST_FNS.lt = BUILTIN_TEST_FNS.lessthan
+
+  function isSafeStringLike(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+    if (!Object.prototype.hasOwnProperty.call(value, 'val') || typeof value.val !== 'string') return false
+    const proto = Object.getPrototypeOf(value)
+    return proto != null && Object.getPrototypeOf(proto) === String.prototype
+  }
+
   function builtinTestFn(env, name) {
     const r = reg(env)
     if (!r.builtinTests[name]) {
-      r.builtinTests[name] = function (...args) {
-        const argSrc = args.slice(1).map((_, i) => literal(i + 1)).join(', ')
-        const src = '{{ __rj_args[0] is ' + name + (args.length > 1 ? '(' + argSrc + ')' : '') + ' }}'
-        return env.renderString(src, { __rj_args: args }) === 'true'
+      r.builtinTests[name] = BUILTIN_TEST_FNS[name] || function () {
+        return false
       }
     }
     return r.builtinTests[name]
+  }
+
+  // Nunjucks globals.cycler / globals.joiner return stateful JS objects.
+  function nunjucksCycler(...items) {
+    let index = -1
+    return {
+      current: null,
+      reset() {
+        index = -1
+        this.current = null
+      },
+      next() {
+        index++
+        if (index >= items.length) index = 0
+        this.current = items[index]
+        return this.current
+      },
+    }
+  }
+
+  function nunjucksJoiner(sep) {
+    sep = sep || ','
+    let first = true
+    return function () {
+      const val = first ? '' : sep
+      first = false
+      return val
+    }
   }
 
   function builtinGlobalFn(env, name) {
@@ -222,7 +337,9 @@ function install(P, helpers) {
 
   const origAddGlobal = P.addGlobal
   P.addGlobal = function (name, value) {
-    if (value !== undefined) origAddGlobal.call(this, name, value)
+    if (value !== undefined) {
+      origAddGlobal.call(this, name, typeof value === 'function' ? value : safeGlobalValue(value))
+    }
     else {
       // Native globals cannot store undefined; null renders as an empty string, like Nunjucks.
       origAddGlobal.call(this, name, null)
@@ -237,7 +354,9 @@ function install(P, helpers) {
       if (typeof v === 'undefined') throw new Error('global not found: ' + name)
       return v
     }
-    if (name === 'range' || name === 'cycler' || name === 'joiner') return builtinGlobalFn(this, name)
+    if (name === 'range') return builtinGlobalFn(this, name)
+    if (name === 'cycler') return nunjucksCycler
+    if (name === 'joiner') return nunjucksJoiner
     throw new Error('global not found: ' + name)
   })
 

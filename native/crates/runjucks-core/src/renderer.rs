@@ -736,7 +736,7 @@ impl<'a> RenderState<'a> {
         self.stack.last().map(|s| s.as_str()).or(self.root_template)
     }
 
-    fn cycle_identity(&self, name: &str) -> String {
+    pub(crate) fn cycle_identity(&self, name: &str) -> String {
         if self
             .loader
             .is_some_and(|loader| loader.handles_relative_resolution())
@@ -1169,7 +1169,10 @@ fn build_block_chains(
     state: &mut RenderState<'_>,
     ctx_stack: &mut CtxStack,
 ) -> Result<BlockChains> {
-    if !visited.insert(parent_name.to_string()) {
+    // Key by resolved identity: the same relative name can refer to different files
+    // from different directories.
+    let visit_key = state.cycle_identity(parent_name);
+    if !visited.insert(visit_key.clone()) {
         return Err(RunjucksError::new(format!(
             "circular `{{% extends %}}` involving `{parent_name}`"
         )));
@@ -1256,7 +1259,7 @@ fn build_block_chains(
     if pushed {
         state.pop_template();
     }
-    visited.remove(parent_name);
+    visited.remove(&visit_key);
     result
 }
 
@@ -1504,9 +1507,10 @@ pub(crate) fn scan_literal_extends_graph(
     };
     let resolved = state.resolve_template_ref(path);
     let path = &resolved;
-    state.push_template(path)?;
+    // Load before checking cycle identity so relative names resolve to this load's path.
     let nested = env.load_and_parse_named(path, loader)?;
     state.note_loaded_template(path);
+    state.push_template(path)?;
     let r = scan_literal_extends_graph(env, state, nested.as_ref(), loader);
     state.pop_template();
     r
@@ -1531,9 +1535,11 @@ pub(crate) fn scan_literal_import_graph(
         };
         let resolved = state.resolve_template_ref(path);
         let path = &resolved;
-        state.push_template(path)?;
+        // Load before checking cycle identity: the loader reports the resolved identity of
+        // the most recent load of this (possibly relative) name.
         let nested = env.load_and_parse_named(path, loader)?;
         state.note_loaded_template(path);
+        state.push_template(path)?;
         scan_literal_import_graph(env, state, nested.as_ref(), loader)?;
         state.pop_template();
     }
