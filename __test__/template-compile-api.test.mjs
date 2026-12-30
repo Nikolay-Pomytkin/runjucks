@@ -665,3 +665,40 @@ test('callbacks can render nested templates through the same default environment
   })
   assert.equal(result.status, 0, String(result.error || '') + result.stdout + result.stderr)
 })
+
+
+test('async rendering supports nested async and callback renders', () => {
+  const script = [
+    "const assert = require('node:assert/strict');",
+    "const r = require(process.argv[1]);",
+    "const e = r.configure({ autoescape: false });",
+    "e.setTemplateMap({ page: '{% asyncEach v in [\"a\", \"b\"] %}{{ v }}{% endeach %}' });",
+    "const received = [];",
+    "let callbacks = 0;",
+    "let done;",
+    "const allCallbacks = new Promise(resolve => { done = resolve; });",
+    "const cb = (err, html) => { received.push(err ? err.message : html); if (++callbacks === 4) done(); };",
+    "e.addFilter('nested', x => {",
+    "  r.compile('inner {{ x }}', e).render({ x }, cb);",
+    "  e.render('page', {}, cb);",
+    "  r.renderString('module {{ x }}', { x }, cb);",
+    "  r.compile('{% if %}', e).render({}, cb);",
+    "  r.compile('direct {{ x }}', e).renderAsync({ x }).then(v => received.push(v));",
+    "  return 'ok';",
+    "});",
+    "(async () => {",
+    "  assert.equal(await r.compile('{{ 1 | nested }}', e).renderAsync({}), 'ok');",
+    "  await allCallbacks;",
+    "  assert.deepEqual(received.slice(0, 1), ['direct 1']);",
+    "  for (const value of ['inner 1', 'ab', 'module 1']) assert.ok(received.includes(value));",
+    "  assert.equal(received.length, 5);",
+    "  assert.equal(await e.renderTemplateAsync('page', {}), 'ab');",
+    "})().catch(err => { console.error(err); process.exit(1); });",
+  ].join('\n')
+  const { spawnSync } = require('node:child_process')
+  const result = spawnSync(process.execPath, ['-e', script, require.resolve('../api.js')], {
+    encoding: 'utf8',
+    timeout: 10000,
+  })
+  assert.equal(result.status, 0, String(result.error || '') + result.stdout + result.stderr)
+})

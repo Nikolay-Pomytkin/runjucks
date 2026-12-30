@@ -570,6 +570,31 @@ thread_local! {
 fn block_on_render<F: std::future::Future<Output = runjucks_core::errors::Result<String>>>(
     fut: F,
 ) -> runjucks_core::errors::Result<String> {
+    // Tokio cannot start a nested runtime on the same thread. The rendering core
+    // does not depend on Tokio, so drive nested renders with a small executor.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct ThreadWaker(std::thread::Thread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
     let cached = RENDER_RUNTIME.with(|slot| slot.try_borrow_mut().ok().map(|mut g| g.take()));
     match cached {
         Some(Some(rt)) => {
