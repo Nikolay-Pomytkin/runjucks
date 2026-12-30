@@ -43,6 +43,11 @@ pub trait TemplateLoader: Send + Sync {
         let _ = name;
         None
     }
+
+    /// Path exposed as metadata on a loaded template. Does not affect relative reference resolution.
+    fn template_path(&self, name: &str) -> Option<String> {
+        self.resolved_path(name)
+    }
 }
 
 impl TemplateLoader for HashMap<String, String> {
@@ -469,9 +474,36 @@ impl TemplateLoader for FileSystemLoader {
             None
         }
     }
+
+    fn template_path(&self, name: &str) -> Option<String> {
+        if self.multi {
+            return self.resolved_path(name);
+        }
+        let (logical, _) = self.resolve_safe(name).ok()?;
+        // Keep the configured location of a symlinked root, like Nunjucks.
+        for root in &self.roots {
+            if let Some(current) = root.current() {
+                if let Some(alias) = current.aliases.first() {
+                    if let Ok(rest) = logical.strip_prefix(&current.path) {
+                        return Some(join_rest(alias, rest).to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        Some(logical.to_string_lossy().into_owned())
+    }
 }
 
 /// Builds an `Arc` dyn loader for [`crate::Environment::loader`] from a filesystem root.
+/// Default loader for templates compiled without an environment. The directory may be created later.
+#[doc(hidden)]
+pub fn deferred_file_system_loader(root: &Path) -> Option<Arc<dyn TemplateLoader + Send + Sync>> {
+    SearchRoot::new(root, true).ok().map(|root| {
+        Arc::new(FileSystemLoader::from_roots(vec![root], false))
+            as Arc<dyn TemplateLoader + Send + Sync>
+    })
+}
+
 pub fn file_system_loader(root: impl AsRef<Path>) -> Result<Arc<dyn TemplateLoader + Send + Sync>> {
     Ok(Arc::new(FileSystemLoader::new(root)?))
 }

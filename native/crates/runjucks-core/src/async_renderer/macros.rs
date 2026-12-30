@@ -513,7 +513,12 @@ pub(super) async fn render_extends_async(
     state.push_template(parent_name)?;
     let mut visited = HashSet::new();
     let macro_base = state.macro_scopes.len();
-    let child_name = state.stack.iter().rev().nth(1).cloned().unwrap_or_default();
+    let child_name = match state.stack.len() {
+        1 => state.root_template.map(str::to_string),
+        len if len >= 2 => Some(state.stack[len - 2].clone()),
+        _ => None,
+    }
+    .unwrap_or_default();
     let (chains, owners, root_ast) = match build_block_chains_async(
         parent_name,
         &child_name,

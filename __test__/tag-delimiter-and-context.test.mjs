@@ -229,6 +229,8 @@ test('omitted, undefined and null contexts render as empty contexts across all A
       const globalEnv = rj.configure({ autoescape: false })
       globalEnv.addGlobal('global', 'G')
       globalEnv.setTemplateMap({ ...templates, [fileName]: source })
+      const njGlobal = nj.configure(dir, { autoescape: false, noCache: true })
+      njGlobal.addGlobal('global', 'G')
 
       for (const [label, args] of [...absent, ['empty', [{}]], ['supplied', [{ missing: 'value' }]]]) {
         const expected = reference.renderString(source, ...args)
@@ -242,17 +244,13 @@ test('omitted, undefined and null contexts render as empty contexts across all A
         assert.equal(e.getTemplate(fileName).render(...args), expected, 'getTemplate ' + message)
         assert.equal(rj.render(fileName, ...args), expected, 'render ' + message)
 
-        if (source.includes('include')) {
-          assert.throws(() => nj.renderString(source, ...args))
-          assert.throws(() => rj.renderString(source, ...args))
-        } else {
-          const topExpected = nj.renderString(source, ...args)
-          assert.equal(rj.renderString(source, ...args), topExpected, 'top-level renderString ' + message)
-        }
+        const topExpected = nj.renderString(source, ...args)
+        assert.equal(rj.renderString(source, ...args), topExpected, 'top-level renderString ' + message)
       }
     }
   } finally {
     rj.reset()
+    nj.reset()
   }
 })
 
@@ -285,11 +283,19 @@ test('invalid contexts, templates and JSON inputs retain their errors', async ()
     e.setTemplateMap({ static: 'hi', dynamic: '{{ missing }}' })
     for (const [value, pattern] of invalid) {
       for (const [name, source] of [['static', 'hi'], ['dynamic', '{{ missing }}']]) {
-        assert.throws(() => rj.renderString(source, value), pattern)
-        assert.throws(() => e.renderString(source, value), pattern)
+        if (typeof value === 'function') {
+          // Nunjucks interprets a function in place of the context as a render callback.
+          assert.equal(rj.renderString(source, value), null)
+          assert.equal(e.renderString(source, value), null)
+          assert.equal(rj.render(name, value), null)
+          assert.equal(rj.compile(source, e).render(value), null)
+        } else {
+          assert.throws(() => rj.renderString(source, value), pattern)
+          assert.throws(() => e.renderString(source, value), pattern)
+          assert.throws(() => rj.render(name, value), pattern)
+          assert.throws(() => rj.compile(source, e).render(value), pattern)
+        }
         assert.throws(() => e.renderTemplate(name, value), pattern)
-        assert.throws(() => rj.render(name, value), pattern)
-        assert.throws(() => rj.compile(source, e).render(value), pattern)
         await assert.rejects(async () => e.renderStringAsync(source, value), pattern)
         await assert.rejects(async () => e.renderTemplateAsync(name, value), pattern)
       }

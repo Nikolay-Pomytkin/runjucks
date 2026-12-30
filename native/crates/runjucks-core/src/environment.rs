@@ -542,6 +542,71 @@ impl Environment {
         renderer::render(self, loader, ast, &mut stack)
     }
 
+    /// Renders a parsed inline template whose explicit path anchors relative references and errors.
+    pub fn render_parsed_with_path(
+        &self,
+        ast: &Node,
+        context: Value,
+        path: Option<&str>,
+    ) -> Result<String> {
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return self.render_parsed(ast, context);
+        };
+        if let Some(text) = Self::static_template_text(ast) {
+            return Ok(text.to_owned());
+        }
+        let root = match context {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let mut stack = renderer::CtxStack::from_root(root);
+        let loader = self.loader.as_ref().map(|arc| arc.as_ref());
+        let mut state = renderer::RenderState::new(loader, self.random_seed);
+        state.set_root_template(path);
+        // An inline template is separate from any loaded file at the same path.
+        state.inline_root = true;
+        let scanned = match loader {
+            Some(loader) => renderer::scan_literal_extends_graph(self, &mut state, ast, loader),
+            None => Ok(()),
+        };
+        let out = scanned
+            .and_then(|()| renderer::render_entry(self, &mut state, ast, &mut stack))
+            .map_err(|e| with_render_template_name(&state.stack, path, e));
+        state.clear_root_template();
+        out
+    }
+
+    /// Asynchronously renders a parsed template, optionally anchored to an explicit path.
+    #[cfg(feature = "async")]
+    pub async fn render_parsed_async(
+        &self,
+        ast: &Node,
+        context: Value,
+        path: Option<&str>,
+    ) -> Result<String> {
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return crate::async_renderer::render_async(self, ast, context).await;
+        };
+        let root = match context {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let mut stack = renderer::CtxStack::from_root(root);
+        let loader = self.loader.as_ref().map(|arc| arc.as_ref());
+        let mut state = renderer::RenderState::new(loader, self.random_seed);
+        state.set_root_template(path);
+        state.inline_root = true;
+        async {
+            if let Some(loader) = loader {
+                renderer::scan_literal_extends_graph(self, &mut state, ast, loader)?;
+            }
+            crate::async_renderer::entry::render_entry_async(self, &mut state, ast, &mut stack)
+                .await
+        }
+        .await
+        .map_err(|e| with_render_template_name(&state.stack, path, e))
+    }
+
     /// Registers or replaces a global value (Nunjucks `addGlobal`). Names still lose to template context keys with the same name.
     ///
     /// Replacing a global with a JSON value clears any registered [`Environment::add_global_callable`] for that name.
@@ -908,6 +973,22 @@ impl Environment {
             .as_ref()
             .ok_or_else(|| RunjucksError::new("no template loader configured"))?;
         let ast = self.load_and_parse_named(name, loader.as_ref())?;
+        self.render_loaded_template_async(name, ast.as_ref(), context)
+            .await
+    }
+
+    /// Asynchronously renders a previously loaded named template AST.
+    #[cfg(feature = "async")]
+    pub async fn render_loaded_template_async(
+        &self,
+        name: &str,
+        ast: &Node,
+        context: Value,
+    ) -> Result<String> {
+        let loader = self
+            .loader
+            .as_ref()
+            .ok_or_else(|| RunjucksError::new("no template loader configured"))?;
         let root = match context {
             Value::Object(m) => m,
             _ => serde_json::Map::new(),
@@ -918,8 +999,8 @@ impl Environment {
         state.push_template(name)?;
         state.note_loaded_template(name);
         let out = async {
-            renderer::scan_literal_extends_graph(self, &mut state, ast.as_ref(), loader.as_ref())?;
-            crate::async_renderer::entry::render_entry_async(self, &mut state, ast.as_ref(), &mut stack)
+            renderer::scan_literal_extends_graph(self, &mut state, ast, loader.as_ref())?;
+            crate::async_renderer::entry::render_entry_async(self, &mut state, ast, &mut stack)
                 .await
         }
         .await

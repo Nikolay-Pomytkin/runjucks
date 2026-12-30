@@ -32,7 +32,8 @@ Create with `new Environment()` or use the instance returned by `configure()`.
 - **`setLoaderCallback(fn)`** — Synchronous **`(name: string) => string | null | undefined | { src: string, path?: string }`** (main thread). `null` or `undefined` means a missing template, which `{% include … ignore missing %}` skips. An optional non-empty `path` is the absolute file path or logical template path used to resolve relative references from that template; without it, the requested template name is used. Returning a later result without `path`, a missing result, or an error clears previously recorded path metadata for that name. Invalid return values are errors. Replaces any previous loader. Calls the callback on every load and does not use per-name parse caching. For remote templates, prefetch the sources first.
 - **`invalidateCache()`** — Clears **named** and **inline** parse caches (Nunjucks-style `invalidateCache`). Replacing the loader via `setTemplateMap` / `setLoaderRoot` / `setLoaderCallback` clears only the named-template cache.
 - **`renderTemplate(name, context)`** — Render a template from the active loader (map or disk).
-- **`getTemplate(name, eagerCompile?)`** — Obtain a `Template` instance; with `eagerCompile`, invalid source fails early.
+- **`getTemplate(name, eagerCompile?, …)`** — Load a `Template` instance and fail immediately if it does not exist. With `eagerCompile`, invalid source also fails early. Supports Nunjucks callback overloads; see [`Template`](#template).
+- **`render(name, context?, callback?)`** — Nunjucks-compatible named-template rendering. `renderTemplate` remains available as the original Runjucks method.
 
 ### Template caching
 
@@ -225,7 +226,26 @@ In `expressEngine`, when **`app.get('view cache') === false`** (common in develo
 
 ## `Template`
 
-`new Template(src, env?, path?, eagerCompile?)` or `compile(…)` returns an object with **`render(context)`**. The Rust engine **parses once per `Template` instance** (lazy on first `render`, or immediately when **`eagerCompile`** is true) and reuses the parsed AST on later renders — there is no separate JavaScript bytecode cache, but inline templates do not re-lex/re-parse on every `.render()` call. **Runtime options** such as **`setAutoescape`** still apply on each render.
+`new Template(src, env?, path?, eagerCompile?)` or `compile(…)` returns a template with `render(context?, callback?)`, `renderAsync(context?)`, and `compile()`. The Rust engine **parses once per `Template` instance** (lazy on first `render`, or immediately when **`eagerCompile`** is true) and reuses the parsed AST on later renders. **Runtime options** such as **`setAutoescape`** still apply on each render.
+
+As in Nunjucks, omitting `env` or passing `null` creates a separate environment that loads templates from `views`. Pass the environment returned by `configure()` to use that configuration. `template.env` refers to the associated environment. The source may also be a Nunjucks descriptor `{ type: 'string', obj: '…' }`.
+
+The `path` argument identifies the template in errors and anchors relative `include`, `extends`, `import`, and `from` references. Omitted, `undefined`, and `null` contexts are treated as empty contexts.
+
+```js
+const page = runjucks.compile('{% include "./part.njk" %}{{ title }}', env, 'pages/index.njk')
+const html = page.render({ title: 'Home' })
+
+page.render((err, html) => { /* ... */ })
+page.render({ title: 'Home' }, (err, html) => { /* ... */ })
+const asyncHtml = await page.renderAsync({ title: 'Home' })
+
+env.getTemplate('pages/index.njk', (err, template) => { /* ... */ })
+env.render('pages/index.njk', { title: 'Home' }, (err, html) => { /* ... */ })
+env.renderString('{{ title }}', { title: 'Home' }, (err, html) => { /* ... */ })
+```
+
+Rendering callbacks are invoked asynchronously and support the asynchronous rendering features available to `renderAsync()`. `getTemplate()` callbacks run when the synchronous loader completes, as in Nunjucks. `env.getTemplate(name, eagerCompile, parentName, ignoreMissing)` resolves a relative name against `parentName` and can return an empty template when the requested template is missing.
 
 ## Context and `throwOnUndefined`
 
